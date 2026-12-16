@@ -136,6 +136,7 @@ import { ExportRecipesDialog } from "./components/ExportRecipesDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
+import { AboutDialog } from "./components/AboutDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
@@ -266,6 +267,7 @@ export const App: React.FC = () => {
   const [assistOpen, setAssistOpen] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
   const activeLocale = useMemo(
@@ -1116,6 +1118,7 @@ export const App: React.FC = () => {
     doc,
     tool,
     activeTarget,
+    aboutOpen,
     activeLayer,
     selectedIds,
     prefs,
@@ -1159,6 +1162,7 @@ export const App: React.FC = () => {
     doc,
     tool,
     activeTarget,
+    aboutOpen,
     activeLayer,
     selectedIds,
     prefs,
@@ -4698,6 +4702,14 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: "help.about",
+        label: "About AIMP (AI Image Manipulation Program · GPL-3.0)",
+        category: "Help",
+        synonyms: ["about", "aimp", "license", "gpl", "gnu", "gimp", "credits", "version"],
+        enabled: true,
+        run: () => setAboutOpen(true),
+      },
+      {
         id: "help.diagnostics",
         label: "Diagnostics, Engine Inventory & Command Schema",
         category: "Help",
@@ -5125,7 +5137,8 @@ export const App: React.FC = () => {
       },
     ],
     [
-      activeLayer,
+      aboutOpen,
+    activeLayer,
       assistConfig.enabled,
       blurPreview,
       busyCmd,
@@ -5188,7 +5201,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen) return;
+      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen || aboutOpen) return;
 
       if (e.key === "F6") {
         e.preventDefault();
@@ -5414,6 +5427,7 @@ export const App: React.FC = () => {
       window.removeEventListener("blur", onBlur);
     };
   }, [
+    aboutOpen,
     activeLayer,
     activeTarget,
     cancelOpacityGesture,
@@ -5543,6 +5557,7 @@ export const App: React.FC = () => {
           return { ...p, locale: order[(idx + 1) % order.length] };
         });
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
+      else if (id === "help.about") setAboutOpen(true);
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
       else if (id === "help.diagnostics") setDiagnosticsOpen(true);
     }).then((fn) => {
@@ -5574,6 +5589,7 @@ export const App: React.FC = () => {
       unlistenDrop?.();
     };
   }, [
+    aboutOpen,
     activeLayer,
     doc,
     handleAddAlphaChannel,
@@ -5751,13 +5767,14 @@ export const App: React.FC = () => {
                 }
                 onOpenBatch={() => setAutomationOpen(true)}
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
+                onOpenAbout={() => setAboutOpen(true)}
               />
             )}
 
             {dragHover && (
               <div className="drop-overlay" aria-hidden="true">
                 <div className="drop-overlay-pill">
-                  Drop XCF or image to open in GIMP-next
+                  Drop XCF or image to open in AIMP
                 </div>
               </div>
             )}
@@ -5773,10 +5790,16 @@ export const App: React.FC = () => {
             >
               {/* Top-Left Glass Island: Brand + Document Pill Tabs */}
               <div className="glass-island island-tl">
-                <div className="brand-lockup" title="GIMP-next 1.0.0">
+                <button
+                  type="button"
+                  className="brand-lockup brand-lockup-btn"
+                  title="About AIMP — AI Image Manipulation Program (v1.0.0 · GPL-3.0-or-later)"
+                  aria-label="About AIMP"
+                  onClick={() => setAboutOpen(true)}
+                >
                   <img src={appIconUrl} alt="" className="brand-icon" width={22} height={22} />
-                  {tabs.length === 0 && <span className="brand-mark">GIMP-next</span>}
-                </div>
+                  {tabs.length === 0 && <span className="brand-mark">AIMP</span>}
+                </button>
 
                 <div
                   className={`floating-tab-strip ${tabs.length === 0 ? "is-empty" : ""}`}
@@ -7850,6 +7873,14 @@ export const App: React.FC = () => {
         open={diagnosticsOpen}
         doc={doc}
         onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      <AboutDialog
+        open={aboutOpen}
+        gimpVersion={worker?.gimpVersion ?? "3.2.8"}
+        onClose={() => setAboutOpen(false)}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+        onOpenShortcuts={() => setKeyboardHelpOpen(true)}
       />
 
       <AutomationDialog

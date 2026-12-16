@@ -603,7 +603,7 @@ fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<
         .map_err(|_| "Worker host lock poisoned".to_string())?;
     let status = host.status();
     Ok(json!({
-        "appName": "GIMP-next Desktop",
+        "appName": "AIMP (AI Image Manipulation Program)",
         "appVersion": env!("CARGO_PKG_VERSION"),
         "channel": channel,
         "frozenSchemaVersion": 1,
@@ -762,8 +762,9 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         b.build(app)
     };
 
-    let app_menu = SubmenuBuilder::new(app, "GIMP-next")
-        .item(&item("help.diagnostics", "About & Diagnostics…", None)?)
+    let app_menu = SubmenuBuilder::new(app, "AIMP")
+        .item(&item("help.about", "About AIMP", None)?)
+        .item(&item("help.diagnostics", "Engine Diagnostics & Inventory…", None)?)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
         .separator()
@@ -855,6 +856,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&item("help.about", "About AIMP (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
         .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)
         .build()?;
@@ -926,7 +928,7 @@ pub fn run() {
             layer_thumbnail
         ])
         .run(tauri::generate_context!())
-        .expect("error while running GIMP-next Tauri application");
+        .expect("error while running AIMP Tauri application");
 }
 
 #[cfg(test)]

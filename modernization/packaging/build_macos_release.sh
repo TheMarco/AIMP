@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 GIMP-next 1.0.0 release bundle
+# Packages a self-contained, verified macOS arm64 AIMP 1.0.0 release bundle
+# (AI Image Manipulation Program — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
 
@@ -10,9 +11,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
 VERSION="1.0.0"
 ARCH="$(uname -m)"
-DIST_NAME="GIMP-next-${VERSION}-macos-${ARCH}"
+DIST_NAME="AIMP-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
-APP_DIR="${OUT_DIR}/GIMP-next.app"
+APP_DIR="${OUT_DIR}/AIMP.app"
 DESKTOP_DIR="${REPO_ROOT}/modernization/desktop"
 
 echo "==> [1/6] Building zero-GTK gimp-next-worker in ${BUILD_DIR}"
@@ -96,17 +97,17 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>GIMP-next</string>
+  <string>AIMP</string>
   <key>CFBundleExecutable</key>
   <string>gimp-next-desktop</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>org.gimpnext.desktop</string>
+  <string>org.aimp.studio</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>GIMP-next</string>
+  <string>AIMP</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -136,14 +137,14 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
 
 echo "==> [6/6] Archiving tarball, SHA256SUMS.txt, and RELEASE_BOM.json"
 TARBALL="${BUILD_DIR}/release/${DIST_NAME}.tar.gz"
-tar -C "${OUT_DIR}" -czf "${TARBALL}" GIMP-next.app
+tar -C "${OUT_DIR}" -czf "${TARBALL}" AIMP.app
 
 (
   cd "${BUILD_DIR}/release"
   shasum -a 256 \
     "${DIST_NAME}.tar.gz" \
-    "${DIST_NAME}/GIMP-next.app/Contents/MacOS/gimp-next-desktop" \
-    "${DIST_NAME}/GIMP-next.app/Contents/MacOS/gimp-next-worker" \
+    "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-desktop" \
+    "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-worker" \
     > "${OUT_DIR}/SHA256SUMS.txt"
   shasum -a 256 -c "${OUT_DIR}/SHA256SUMS.txt"
 )
@@ -159,15 +160,17 @@ from pathlib import Path
 out, ver, arch, rev, rust, clang, node, app_dir = sys.argv[1:9]
 dylibs = subprocess.check_output(["otool", "-L", f"{app_dir}/Contents/MacOS/gimp-next-worker"], text=True).splitlines()[1:]
 bom = {
-    "product": "GIMP-next",
+    "product": "AIMP",
+    "fullName": "AI Image Manipulation Program",
+    "license": "GPL-3.0-or-later",
     "version": ver,
-    "identifier": "org.gimpnext.desktop",
+    "identifier": "org.aimp.studio",
     "platform": f"macos-{arch}",
     "upstreamBaseline": "upstream/gimp-3.2.8",
     "gitRevision": rev,
     "gtkLinkedInWorker": False,
     "protocolVersion": 1,
-    "commandCount": 69,
+    "commandCount": 84,
     "toolchain": {"rustc": rust, "cc": clang, "node": node},
     "workerDylibDependencies": [line.strip().split(" (")[0] for line in dylibs],
     "bundledNotices": [

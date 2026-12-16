@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "GIMP-next",
+  "productName": "AIMP",
   "version": "1.0.0",
-  "identifier": "org.gimpnext.desktop",
+  "identifier": "org.aimp.studio",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "GIMP-next",
+        "title": "AIMP — AI Image Manipulation Program",
         "width": 1360,
         "height": 860,
         "minWidth": 900,

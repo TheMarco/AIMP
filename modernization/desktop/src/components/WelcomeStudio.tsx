@@ -28,6 +28,7 @@ interface WelcomeStudioProps {
   onDiscardRecovery: (docKey: string) => void;
   onOpenBatch: () => void;
   onOpenShortcuts: () => void;
+  onOpenAbout: () => void;
 }
 
 interface QuickPreset {
@@ -119,6 +120,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onDiscardRecovery,
   onOpenBatch,
   onOpenShortcuts,
+  onOpenAbout,
 }) => {
   return (
     <div className="welcome-studio">
@@ -126,17 +128,28 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
         {/* Left column: Identity + Instant Start Presets */}
         <div className="welcome-primary">
           <div className="welcome-brand-row">
-            <img
-              src={appIconUrl}
-              alt="GIMP-next icon"
-              className="welcome-app-icon"
-              width={56}
-              height={56}
-            />
+            <button
+              type="button"
+              className="welcome-icon-trigger"
+              onClick={onOpenAbout}
+              title="About AIMP — AI Image Manipulation Program"
+              aria-label="About AIMP"
+            >
+              <img
+                src={appIconUrl}
+                alt="AIMP icon"
+                className="welcome-app-icon"
+                width={60}
+                height={60}
+              />
+            </button>
             <div>
-              <h1 className="welcome-title">GIMP-next</h1>
+              <div className="welcome-title-row">
+                <h1 className="welcome-title">AIMP</h1>
+                <span className="welcome-gpl-tag">GPL-3.0</span>
+              </div>
               <p className="welcome-subtitle">
-                Non-destructive XCF studio powered by GIMP 3.2.8
+                AI Image Manipulation Program · Non-destructive XCF studio forked from GNU GIMP 3.2.8
               </p>
             </div>
           </div>
@@ -212,6 +225,10 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               <kbd>⌘K</kbd> commands ·{" "}
               <button type="button" className="inline-link-btn" onClick={onOpenShortcuts}>
                 <kbd>?</kbd> shortcuts
+              </button>{" "}
+              ·{" "}
+              <button type="button" className="inline-link-btn" onClick={onOpenAbout}>
+                About AIMP
               </button>
             </span>
           </div>

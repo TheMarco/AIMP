@@ -1,5 +1,31 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowsLeftRight, Eyedropper, X } from "@phosphor-icons/react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowsLeftRight,
+  Check,
+  Copy,
+  Eyedropper,
+  Plus,
+  Sparkle,
+  Trash,
+  X,
+} from "@phosphor-icons/react";
+import { StudioSlider } from "./StudioSlider";
+import {
+  HarmonyMode,
+  clamp,
+  cmykToRgb,
+  computeHarmonies,
+  contrastRatio,
+  hexToRgb,
+  hslToRgb,
+  hsvToRgb,
+  oklchToRgb,
+  rgbToCmyk,
+  rgbToHex,
+  rgbToHsl,
+  rgbToHsv,
+  rgbToOklch,
+} from "../utils/colorMath";
 
 interface ColorPickerPopoverProps {
   open: boolean;
@@ -14,78 +40,53 @@ interface ColorPickerPopoverProps {
   onClose: () => void;
 }
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.min(hi, Math.max(lo, v));
-}
+type PickerTab = "wheel" | "box" | "sliders";
+type SliderSpace = "hsb" | "rgb" | "hsl" | "oklch" | "cmyk";
+type PaletteKey = "studio" | "cinema" | "portrait" | "ui" | "saved";
 
-function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace(/^#/, "").trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split("")
-          .map((c) => c + c)
-          .join("")
-      : clean.padEnd(6, "0").slice(0, 6);
-  const n = parseInt(full, 16);
-  if (!Number.isFinite(n)) return [255, 255, 255];
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
+const PALETTE_LIBRARIES: Record<Exclude<PaletteKey, "saved">, { label: string; colors: string[] }> = {
+  studio: {
+    label: "Studio",
+    colors: [
+      "#ffffff", "#e2e6ee", "#9aa3b2", "#525b6b", "#20242c", "#0a0c10",
+      "#5ea3ff", "#2a71e8", "#34d399", "#f5c249", "#f06449", "#c084fc",
+    ],
+  },
+  cinema: {
+    label: "Cinema",
+    colors: [
+      "#0d1b2a", "#1b3a4b", "#2b6e78", "#5ec2c6", "#f4a261", "#e76f51",
+      "#24172b", "#6b2d5c", "#c84b6b", "#f6bd60", "#d4a373", "#faedcd",
+    ],
+  },
+  portrait: {
+    label: "Portrait",
+    colors: [
+      "#fde2d1", "#f4ccb0", "#e6b38f", "#d79b73", "#c38259", "#a96842",
+      "#8e5031", "#733c23", "#582b18", "#3f1d10", "#d97b73", "#a84a53",
+    ],
+  },
+  ui: {
+    label: "UI Pro",
+    colors: [
+      "#3b82f6", "#6366f1", "#8b5cf6", "#ec4899", "#f43f5e", "#f97316",
+      "#f59e0b", "#eab308", "#22c55e", "#10b981", "#06b6d4", "#0ea5e9",
+    ],
+  },
+};
 
-function rgbToHex(r: number, g: number, b: number): string {
-  const to2 = (v: number) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, "0");
-  return `#${to2(r)}${to2(g)}${to2(b)}`;
-}
+const SAVED_STORAGE_KEY = "aimp-saved-swatches-v1";
 
-function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
-  const rf = r / 255;
-  const gf = g / 255;
-  const bf = b / 255;
-  const max = Math.max(rf, gf, bf);
-  const min = Math.min(rf, gf, bf);
-  const d = max - min;
-  let h = 0;
-  if (d > 1e-6) {
-    if (max === rf) h = 60 * (((gf - bf) / d) % 6);
-    else if (max === gf) h = 60 * ((bf - rf) / d + 2);
-    else h = 60 * ((rf - gf) / d + 4);
+function loadSavedSwatches(): string[] {
+  try {
+    const raw = localStorage.getItem(SAVED_STORAGE_KEY);
+    if (!raw) return ["#5ea3ff", "#ff8b4c", "#34d399", "#c084fc"];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return ["#5ea3ff", "#ff8b4c", "#34d399", "#c084fc"];
   }
-  if (h < 0) h += 360;
-  const s = max === 0 ? 0 : d / max;
-  return [h, s, max];
 }
-
-function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
-  const c = v * s;
-  const hh = ((h % 360) + 360) % 360 / 60;
-  const x = c * (1 - Math.abs((hh % 2) - 1));
-  let r = 0;
-  let g = 0;
-  let b = 0;
-  if (hh < 1) [r, g, b] = [c, x, 0];
-  else if (hh < 2) [r, g, b] = [x, c, 0];
-  else if (hh < 3) [r, g, b] = [0, c, x];
-  else if (hh < 4) [r, g, b] = [0, x, c];
-  else if (hh < 5) [r, g, b] = [x, 0, c];
-  else [r, g, b] = [c, 0, x];
-  const m = v - c;
-  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
-}
-
-const STUDIO_SWATCHES = [
-  "#ffffff",
-  "#c9ced6",
-  "#6e7681",
-  "#18191b",
-  "#000000",
-  "#5ea3ff",
-  "#2f7df6",
-  "#38c172",
-  "#f5c249",
-  "#f06449",
-  "#e04f7b",
-  "#9b72f2",
-];
 
 export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   open,
@@ -99,15 +100,34 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   onActivateEyedropper,
   onClose,
 }) => {
+  const [tab, setTab] = useState<PickerTab>("wheel");
+  const [sliderSpace, setSliderSpace] = useState<SliderSpace>("oklch");
+  const [harmonyMode, setHarmonyMode] = useState<HarmonyMode>("analogous");
+  const [paletteKey, setPaletteKey] = useState<PaletteKey>("cinema");
+  const [savedSwatches, setSavedSwatches] = useState<string[]>(loadSavedSwatches);
+  const [originalColor, setOriginalColor] = useState(color);
+  const [copiedHex, setCopiedHex] = useState(false);
+
   const [rgb, setRgb] = useState<[number, number, number]>(() => hexToRgb(color));
-  const [hsv, setHsv] = useState<[number, number, number]>(() => {
-    const [r, g, b] = hexToRgb(color);
-    return rgbToHsv(r, g, b);
-  });
+  const [hsv, setHsv] = useState<[number, number, number]>(() =>
+    rgbToHsv(...hexToRgb(color))
+  );
   const [hexDraft, setHexDraft] = useState(color);
+
   const panelRef = useRef<HTMLDivElement | null>(null);
   const svRef = useRef<HTMLDivElement | null>(null);
+  const wheelRef = useRef<HTMLDivElement | null>(null);
   const draggingSv = useRef(false);
+  const draggingWheel = useRef(false);
+
+  useEffect(() => {
+    if (open) {
+      setOriginalColor(color);
+      setCopiedHex(false);
+    }
+    // Capture initial color only when opening the popover
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     const nextRgb = hexToRgb(color);
@@ -115,7 +135,6 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
     setHexDraft(color.toLowerCase());
     setHsv((prev) => {
       const [h, s, v] = rgbToHsv(nextRgb[0], nextRgb[1], nextRgb[2]);
-      // Preserve hue when dragging into pure black/white so spectrum cursor doesn't jump
       return [s < 0.005 || v < 0.005 ? prev[0] : h, s, v];
     });
   }, [color]);
@@ -125,6 +144,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
@@ -133,20 +153,38 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     window.addEventListener("pointerdown", onOutside);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pointerdown", onOutside);
     };
   }, [open, onClose]);
 
   const applyHsv = useCallback(
     (h: number, s: number, v: number) => {
-      setHsv([h, s, v]);
-      const nextRgb = hsvToRgb(h, s, v);
+      const nh = ((h % 360) + 360) % 360;
+      const ns = clamp(s, 0, 1);
+      const nv = clamp(v, 0, 1);
+      setHsv([nh, ns, nv]);
+      const nextRgb = hsvToRgb(nh, ns, nv);
       setRgb(nextRgb);
-      const hex = rgbToHex(nextRgb[0], nextRgb[1], nextRgb[2]);
+      const hex = rgbToHex(...nextRgb);
+      setHexDraft(hex);
+      onChange(hex);
+    },
+    [onChange]
+  );
+
+  const applyRgb = useCallback(
+    (r: number, g: number, b: number) => {
+      const nextRgb: [number, number, number] = [
+        clamp(Math.round(r), 0, 255),
+        clamp(Math.round(g), 0, 255),
+        clamp(Math.round(b), 0, 255),
+      ];
+      setRgb(nextRgb);
+      const hex = rgbToHex(...nextRgb);
       setHexDraft(hex);
       onChange(hex);
     },
@@ -164,21 +202,119 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
     [applyHsv, hsv]
   );
 
+  const updateWheelFromPointer = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = wheelRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      // 0° at top (12 o'clock) matching CSS conic-gradient(from 0deg, red, yellow, ...)
+      const rad = Math.atan2(clientY - cy, clientX - cx);
+      let deg = (rad * 180) / Math.PI + 90;
+      if (deg < 0) deg += 360;
+      applyHsv(deg, hsv[1], hsv[2]);
+    },
+    [applyHsv, hsv]
+  );
+
+  const saveCurrentSwatch = useCallback(() => {
+    const clean = color.toLowerCase();
+    setSavedSwatches((prev) => {
+      const next = [clean, ...prev.filter((c) => c !== clean)].slice(0, 18);
+      try {
+        localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+    setPaletteKey("saved");
+  }, [color]);
+
+  const removeSavedSwatch = useCallback((hex: string) => {
+    setSavedSwatches((prev) => {
+      const next = prev.filter((c) => c !== hex);
+      try {
+        localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const hsl = useMemo(() => rgbToHsl(rgb[0], rgb[1], rgb[2]), [rgb]);
+  const oklch = useMemo(() => rgbToOklch(rgb[0], rgb[1], rgb[2]), [rgb]);
+  const cmyk = useMemo(() => rgbToCmyk(rgb[0], rgb[1], rgb[2]), [rgb]);
+  const wcagRatio = useMemo(
+    () => contrastRatio(color, secondaryColor),
+    [color, secondaryColor]
+  );
+  const wcagGrade =
+    wcagRatio >= 7 ? "AAA" : wcagRatio >= 4.5 ? "AA" : wcagRatio >= 3 ? "AA+" : "Low";
+  const harmonies = useMemo(
+    () => computeHarmonies(hsv[0], hsv[1], hsv[2], harmonyMode),
+    [hsv, harmonyMode]
+  );
+
   if (!open) return null;
 
   const pureHueHex = rgbToHex(...hsvToRgb(hsv[0], 1, 1));
+  const wheelAngleRad = ((hsv[0] - 90) * Math.PI) / 180;
+  const wheelRadiusPct = 44.5; // center of the 11% thick outer hue ring
+  const wheelThumbLeft = 50 + Math.cos(wheelAngleRad) * wheelRadiusPct;
+  const wheelThumbTop = 50 + Math.sin(wheelAngleRad) * wheelRadiusPct;
+
+  const activePaletteColors =
+    paletteKey === "saved" ? savedSwatches : PALETTE_LIBRARIES[paletteKey].colors;
+
+  // Dynamic slider gradients
+  const gradR = `linear-gradient(90deg, ${rgbToHex(0, rgb[1], rgb[2])}, ${rgbToHex(255, rgb[1], rgb[2])})`;
+  const gradG = `linear-gradient(90deg, ${rgbToHex(rgb[0], 0, rgb[2])}, ${rgbToHex(rgb[0], 255, rgb[2])})`;
+  const gradB = `linear-gradient(90deg, ${rgbToHex(rgb[0], rgb[1], 0)}, ${rgbToHex(rgb[0], rgb[1], 255)})`;
+  const gradHue =
+    "linear-gradient(90deg, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)";
+  const gradSatHsv = `linear-gradient(90deg, ${rgbToHex(...hsvToRgb(hsv[0], 0, hsv[2]))}, ${rgbToHex(...hsvToRgb(hsv[0], 1, hsv[2]))})`;
+  const gradValHsv = `linear-gradient(90deg, #000000, ${rgbToHex(...hsvToRgb(hsv[0], hsv[1], 1))})`;
+  const gradSatHsl = `linear-gradient(90deg, ${rgbToHex(...hslToRgb(hsl[0], 0, hsl[2]))}, ${rgbToHex(...hslToRgb(hsl[0], 1, hsl[2]))})`;
+  const gradLightHsl = `linear-gradient(90deg, #000000, ${rgbToHex(...hslToRgb(hsl[0], hsl[1], 0.5))}, #ffffff)`;
+  const gradOkL = `linear-gradient(90deg, #000000, ${rgbToHex(...oklchToRgb(0.55, oklch[1], oklch[2]).rgb)}, #ffffff)`;
+  const gradOkC = `linear-gradient(90deg, ${rgbToHex(...oklchToRgb(oklch[0], 0, oklch[2]).rgb)}, ${rgbToHex(...oklchToRgb(oklch[0], 0.32, oklch[2]).rgb)})`;
 
   return (
     <div
       ref={panelRef}
-      className="color-popover"
+      className="color-popover color-studio-pro"
       role="dialog"
-      aria-label="Color Studio"
+      aria-label="AIMP Pro Color Studio"
     >
+      {/* Header + Mode Switch */}
       <div className="color-popover-head">
         <span className="color-popover-title">
           {isMaskTarget ? "Mask Ink" : "Color Studio"}
         </span>
+
+        <div className="segmented-mini color-mode-tabs" role="tablist" aria-label="Color picker view">
+          {(
+            [
+              ["wheel", "Wheel"],
+              ["box", "Box"],
+              ["sliders", "Sliders"],
+            ] as Array<[PickerTab, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              className={tab === id ? "is-active" : ""}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <div className="color-popover-actions">
           <button
             type="button"
@@ -196,7 +332,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             type="button"
             className="icon-btn"
             aria-label="Swap foreground and background colors (X)"
-            title="Swap Foreground / Background (X)"
+            title="Swap FG / BG (X)"
             onClick={onSwap}
           >
             <ArrowsLeftRight size={14} weight="regular" />
@@ -241,70 +377,418 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
         </div>
       )}
 
-      {/* 2D Saturation / Value Plane (inner clip keeps thumb unclipped at 0% / 100%) */}
-      <div
-        ref={svRef}
-        className="color-sv-plane"
-        onPointerDown={(e) => {
-          draggingSv.current = true;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          updateSvFromPointer(e.clientX, e.clientY);
-        }}
-        onPointerMove={(e) => {
-          if (draggingSv.current) updateSvFromPointer(e.clientX, e.clientY);
-        }}
-        onPointerUp={(e) => {
-          draggingSv.current = false;
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-        }}
-      >
-        <div className="color-sv-gradient" style={{ backgroundColor: pureHueHex }}>
-          <div className="color-sv-white" />
-          <div className="color-sv-black" />
+      {/* VIEW 1: Artistic 360° Hue Wheel + Inscribed SV Square + Live Harmony Pins */}
+      {tab === "wheel" && (
+        <div className="color-wheel-stage">
+          <div
+            ref={wheelRef}
+            className="color-hue-wheel"
+            onPointerDown={(e) => {
+              if (svRef.current?.contains(e.target as Node)) return;
+              draggingWheel.current = true;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              updateWheelFromPointer(e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              if (draggingWheel.current) updateWheelFromPointer(e.clientX, e.clientY);
+            }}
+            onPointerUp={(e) => {
+              draggingWheel.current = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+          >
+            <div className="color-wheel-ring" />
+            <div className="color-wheel-hole" />
+
+            {/* Live Secondary Harmony Pins on Hue Ring */}
+            {harmonies.wheelAngles.slice(1).map((ang, i) => {
+              const r = ((ang - 90) * Math.PI) / 180;
+              const px = 50 + Math.cos(r) * wheelRadiusPct;
+              const py = 50 + Math.sin(r) * wheelRadiusPct;
+              return (
+                <button
+                  key={`${ang}-${i}`}
+                  type="button"
+                  className="color-wheel-harmony-pin"
+                  style={{
+                    left: `${px}%`,
+                    top: `${py}%`,
+                    backgroundColor: harmonies.swatches[i + 1] ?? "#ffffff",
+                  }}
+                  title={`Jump to harmony color ${harmonies.swatches[i + 1]}`}
+                  aria-label={`Select harmony color ${harmonies.swatches[i + 1]}`}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={() => {
+                    const target = harmonies.swatches[i + 1];
+                    if (target) onChange(target);
+                  }}
+                />
+              );
+            })}
+
+            {/* Primary Active Hue Puck */}
+            <div
+              className="color-wheel-thumb"
+              style={{
+                left: `${wheelThumbLeft}%`,
+                top: `${wheelThumbTop}%`,
+                backgroundColor: pureHueHex,
+              }}
+            />
+
+            {/* Inscribed Precision Saturation / Value Plane */}
+            <div
+              ref={svRef}
+              className="color-sv-plane is-in-wheel"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                draggingSv.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                updateSvFromPointer(e.clientX, e.clientY);
+              }}
+              onPointerMove={(e) => {
+                if (draggingSv.current) {
+                  e.stopPropagation();
+                  updateSvFromPointer(e.clientX, e.clientY);
+                }
+              }}
+              onPointerUp={(e) => {
+                draggingSv.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+            >
+              <div className="color-sv-gradient" style={{ backgroundColor: pureHueHex }}>
+                <div className="color-sv-white" />
+                <div className="color-sv-black" />
+              </div>
+              <div
+                className="color-sv-thumb"
+                style={{
+                  left: `${hsv[1] * 100}%`,
+                  top: `${(1 - hsv[2]) * 100}%`,
+                  backgroundColor: color,
+                }}
+              />
+            </div>
+          </div>
         </div>
-        <div
-          className="color-sv-thumb"
-          style={{
-            left: `${hsv[1] * 100}%`,
-            top: `${(1 - hsv[2]) * 100}%`,
-            backgroundColor: color,
-          }}
-        />
-      </div>
+      )}
 
-      {/* 360° Hue Spectrum Slider */}
-      <input
-        type="range"
-        className="color-hue-rail"
-        min={0}
-        max={359}
-        step={1}
-        aria-label="Hue angle"
-        value={Math.round(hsv[0])}
-        onChange={(e) => applyHsv(parseFloat(e.target.value), hsv[1], hsv[2])}
-      />
+      {/* VIEW 2: Wide 2D Spectrum Box + Hue Rail */}
+      {tab === "box" && (
+        <>
+          <div
+            ref={svRef}
+            className="color-sv-plane"
+            onPointerDown={(e) => {
+              draggingSv.current = true;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              updateSvFromPointer(e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              if (draggingSv.current) updateSvFromPointer(e.clientX, e.clientY);
+            }}
+            onPointerUp={(e) => {
+              draggingSv.current = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+          >
+            <div className="color-sv-gradient" style={{ backgroundColor: pureHueHex }}>
+              <div className="color-sv-white" />
+              <div className="color-sv-black" />
+            </div>
+            <div
+              className="color-sv-thumb"
+              style={{
+                left: `${hsv[1] * 100}%`,
+                top: `${(1 - hsv[2]) * 100}%`,
+                backgroundColor: color,
+              }}
+            />
+          </div>
+          <input
+            type="range"
+            className="color-hue-rail"
+            min={0}
+            max={359}
+            step={1}
+            aria-label="Hue angle"
+            value={Math.round(hsv[0])}
+            onChange={(e) => applyHsv(parseFloat(e.target.value), hsv[1], hsv[2])}
+          />
+        </>
+      )}
 
-      {/* Active Swatches + Hex + RGB */}
-      <div className="color-readout-row">
+      {/* VIEW 3: Precision Multi-Space Gradient Sliders (HSB / RGB / HSL / OKLCH / CMYK) */}
+      {tab === "sliders" && (
+        <div className="color-sliders-panel">
+          <div className="segmented-mini color-space-tabs" role="tablist" aria-label="Color space">
+            {(
+              [
+                ["oklch", "OKLCH"],
+                ["hsb", "HSB"],
+                ["rgb", "RGB"],
+                ["hsl", "HSL"],
+                ["cmyk", "CMYK"],
+              ] as Array<[SliderSpace, string]>
+            ).map(([sp, lbl]) => (
+              <button
+                key={sp}
+                type="button"
+                role="tab"
+                aria-selected={sliderSpace === sp}
+                className={sliderSpace === sp ? "is-active" : ""}
+                onClick={() => setSliderSpace(sp)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          {sliderSpace === "oklch" && (
+            <div className="slider-stack">
+              <StudioSlider
+                label="Lightness (L)"
+                min={0}
+                max={100}
+                step={0.5}
+                unit="%"
+                compact
+                trackGradient={gradOkL}
+                value={Number((oklch[0] * 100).toFixed(1))}
+                onChange={(v) => {
+                  const res = oklchToRgb(v / 100, oklch[1], oklch[2]);
+                  applyRgb(...res.rgb);
+                }}
+              />
+              <StudioSlider
+                label="Chroma (C)"
+                min={0}
+                max={0.37}
+                step={0.005}
+                compact
+                trackGradient={gradOkC}
+                value={Number(oklch[1].toFixed(3))}
+                formatValue={(v) => v.toFixed(3)}
+                onChange={(v) => {
+                  const res = oklchToRgb(oklch[0], v, oklch[2]);
+                  applyRgb(...res.rgb);
+                }}
+              />
+              <StudioSlider
+                label="Hue (H)"
+                min={0}
+                max={360}
+                step={1}
+                unit="°"
+                compact
+                trackGradient={gradHue}
+                value={Math.round(oklch[2])}
+                onChange={(v) => {
+                  const res = oklchToRgb(oklch[0], oklch[1], v);
+                  applyRgb(...res.rgb);
+                }}
+              />
+            </div>
+          )}
+
+          {sliderSpace === "hsb" && (
+            <div className="slider-stack">
+              <StudioSlider
+                label="Hue"
+                min={0}
+                max={359}
+                step={1}
+                unit="°"
+                compact
+                trackGradient={gradHue}
+                value={Math.round(hsv[0])}
+                onChange={(v) => applyHsv(v, hsv[1], hsv[2])}
+              />
+              <StudioSlider
+                label="Saturation"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient={gradSatHsv}
+                value={Math.round(hsv[1] * 100)}
+                onChange={(v) => applyHsv(hsv[0], v / 100, hsv[2])}
+              />
+              <StudioSlider
+                label="Brightness"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient={gradValHsv}
+                value={Math.round(hsv[2] * 100)}
+                onChange={(v) => applyHsv(hsv[0], hsv[1], v / 100)}
+              />
+            </div>
+          )}
+
+          {sliderSpace === "rgb" && (
+            <div className="slider-stack">
+              <StudioSlider
+                label="Red"
+                min={0}
+                max={255}
+                step={1}
+                compact
+                trackGradient={gradR}
+                value={rgb[0]}
+                onChange={(v) => applyRgb(v, rgb[1], rgb[2])}
+              />
+              <StudioSlider
+                label="Green"
+                min={0}
+                max={255}
+                step={1}
+                compact
+                trackGradient={gradG}
+                value={rgb[1]}
+                onChange={(v) => applyRgb(rgb[0], v, rgb[2])}
+              />
+              <StudioSlider
+                label="Blue"
+                min={0}
+                max={255}
+                step={1}
+                compact
+                trackGradient={gradB}
+                value={rgb[2]}
+                onChange={(v) => applyRgb(rgb[0], rgb[1], v)}
+              />
+            </div>
+          )}
+
+          {sliderSpace === "hsl" && (
+            <div className="slider-stack">
+              <StudioSlider
+                label="Hue"
+                min={0}
+                max={359}
+                step={1}
+                unit="°"
+                compact
+                trackGradient={gradHue}
+                value={Math.round(hsl[0])}
+                onChange={(v) => applyRgb(...hslToRgb(v, hsl[1], hsl[2]))}
+              />
+              <StudioSlider
+                label="Saturation"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient={gradSatHsl}
+                value={Math.round(hsl[1] * 100)}
+                onChange={(v) => applyRgb(...hslToRgb(hsl[0], v / 100, hsl[2]))}
+              />
+              <StudioSlider
+                label="Lightness"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient={gradLightHsl}
+                value={Math.round(hsl[2] * 100)}
+                onChange={(v) => applyRgb(...hslToRgb(hsl[0], hsl[1], v / 100))}
+              />
+            </div>
+          )}
+
+          {sliderSpace === "cmyk" && (
+            <div className="slider-stack">
+              <StudioSlider
+                label="Cyan"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient="linear-gradient(90deg, #e5e7eb, #06b6d4)"
+                value={cmyk[0]}
+                onChange={(v) => applyRgb(...cmykToRgb(v, cmyk[1], cmyk[2], cmyk[3]))}
+              />
+              <StudioSlider
+                label="Magenta"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient="linear-gradient(90deg, #e5e7eb, #ec4899)"
+                value={cmyk[1]}
+                onChange={(v) => applyRgb(...cmykToRgb(cmyk[0], v, cmyk[2], cmyk[3]))}
+              />
+              <StudioSlider
+                label="Yellow"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient="linear-gradient(90deg, #e5e7eb, #facc15)"
+                value={cmyk[2]}
+                onChange={(v) => applyRgb(...cmykToRgb(cmyk[0], cmyk[1], v, cmyk[3]))}
+              />
+              <StudioSlider
+                label="Key (Black)"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                compact
+                trackGradient="linear-gradient(90deg, #e5e7eb, #090b0f)"
+                value={cmyk[3]}
+                onChange={(v) => applyRgb(...cmykToRgb(cmyk[0], cmyk[1], cmyk[2], v))}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Photoshop-style Split Comparison + HEX + Copy + WCAG Contrast Badge */}
+      <div className="color-inspector-bar">
+        <div className="color-compare-well" title="Top: Current · Bottom: Click to revert to Original">
+          <span className="cc-cur" style={{ backgroundColor: color }} />
+          <button
+            type="button"
+            className="cc-orig"
+            style={{ backgroundColor: originalColor }}
+            aria-label={`Revert to original color ${originalColor}`}
+            onClick={() => onChange(originalColor)}
+          />
+        </div>
+
         <button
           type="button"
           className="color-pair-preview"
           onClick={onResetBW}
-          title="Click to reset White / Black (D)"
+          title="Reset White / Black (D)"
           aria-label="Reset foreground white and background black"
         >
           <span className="cp-bg" style={{ background: secondaryColor }} />
           <span className="cp-fg" style={{ background: color }} />
         </button>
 
-        <label className="color-hex-field">
-          <span>HEX</span>
+        <div className="color-hex-copy-wrap">
           <input
             type="text"
-            className="tabular"
-            value={hexDraft}
+            className="color-hex-inline tabular"
+            value={hexDraft.toUpperCase()}
             aria-label="Hex color"
             onChange={(e) => {
               const v = e.target.value;
@@ -315,43 +799,163 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             }}
             onBlur={() => setHexDraft(color.toLowerCase())}
           />
-        </label>
-
-        {(["R", "G", "B"] as const).map((ch, idx) => (
-          <label key={ch} className="color-ch-field">
-            <span>{ch}</span>
-            <input
-              type="number"
-              className="tabular"
-              min={0}
-              max={255}
-              aria-label={`${ch} channel`}
-              value={rgb[idx]}
-              onChange={(e) => {
-                const n = clamp(parseInt(e.target.value, 10) || 0, 0, 255);
-                const next: [number, number, number] = [...rgb] as [number, number, number];
-                next[idx] = n;
-                onChange(rgbToHex(next[0], next[1], next[2]));
-              }}
-            />
-          </label>
-        ))}
-      </div>
-
-      {/* Studio Swatches & Recents */}
-      <div className="color-swatch-grid" role="group" aria-label="Studio swatches">
-        {STUDIO_SWATCHES.map((sw) => (
           <button
-            key={sw}
             type="button"
-            className={`color-tile ${color.toLowerCase() === sw ? "is-active" : ""}`}
-            style={{ backgroundColor: sw }}
-            aria-label={`Select color ${sw}`}
-            onClick={() => onChange(sw)}
-          />
-        ))}
+            className="icon-btn mini-btn"
+            title="Copy HEX to clipboard"
+            aria-label="Copy HEX"
+            onClick={() => {
+              void navigator.clipboard?.writeText(color.toUpperCase()).then(() => {
+                setCopiedHex(true);
+                window.setTimeout(() => setCopiedHex(false), 1200);
+              });
+            }}
+          >
+            {copiedHex ? <Check size={11} weight="bold" /> : <Copy size={11} />}
+          </button>
+        </div>
+
+        <span
+          className={`color-wcag-pill tabular ${
+            wcagRatio >= 7
+              ? "is-aaa"
+              : wcagRatio >= 4.5
+              ? "is-aa"
+              : "is-low"
+          }`}
+          title={`WCAG contrast ratio vs background (${secondaryColor.toUpperCase()})`}
+        >
+          {wcagRatio.toFixed(1)}:1 {wcagGrade}
+        </span>
       </div>
 
+      {/* Perceptual OKLCH Live Readout */}
+      <div className="color-science-readout tabular">
+        <span>
+          OKLCH {Math.round(oklch[0] * 100)}% · {oklch[1].toFixed(2)} · {Math.round(oklch[2])}°
+        </span>
+        <span>
+          RGB {rgb[0]}, {rgb[1]}, {rgb[2]}
+        </span>
+      </div>
+
+      {/* Live Harmony & Tonal Ramp Engine */}
+      <div className="color-harmony-block">
+        <div className="color-harmony-head">
+          <span className="color-sub-label">
+            <Sparkle size={11} weight="fill" aria-hidden="true" />
+            Harmony
+          </span>
+          <div className="color-harmony-chips" role="group" aria-label="Harmony rule">
+            {(
+              [
+                ["analogous", "Analog"],
+                ["complementary", "Comp"],
+                ["triadic", "Triad"],
+                ["split", "Split"],
+                ["tetradic", "Quad"],
+                ["tints", "Tints"],
+              ] as Array<[HarmonyMode, string]>
+            ).map(([m, lbl]) => (
+              <button
+                key={m}
+                type="button"
+                className={`color-mini-chip ${harmonyMode === m ? "is-active" : ""}`}
+                onClick={() => setHarmonyMode(m)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="color-harmony-strip">
+          {harmonies.swatches.map((hex, idx) => (
+            <button
+              key={`${hex}-${idx}`}
+              type="button"
+              className={`color-harmony-tile ${color.toLowerCase() === hex ? "is-active" : ""}`}
+              style={{ backgroundColor: hex }}
+              title={`${hex.toUpperCase()} — click to apply`}
+              aria-label={`Apply harmony color ${hex}`}
+              onClick={() => onChange(hex)}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* Curated Studio Palettes + Saved Swatches */}
+      <div className="color-palette-block">
+        <div className="color-harmony-head">
+          <div className="color-harmony-chips" role="tablist" aria-label="Swatch libraries">
+            {(
+              [
+                ["cinema", "Cinema"],
+                ["studio", "Studio"],
+                ["portrait", "Skin"],
+                ["ui", "UI Pro"],
+                ["saved", `Saved (${savedSwatches.length})`],
+              ] as Array<[PaletteKey, string]>
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                role="tab"
+                aria-selected={paletteKey === k}
+                className={`color-mini-chip ${paletteKey === k ? "is-active" : ""}`}
+                onClick={() => setPaletteKey(k)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="color-save-swatch-btn"
+            title="Save current color to Saved Swatches"
+            onClick={saveCurrentSwatch}
+          >
+            <Plus size={11} weight="bold" aria-hidden="true" />
+            Save
+          </button>
+        </div>
+
+        <div className="color-swatch-grid" role="group" aria-label="Color palette">
+          {activePaletteColors.map((sw) => (
+            <div key={sw} className="color-tile-wrap">
+              <button
+                type="button"
+                className={`color-tile ${color.toLowerCase() === sw.toLowerCase() ? "is-active" : ""}`}
+                style={{ backgroundColor: sw }}
+                aria-label={`Select color ${sw}`}
+                title={
+                  paletteKey === "saved"
+                    ? `${sw.toUpperCase()} · Right-click to remove`
+                    : sw.toUpperCase()
+                }
+                onClick={() => onChange(sw)}
+                onContextMenu={(ev) => {
+                  if (paletteKey === "saved") {
+                    ev.preventDefault();
+                    removeSavedSwatch(sw);
+                  }
+                }}
+              />
+              {paletteKey === "saved" && (
+                <button
+                  type="button"
+                  className="color-tile-del"
+                  aria-label={`Remove saved swatch ${sw}`}
+                  onClick={() => removeSavedSwatch(sw)}
+                >
+                  <Trash size={8} weight="bold" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Recent Colors */}
       {recentColors.length > 0 && (
         <div className="color-recents">
           <span className="color-recents-label">Recent</span>
@@ -363,6 +967,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
                 className="color-tile"
                 style={{ backgroundColor: rc }}
                 aria-label={`Recent color ${rc}`}
+                title={rc.toUpperCase()}
                 onClick={() => onChange(rc)}
               />
             ))}
