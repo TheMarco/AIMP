@@ -114,6 +114,17 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  test('m7-automation',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_m7_automation.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
   test('m5-a11-accessibility',
     python,
     args: [

@@ -154,6 +154,82 @@ export interface AssistJob {
   error: string | null;
 }
 
+export interface BatchConfig {
+  inputs: string[];
+  outputDir: string;
+  maxLongEdge: number;
+  format: "jpeg" | "png" | "webp" | "tiff";
+  quality: number;
+  matteHex: string;
+  allowOverwrite: boolean;
+}
+
+export interface BatchItemReport {
+  inputPath: string;
+  destPath: string;
+  filename: string;
+  status:
+    | "ready"
+    | "collision"
+    | "overwrite_blocked"
+    | "completed"
+    | "failed"
+    | "canceled";
+  origWidth: number | null;
+  origHeight: number | null;
+  outWidth: number | null;
+  outHeight: number | null;
+  resized: boolean;
+  hadAlpha: boolean;
+  matteApplied: boolean;
+  bytes: number | null;
+  warnings: string[];
+  error: string | null;
+}
+
+export interface BatchSummary {
+  dryRun: boolean;
+  canceled: boolean;
+  total: number;
+  readyOrCompleted: number;
+  failed: number;
+  skipped: number;
+  collisions: number;
+  overwriteBlocked: number;
+  items: BatchItemReport[];
+}
+
+export interface EngineInventory {
+  gimpVersion: string;
+  geglVersion: string;
+  bablVersion: string;
+  gtkLinked: boolean;
+  totalGeglOperations: number;
+  codecs: Array<{
+    format: string;
+    canImport: boolean;
+    canExport: boolean;
+    required: boolean;
+    loaderOp: string;
+    saverOp: string;
+  }>;
+  liveFilters: Array<{
+    operation: string;
+    label: string;
+    available: boolean;
+  }>;
+}
+
+export interface CommandSchemaEntry {
+  id: string;
+  version: number;
+  category: string;
+  mutatesDocument: boolean;
+  createsUndo: boolean;
+  previewSupported: boolean;
+  requiredGrants: string[];
+}
+
 export interface DiagnosticsReport {
   appName: string;
   appVersion: string;
@@ -558,6 +634,18 @@ export async function discardAssistJob(jobId: string): Promise<void> {
 export async function readAssistImage(path: string): Promise<Uint8Array> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("assist_read_image", { path });
   return raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+}
+
+export async function planBatchExport(config: BatchConfig): Promise<BatchSummary> {
+  return invoke<BatchSummary>("automation_plan_batch", { config });
+}
+
+export async function runBatchExport(config: BatchConfig): Promise<BatchSummary> {
+  return invoke<BatchSummary>("automation_run_batch", { config });
+}
+
+export async function cancelBatchExport(): Promise<void> {
+  return invoke<void>("automation_cancel_batch");
 }
 
 export async function docCommand<T = Record<string, unknown>>(

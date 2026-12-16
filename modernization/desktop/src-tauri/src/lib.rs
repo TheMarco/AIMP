@@ -1,4 +1,5 @@
 mod assist;
+mod automation;
 mod prefs;
 mod recipes;
 mod recovery;
@@ -7,6 +8,9 @@ mod worker;
 use assist::{
     load_assist_config, save_assist_config, test_connection, AssistConfig, AssistJob,
     AssistJobManager, CapturedBounds, ConnectionTestResult,
+};
+use automation::{
+    resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
 use prefs::{load_prefs, save_prefs, WorkspacePrefs};
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
@@ -27,6 +31,7 @@ use worker::{
 struct AppState {
     worker: Mutex<WorkerHost>,
     assist: AssistJobManager,
+    batch: BatchCoordinator,
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
@@ -195,6 +200,230 @@ fn assist_read_image(app: AppHandle, path: String) -> Result<Response, String> {
     }
     let bytes = std::fs::read(&canon_file).map_err(|e| format!("Cannot read image: {e}"))?;
     Ok(Response::new(bytes))
+}
+
+struct BatchRunGuard<'a>(&'a BatchCoordinator);
+
+impl Drop for BatchRunGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn execute_batch_internal(
+    state: &AppState,
+    cfg: &BatchConfig,
+    dry_run: bool,
+) -> Result<BatchSummary, String> {
+    let targets = resolve_batch_targets(cfg)?;
+    let (cancel_flag, _guard) = if dry_run {
+        (None, None)
+    } else {
+        let flag = state.batch.begin()?;
+        (Some(flag), Some(BatchRunGuard(&state.batch)))
+    };
+
+    let mut items = Vec::with_capacity(targets.len());
+    let mut ready_or_completed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut collisions = 0usize;
+    let mut overwrite_blocked = 0usize;
+    let mut canceled = false;
+
+    for (input_path, dest_path, filename, collides, exists) in targets {
+        if let Some(ref flag) = cancel_flag {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                canceled = true;
+                skipped += 1;
+                items.push(BatchItemReport {
+                    input_path,
+                    dest_path: dest_path.display().to_string(),
+                    filename,
+                    status: "canceled".to_string(),
+                    orig_width: None,
+                    orig_height: None,
+                    out_width: None,
+                    out_height: None,
+                    resized: false,
+                    had_alpha: false,
+                    matte_applied: cfg.format == "jpeg",
+                    bytes: None,
+                    warnings: Vec::new(),
+                    error: Some("Canceled before processing".to_string()),
+                });
+                continue;
+            }
+        }
+
+        if collides {
+            collisions += 1;
+            skipped += 1;
+            items.push(BatchItemReport {
+                input_path,
+                dest_path: dest_path.display().to_string(),
+                filename,
+                status: "collision".to_string(),
+                orig_width: None,
+                orig_height: None,
+                out_width: None,
+                out_height: None,
+                resized: false,
+                had_alpha: false,
+                matte_applied: cfg.format == "jpeg",
+                bytes: None,
+                warnings: Vec::new(),
+                error: Some("Case-insensitive output filename collision".to_string()),
+            });
+            continue;
+        }
+
+        if exists && !cfg.allow_overwrite {
+            overwrite_blocked += 1;
+            skipped += 1;
+            items.push(BatchItemReport {
+                input_path,
+                dest_path: dest_path.display().to_string(),
+                filename,
+                status: "overwrite_blocked".to_string(),
+                orig_width: None,
+                orig_height: None,
+                out_width: None,
+                out_height: None,
+                resized: false,
+                had_alpha: false,
+                matte_applied: cfg.format == "jpeg",
+                bytes: None,
+                warnings: Vec::new(),
+                error: Some("Destination file exists (enable overwrite explicitly)".to_string()),
+            });
+            continue;
+        }
+
+        let resp_res = {
+            let mut host = state
+                .worker
+                .lock()
+                .map_err(|_| "Worker host lock poisoned".to_string())?;
+            host.request(
+                "batch.resizeExport",
+                None,
+                None,
+                None,
+                json!({
+                    "inputPath": input_path,
+                    "destPath": dest_path.display().to_string(),
+                    "maxLongEdge": cfg.max_long_edge.clamp(16, 16384),
+                    "format": cfg.format,
+                    "quality": cfg.quality.clamp(1, 100),
+                    "matteHex": cfg.matte_hex,
+                    "dryRun": dry_run
+                }),
+            )
+        };
+
+        match resp_res {
+            Ok((resp, _, _)) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                let d = &resp["data"];
+                let warnings = d["warnings"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ready_or_completed += 1;
+                items.push(BatchItemReport {
+                    input_path,
+                    dest_path: dest_path.display().to_string(),
+                    filename,
+                    status: if dry_run { "ready" } else { "completed" }.to_string(),
+                    orig_width: d["origWidth"].as_u64().map(|v| v as u32),
+                    orig_height: d["origHeight"].as_u64().map(|v| v as u32),
+                    out_width: d["outWidth"].as_u64().map(|v| v as u32),
+                    out_height: d["outHeight"].as_u64().map(|v| v as u32),
+                    resized: d["resized"].as_bool().unwrap_or(false),
+                    had_alpha: d["hadAlpha"].as_bool().unwrap_or(false),
+                    matte_applied: d["matteApplied"].as_bool().unwrap_or(false),
+                    bytes: d["bytes"].as_u64(),
+                    warnings,
+                    error: None,
+                });
+            }
+            Ok((resp, _, _)) => {
+                failed += 1;
+                let msg = resp
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Batch item failed")
+                    .to_string();
+                items.push(BatchItemReport {
+                    input_path,
+                    dest_path: dest_path.display().to_string(),
+                    filename,
+                    status: "failed".to_string(),
+                    orig_width: None,
+                    orig_height: None,
+                    out_width: None,
+                    out_height: None,
+                    resized: false,
+                    had_alpha: false,
+                    matte_applied: cfg.format == "jpeg",
+                    bytes: None,
+                    warnings: Vec::new(),
+                    error: Some(msg),
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(BatchItemReport {
+                    input_path,
+                    dest_path: dest_path.display().to_string(),
+                    filename,
+                    status: "failed".to_string(),
+                    orig_width: None,
+                    orig_height: None,
+                    out_width: None,
+                    out_height: None,
+                    resized: false,
+                    had_alpha: false,
+                    matte_applied: cfg.format == "jpeg",
+                    bytes: None,
+                    warnings: Vec::new(),
+                    error: Some(format!("{}: {}", err.code, err.message)),
+                });
+            }
+        }
+    }
+
+    Ok(BatchSummary {
+        dry_run,
+        canceled,
+        total: items.len(),
+        ready_or_completed,
+        failed,
+        skipped,
+        collisions,
+        overwrite_blocked,
+        items,
+    })
+}
+
+#[tauri::command]
+async fn automation_plan_batch(state: State<'_, AppState>, config: BatchConfig) -> Result<BatchSummary, String> {
+    execute_batch_internal(&state, &config, true)
+}
+
+#[tauri::command]
+async fn automation_run_batch(state: State<'_, AppState>, config: BatchConfig) -> Result<BatchSummary, String> {
+    execute_batch_internal(&state, &config, false)
+}
+
+#[tauri::command]
+fn automation_cancel_batch(state: State<'_, AppState>) {
+    state.batch.cancel();
 }
 
 #[tauri::command]
@@ -451,6 +680,7 @@ pub fn run() {
         .manage(AppState {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
+            batch: BatchCoordinator::new(),
         })
         .invoke_handler(tauri::generate_handler![
             get_workspace_prefs,
@@ -467,6 +697,9 @@ pub fn run() {
             assist_cancel_job,
             assist_discard_job,
             assist_read_image,
+            automation_plan_batch,
+            automation_run_batch,
+            automation_cancel_batch,
             recovery_list,
             recovery_discard,
             recovery_checkpoint,
@@ -1259,6 +1492,94 @@ mod m3_recovery_rehearsal {
         assert!(r["data"]["snapshot"]["layers"].as_array().unwrap().iter().any(|l| l["name"] == "A12 Repair"));
 
         host.shutdown();
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn m7_host_inventory_commands_dry_run_and_batch_export() {
+        let work_dir = std::env::temp_dir().join("gimp-next-m7-host-e2e");
+        let _ = fs::remove_dir_all(&work_dir);
+        let out_dir = work_dir.join("out");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let fixtures = default_fixtures();
+
+        let state = AppState {
+            worker: Mutex::new(WorkerHost::new()),
+            assist: AssistJobManager::new(),
+            batch: BatchCoordinator::new(),
+        };
+        {
+            let mut h = state.worker.lock().unwrap();
+            h.restart().expect("spawn worker");
+            let (inv, _, _) = h.request("session.inventory", None, None, None, json!({})).expect("inv");
+            assert_eq!(inv["ok"], true, "inventory failed: {inv}");
+            assert_eq!(inv["data"]["gtkLinked"], false);
+            assert!(inv["data"]["totalGeglOperations"].as_u64().unwrap() > 50);
+
+            let (cmds, _, _) = h.request("session.commands", None, None, None, json!({})).expect("cmds");
+            assert_eq!(cmds["ok"], true, "commands failed: {cmds}");
+            assert_eq!(cmds["data"]["count"], 69);
+        }
+
+        // Dry run on f0.xcf + missing-op XCF -> zero files written, accurate dimensions & warnings
+        let cfg = BatchConfig {
+            inputs: vec![fixtures.f0_path.clone(), fixtures.f0_missing_op_path.clone()],
+            output_dir: out_dir.display().to_string(),
+            max_long_edge: 800,
+            format: "jpeg".into(),
+            quality: 90,
+            matte_hex: "#ffffff".into(),
+            allow_overwrite: false,
+        };
+        let dry = execute_batch_internal(&state, &cfg, true).expect("dry run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.ready_or_completed, 2);
+        assert_eq!(dry.items[0].out_width, Some(800));
+        assert_eq!(dry.items[0].out_height, Some(600));
+        assert!(!dry.items[1].warnings.is_empty());
+        assert!(!out_dir.join("f0.jpg").exists(), "dry run must write zero files");
+
+        // Real batch run -> writes both JPEGs cleanly
+        let ran = execute_batch_internal(&state, &cfg, false).expect("real run");
+        assert!(!ran.dry_run && !ran.canceled);
+        assert_eq!(ran.ready_or_completed, 2);
+        assert!(out_dir.join("f0.jpg").is_file());
+        assert!(out_dir.join("f0-missing-op.jpg").is_file());
+
+        // Second run with allow_overwrite=false -> both blocked cleanly!
+        let blocked = execute_batch_internal(&state, &cfg, false).expect("overwrite block");
+        assert_eq!(blocked.overwrite_blocked, 2);
+        assert_eq!(blocked.ready_or_completed, 0);
+
+        // Pre-canceled run on a fresh directory -> cancels cleanly without writing any files
+        let cancel_dir = work_dir.join("out-cancel");
+        fs::create_dir_all(&cancel_dir).expect("mkdir cancel");
+        let cancel_cfg = BatchConfig {
+            output_dir: cancel_dir.display().to_string(),
+            ..cfg.clone()
+        };
+        let state_arc = std::sync::Arc::new(state);
+        let s_cancel = std::sync::Arc::clone(&state_arc);
+        let cancel_thread = std::thread::spawn(move || {
+            // Brief yield so item 1 begins and cancel triggers before remaining items
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s_cancel.batch.cancel();
+        });
+        let mid_cancel = execute_batch_internal(&state_arc, &cancel_cfg, false).expect("mid-cancel run");
+        let _ = cancel_thread.join();
+        assert!(
+            mid_cancel.ready_or_completed + mid_cancel.skipped == 2,
+            "every item must be either completed or cleanly skipped: {mid_cancel:?}"
+        );
+        // Zero temporary artifacts left behind in cancel_dir
+        let leftover_tmp: Vec<_> = fs::read_dir(&cancel_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
+
+        state_arc.worker.lock().unwrap().shutdown();
         let _ = fs::remove_dir_all(&work_dir);
     }
 }

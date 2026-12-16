@@ -378,34 +378,96 @@ typedef struct
 /* One allowlist for protocol validation, defaults and live node snapshots.
  * The session also validates the installed GEGL property specs before writes.
  */
+static const FilterSpec filter_specs[] =
+{
+  { "gegl:gaussian-blur", "Gaussian Blur", {
+    { "stdDevX", "std-dev-x", 0, 250, 3 },
+    { "stdDevY", "std-dev-y", 0, 250, 3 } } },
+  { "gegl:exposure", "Exposure", {
+    { "blackLevel", "black-level", -0.1, 0.1, 0 },
+    { "exposure",   "exposure",    -4,   4,   0 } } },
+  { "gegl:levels", "Levels", {
+    { "inLow",   "in-low",   0, 1, 0 },
+    { "inHigh",  "in-high",  0, 1, 1 },
+    { "outLow",  "out-low",  0, 1, 0 },
+    { "outHigh", "out-high", 0, 1, 1 } } },
+  { "gegl:unsharp-mask", "Unsharp Mask", {
+    { "stdDev",    "std-dev",   0.1, 100, 3 },
+    { "scale",     "scale",     0,   10,  0.5 },
+    { "threshold", "threshold", 0,   1,   0 } } },
+  { "gimp:curves", "Curves", { { NULL } } }
+};
+
 static const FilterSpec *
 filter_spec (const gchar *operation)
 {
-  static const FilterSpec specs[] =
-  {
-    { "gimp:curves", "Curves", { { NULL } } },
-    { "gegl:gaussian-blur", "Gaussian Blur", {
-      { "stdDevX", "std-dev-x", 0, 250, 3 },
-      { "stdDevY", "std-dev-y", 0, 250, 3 } } },
-    { "gegl:exposure", "Exposure", {
-      { "blackLevel", "black-level", -0.1, 0.1, 0 },
-      { "exposure",   "exposure",    -4,   4,   0 } } },
-    { "gegl:levels", "Levels", {
-      { "inLow",   "in-low",   0, 1, 0 },
-      { "inHigh",  "in-high",  0, 1, 1 },
-      { "outLow",  "out-low",  0, 1, 0 },
-      { "outHigh", "out-high", 0, 1, 1 } } },
-    { "gegl:unsharp-mask", "Unsharp Mask", {
-      { "stdDev",    "std-dev",   0.1, 100, 3 },
-      { "scale",     "scale",     0,   10,  0.5 },
-      { "threshold", "threshold", 0,   1,   0 } } }
-  };
   guint i;
 
-  for (i = 0; i < G_N_ELEMENTS (specs); i++)
-    if (g_strcmp0 (operation, specs[i].operation) == 0)
-      return &specs[i];
+  for (i = 0; i < G_N_ELEMENTS (filter_specs); i++)
+    if (g_strcmp0 (operation, filter_specs[i].operation) == 0)
+      return &filter_specs[i];
   return NULL;
+}
+
+static gboolean
+session_inventory (Request *r)
+{
+  static const struct
+  {
+    const gchar *format, *loader, *saver;
+    gboolean     required;
+  } codecs[] =
+  {
+    { "xcf",  "gimp:xcf-load",  "gimp:xcf-save",  TRUE  },
+    { "png",  "gegl:png-load",  "gegl:png-save",  TRUE  },
+    { "jpeg", "gegl:jpg-load",  "gegl:jpg-save",  TRUE  },
+    { "webp", "gegl:webp-load", "gegl:webp-save", FALSE },
+    { "tiff", "gegl:tiff-load", "gegl:tiff-save", FALSE }
+  };
+  JsonArray *formats = json_array_new ();
+  JsonArray *filters = json_array_new ();
+  gint       major, minor, micro;
+  gchar      version[40];
+  guint      i, n_ops;
+  gchar    **ops = gegl_list_operations (&n_ops);
+
+  g_free (ops);
+  json_object_set_string_member (r->data, "gimpVersion", GIMP_VERSION);
+  gegl_get_version (&major, &minor, &micro);
+  g_snprintf (version, sizeof (version), "%d.%d.%d", major, minor, micro);
+  json_object_set_string_member (r->data, "geglVersion", version);
+  babl_get_version (&major, &minor, &micro);
+  g_snprintf (version, sizeof (version), "%d.%d.%d", major, minor, micro);
+  json_object_set_string_member (r->data, "bablVersion", version);
+  json_object_set_boolean_member (r->data, "gtkLinked", FALSE);
+  json_object_set_int_member (r->data, "totalGeglOperations", n_ops);
+
+  for (i = 0; i < G_N_ELEMENTS (codecs); i++)
+    {
+      JsonObject *entry = json_object_new ();
+      gboolean    native = g_str_equal (codecs[i].format, "xcf");
+
+      json_object_set_string_member (entry, "format", codecs[i].format);
+      json_object_set_string_member (entry, "loaderOp", codecs[i].loader);
+      json_object_set_string_member (entry, "saverOp", codecs[i].saver);
+      json_object_set_boolean_member (entry, "required", codecs[i].required);
+      json_object_set_boolean_member (entry, "canImport", native || gegl_has_operation (codecs[i].loader));
+      json_object_set_boolean_member (entry, "canExport", native || gegl_has_operation (codecs[i].saver));
+      json_array_add_object_element (formats, entry);
+    }
+  for (i = 0; i < G_N_ELEMENTS (filter_specs); i++)
+    {
+      JsonObject       *entry = json_object_new ();
+      const FilterSpec *spec = &filter_specs[i];
+
+      json_object_set_string_member (entry, "operation", spec->operation);
+      json_object_set_string_member (entry, "label", spec->label);
+      json_object_set_boolean_member (entry, "available", gegl_has_operation (spec->operation));
+      json_array_add_object_element (filters, entry);
+    }
+  json_object_set_array_member (r->data, "codecs", formats);
+  json_object_set_array_member (r->data, "liveFilters", filters);
+  return TRUE;
 }
 
 static const gchar * const curve_channels[] = { "value", "red", "green", "blue", "alpha", NULL };
@@ -796,7 +858,7 @@ snapshot_paths (GimpImage *image)
   return result;
 }
 
-static void
+static gboolean
 snapshot (Request *r)
 {
   Document         *doc = r->doc;
@@ -848,6 +910,7 @@ snapshot (Request *r)
   json_object_set_array_member (state, "paths", snapshot_paths (image));
   json_object_set_array_member (state, "layers", snapshot_layers (gimp_image_get_layers (image)));
   json_object_set_object_member (r->data, "snapshot", state);
+  return TRUE;
 }
 
 static void
@@ -1287,11 +1350,11 @@ save_copy (Request *r)
 static gboolean
 parse_output (Request        *r,
               JsonObject     *args,
-              gboolean        recipe,
+              const gchar    *default_format,
               GimpNextOutput *out)
 {
   const gchar *path = get_string (args, "destPath");
-  const gchar *format = optional_string (args, "format", recipe ? "png" : NULL);
+  const gchar *format = optional_string (args, "format", default_format);
   const gchar *matte = optional_string (args, "matteHex", "#ffffff");
   gint64       quality = 90, depth = 8;
 
@@ -1310,9 +1373,6 @@ parse_output (Request        *r,
        (depth != 8 && depth != 16) ||
        (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff"))))
     return invalid (r, "bitDepth");
-  if (recipe && (! get_number (args, "scale", &out->scale) ||
-                 out->scale < 0.05 || out->scale > 16))
-    return invalid (r, "scale");
   out->dest_path = path;
   out->format = format;
   out->matte_hex = matte;
@@ -1340,7 +1400,7 @@ export_image (Request *r)
   gdouble         x, y;
   GError         *error = NULL;
 
-  if (! parse_output (r, r->args, FALSE, &out))
+  if (! parse_output (r, r->args, NULL, &out))
     return FALSE;
   if (! gimp_next_export_image (image, out.dest_path, out.format, out.quality, out.matte_hex,
                                 out.bit_depth, &out.bytes, &error))
@@ -1353,6 +1413,85 @@ export_image (Request *r)
   json_object_set_double_member (r->data, "resolutionX", x);
   json_object_set_double_member (r->data, "resolutionY", y);
   json_object_set_boolean_member (r->data, "hasAlpha", ! g_str_equal (out.format, "jpeg"));
+  return TRUE;
+}
+
+static gboolean
+batch_resize_export (Request *r)
+{
+  GimpNextSession *session = r->worker->session;
+  const gchar     *input = get_string (r->args, "inputPath");
+  gint64           max_edge = 1600;
+  gboolean         dry_run = FALSE;
+  GimpNextOutput   out = { 0 };
+  GError          *error = NULL;
+  GimpImage       *image;
+  JsonArray       *warnings;
+  gint             before;
+  guint            i;
+  gboolean         ok = FALSE;
+  const gchar     *target = "inputPath";
+
+  if (! input || ! g_path_is_absolute (input))
+    return invalid (r, "inputPath");
+  if (! parse_output (r, r->args, "jpeg", &out))
+    return FALSE;
+  if (json_object_has_member (r->args, "maxLongEdge") &&
+      (! get_int (r->args, "maxLongEdge", &max_edge) || max_edge < 16 || max_edge > 16384))
+    return invalid (r, "maxLongEdge");
+  if (json_object_has_member (r->args, "dryRun") && ! get_bool (r->args, "dryRun", &dry_run))
+    return invalid (r, "dryRun");
+  if (! gimp_next_check_batch_dest (input, out.dest_path, &error))
+    return native_error (r, error, "destPath");
+
+  /* Never register this image or consume a document incarnation. The
+   * session warning buffer is shared, so drain it even on a load error.
+   */
+  before = gimp_next_session_get_image_count (session);
+  gimp_next_session_clear_warnings (session);
+  image = gimp_next_open_batch_input (session, input, &error);
+  warnings = json_array_new ();
+  for (i = 0; i < gimp_next_session_get_warning_count (session); i++)
+    json_array_add_string_element (warnings, gimp_next_session_get_warning (session, i));
+  json_object_set_array_member (r->data, "warnings", warnings);
+  gimp_next_session_clear_warnings (session);
+
+  if (image)
+    {
+      const gchar *precision = NULL;
+
+      gimp_enum_get_value (GIMP_TYPE_PRECISION, gimp_image_get_precision (image),
+                           NULL, &precision, NULL, NULL);
+      json_object_set_string_member (r->data, "sourcePrecision", precision);
+      json_object_set_object_member (r->data, "sourceProfile", snapshot_color_profile (image));
+      json_object_set_boolean_member (r->data, "hadAlpha", gimp_image_has_alpha (image));
+      json_object_set_int_member (r->data, "origWidth", gimp_image_get_width (image));
+      json_object_set_int_member (r->data, "origHeight", gimp_image_get_height (image));
+      target = "destPath";
+      ok = gimp_next_resize_export (image, max_edge, dry_run, &out, &error);
+      g_object_unref (image);
+      gimp_next_session_clear_warnings (session);
+    }
+
+  if (gimp_next_session_get_image_count (session) != before)
+    {
+      g_clear_error (&error);
+      return fail (r, "FAILED", "Batch changed the session image count", "session");
+    }
+  if (! ok)
+    return native_error (r, error, target);
+
+  json_object_set_string_member (r->data, "inputPath", input);
+  json_object_set_string_member (r->data, "destPath", out.dest_path);
+  json_object_set_boolean_member (r->data, "dryRun", dry_run);
+  json_object_set_string_member (r->data, "format", out.format);
+  json_object_set_int_member (r->data, "outWidth", out.width);
+  json_object_set_int_member (r->data, "outHeight", out.height);
+  json_object_set_boolean_member (r->data, "resized", out.scale < 1.0);
+  json_object_set_boolean_member (r->data, "upscaled", FALSE);
+  json_object_set_boolean_member (r->data, "matteApplied", g_str_equal (out.format, "jpeg"));
+  if (! dry_run)
+    json_object_set_int_member (r->data, "bytes", out.bytes);
   return TRUE;
 }
 
@@ -1454,8 +1593,11 @@ export_recipe (Request *r)
       node = json_array_get_element (entries, i);
       if (! JSON_NODE_HOLDS_OBJECT (node))
         return invalid (r, "outputs");
-      if (! parse_output (r, json_node_get_object (node), TRUE, &outputs[i]))
+      if (! parse_output (r, json_node_get_object (node), "png", &outputs[i]))
         return FALSE;
+      if (! get_number (json_node_get_object (node), "scale", &outputs[i].scale) ||
+          outputs[i].scale < 0.05 || outputs[i].scale > 16)
+        return invalid (r, "scale");
     }
   if (! gimp_next_export_recipe (image, layer, &bounds, trim, sampler, outputs, count, &error))
     return native_error (r, error, "destPath");
@@ -2964,66 +3106,35 @@ set_resolution (Request *r)
 }
 
 static gboolean
-mutate (Request *r)
+session_ping (Request *r)
 {
-  static const gchar * const layer_commands[] =
-  {
-    "layer.setTransform", "layer.repairLink",
-    "layer.setVisibility", "layer.setLockContent", "layer.duplicate", "layer.delete",
-    "layer.rename", "layer.reorder", "layer.setMode", "layer.translate",
-    "layer.alignCenter", "layer.addAlpha", "text.update", "select.maskBackground",
-    "mask.add", "mask.delete", "mask.setShow", "mask.setDisabled",
-    "opacity.begin", "paint.begin", "filter.previewBegin", "filter.revise",
-    "filter.setVisible", "filter.remove", NULL
-  };
+  json_object_set_boolean_member (r->data, "pong", TRUE);
+  json_object_set_int_member (r->data, "protocol", 1);
+  json_object_set_string_member (r->data, "gimpVersion", GIMP_VERSION);
+  return TRUE;
+}
+
+static gboolean
+close_document (Request *r)
+{
+  cancel_interaction (r->doc);
+  json_object_set_boolean_member (r->data, "closed", TRUE);
+  return TRUE;
+}
+
+static gboolean
+layer_command (Request *r)
+{
   Document    *doc = r->doc;
   const gchar *cmd = r->command;
   GimpLayer   *layer;
 
-  if (g_str_equal (cmd, "history.undo") || g_str_equal (cmd, "history.redo"))
-    return history (r);
-  if (g_str_equal (cmd, "document.close"))
-    {
-      cancel_interaction (doc);
-      json_object_set_boolean_member (r->data, "closed", TRUE);
-      return TRUE;
-    }
-  if (g_str_equal (cmd, "opacity.update") || g_str_equal (cmd, "opacity.cancel") ||
-      g_str_equal (cmd, "opacity.commit"))
-    return opacity_command (r);
-  if (g_str_equal (cmd, "paint.append") || g_str_equal (cmd, "paint.cancel") ||
-      g_str_equal (cmd, "paint.commit"))
-    return paint_command (r);
-  if (g_str_equal (cmd, "filter.previewUpdate") || g_str_equal (cmd, "filter.previewAbort") ||
-      g_str_equal (cmd, "filter.commitLive"))
-    return preview_command (r);
-
-  if (doc->interaction)
-    return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", doc->id);
-
-  if (g_str_equal (cmd, "assist.insertCandidate"))
-    return insert_candidate (r);
-  if (g_str_equal (cmd, "path.create"))
-    return create_path (r);
-  if (g_str_equal (cmd, "path.delete") || g_str_equal (cmd, "path.toSelection") ||
-      g_str_equal (cmd, "path.stroke"))
-    return change_path (r);
   if (g_str_equal (cmd, "layer.placeLinked"))
     return link_asset (r, NULL);
   if (g_str_equal (cmd, "layer.create"))
     return add_layer (r, NULL);
   if (g_str_equal (cmd, "text.create"))
     return change_text (r, NULL);
-  if (g_str_equal (cmd, "image.resizeCanvas"))
-    return resize_canvas (r);
-  if (g_str_equal (cmd, "image.crop"))
-    return crop_image (r);
-  if (g_str_has_prefix (cmd, "select.") && ! g_str_equal (cmd, "select.maskBackground"))
-    return change_selection (r);
-
-  if (! g_strv_contains (layer_commands, cmd))
-    return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
-
   layer = lookup_layer (r, "layerId");
   if (! layer)
     return FALSE;
@@ -3055,17 +3166,154 @@ mutate (Request *r)
   return change_layer (r, layer);
 }
 
+typedef enum
+{
+  RUN_SESSION,   /* No document or revision required. */
+  RUN_QUERY,     /* Reads are also valid during an interaction. */
+  RUN_IDLE,      /* Requires an idle document, no damage tracking. */
+  RUN_EDIT,      /* Requires an idle document and tracks damage. */
+  RUN_ACTIVE     /* Tracks damage and may finish an interaction. */
+} CommandMode;
+
+/* Effects describe persistent edits, potential undo entries (excluding
+ * no-ops) and participation in a preview or dry run, respectively.
+ */
+enum
+{
+  MUTATES    = 1 << 0,
+  PUSH_UNDO  = 1 << 1,
+  PREVIEW    = 1 << 2,
+  UNDOABLE   = MUTATES | PUSH_UNDO
+};
+
+typedef struct
+{
+  const gchar *id;
+  CommandMode  mode;
+  gboolean   (*run) (Request *r);
+  guint        effects;
+  const gchar *grants[4];
+} CommandSpec;
+
+static gboolean session_commands (Request *r);
+
+/* Dispatch and discovery share this complete protocol v1 registry. */
+static const CommandSpec commands[] =
+{
+  { "session.ping",           RUN_SESSION, session_ping,        0,        { NULL } },
+  { "session.inventory",      RUN_SESSION, session_inventory,   0,        { NULL } },
+  { "session.commands",       RUN_SESSION, session_commands,    0,        { NULL } },
+  { "batch.resizeExport",     RUN_SESSION, batch_resize_export, PREVIEW,  { "read:file", "write:destination" } },
+  { "document.open",          RUN_SESSION, open_document,       0,        { "read:file" } },
+  { "document.importImage",   RUN_SESSION, open_document,       0,        { "read:file" } },
+  { "document.create",        RUN_SESSION, create_document,     0,        { NULL } },
+  { "document.snapshot",      RUN_QUERY,   snapshot,            0,        { "read:document" } },
+  { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
+  { "document.saveCopy",      RUN_IDLE,    save_copy,           0,        { "read:document", "write:destination" } },
+  { "document.exportImage",   RUN_IDLE,    export_image,        0,        { "read:document", "write:destination" } },
+  { "document.close",         RUN_ACTIVE,  close_document,      0,        { "edit:document" } },
+  { "export.recipeRun",       RUN_IDLE,    export_recipe,       0,        { "read:document", "write:destination" } },
+  { "assist.capturePatch",    RUN_IDLE,    capture_patch,       0,        { "read:document", "read:selection", "write:destination" } },
+  { "assist.insertCandidate", RUN_EDIT,    insert_candidate,    UNDOABLE, { "read:file", "edit:document" } },
+  { "projection.readRect",    RUN_QUERY,   read_rect,           0,        { "read:document" } },
+  { "color.sample",           RUN_QUERY,   sample_color,        0,        { "read:document" } },
+  { "image.histogram",        RUN_QUERY,   histogram,           0,        { "read:document" } },
+  { "image.setResolution",    RUN_IDLE,    set_resolution,      UNDOABLE, { "edit:document" } },
+  { "image.resizeCanvas",     RUN_EDIT,    resize_canvas,       UNDOABLE, { "edit:document" } },
+  { "image.crop",             RUN_EDIT,    crop_image,          UNDOABLE, { "edit:document" } },
+  { "layer.thumbnail",        RUN_QUERY,   read_thumbnail,      0,        { "read:document" } },
+  { "layer.create",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.duplicate",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.delete",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.rename",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.reorder",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.setVisibility",    RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.setLockContent",   RUN_EDIT,    layer_command,       MUTATES,  { "edit:document" } },
+  { "layer.setMode",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.translate",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.alignCenter",      RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.addAlpha",         RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.setTransform",     RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.placeLinked",      RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "layer.repairLink",       RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "mask.add",               RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "mask.delete",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "mask.setShow",           RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
+  { "mask.setDisabled",       RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "text.create",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "text.update",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "select.all",             RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.clear",           RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.invert",          RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.rect",            RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.contiguous",      RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.maskBackground",  RUN_EDIT,    layer_command,       UNDOABLE, { "read:selection", "edit:document" } },
+  { "path.create",            RUN_EDIT,    create_path,         UNDOABLE, { "edit:document" } },
+  { "path.delete",            RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },
+  { "path.toSelection",       RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },
+  { "path.stroke",            RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },
+  { "history.undo",           RUN_ACTIVE,  history,             MUTATES,  { "edit:document" } },
+  { "history.redo",           RUN_ACTIVE,  history,             MUTATES,  { "edit:document" } },
+  { "opacity.begin",          RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
+  { "opacity.update",         RUN_ACTIVE,  opacity_command,     PREVIEW,  { "edit:document" } },
+  { "opacity.cancel",         RUN_ACTIVE,  opacity_command,     PREVIEW,  { "edit:document" } },
+  { "opacity.commit",         RUN_ACTIVE,  opacity_command,     UNDOABLE | PREVIEW, { "edit:document" } },
+  { "paint.begin",            RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
+  { "paint.append",           RUN_ACTIVE,  paint_command,       PREVIEW,  { "edit:document" } },
+  { "paint.cancel",           RUN_ACTIVE,  paint_command,       PREVIEW,  { "edit:document" } },
+  { "paint.commit",           RUN_ACTIVE,  paint_command,       UNDOABLE | PREVIEW, { "edit:document" } },
+  { "filter.previewBegin",    RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
+  { "filter.previewUpdate",   RUN_ACTIVE,  preview_command,     PREVIEW,  { "edit:document" } },
+  { "filter.previewAbort",    RUN_ACTIVE,  preview_command,     PREVIEW,  { "edit:document" } },
+  { "filter.commitLive",      RUN_ACTIVE,  preview_command,     UNDOABLE | PREVIEW, { "edit:document" } },
+  { "filter.revise",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "filter.setVisible",      RUN_EDIT,    layer_command,       MUTATES,  { "edit:document" } },
+  { "filter.remove",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } }
+};
+
+static gboolean
+session_commands (Request *r)
+{
+  JsonArray *list = json_array_new ();
+  guint      i, j;
+
+  for (i = 0; i < G_N_ELEMENTS (commands); i++)
+    {
+      const CommandSpec *spec = &commands[i];
+      JsonObject        *entry = json_object_new ();
+      JsonArray         *grants = json_array_new ();
+      g_autofree gchar  *category = g_strndup (spec->id, strchr (spec->id, '.') - spec->id);
+
+      json_object_set_string_member (entry, "id", spec->id);
+      json_object_set_string_member (entry, "category", category);
+      json_object_set_int_member (entry, "version", 1);
+      json_object_set_boolean_member (entry, "mutatesDocument", (spec->effects & MUTATES) != 0);
+      json_object_set_boolean_member (entry, "createsUndo", (spec->effects & PUSH_UNDO) != 0);
+      json_object_set_boolean_member (entry, "previewSupported", (spec->effects & PREVIEW) != 0);
+      for (j = 0; j < G_N_ELEMENTS (spec->grants) && spec->grants[j]; j++)
+        json_array_add_string_element (grants, spec->grants[j]);
+      json_object_set_array_member (entry, "requiredGrants", grants);
+      json_array_add_object_element (list, entry);
+    }
+  json_object_set_int_member (r->data, "protocol", 1);
+  json_object_set_int_member (r->data, "count", G_N_ELEMENTS (commands));
+  json_object_set_array_member (r->data, "commands", list);
+  return TRUE;
+}
+
 static gboolean
 dispatch (Request    *r,
           JsonObject *envelope)
 {
-  Worker      *worker = r->worker;
-  const gchar *id = get_string (envelope, "document");
-  const gchar *session = get_string (envelope, "session");
-  JsonNode    *args = json_object_get_member (envelope, "arguments");
-  gint64       protocol, incarnation, revision = -1;
-  GArray      *damage;
-  gboolean     ok;
+  Worker            *worker = r->worker;
+  const gchar       *id = get_string (envelope, "document");
+  const gchar       *session = get_string (envelope, "session");
+  JsonNode          *args = json_object_get_member (envelope, "arguments");
+  gint64             protocol, incarnation, revision = -1;
+  const CommandSpec *spec = NULL;
+  guint              i;
+  GArray            *damage;
+  gboolean           ok;
 
   if (! get_int (envelope, "protocol", &protocol) || protocol != 1)
     return fail (r, "UNSUPPORTED_PROTOCOL", "Expected protocol version 1", "protocol");
@@ -3084,17 +3332,14 @@ dispatch (Request    *r,
   if (session && *session && ! g_str_equal (session, worker->session_id))
     return fail (r, "STALE_SESSION", "Session does not match this worker", "session");
 
-  if (g_str_equal (r->command, "session.ping"))
-    {
-      json_object_set_boolean_member (r->data, "pong", TRUE);
-      json_object_set_int_member (r->data, "protocol", 1);
-      json_object_set_string_member (r->data, "gimpVersion", GIMP_VERSION);
-      return TRUE;
-    }
-  if (g_str_equal (r->command, "document.open") || g_str_equal (r->command, "document.importImage"))
-    return open_document (r);
-  if (g_str_equal (r->command, "document.create"))
-    return create_document (r);
+  for (i = 0; i < G_N_ELEMENTS (commands); i++)
+    if (g_str_equal (r->command, commands[i].id))
+      {
+        spec = &commands[i];
+        break;
+      }
+  if (spec && spec->mode == RUN_SESSION)
+    return spec->run (r);
 
   r->doc = id ? g_hash_table_lookup (worker->documents, id) : NULL;
   if (! r->doc || ! get_int (envelope, "incarnation", &incarnation) ||
@@ -3106,47 +3351,21 @@ dispatch (Request    *r,
   if (revision >= 0 && (guint64) revision != r->doc->revision)
     return fail (r, "STALE_REVISION", "Document revision has changed", "baseRevision");
 
-  if (g_str_equal (r->command, "document.snapshot"))
-    {
-      snapshot (r);
-      return TRUE;
-    }
-  if (g_str_equal (r->command, "projection.readRect"))
-    return read_rect (r);
-  if (g_str_equal (r->command, "image.histogram"))
-    return histogram (r);
-  if (g_str_equal (r->command, "color.sample"))
-    return sample_color (r);
-  if (g_str_equal (r->command, "layer.thumbnail"))
-    return read_thumbnail (r);
-  if (g_str_equal (r->command, "document.save") ||
-      g_str_equal (r->command, "document.saveCopy") ||
-      g_str_equal (r->command, "document.exportImage") ||
-      g_str_equal (r->command, "assist.capturePatch") ||
-      g_str_equal (r->command, "export.recipeRun") ||
-      g_str_equal (r->command, "image.setResolution"))
-    {
-      if (r->doc->interaction)
-        return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
-      if (g_str_equal (r->command, "document.save"))
-        return save_document (r);
-      if (g_str_equal (r->command, "assist.capturePatch"))
-        return capture_patch (r);
-      if (g_str_equal (r->command, "export.recipeRun"))
-        return export_recipe (r);
-      if (g_str_equal (r->command, "document.exportImage"))
-        return export_image (r);
-      if (g_str_equal (r->command, "image.setResolution"))
-        return set_resolution (r);
-      return save_copy (r);
-    }
+  if (spec && spec->mode == RUN_QUERY)
+    return spec->run (r);
+  if (r->doc->interaction && (! spec || spec->mode != RUN_ACTIVE))
+    return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
+  if (! spec)
+    return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
+  if (spec->mode == RUN_IDLE)
+    return spec->run (r);
 
   damage = gimp_next_damage_start (r->doc->image);
-  ok = mutate (r);
+  ok = spec->run (r);
   finish_damage (r, damage);
   if (! ok)
     return FALSE;
-  if (g_str_equal (r->command, "document.close"))
+  if (spec->run == close_document)
     {
       g_hash_table_remove (worker->documents, id);
       r->doc = NULL;

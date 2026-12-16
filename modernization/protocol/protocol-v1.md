@@ -150,11 +150,14 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 - Retained linked layers (`kind: "link"`) include `"link": { "path": string, "broken": bool, "scaleX": number, "scaleY": number, "originalWidth": int, "originalHeight": int }`.
 - Vector paths appear in top-level `"paths": [{ "id": "path-<id>", "name": string, "visible": bool, "strokeCount": int, "anchorCount": int }]`.
 
-## Supported Commands (M1.3–M6: 66 Commands)
+## Supported Commands (M1.3–M7: 69 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
 | `session.ping` | `{}` | `{ pong: true, protocol: 1, gimpVersion }` |
+| `session.inventory` | `{}` | `{ gimpVersion, geglVersion, bablVersion, gtkLinked: false, totalGeglOperations, codecs[], liveFilters[] }` |
+| `session.commands` | `{}` | `{ protocol: 1, count: 69, commands: [{ id, version, category, mutatesDocument, createsUndo, previewSupported, requiredGrants }] }` |
+| `batch.resizeExport` | `{ inputPath, destPath, maxLongEdge?, format?, quality?, matteHex?, bitDepth?, dryRun? }` | `{ inputPath, destPath, dryRun, format, origWidth, origHeight, outWidth, outHeight, resized, upscaled: false, hadAlpha, matteApplied, bytes?, sourceProfile, sourcePrecision, warnings }` (isolated temporary `GimpImage`, never upscales, never disturbs open documents) |
 | `document.create` | `{ name?, width, height, precision?, background?, resolutionX?, resolutionY? }` | `{ document, incarnation, revision, snapshot }` |
 | `document.open` | `{ path }` | `{ document, incarnation, revision, snapshot }` |
 | `document.importImage` | `{ path }` (`.png`, `.jpg`/`.jpeg`, `.webp`, `.tif`/`.tiff` via in-process GEGL) | `{ document, incarnation, revision, snapshot }` (`snapshot.imported: true`, `snapshot.path: ""`) |

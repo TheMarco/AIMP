@@ -16,6 +16,9 @@ const STDERR_RING_CAPACITY: usize = 120;
 
 const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "session.ping",
+    "session.inventory",
+    "session.commands",
+    "batch.resizeExport",
     "document.create",
     "document.open",
     "document.importImage",
@@ -177,6 +180,10 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
         "assist.insertCandidate" => {
             validate_abs_path(arguments.get("candidatePath"), "candidatePath")?;
             validate_abs_path(arguments.get("maskPath"), "maskPath")
+        }
+        "batch.resizeExport" => {
+            validate_abs_path(arguments.get("inputPath"), "inputPath")?;
+            validate_abs_path(arguments.get("destPath"), "destPath")
         }
         "document.save" => {
             if let Some(dest) = arguments.get("destPath") {

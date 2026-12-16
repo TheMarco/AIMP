@@ -1266,6 +1266,43 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **Live third-party ComfyUI instance QA:** Automated tests verify the exact ComfyUI HTTP protocol against an in-process loopback server; live testing against a user-installed ComfyUI model checkpoint remains an opt-in manual check.
 - **Next milestone (M7 · Automation and compatibility):** Implement Section 14's **Automation model** (published command schema/registry introspection `session.commands`, first batch recipe — multi-file resize longest edge ≤ 1,600 px without upscaling → sRGB JPEG with matte preview, dry-run collision/conversion report, per-file independent failure handling, cancel leaving completed outputs intact and removing temp files), **Compatibility & Plugin Inventory** (`session.inventory` exposing available GEGL ops, raster codecs, and verified protocol capabilities), and automated M7 batch/cancel/inventory tests.
 
+---
+
+## 31. M7 automation and compatibility evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Rust async batch orchestrator + TypeScript + Tauri 2 + A11 + A15 gate)** on macOS Apple Silicon (`aarch64 darwin`). Completes Section 14's **Automation & Compatibility** deliverable: machine-readable command discovery (`session.commands`), engine/codec/GEGL inventory (`session.inventory`), scoped multi-file batch resize-and-export (`batch.resizeExport`) with dry-run planning, collision/overwrite protection, per-item failure isolation, and cancelable host orchestration.
+
+### Engine & protocol expansion (69 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`, `modernization/protocol/protocol-v1.md`):** Added 3 automation & compatibility commands (66 retained + 3 new = **69 commands**, zero upstream GIMP modifications, strict GNU C89 `-Werror`, zero GTK/GDK linkage verified via `otool -L`):
+  - `session.inventory`: Reports engine identity (`GIMP 3.2.8`), `gtkLinked: false`, protocol version, live GEGL/babl runtime versions, total registered GEGL operations (`>50`), checked critical live-filter/codec operations (marking availability explicitly), raster read/write codec table (`xcf`, `png`, `jpeg`, `webp`, `tiff`), and verified compatibility/isolation flags.
+  - `session.commands`: Publishes the complete machine-readable catalog of all 69 Protocol v1 commands with `category`, `protocolVersion`, `mutatesDocument`, `undoable`, `supportsPreview`, and `grants` (`read`, `write`, `export`, `batch`, `assist`) so automation scripts and diagnostics share one authoritative schema.
+  - `batch.resizeExport`: Processes a single file inside an isolated temporary `GimpImage` without disturbing open interactive documents or their dirty/undo state; computes longest-edge downscale (`≤ maxLongEdge`) without upscaling smaller sources; converts to 8-bit sRGB and composites transparency over `matteHex` for JPEG; supports `dryRun: true` (returns exact source/output dimensions, alpha/matte flags, and compatibility warnings such as missing GEGL ops while writing zero bytes); and writes real outputs atomically via sibling temp + `fsync` + rename with zero leftover `.tmp` files.
+
+### Cancelable Rust batch orchestrator & Desktop UI (`modernization/desktop/`) [observed]
+
+- **Rust orchestrator (`src-tauri/src/automation.rs`, `src-tauri/src/worker.rs`, `src-tauri/src/lib.rs`):**
+  - `resolve_batch_targets` resolves output paths and detects case-insensitive filename collisions and pre-existing output files (`overwrite_blocked` unless `allowOverwrite: true`) before invoking the worker.
+  - `BatchCoordinator` + RAII `BatchRunGuard` enforce single active batch run and expose lock-free `AtomicBool` cancellation invoked by `automation_cancel_batch`; `automation_plan_batch` and `automation_run_batch` execute as `async` Tauri commands so Cancel stays responsive while items process, leaving completed outputs intact and skipping remaining items cleanly.
+- **Desktop UI (`src/components/AutomationDialog.tsx`, `src/components/DiagnosticsDialog.tsx`, `src/App.tsx`):**
+  - **Batch Automation (`⌘K` / toolbar):** Native `<dialog>` supporting multi-file selection, output directory picker, `maxLongEdge` (default `1600 px`), format (`jpeg`/`png`/`webp`/`tiff`), quality, JPEG matte color preview, explicit overwrite checkbox, **Preview Plan (Dry Run)** table showing per-file dimensions/warnings/collisions, **Run Batch**, and live **Cancel** action.
+  - **Upgraded Diagnostics & Compatibility Inventory:** 3 accessible tabs (**Diagnostics**, **Engine Inventory**, **Commands (69)**) with live command filtering and one-click JSON copy.
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **22 / 22 PASS** (`G_DEBUG=fatal-warnings`) | All 11 suites × 2 pass, including new **`m7-automation`** (`2.46 s`: `session.inventory`, 69-command `session.commands`, dry-run zero-write verification, downscale-only resize without upscaling small images, JPEG matte compositing, missing-op warning preservation, per-file failure isolation, and untouched open interactive document). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.47 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **21 / 21 PASS** (`2.02 s`) | Includes `automation::tests::detects_case_insensitive_collisions_and_overwrite_blocks`, `automation::tests::coordinator_cancel_flag_stops_subsequent_items`, and full E2E **`m7_host_inventory_commands_dry_run_and_batch_export`** (live inventory, 69 commands, dry-run zero writes, real batch export, overwrite block, and concurrent mid-batch cancel leaving zero `.tmp` residue). |
+| `pnpm tauri build --debug --no-bundle` + A11 + A15 smoke | **PASS** | `tsc --noEmit` + Vite (`545 ms`, `416.54 kB` JS / `21.76 kB` CSS) + Tauri 2 binary (`15.90 s`); `m5-a11-accessibility` verified all 9 native `<dialog>`s (`0.04 s`); full A15 W1+W3 offline clean-profile desktop smoke passed. |
+
+### Remaining untested items & next milestone (M8) [untested]
+
+- **Legacy Script-Fu / third-party GIMP plugin execution:** Section 14 treats legacy GIMP 2.x/3.x Python/Script-Fu plugins as explicitly out of scope for the zero-GTK worker; `session.inventory` discloses supported native operations and codecs honestly so users know when to open in stock GIMP 3.2.8.
+- **Next milestone (M8 · Beta and release candidate):** Freeze persisted v1 schemas (`modernization/protocol/schemas/`), add automated schema-conformance & upgrade-migration tests (`m8-schema-upgrade`), implement Safe Mode startup fallback and localization/formatting groundwork, run full A01–A15 + benchmark regression audit, and update `PLATFORM_LIMITATIONS.md` with Beta/RC feature support and M6 capability-flag disposition.
+
+
 
 
 

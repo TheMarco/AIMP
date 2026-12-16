@@ -45,6 +45,7 @@ GQuark gimp_next_error_quark (void);
 GimpNextSession * gimp_next_session_new               (const gchar      *temp_gimpdir,
                                                        GError          **error);
 void              gimp_next_session_free              (GimpNextSession  *session);
+gint              gimp_next_session_get_image_count   (GimpNextSession  *session);
 void              gimp_next_session_clear_warnings    (GimpNextSession  *session);
 guint             gimp_next_session_get_warning_count (GimpNextSession  *session);
 const gchar     * gimp_next_session_get_warning       (GimpNextSession  *session,
@@ -79,6 +80,18 @@ typedef struct
   goffset      bytes;
 } GimpNextOutput;
 
+/* Check for aliases before opening the input, including for a dry run. */
+gboolean    gimp_next_check_batch_dest   (const gchar      *input_path,
+                                          const gchar      *dest_path,
+                                          GError          **error);
+GimpImage * gimp_next_open_batch_input   (GimpNextSession  *session,
+                                          const gchar      *input_path,
+                                          GError          **error);
+gboolean    gimp_next_resize_export      (GimpImage        *image,
+                                          gint              max_long_edge,
+                                          gboolean          dry_run,
+                                          GimpNextOutput   *output,
+                                          GError          **error);
 gboolean    gimp_next_export_recipe      (GimpImage           *image,
                                           GimpLayer           *layer,
                                           const GeglRectangle *bounds,

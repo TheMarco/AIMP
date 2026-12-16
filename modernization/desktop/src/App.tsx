@@ -59,6 +59,7 @@ import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AssistDialog } from "./components/AssistDialog";
+import { AutomationDialog } from "./components/AutomationDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
@@ -143,6 +144,7 @@ export const App: React.FC = () => {
   });
   const [assistJobs, setAssistJobs] = useState<AssistJob[]>([]);
   const [assistOpen, setAssistOpen] = useState(false);
+  const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
@@ -2838,11 +2840,19 @@ export const App: React.FC = () => {
       },
       {
         id: "help.diagnostics",
-        label: "Diagnostics & Platform Support Report",
+        label: "Diagnostics, Engine Inventory & Command Schema",
         category: "Help",
-        synonyms: ["error report", "version", "limitations", "debug"],
+        synonyms: ["error report", "version", "limitations", "debug", "inventory", "commands", "codecs"],
         enabled: true,
         run: () => setDiagnosticsOpen(true),
+      },
+      {
+        id: "batch.automation",
+        label: "Batch Automation — Resize & Export (Dry-Run / Cancelable)…",
+        category: "File",
+        synonyms: ["batch", "automation", "resize", "1600", "bulk export", "dry run"],
+        enabled: true,
+        run: () => setAutomationOpen(true),
       },
       {
         id: "assist.settings",
@@ -5191,6 +5201,11 @@ export const App: React.FC = () => {
         open={diagnosticsOpen}
         doc={doc}
         onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      <AutomationDialog
+        open={automationOpen}
+        onClose={() => setAutomationOpen(false)}
       />
 
       <AssistDialog

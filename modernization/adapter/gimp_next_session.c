@@ -240,6 +240,12 @@ gimp_next_session_free (GimpNextSession *session)
   g_free (session);
 }
 
+gint
+gimp_next_session_get_image_count (GimpNextSession *session)
+{
+  return gimp_container_get_n_children (session->gimp->images);
+}
+
 void
 gimp_next_session_clear_warnings (GimpNextSession *session)
 {
@@ -2127,6 +2133,106 @@ destination_key (GFile *file)
   return g_utf8_normalize (folded, -1, G_NORMALIZE_DEFAULT);
 }
 
+/* GEGL can raise a fatal warning for a corrupt IDAT stream even when
+ * IHDR and IEND look valid. Probe with a tiny output before decoding
+ * the original samples at native precision.
+ */
+static gboolean
+valid_png (GFile               *file,
+           const GeglRectangle *bounds)
+{
+  const gchar           *path = g_file_peek_path (file);
+  g_autoptr (GdkPixbuf)  probe = NULL;
+
+  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL))
+    probe = gdk_pixbuf_new_from_file_at_scale (path, 1, 1, FALSE, NULL);
+  return probe != NULL;
+}
+
+gboolean
+gimp_next_check_batch_dest (const gchar  *input_path,
+                            const gchar  *dest_path,
+                            GError      **error)
+{
+  g_autoptr (GFile) source = g_file_new_for_path (input_path);
+  g_autoptr (GFile) dest = g_file_new_for_path (dest_path);
+  g_autofree gchar *source_key = destination_key (source);
+  g_autofree gchar *dest_key = destination_key (dest);
+
+  /* Compare both normalized names and file identities. A temporary
+   * XCF loaded from a stream may have no associated file.
+   */
+  if (g_str_equal (source_key, dest_key))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE,
+                           "Choose a different destination from the source file");
+      return FALSE;
+    }
+  return check_copy_path (dest, G_FILE_TYPE_REGULAR, source, error);
+}
+
+GimpImage *
+gimp_next_open_batch_input (GimpNextSession  *session,
+                            const gchar      *input_path,
+                            GError          **error)
+{
+  const gchar *ext = strrchr (input_path, '.');
+  const gchar *format = gimp_next_raster_format (input_path);
+  gboolean     xcf = ext && ! g_ascii_strcasecmp (ext, ".xcf");
+
+  if ((! xcf && ! format) || ! g_file_test (input_path, G_FILE_TEST_IS_REGULAR))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Expected an existing XCF, PNG, JPEG, WebP or TIFF file");
+      return NULL;
+    }
+  if (xcf)
+    return gimp_next_open_xcf (session, input_path, error);
+  if (g_str_equal (format, "png"))
+    {
+      g_autoptr (GFile) source = g_file_new_for_path (input_path);
+
+      if (! valid_png (source, NULL))
+        {
+          g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Invalid PNG file");
+          return NULL;
+        }
+    }
+  return gimp_next_import_image (session, input_path, error);
+}
+
+gboolean
+gimp_next_resize_export (GimpImage       *image,
+                         gint             max_long_edge,
+                         gboolean         dry_run,
+                         GimpNextOutput  *output,
+                         GError         **error)
+{
+  gint                   width = gimp_image_get_width (image);
+  gint                   height = gimp_image_get_height (image);
+  gint                   longest = MAX (width, height);
+  g_autoptr (GeglBuffer) scaled = NULL;
+
+  output->scale = MIN (1.0, (gdouble) max_long_edge / longest);
+  output->width = MAX (1, (gint) llround (width * output->scale));
+  output->height = MAX (1, (gint) llround (height * output->scale));
+  if (! encoder (output, error))
+    return FALSE;
+  if (dry_run)
+    return TRUE;
+
+  /* Without resizing the writer renders the projection directly at the
+   * requested depth. Otherwise keep float precision until resampling.
+   */
+  if (output->scale < 1.0)
+    {
+      g_autoptr (GeglBuffer) source = export_projection (image, 32, NULL);
+
+      scaled = scale_pixels (source, output, GEGL_SAMPLER_CUBIC);
+    }
+  return write_atomic (image, output->dest_path, output, scaled, FALSE, error);
+}
+
 /* Reject collisions before staging even the first output. The directory
  * identity also covers paths reached through different symlinked parents.
  */
@@ -2238,21 +2344,14 @@ gimp_next_load_patch_png (const gchar         *path,
                           const GeglRectangle *bounds,
                           GError             **error)
 {
-  g_autoptr (GFile)     file = g_file_new_for_path (path);
-  g_autoptr (GdkPixbuf) probe = NULL;
+  g_autoptr (GFile) file = g_file_new_for_path (path);
 
   if (! gegl_has_operation ("gegl:png-load"))
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Missing PNG decoder");
       return NULL;
     }
-  /* GEGL reports corrupt IDAT streams with a fatal warning. Ask the
-   * console's PNG reader to validate the stream with a tiny output first.
-   * GEGL still decodes the original samples at their native precision.
-   */
-  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL))
-    probe = gdk_pixbuf_new_from_file_at_scale (path, 1, 1, FALSE, NULL);
-  if (! probe)
+  if (! valid_png (file, bounds))
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
                            "Expected a valid PNG file at the requested dimensions");
