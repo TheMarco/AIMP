@@ -1,0 +1,18 @@
+[package]
+name = "gimp-next-desktop"
+version = "0.1.0"
+description = "GIMP-next M1.3 Tauri 2 desktop workbench powered by zero-GTK GIMP 3.2.8 C worker"
+edition = "2021"
+
+[lib]
+name = "gimp_next_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

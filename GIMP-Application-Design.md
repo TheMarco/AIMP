@@ -997,3 +997,39 @@ All four M0 editing flows exist inside `console_libapps` (`app/meson.build:79-11
 ### Next milestone: M1.3–M1.5
 
 Build the minimal **Tauri 2 + React/TypeScript shell + thin Rust host** communicating with a persistent `gimp-next-worker` built over `gimp_next_session.c`, with one canvas (WebGL2 native tile renderer), layer list, opacity slider (scrub/cancel/commit), live Gaussian blur inspector, Undo/Redo, Save Copy, and instrumentation to benchmark F1/F2/F5/F6 and fault probes (late reply, interrupted save, worker restart).
+
+---
+
+## 24. M1.3 persistent worker & Tauri 2 desktop shell evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Rust + Tauri 2 build/launch gate)** on macOS Apple Silicon (`aarch64 darwin`). Manual interactive UI/pen testing and M1.4–M1.5 benchmarks/fault probes remain next.
+
+### Deliverables [observed]
+
+- **Protocol contract:** `modernization/protocol/protocol-v1.md` — little-endian binary-framed JSON-RPC over stdin/stdout (`[json_len:u32 LE][bin_len:u32 LE][utf8 json][raw binary]`, max 4 MiB JSON / 32 MiB binary), covering all 24 M1.3 commands, native GIMP item/mask/filter IDs, monotonic document incarnations, optimistic `baseRevision` checks, and `GimpProjection::update` coalesced `dirtyRegions`.
+- **Persistent zero-GTK C worker:** `modernization/adapter/gimp_next_worker.c` (1,304 lines, strict C89, zero warnings under GIMP Apple Clang flags), extending `modernization/adapter/gimp_next_session.{h,c}` with `gimp_next_paint_begin_with_color`, `gimp_next_filter_preview_update_doubles`, and `gimp_next_projection_read_rgba8_scaled`, registered in `modernization/adapter/meson.build` (`gimp-next-worker` target + `m1-worker-protocol` Meson test).
+  - Redirects file descriptor `1` to `stderr` via `dup(1)` + `dup2(2, 1)` on startup so library output can never corrupt protocol frames.
+  - Dynamic library audit (`otool -L _build-ref/modernization/adapter/gimp-next-worker`): **zero `libgtk-3` / `libgdk-3` linkage** (links `libapp_console`, `console_libapps`, `app_libgimps`, `gimpconsole_deps`, and `libjson-glib-1.0`).
+  - Zero upstream GIMP files modified; `-Dmodernization-harness=false` default remains unaffected.
+- **Tauri 2 thin Rust host & React/TypeScript/WebGL2 workbench:** `modernization/desktop/`
+  - Rust host (`src-tauri/src/{worker.rs,lib.rs,main.rs}`): spawns and supervises `gimp-next-worker`, drains stderr on a dedicated ring-buffer thread, enforces command allowlists and absolute-path/bounds validation, detects unexpected worker exit (`ENGINE_EXITED`, never masking crashes), supports explicit `worker_restart`, and streams `projection_tile` as packed binary `tauri::ipc::Response` (`[meta_len:u32 LE][meta JSON][raw RGBA8 pixels]`, zero base64).
+  - Capabilities (`src-tauri/capabilities/default.json`): scoped to `main` window with `core:default`, `dialog:allow-open`, and `dialog:allow-save`.
+  - React/TypeScript + WebGL2 UI (`src/{App.tsx,protocol.ts,styles.css}`, `src/canvas/TileCanvasController.ts`, `src/components/{LayerTree,BlurInspector,CompatibilityDialog,TelemetryStrip}.tsx`): Section 4–5 layout & color tokens (`#18191B` / `#242629` / `#303338` / `#91BFFF` / `#243F60`), multi-scale WebGL2 tile cache with targeted `dirtyRegions` invalidation, pointer capture + `getCoalescedEvents()` brush strokes, A01 locked-mask rejection with non-replaying **Unlock** banner, A02 live opacity scrub/cancel/commit, A03 live Gaussian blur preview/abort/commit/revise/bypass, native `<dialog>` compatibility warnings, and live worker/IPC/GPU telemetry strip.
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` | **6 / 6 PASS** (`G_DEBUG=fatal-warnings`) | `m1-harness-f0` (`1.21–1.22 s`), `m1-stock-gimp-roundtrip` (`5.36–5.45 s`), `m1-worker-protocol` (`1.43–1.48 s`, all 24 commands verified including scaled `0.5×` reads, `TARGET_LOCKED`, `BUSY_INTERACTION`, `STALE_REVISION`, `STALE_INCARNATION`, `INVALID_TARGET` cross-doc isolation, Save Copy, and `f0-missing-op.xcf` warnings). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.50 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **3 / 3 PASS** (`0.85 s`) | Unit checks (allowlist, argument bounds, binary tile packing) + live E2E test spawning `_build-ref/modernization/adapter/gimp-next-worker` against `f0.xcf` & `f0-missing-op.xcf`. Measured end-to-end host timings: `document.open` **107.13 ms**, `projection.readRect` 256×256 RGBA8 (256 KiB) **3.96 ms total** (`3.85 ms` C worker, **~0.11 ms** Rust binary pipe IPC), `opacity.update` **0.65 ms**, `filter.revise` **0.63 ms**, `document.saveCopy` **42.64 ms**. |
+| `pnpm tauri build --debug --no-bundle` | **PASS** | `tsc --noEmit` + Vite production bundle (`423 ms`, `285.18 kB` JS / `14.89 kB` CSS) + Tauri 2.12.7 / `tauri-plugin-dialog` 2.6.0 standalone macOS debug binary (`16.92 s`, zero version mismatches, zero Rust warnings). |
+| Standalone desktop launch smoke test | **PASS** | Launched `modernization/desktop/src-tauri/target/debug/gimp-next-desktop`, stayed healthy for 2.5 s with zero stderr errors, exited cleanly on `SIGTERM`. |
+
+### Remaining M1 work & untested items [untested]
+
+- **Interactive visual & input QA:** Manual click-through of `f0.xcf` and `f0-missing-op.xcf` inside the live macOS window (pan/zoom, pressure pen/trackpad stroke, live opacity scrub + `Escape` cancel, live blur preview + commit + Save Copy reopen in stock `gimp-3.2`).
+- **M1.4 · Large-image & stress benchmarks:** Replay F1 (`12,000×12,000` RGBA16), F2 (`3840×2160` 20-layer), F5 (color profile patches), and F6 (10-second pressure trace) comparing stock GIMP, native worker, and Tauri WebGL2 shell against Section 16 budgets, plus Windows/Linux builds.
+- **M1.5 · Fault probes & shell decision:** Automated late-reply, interrupted-save, and worker-crash/restart fault suite, followed by the formal Option C vs. Option A decision in Section 19.
+- **Upstream engine note [observed]:** GIMP 3.2.8's `GIMP_UNDO_FILTER_MODIFIED` stores filter parameters but omits the active/visibility toggle, so `filter.setVisible` follows stock GIMP's native active/update path without pushing a broken undo step.
+

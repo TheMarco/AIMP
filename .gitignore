@@ -11,6 +11,7 @@ _install/
 modernization/desktop/node_modules/
 modernization/desktop/dist/
 modernization/desktop/src-tauri/target/
+modernization/desktop/src-tauri/gen/
 target/
 
 # Test & benchmark scratch outputs

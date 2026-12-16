@@ -67,6 +67,17 @@ GimpNextPaint * gimp_next_paint_begin  (GimpNextSession   *session,
                                         gboolean           pressure_to_opacity,
                                         const GimpCoords  *first_coords,
                                         GError           **error);
+/* The original entry point uses #ff00ff. color_hex is an sRGB #RRGGBB. */
+GimpNextPaint * gimp_next_paint_begin_with_color
+                                       (GimpNextSession   *session,
+                                        GimpImage         *image,
+                                        GimpDrawable      *drawable,
+                                        gdouble            brush_size,
+                                        gdouble            hardness,
+                                        gboolean           pressure_to_opacity,
+                                        const gchar       *color_hex,
+                                        const GimpCoords  *first_coords,
+                                        GError           **error);
 void            gimp_next_paint_append (GimpNextPaint     *tx,
                                         const GimpCoords  *coords,
                                         guint32            time_ms);
@@ -82,6 +93,12 @@ GimpDrawableFilter * gimp_next_filter_preview_begin  (GimpNextSession     *sessi
                                                       const gdouble       *prop_doubles,
                                                       guint                n_props,
                                                       GError             **error);
+gboolean             gimp_next_filter_preview_update_doubles
+                                                     (GimpDrawableFilter  *filter,
+                                                      const gchar * const *prop_names,
+                                                      const gdouble       *prop_doubles,
+                                                      guint                n_props,
+                                                      GError             **error);
 void                 gimp_next_filter_preview_abort  (GimpDrawableFilter  *filter);
 gboolean             gimp_next_filter_commit_live    (GimpDrawableFilter  *filter);
 gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filter,
@@ -92,6 +109,15 @@ gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filte
 
 void     gimp_next_projection_read_rgba8 (GimpImage           *image,
                                           const GeglRectangle *rect,
+                                          guchar              *out_buf,
+                                          gint                 out_stride);
+/* rect is in scaled output pixels, as in gegl_buffer_get(). The caller
+ * clips to ceil(image size * scale) and provides at least 4 bytes/pixel.
+ */
+void     gimp_next_projection_read_rgba8_scaled
+                                         (GimpImage           *image,
+                                          const GeglRectangle *rect,
+                                          gdouble              scale,
                                           guchar              *out_buf,
                                           gint                 out_stride);
 gboolean gimp_next_export_merged_rgba8   (GimpNextSession     *session,

@@ -14,6 +14,22 @@ m1_harness_exe = executable('gimp-next-m1-harness',
   install: false,
 )
 
+m1_worker_exe = executable('gimp-next-worker',
+  'gimp_next_session.c',
+  'gimp_next_worker.c',
+  include_directories: [ rootInclude, rootAppInclude ],
+  c_args: [
+    libapp_c_args,
+    '-DGIMP_CONSOLE_COMPILATION',
+    '-DM1_SOURCE_ROOT="@0@"'.format(meson.project_source_root()),
+  ],
+  dependencies: [ gimpconsole_deps, json_glib ],
+  link_with: [ libapp_console, console_libapps, app_libgimps ],
+  link_args: link_args,
+  win_subsystem: 'console',
+  install: false,
+)
+
 test('m1-harness-f0',
   m1_harness_exe,
   args: [
@@ -32,6 +48,17 @@ test('m1-harness-f0',
 )
 
 if meson.can_run_host_binaries()
+  test('m1-worker-protocol',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_worker_protocol.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
   test('m1-stock-gimp-roundtrip',
     python,
     args: [

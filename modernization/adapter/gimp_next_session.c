@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <string.h>
 #include <cairo.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
@@ -328,6 +329,22 @@ gimp_next_paint_begin (GimpNextSession   *session,
                        const GimpCoords  *first_coords,
                        GError           **error)
 {
+  return gimp_next_paint_begin_with_color (session, image, drawable,
+                                           brush_size, hardness, pressure_to_opacity,
+                                           "#ff00ff", first_coords, error);
+}
+
+GimpNextPaint *
+gimp_next_paint_begin_with_color (GimpNextSession   *session,
+                                  GimpImage         *image,
+                                  GimpDrawable      *drawable,
+                                  gdouble            brush_size,
+                                  gdouble            hardness,
+                                  gboolean           pressure_to_opacity,
+                                  const gchar       *color_hex,
+                                  const GimpCoords  *first_coords,
+                                  GError           **error)
+{
   GimpNextPaint *tx;
   GimpPaintInfo *info;
   GimpContext   *context;
@@ -357,6 +374,14 @@ gimp_next_paint_begin (GimpNextSession   *session,
       return NULL;
     }
 
+  if (! color_hex || color_hex[0] != '#' || strlen (color_hex) != 7 ||
+      strspn (color_hex + 1, "0123456789abcdefABCDEF") != 6)
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Expected a #RRGGBB brush color");
+      return NULL;
+    }
+
   info = GIMP_PAINT_INFO (gimp_container_get_child_by_name (session->gimp->paint_info_list,
                                                             "gimp-paintbrush"));
   if (! info)
@@ -378,7 +403,7 @@ gimp_next_paint_begin (GimpNextSession   *session,
   dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "M1 pressure"));
   g_object_set (gimp_dynamics_get_output (dynamics, GIMP_DYNAMICS_OUTPUT_OPACITY),
                 "use-pressure", pressure_to_opacity, "use-random", FALSE, NULL);
-  color = gegl_color_new ("#ff00ff");
+  color = gegl_color_new (color_hex);
   gimp_context_set_foreground (context, color);
   gimp_context_set_opacity (context, 1.0);
   gimp_context_set_paint_mode (context, GIMP_LAYER_MODE_NORMAL);
@@ -561,6 +586,25 @@ gimp_next_filter_preview_begin (GimpNextSession     *session,
   return filter;
 }
 
+gboolean
+gimp_next_filter_preview_update_doubles (GimpDrawableFilter  *filter,
+                                         const gchar * const *prop_names,
+                                         const gdouble       *prop_doubles,
+                                         guint                n_props,
+                                         GError             **error)
+{
+  GimpDrawable *drawable = gimp_drawable_filter_get_drawable (filter);
+  GeglNode     *node = gimp_drawable_filter_get_operation (filter);
+
+  if (! validate_doubles (node, prop_names, prop_doubles, n_props, error))
+    return FALSE;
+
+  set_doubles (node, prop_names, prop_doubles, n_props);
+  gimp_drawable_filter_apply (filter, NULL);
+  gimp_image_flush (gimp_item_get_image (GIMP_ITEM (drawable)));
+  return TRUE;
+}
+
 void
 gimp_next_filter_preview_abort (GimpDrawableFilter *filter)
 {
@@ -631,12 +675,37 @@ gimp_next_projection_read_rgba8 (GimpImage           *image,
                                  guchar              *out_buf,
                                  gint                 out_stride)
 {
+  gimp_next_projection_read_rgba8_scaled (image, rect, 1.0, out_buf, out_stride);
+}
+
+void
+gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
+                                        const GeglRectangle *rect,
+                                        gdouble              scale,
+                                        guchar              *out_buf,
+                                        gint                 out_stride)
+{
   GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
+  GeglBuffer   *buffer;
+  const Babl   *format = babl_format ("R'G'B'A u8");
 
   gimp_image_flush (image);
   gimp_pickable_flush (projection);
-  gegl_buffer_get (gimp_pickable_get_buffer (projection), rect, 1.0,
-                   babl_format ("R'G'B'A u8"), out_buf, out_stride, GEGL_ABYSS_NONE);
+  buffer = gimp_pickable_get_buffer (projection);
+
+  /* GEGL's single-pixel fast path can reuse a stale projection tile after
+   * painting. Use a normal region read and return only the requested pixel.
+   */
+  if (rect && rect->width == 1 && rect->height == 1)
+    {
+      GeglRectangle pair = { rect->x, rect->y, 2, 1 };
+      guchar        pixels[8];
+
+      gegl_buffer_get (buffer, &pair, scale, format, pixels, 8, GEGL_ABYSS_NONE);
+      memcpy (out_buf, pixels, 4);
+    }
+  else
+    gegl_buffer_get (buffer, rect, scale, format, out_buf, out_stride, GEGL_ABYSS_NONE);
 }
 
 gboolean

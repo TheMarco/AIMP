@@ -1,0 +1,868 @@
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::env;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+pub const PROTOCOL_VERSION: u64 = 1;
+pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BIN_BYTES: usize = 32 * 1024 * 1024;
+const STDERR_RING_CAPACITY: usize = 120;
+
+const ALLOWED_JSON_COMMANDS: &[&str] = &[
+    "session.ping",
+    "document.open",
+    "document.snapshot",
+    "document.saveCopy",
+    "document.close",
+    "layer.setVisibility",
+    "layer.setLockContent",
+    "opacity.begin",
+    "opacity.update",
+    "opacity.cancel",
+    "opacity.commit",
+    "paint.begin",
+    "paint.append",
+    "paint.cancel",
+    "paint.commit",
+    "filter.previewBegin",
+    "filter.previewUpdate",
+    "filter.previewAbort",
+    "filter.commitLive",
+    "filter.revise",
+    "filter.setVisible",
+    "history.undo",
+    "history.redo",
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerStatus {
+    pub running: bool,
+    pub crashed: bool,
+    pub pid: Option<u32>,
+    pub session: Option<String>,
+    pub gimp_version: Option<String>,
+    pub worker_path: String,
+    pub spawn_count: u64,
+    pub last_exit_note: Option<String>,
+    pub recent_stderr: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultFixtures {
+    pub repo_root: String,
+    pub f0_path: String,
+    pub f0_missing_op_path: String,
+    pub default_save_dir: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl HostError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn to_envelope_json(&self, request_id: &str) -> Value {
+        json!({
+            "protocol": PROTOCOL_VERSION,
+            "requestId": request_id,
+            "ok": false,
+            "workerMs": 0.0,
+            "hostMs": 0.0,
+            "error": {
+                "code": self.code,
+                "message": self.message
+            }
+        })
+    }
+}
+
+pub fn is_allowed_json_command(command: &str) -> bool {
+    ALLOWED_JSON_COMMANDS.contains(&command)
+}
+
+pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<(), HostError> {
+    if !arguments.is_object() {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            "Command arguments must be a JSON object",
+        ));
+    }
+
+    match command {
+        "document.open" => validate_abs_path(arguments.get("path"), "path"),
+        "document.saveCopy" => validate_abs_path(arguments.get("destPath"), "destPath"),
+        _ => Ok(()),
+    }
+}
+
+fn validate_abs_path(field: Option<&Value>, name: &str) -> Result<(), HostError> {
+    let raw = field
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| HostError::new("INVALID_ARGUMENT", format!("Missing string field '{name}'")))?;
+
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            format!("Invalid path in '{name}'"),
+        ));
+    }
+    if !Path::new(raw).is_absolute() {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            format!("Path '{name}' must be absolute"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_tile_rect(width: i32, height: i32, scale: f64) -> Result<(), HostError> {
+    if width <= 0 || width > 2048 || height <= 0 || height > 2048 {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            format!("Tile dimensions {width}x{height} out of allowed range 1..=2048"),
+        ));
+    }
+    if !scale.is_finite() || scale <= 0.05 || scale > 1.0 {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            format!("Tile scale {scale} out of allowed range (0.05..=1.0]"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn locate_repo_root() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        if root.join("modernization/fixtures/f0/f0.xcf").exists() {
+            return Some(root.to_path_buf());
+        }
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor.join("modernization/fixtures/f0/f0.xcf").exists() {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+
+    None
+}
+
+pub fn locate_worker_binary() -> Result<PathBuf, String> {
+    if let Ok(env_bin) = env::var("GIMP_NEXT_WORKER_BIN") {
+        let path = PathBuf::from(env_bin);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "GIMP_NEXT_WORKER_BIN points to missing binary: {}",
+            path.display()
+        ));
+    }
+
+    if let Some(root) = locate_repo_root() {
+        let candidate = root.join("_build-ref/modernization/adapter/gimp-next-worker");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("gimp-next-worker");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor.join("_build-ref/modernization/adapter/gimp-next-worker");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(
+        "Could not locate gimp-next-worker binary. Build `_build-ref/modernization/adapter/gimp-next-worker` or set GIMP_NEXT_WORKER_BIN."
+            .to_string(),
+    )
+}
+
+pub fn default_fixtures() -> DefaultFixtures {
+    let repo_root = locate_repo_root().unwrap_or_else(|| PathBuf::from("."));
+    let f0_path = repo_root.join("modernization/fixtures/f0/f0.xcf");
+    let f0_missing_op_path = repo_root.join("modernization/fixtures/f0/f0-missing-op.xcf");
+    let default_save_dir = env::temp_dir().join("gimp-next-copies");
+    let _ = std::fs::create_dir_all(&default_save_dir);
+
+    DefaultFixtures {
+        repo_root: repo_root.display().to_string(),
+        f0_path: f0_path.display().to_string(),
+        f0_missing_op_path: f0_missing_op_path.display().to_string(),
+        default_save_dir: default_save_dir.display().to_string(),
+    }
+}
+
+pub struct WorkerHost {
+    child: Option<Child>,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr_log: Arc<Mutex<VecDeque<String>>>,
+    worker_path: Option<PathBuf>,
+    session_id: Option<String>,
+    gimp_version: Option<String>,
+    spawn_count: u64,
+    request_seq: u64,
+    crashed: bool,
+    last_exit_note: Option<String>,
+}
+
+impl WorkerHost {
+    pub fn new() -> Self {
+        let worker_path = locate_worker_binary().ok();
+        Self {
+            child: None,
+            stdin: None,
+            stdout: None,
+            stderr_log: Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY))),
+            worker_path,
+            session_id: None,
+            gimp_version: None,
+            spawn_count: 0,
+            request_seq: 0,
+            crashed: false,
+            last_exit_note: None,
+        }
+    }
+
+    fn recent_stderr_lines(&self) -> Vec<String> {
+        self.stderr_log
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn status(&mut self) -> WorkerStatus {
+        self.poll_exit();
+        let running = self.child.is_some();
+        let pid = self.child.as_ref().map(Child::id);
+        let worker_path = self
+            .worker_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| {
+                locate_worker_binary()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|e| format!("<unavailable: {e}>"))
+            });
+
+        WorkerStatus {
+            running,
+            crashed: self.crashed,
+            pid,
+            session: self.session_id.clone(),
+            gimp_version: self.gimp_version.clone(),
+            worker_path,
+            spawn_count: self.spawn_count,
+            last_exit_note: self.last_exit_note.clone(),
+            recent_stderr: self.recent_stderr_lines(),
+        }
+    }
+
+    fn poll_exit(&mut self) {
+        let exited = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(format!("Worker exited unexpectedly ({status})")),
+                Ok(None) => None,
+                Err(err) => Some(format!("Failed to poll worker process: {err}")),
+            },
+            None => None,
+        };
+
+        if let Some(note) = exited {
+            self.child = None;
+            self.stdin = None;
+            self.stdout = None;
+            self.session_id = None;
+            self.crashed = true;
+            self.last_exit_note = Some(note);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        if let Some(mut child) = self.child.take() {
+            let start = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if start.elapsed().as_millis() < 1200 => {
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        self.session_id = None;
+    }
+
+    pub fn restart(&mut self) -> Result<WorkerStatus, HostError> {
+        self.shutdown();
+        self.crashed = false;
+        self.last_exit_note = None;
+        self.spawn_fresh()?;
+        Ok(self.status())
+    }
+
+    fn spawn_fresh(&mut self) -> Result<(), HostError> {
+        let bin_path = locate_worker_binary().map_err(|e| HostError::new("WORKER_MISSING", e))?;
+        self.worker_path = Some(bin_path.clone());
+
+        if let Ok(mut q) = self.stderr_log.lock() {
+            q.clear();
+        }
+
+        let mut cmd = Command::new(&bin_path);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            HostError::new(
+                "WORKER_SPAWN_FAILED",
+                format!("Failed to spawn {}: {err}", bin_path.display()),
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HostError::new("WORKER_SPAWN_FAILED", "Worker stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HostError::new("WORKER_SPAWN_FAILED", "Worker stdout unavailable"))?;
+        let stderr = child.stderr.take();
+
+        if let Some(stderr_pipe) = stderr {
+            let ring = Arc::clone(&self.stderr_log);
+            let mirror = env::var("GIMP_NEXT_LOG_WORKER").ok().as_deref() == Some("1");
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if mirror {
+                        eprintln!("[gimp-next-worker] {line}");
+                    }
+                    if let Ok(mut q) = ring.lock() {
+                        if q.len() >= STDERR_RING_CAPACITY {
+                            q.pop_front();
+                        }
+                        q.push_back(line);
+                    }
+                }
+            });
+        }
+
+        self.child = Some(child);
+        self.stdin = Some(BufWriter::new(stdin));
+        self.stdout = Some(BufReader::new(stdout));
+        self.spawn_count += 1;
+        self.crashed = false;
+        self.last_exit_note = None;
+
+        let (ping_resp, _, _) = self.send_raw("session.ping", None, None, None, json!({}))?;
+        if ping_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            self.shutdown();
+            return Err(HostError::new(
+                "WORKER_HANDSHAKE_FAILED",
+                format!("Worker session.ping failed: {ping_resp}"),
+            ));
+        }
+
+        self.session_id = ping_resp
+            .pointer("/data/session")
+            .and_then(Value::as_str)
+            .or_else(|| ping_resp.get("session").and_then(Value::as_str))
+            .map(ToString::to_string);
+        self.gimp_version = ping_resp
+            .pointer("/data/gimpVersion")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        Ok(())
+    }
+
+    pub fn ensure_started(&mut self) -> Result<(), HostError> {
+        self.poll_exit();
+        if self.crashed {
+            let note = self
+                .last_exit_note
+                .clone()
+                .unwrap_or_else(|| "Engine worker exited unexpectedly".to_string());
+            return Err(HostError::new("ENGINE_EXITED", note));
+        }
+        if self.child.is_none() {
+            self.spawn_fresh()?;
+        }
+        Ok(())
+    }
+
+    pub fn request(
+        &mut self,
+        command: &str,
+        document: Option<&str>,
+        incarnation: Option<u64>,
+        base_revision: Option<i64>,
+        arguments: Value,
+    ) -> Result<(Value, Vec<u8>, f64), HostError> {
+        self.ensure_started()?;
+        self.send_raw(command, document, incarnation, base_revision, arguments)
+    }
+
+    fn send_raw(
+        &mut self,
+        command: &str,
+        document: Option<&str>,
+        incarnation: Option<u64>,
+        base_revision: Option<i64>,
+        arguments: Value,
+    ) -> Result<(Value, Vec<u8>, f64), HostError> {
+        self.request_seq += 1;
+        let request_id = format!("req-{}", self.request_seq);
+
+        let mut env_obj = serde_json::Map::new();
+        env_obj.insert("protocol".to_string(), json!(PROTOCOL_VERSION));
+        env_obj.insert("requestId".to_string(), json!(request_id));
+        env_obj.insert("command".to_string(), json!(command));
+        if let Some(sess) = &self.session_id {
+            env_obj.insert("session".to_string(), json!(sess));
+        }
+        if let Some(doc) = document {
+            env_obj.insert("document".to_string(), json!(doc));
+        }
+        if let Some(inc) = incarnation {
+            env_obj.insert("incarnation".to_string(), json!(inc));
+        }
+        if let Some(rev) = base_revision {
+            env_obj.insert("baseRevision".to_string(), json!(rev));
+        }
+        env_obj.insert("arguments".to_string(), arguments);
+
+        let json_bytes = serde_json::to_vec(&Value::Object(env_obj))
+            .map_err(|e| HostError::new("SERIALIZE_ERROR", e.to_string()))?;
+        if json_bytes.len() > MAX_JSON_BYTES {
+            return Err(HostError::new(
+                "FRAME_TOO_LARGE",
+                format!("Request JSON exceeds {MAX_JSON_BYTES} bytes"),
+            ));
+        }
+
+        let started = Instant::now();
+        let io_result = self.exchange_frame(&json_bytes);
+        let host_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let (resp_json_bytes, resp_bin_bytes) = match io_result {
+            Ok(pair) => pair,
+            Err(io_err) => {
+                let exit_note = self.handle_transport_failure(&io_err);
+                return Err(HostError::new("ENGINE_EXITED", exit_note));
+            }
+        };
+
+        let mut resp_val: Value = serde_json::from_slice(&resp_json_bytes).map_err(|e| {
+            HostError::new(
+                "PROTOCOL_ERROR",
+                format!("Worker returned malformed JSON: {e}"),
+            )
+        })?;
+
+        if let Some(obj) = resp_val.as_object_mut() {
+            obj.insert("hostMs".to_string(), json!(round_ms(host_ms)));
+        }
+
+        Ok((resp_val, resp_bin_bytes, host_ms))
+    }
+
+    fn exchange_frame(&mut self, json_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "Worker stdin pipe closed".to_string())?;
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| "Worker stdout pipe closed".to_string())?;
+
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&0u32.to_le_bytes());
+
+        stdin
+            .write_all(&header)
+            .and_then(|_| stdin.write_all(json_bytes))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("Write to worker failed: {e}"))?;
+
+        let mut resp_header = [0u8; 8];
+        stdout
+            .read_exact(&mut resp_header)
+            .map_err(|e| format!("Read frame header from worker failed: {e}"))?;
+
+        let resp_json_len = u32::from_le_bytes([
+            resp_header[0],
+            resp_header[1],
+            resp_header[2],
+            resp_header[3],
+        ]) as usize;
+        let resp_bin_len = u32::from_le_bytes([
+            resp_header[4],
+            resp_header[5],
+            resp_header[6],
+            resp_header[7],
+        ]) as usize;
+
+        if resp_json_len == 0 || resp_json_len > MAX_JSON_BYTES {
+            return Err(format!("Invalid response JSON length: {resp_json_len}"));
+        }
+        if resp_bin_len > MAX_BIN_BYTES {
+            return Err(format!("Invalid response binary length: {resp_bin_len}"));
+        }
+
+        let mut resp_json = vec![0u8; resp_json_len];
+        stdout
+            .read_exact(&mut resp_json)
+            .map_err(|e| format!("Read JSON payload from worker failed: {e}"))?;
+
+        let mut resp_bin = vec![0u8; resp_bin_len];
+        if resp_bin_len > 0 {
+            stdout
+                .read_exact(&mut resp_bin)
+                .map_err(|e| format!("Read binary payload from worker failed: {e}"))?;
+        }
+
+        Ok((resp_json, resp_bin))
+    }
+
+    fn handle_transport_failure(&mut self, reason: &str) -> String {
+        self.stdin.take();
+        self.stdout.take();
+        let exit_detail = if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(status)) => format!("exit status {status}"),
+                _ => {
+                    let _ = child.kill();
+                    match child.wait() {
+                        Ok(status) => format!("terminated ({status})"),
+                        Err(e) => format!("wait failed ({e})"),
+                    }
+                }
+            }
+        } else {
+            "no active process".to_string()
+        };
+
+        self.session_id = None;
+        self.crashed = true;
+        let note = format!("{reason} [{exit_detail}]");
+        self.last_exit_note = Some(note.clone());
+        note
+    }
+}
+
+impl Drop for WorkerHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn pack_tile_response(
+    mut meta: Value,
+    worker_ms: f64,
+    host_ms: f64,
+    pixels: &[u8],
+) -> Result<Vec<u8>, HostError> {
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("workerMs".to_string(), json!(round_ms(worker_ms)));
+        obj.insert("hostMs".to_string(), json!(round_ms(host_ms)));
+        obj.insert("bytes".to_string(), json!(pixels.len()));
+    }
+
+    let meta_bytes = serde_json::to_vec(&meta)
+        .map_err(|e| HostError::new("SERIALIZE_ERROR", e.to_string()))?;
+
+    let mut packed = Vec::with_capacity(4 + meta_bytes.len() + pixels.len());
+    packed.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    packed.extend_from_slice(&meta_bytes);
+    packed.extend_from_slice(pixels);
+    Ok(packed)
+}
+
+fn round_ms(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_command_allowlist_and_arguments() {
+        assert!(is_allowed_json_command("document.open"));
+        assert!(is_allowed_json_command("filter.revise"));
+        assert!(!is_allowed_json_command("projection.readRect"));
+        assert!(!is_allowed_json_command("shell.exec"));
+
+        assert!(validate_command_arguments("document.open", &json!({ "path": "/tmp/a.xcf" })).is_ok());
+        assert!(validate_command_arguments("document.open", &json!({ "path": "relative.xcf" })).is_err());
+        assert!(validate_command_arguments("document.saveCopy", &json!({ "destPath": "/tmp/a\0b.xcf" })).is_err());
+
+        assert!(validate_tile_rect(256, 256, 1.0).is_ok());
+        assert!(validate_tile_rect(0, 256, 1.0).is_err());
+        assert!(validate_tile_rect(256, 4096, 1.0).is_err());
+        assert!(validate_tile_rect(256, 256, 0.05).is_err());
+        assert!(validate_tile_rect(256, 256, 0.01).is_err());
+        assert!(validate_tile_rect(256, 256, 2.0).is_err());
+    }
+
+    #[test]
+    fn packs_binary_tile_frame_without_base64() {
+        let pixels = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        let packed = pack_tile_response(
+            json!({ "x": 0, "y": 0, "width": 2, "height": 1, "stride": 8, "format": "RGBA8" }),
+            1.25,
+            2.5,
+            &pixels,
+        )
+        .expect("pack tile");
+
+        let meta_len = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]) as usize;
+        let meta: Value = serde_json::from_slice(&packed[4..4 + meta_len]).expect("meta json");
+        assert_eq!(meta["bytes"], 8);
+        assert_eq!(meta["format"], "RGBA8");
+        assert_eq!(&packed[4 + meta_len..], pixels.as_slice());
+    }
+
+    #[test]
+    fn real_worker_f0_roundtrip_if_built() {
+        let bin = locate_worker_binary().expect("gimp-next-worker must be built in _build-ref");
+        assert!(bin.is_file());
+        let fixtures = default_fixtures();
+        assert!(Path::new(&fixtures.f0_path).is_file(), "f0.xcf missing");
+
+        let mut host = WorkerHost::new();
+        let status = host.restart().expect("spawn gimp-next-worker");
+        assert!(status.running);
+        assert!(status.session.is_some());
+        assert_eq!(status.gimp_version.as_deref(), Some("3.2.8"));
+
+        let (open_resp, _, open_ms) = host
+            .request("document.open", None, None, None, json!({ "path": fixtures.f0_path }))
+            .expect("open f0");
+        assert_eq!(open_resp["ok"], true, "open failed: {open_resp}");
+        let doc_id = open_resp["data"]["snapshot"]["document"]
+            .as_str()
+            .expect("doc id")
+            .to_string();
+        let inc = open_resp["data"]["snapshot"]["incarnation"]
+            .as_u64()
+            .expect("incarnation");
+        assert_eq!(open_resp["data"]["snapshot"]["width"], 1024);
+        assert_eq!(open_resp["data"]["snapshot"]["height"], 768);
+
+        // Read full-res 256x256 binary tile + pack without base64
+        let (tile_resp, tile_bin, tile_host_ms) = host
+            .request(
+                "projection.readRect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 0, "y": 0, "width": 256, "height": 256, "scale": 1.0 }),
+            )
+            .expect("read tile");
+        assert_eq!(tile_resp["ok"], true, "tile failed: {tile_resp}");
+        assert_eq!(tile_bin.len(), 256 * 256 * 4);
+        assert!(tile_bin.iter().any(|&b| b != 0), "tile should have non-zero pixels");
+
+        let packed = pack_tile_response(
+            tile_resp["data"].clone(),
+            tile_resp["workerMs"].as_f64().unwrap_or(0.0),
+            tile_host_ms,
+            &tile_bin,
+        )
+        .expect("pack binary response");
+        assert!(packed.len() > 256 * 256 * 4);
+
+        // Find Subject layer for A01/A02/A03 host-path checks
+        let layers = open_resp["data"]["snapshot"]["layers"]
+            .as_array()
+            .expect("layers");
+        let subject = layers
+            .iter()
+            .find(|l| l["name"] == "Subject")
+            .expect("Subject layer");
+        let subject_id = subject["id"].as_str().expect("subject id").to_string();
+        let blur_id = subject["filters"][0]["id"]
+            .as_str()
+            .expect("subject blur id")
+            .to_string();
+
+        // A01: Lock Subject mask -> paint.begin rejected with TARGET_LOCKED
+        let (lock_resp, _, _) = host
+            .request(
+                "layer.setLockContent",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": subject_id, "component": "mask", "locked": true }),
+            )
+            .expect("lock mask");
+        assert_eq!(lock_resp["ok"], true);
+        let (paint_rej, _, _) = host
+            .request(
+                "paint.begin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "layerId": subject_id,
+                    "component": "mask",
+                    "brushSize": 24,
+                    "hardness": 0.6,
+                    "pressureToOpacity": true,
+                    "colorHex": "#ffffff",
+                    "coords": { "x": 320, "y": 240, "pressure": 0.8 }
+                }),
+            )
+            .expect("paint locked mask");
+        assert_eq!(paint_rej["ok"], false);
+        assert_eq!(paint_rej["error"]["code"], "TARGET_LOCKED");
+
+        // A02: Opacity scrub + cancel leaves dirty=false and undoDepth=0
+        let (op_begin, _, _) = host
+            .request(
+                "opacity.begin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": subject_id }),
+            )
+            .expect("opacity begin");
+        let gid = op_begin["data"]["gestureId"].as_str().expect("gid").to_string();
+        let (op_upd, _, op_ms) = host
+            .request(
+                "opacity.update",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "gestureId": gid, "opacity": 0.35 }),
+            )
+            .expect("opacity update");
+        assert_eq!(op_upd["ok"], true);
+        let (op_cancel, _, _) = host
+            .request(
+                "opacity.cancel",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "gestureId": gid }),
+            )
+            .expect("opacity cancel");
+        assert_eq!(op_cancel["ok"], true);
+        assert_eq!(op_cancel["data"]["snapshot"]["dirty"], false);
+        assert_eq!(op_cancel["data"]["snapshot"]["history"]["undoDepth"], 0);
+
+        // A03: Revise live blur + saveCopy + verify XCF header
+        let (rev_resp, _, blur_ms) = host
+            .request(
+                "filter.revise",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": subject_id, "filterId": blur_id, "stdDevX": 6.5, "stdDevY": 6.5 }),
+            )
+            .expect("revise blur");
+        assert_eq!(rev_resp["ok"], true);
+        assert_eq!(rev_resp["data"]["snapshot"]["history"]["undoDepth"], 1);
+
+        let copy_path = env::temp_dir().join("gimp-next-rust-host-f0-copy.xcf");
+        let _ = std::fs::remove_file(&copy_path);
+        let (save_resp, _, save_ms) = host
+            .request(
+                "document.saveCopy",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": copy_path.display().to_string() }),
+            )
+            .expect("save copy");
+        assert_eq!(save_resp["ok"], true, "saveCopy failed: {save_resp}");
+        let header = std::fs::read(&copy_path).expect("read saved xcf");
+        assert!(header.starts_with(b"gimp xcf"), "saved file is not valid XCF");
+        let _ = std::fs::remove_file(&copy_path);
+
+        // Close and verify stale incarnation rejection
+        let (close_resp, _, _) = host
+            .request("document.close", Some(&doc_id), Some(inc), None, json!({}))
+            .expect("close doc");
+        assert_eq!(close_resp["ok"], true);
+
+        let (stale_resp, _, _) = host
+            .request("document.snapshot", Some(&doc_id), Some(inc), None, json!({}))
+            .expect("stale snapshot");
+        assert_eq!(stale_resp["ok"], false);
+        assert_eq!(stale_resp["error"]["code"], "STALE_INCARNATION");
+
+        // Open missing-op fixture and confirm warnings propagate through Rust host
+        let (miss_resp, _, _) = host
+            .request(
+                "document.open",
+                None,
+                None,
+                None,
+                json!({ "path": fixtures.f0_missing_op_path }),
+            )
+            .expect("open missing op");
+        assert_eq!(miss_resp["ok"], true);
+        assert!(
+            !miss_resp["data"]["snapshot"]["warnings"]
+                .as_array()
+                .expect("warnings")
+                .is_empty(),
+            "missing-op warnings must surface through host"
+        );
+
+        eprintln!(
+            "RUST HOST E2E TIMINGS: open={open_ms:.2}ms tile256={tile_host_ms:.2}ms (worker={}ms) opacity_upd={op_ms:.2}ms blur_revise={blur_ms:.2}ms save_copy={save_ms:.2}ms",
+            tile_resp["workerMs"]
+        );
+
+        host.shutdown();
+    }
+}

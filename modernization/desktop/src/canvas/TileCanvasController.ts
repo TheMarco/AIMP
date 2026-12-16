@@ -1,0 +1,1203 @@
+import {
+  DirtyRect,
+  DocumentSnapshot,
+  PaintCoord,
+  readProjectionTile,
+} from "../protocol";
+
+export type ActiveTool = "brush" | "hand" | "zoom";
+
+export interface ViewportState {
+  zoom: number;
+  panX: number;
+  panY: number;
+  cursorDocX: number | null;
+  cursorDocY: number | null;
+}
+
+export interface TileTelemetryUpdate {
+  workerMs: number;
+  hostMs: number;
+  uploadMs: number;
+  bytes: number;
+  cachedTiles: number;
+  totalTilesFetched: number;
+  activeScale: number;
+}
+
+export interface CanvasCallbacks {
+  onViewportChange: (vp: ViewportState) => void;
+  onTileMetrics: (metrics: TileTelemetryUpdate) => void;
+  onFrameInterval: (ms: number) => void;
+  onInvalidated: (dirtyRects: number, invalidatedTiles: number) => void;
+  onStrokeBegin: (coord: PaintCoord) => Promise<boolean>;
+  onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
+  onStrokeCommit: () => Promise<void>;
+  onStrokeCancel: () => Promise<void>;
+}
+
+interface CachedTile {
+  key: string;
+  incarnation: number;
+  scale: number;
+  tx: number;
+  ty: number;
+  width: number;
+  height: number;
+  texture: WebGLTexture;
+  generation: number;
+  dirty: boolean;
+  lastUsed: number;
+}
+
+const TILE_SIZE = 256;
+const MAX_CACHED_TILES = 160;
+const MAX_IN_FLIGHT = 2;
+
+const QUAD_VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform vec4 u_rect;
+uniform vec2 u_viewport;
+out vec2 v_uv;
+void main() {
+  vec2 px = u_rect.xy + a_pos * u_rect.zw;
+  vec2 ndc = (px / u_viewport) * 2.0 - 1.0;
+  ndc.y = -ndc.y;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_uv = a_pos;
+}
+`;
+
+const CHECKER_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform vec2 u_docSize;
+uniform float u_zoom;
+out vec4 outColor;
+void main() {
+  vec2 screenPx = v_uv * u_docSize * u_zoom;
+  vec2 cell = floor(screenPx / 10.0);
+  float odd = mod(cell.x + cell.y, 2.0);
+  vec3 c0 = vec3(0.26, 0.27, 0.29);
+  vec3 c1 = vec3(0.35, 0.36, 0.39);
+  outColor = vec4(mix(c0, c1, odd), 1.0);
+}
+`;
+
+const TILE_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+  outColor = texture(u_tex, v_uv);
+}
+`;
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string
+): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) throw new Error("Failed to create WebGL shader");
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(shader) ?? "unknown shader error";
+    gl.deleteShader(shader);
+    throw new Error(`WebGL shader error: ${info}`);
+  }
+  return shader;
+}
+
+function linkProgram(
+  gl: WebGL2RenderingContext,
+  vertSrc: string,
+  fragSrc: string
+): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+  const prog = gl.createProgram();
+  if (!prog) throw new Error("Failed to create WebGL program");
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) ?? "unknown link error";
+    gl.deleteProgram(prog);
+    throw new Error(`WebGL link error: ${info}`);
+  }
+  return prog;
+}
+
+function chooseScaleTier(zoom: number): number {
+  if (zoom >= 0.65) return 1.0;
+  if (zoom >= 0.32) return 0.5;
+  return 0.25;
+}
+
+export class TileCanvasController {
+  private container: HTMLElement;
+  private glCanvas: HTMLCanvasElement;
+  private overlayCanvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext;
+  private overlayCtx: CanvasRenderingContext2D;
+  private callbacks: CanvasCallbacks;
+
+  private checkerProg: WebGLProgram;
+  private tileProg: WebGLProgram;
+  private quadVao: WebGLVertexArrayObject;
+  private quadVbo: WebGLBuffer;
+
+  private doc: DocumentSnapshot | null = null;
+  private activeLayerBounds: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null = null;
+
+  private tool: ActiveTool = "brush";
+  private brushSize = 24;
+  private spaceHeld = false;
+
+  private zoom = 1.0;
+  private panX = 0;
+  private panY = 0;
+  private dpr = window.devicePixelRatio || 1;
+  private cssWidth = 800;
+  private cssHeight = 600;
+  private cursorDocX: number | null = null;
+  private cursorDocY: number | null = null;
+
+  private tiles = new Map<string, CachedTile>();
+  private inFlight = new Set<string>();
+  private pendingQueue: Array<{
+    key: string;
+    incarnation: number;
+    scale: number;
+    tx: number;
+    ty: number;
+    generation: number;
+    distSq: number;
+  }> = [];
+  private docGeneration = 0;
+  private totalTilesFetched = 0;
+  private lruTick = 0;
+
+  private isPanning = false;
+  private panPointerId: number | null = null;
+  private panStartX = 0;
+  private panStartY = 0;
+  private panOriginX = 0;
+  private panOriginY = 0;
+
+  private isPainting = false;
+  private paintStarting = false;
+  private paintPointerId: number | null = null;
+  private pendingPaintPoints: PaintCoord[] = [];
+  private paintFlushing = false;
+  private provisionalStroke: Array<{ x: number; y: number }> = [];
+
+  private rafId: number | null = null;
+  private lastRenderTs = 0;
+  private needsDraw = true;
+  private destroyed = false;
+  private resizeObserver: ResizeObserver;
+
+  constructor(
+    container: HTMLElement,
+    glCanvas: HTMLCanvasElement,
+    overlayCanvas: HTMLCanvasElement,
+    callbacks: CanvasCallbacks
+  ) {
+    this.container = container;
+    this.glCanvas = glCanvas;
+    this.overlayCanvas = overlayCanvas;
+    this.callbacks = callbacks;
+
+    const gl = glCanvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      desynchronized: true,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: false,
+    });
+    if (!gl) {
+      throw new Error("WebGL2 is unavailable in this WebView");
+    }
+    this.gl = gl;
+
+    const ctx2d = overlayCanvas.getContext("2d");
+    if (!ctx2d) {
+      throw new Error("2D overlay canvas unavailable");
+    }
+    this.overlayCtx = ctx2d;
+
+    this.checkerProg = linkProgram(gl, QUAD_VERT, CHECKER_FRAG);
+    this.tileProg = linkProgram(gl, QUAD_VERT, TILE_FRAG);
+
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    if (!vao || !vbo) throw new Error("Failed to allocate WebGL quad");
+    this.quadVao = vao;
+    this.quadVbo = vbo;
+
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    this.bindEvents();
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+    this.handleResize();
+    this.scheduleDraw();
+  }
+
+  private bindEvents(): void {
+    this.glCanvas.addEventListener("pointerdown", this.onPointerDown);
+    this.glCanvas.addEventListener("pointermove", this.onPointerMove);
+    this.glCanvas.addEventListener("pointerup", this.onPointerUp);
+    this.glCanvas.addEventListener("pointercancel", this.onPointerCancel);
+    this.glCanvas.addEventListener("lostpointercapture", this.onLostPointerCapture);
+    this.glCanvas.addEventListener("pointerleave", this.onPointerLeave);
+    this.glCanvas.addEventListener("wheel", this.onWheel, { passive: false });
+  }
+
+  public destroy(): void {
+    this.destroyed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.resizeObserver.disconnect();
+    this.glCanvas.removeEventListener("pointerdown", this.onPointerDown);
+    this.glCanvas.removeEventListener("pointermove", this.onPointerMove);
+    this.glCanvas.removeEventListener("pointerup", this.onPointerUp);
+    this.glCanvas.removeEventListener("pointercancel", this.onPointerCancel);
+    this.glCanvas.removeEventListener(
+      "lostpointercapture",
+      this.onLostPointerCapture
+    );
+    this.glCanvas.removeEventListener("pointerleave", this.onPointerLeave);
+    this.glCanvas.removeEventListener("wheel", this.onWheel);
+    this.clearAllTiles();
+    this.gl.deleteBuffer(this.quadVbo);
+    this.gl.deleteVertexArray(this.quadVao);
+    this.gl.deleteProgram(this.checkerProg);
+    this.gl.deleteProgram(this.tileProg);
+  }
+
+  public setTool(tool: ActiveTool): void {
+    this.tool = tool;
+    this.updateCursorStyle();
+    this.scheduleDraw();
+  }
+
+  public setBrushSize(size: number): void {
+    this.brushSize = size;
+    this.scheduleDraw();
+  }
+
+  public setSpaceHeld(held: boolean): void {
+    if (this.spaceHeld === held) return;
+    this.spaceHeld = held;
+    this.updateCursorStyle();
+  }
+
+  public setActiveLayerBounds(
+    bounds: { x: number; y: number; width: number; height: number } | null
+  ): void {
+    this.activeLayerBounds = bounds;
+    this.scheduleDraw();
+  }
+
+  public setDocument(doc: DocumentSnapshot | null, fitToView: boolean): void {
+    const prevInc = this.doc?.incarnation ?? null;
+    const prevDoc = this.doc?.document ?? null;
+    const changedDoc =
+      !doc || doc.document !== prevDoc || doc.incarnation !== prevInc;
+
+    this.doc = doc;
+    if (changedDoc) {
+      this.clearAllTiles();
+      this.docGeneration += 1;
+      this.provisionalStroke = [];
+      if (doc && fitToView) {
+        this.fitToViewport();
+      } else {
+        this.emitViewport();
+      }
+      this.requestVisibleTiles();
+      this.scheduleDraw();
+    }
+  }
+
+  public invalidateDirtyRegions(regions: DirtyRect[]): void {
+    if (!this.doc) return;
+    this.docGeneration += 1;
+
+    if (!regions || regions.length === 0) {
+      let count = 0;
+      for (const tile of this.tiles.values()) {
+        if (tile.incarnation === this.doc.incarnation) {
+          tile.dirty = true;
+          count += 1;
+        }
+      }
+      this.callbacks.onInvalidated(0, count);
+      this.requestVisibleTiles();
+      this.scheduleDraw();
+      return;
+    }
+
+    let invalidated = 0;
+    for (const tile of this.tiles.values()) {
+      if (tile.incarnation !== this.doc.incarnation) continue;
+      const tileDocX0 = (tile.tx * TILE_SIZE) / tile.scale;
+      const tileDocY0 = (tile.ty * TILE_SIZE) / tile.scale;
+      const tileDocX1 = ((tile.tx + 1) * TILE_SIZE) / tile.scale;
+      const tileDocY1 = ((tile.ty + 1) * TILE_SIZE) / tile.scale;
+
+      for (const r of regions) {
+        const rx0 = r.x;
+        const ry0 = r.y;
+        const rx1 = r.x + r.width;
+        const ry1 = r.y + r.height;
+        if (
+          rx0 < tileDocX1 &&
+          rx1 > tileDocX0 &&
+          ry0 < tileDocY1 &&
+          ry1 > tileDocY0
+        ) {
+          tile.dirty = true;
+          invalidated += 1;
+          break;
+        }
+      }
+    }
+
+    this.callbacks.onInvalidated(regions.length, invalidated);
+    this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
+  public invalidateAll(): void {
+    this.invalidateDirtyRegions([]);
+  }
+
+  public fitToViewport(): void {
+    if (!this.doc) return;
+    const pad = 40;
+    const availW = Math.max(120, this.cssWidth - pad * 2);
+    const availH = Math.max(120, this.cssHeight - pad * 2);
+    const scale = Math.min(availW / this.doc.width, availH / this.doc.height, 1.0);
+    this.zoom = Math.max(0.1, Math.min(scale, 8.0));
+    this.panX = (this.cssWidth - this.doc.width * this.zoom) * 0.5;
+    this.panY = (this.cssHeight - this.doc.height * this.zoom) * 0.5;
+    this.emitViewport();
+    this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
+  public setActualPixels(): void {
+    if (!this.doc) return;
+    this.zoom = 1.0;
+    this.panX = (this.cssWidth - this.doc.width) * 0.5;
+    this.panY = (this.cssHeight - this.doc.height) * 0.5;
+    this.emitViewport();
+    this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
+  public zoomByFactor(factor: number, anchorCssX?: number, anchorCssY?: number): void {
+    const cx = anchorCssX ?? this.cssWidth * 0.5;
+    const cy = anchorCssY ?? this.cssHeight * 0.5;
+    const docX = (cx - this.panX) / this.zoom;
+    const docY = (cy - this.panY) / this.zoom;
+    const nextZoom = Math.max(0.1, Math.min(16.0, this.zoom * factor));
+    this.zoom = nextZoom;
+    this.panX = cx - docX * nextZoom;
+    this.panY = cy - docY * nextZoom;
+    this.emitViewport();
+    this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
+  public async cancelActiveStroke(): Promise<boolean> {
+    if (!this.isPainting && !this.paintStarting) return false;
+    this.isPainting = false;
+    this.paintStarting = false;
+    this.pendingPaintPoints = [];
+    this.provisionalStroke = [];
+    if (this.paintPointerId !== null) {
+      try {
+        this.glCanvas.releasePointerCapture(this.paintPointerId);
+      } catch {
+        // capture already released
+      }
+      this.paintPointerId = null;
+    }
+    await this.callbacks.onStrokeCancel();
+    this.scheduleDraw();
+    return true;
+  }
+
+  private handleResize(): void {
+    const rect = this.container.getBoundingClientRect();
+    this.cssWidth = Math.max(1, Math.floor(rect.width));
+    this.cssHeight = Math.max(1, Math.floor(rect.height));
+    this.dpr = window.devicePixelRatio || 1;
+
+    const physW = Math.max(1, Math.round(this.cssWidth * this.dpr));
+    const physH = Math.max(1, Math.round(this.cssHeight * this.dpr));
+
+    if (this.glCanvas.width !== physW || this.glCanvas.height !== physH) {
+      this.glCanvas.width = physW;
+      this.glCanvas.height = physH;
+    }
+    if (
+      this.overlayCanvas.width !== physW ||
+      this.overlayCanvas.height !== physH
+    ) {
+      this.overlayCanvas.width = physW;
+      this.overlayCanvas.height = physH;
+    }
+    this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
+  private updateCursorStyle(): void {
+    if (this.isPanning) {
+      this.glCanvas.style.cursor = "grabbing";
+    } else if (this.spaceHeld || this.tool === "hand") {
+      this.glCanvas.style.cursor = "grab";
+    } else if (this.tool === "zoom") {
+      this.glCanvas.style.cursor = "zoom-in";
+    } else {
+      this.glCanvas.style.cursor = "crosshair";
+    }
+  }
+
+  private screenToDoc(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.glCanvas.getBoundingClientRect();
+    const cssX = clientX - rect.left;
+    const cssY = clientY - rect.top;
+    return {
+      x: (cssX - this.panX) / this.zoom,
+      y: (cssY - this.panY) / this.zoom,
+    };
+  }
+
+  private extractPressure(ev: PointerEvent): number {
+    if (ev.pointerType === "pen") {
+      return Math.max(0.02, Math.min(1.0, ev.pressure > 0 ? ev.pressure : 0.5));
+    }
+    return ev.buttons > 0 ? 1.0 : 0.0;
+  }
+
+  private onPointerDown = (ev: PointerEvent): void => {
+    if (!this.doc) return;
+    if (ev.button === 1 || this.spaceHeld || this.tool === "hand") {
+      ev.preventDefault();
+      this.isPanning = true;
+      this.panPointerId = ev.pointerId;
+      this.panStartX = ev.clientX;
+      this.panStartY = ev.clientY;
+      this.panOriginX = this.panX;
+      this.panOriginY = this.panY;
+      this.glCanvas.setPointerCapture(ev.pointerId);
+      this.updateCursorStyle();
+      return;
+    }
+
+    if (this.tool === "zoom" && ev.button === 0) {
+      ev.preventDefault();
+      const rect = this.glCanvas.getBoundingClientRect();
+      const factor = ev.altKey ? 1 / 1.35 : 1.35;
+      this.zoomByFactor(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+      return;
+    }
+
+    if (this.tool === "brush" && ev.button === 0) {
+      ev.preventDefault();
+      if (this.isPainting || this.paintStarting) return;
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const coord: PaintCoord = {
+        x: pt.x,
+        y: pt.y,
+        pressure: this.extractPressure(ev),
+        xtilt: (ev.tiltX || 0) / 90,
+        ytilt: (ev.tiltY || 0) / 90,
+        timeMs: Math.round(ev.timeStamp),
+      };
+
+      this.paintStarting = true;
+      this.paintPointerId = ev.pointerId;
+      this.pendingPaintPoints = [];
+      this.provisionalStroke = [{ x: pt.x, y: pt.y }];
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // synthetic pointer events may omit capture
+      }
+      this.scheduleDraw();
+
+      void this.callbacks.onStrokeBegin(coord).then((accepted) => {
+        if (!this.paintStarting) {
+          if (accepted) {
+            void this.callbacks.onStrokeCancel();
+          }
+          return;
+        }
+        this.paintStarting = false;
+        if (!accepted) {
+          this.isPainting = false;
+          this.provisionalStroke = [];
+          this.pendingPaintPoints = [];
+          if (this.paintPointerId !== null) {
+            try {
+              this.glCanvas.releasePointerCapture(this.paintPointerId);
+            } catch {
+              // ignore
+            }
+            this.paintPointerId = null;
+          }
+          this.scheduleDraw();
+          return;
+        }
+        this.isPainting = true;
+        if (this.pendingPaintPoints.length > 0) {
+          void this.flushPaintQueue();
+        }
+      });
+    }
+  };
+
+  private onPointerMove = (ev: PointerEvent): void => {
+    const pt = this.screenToDoc(ev.clientX, ev.clientY);
+    this.cursorDocX = pt.x;
+    this.cursorDocY = pt.y;
+
+    if (this.isPanning && ev.pointerId === this.panPointerId) {
+      this.panX = this.panOriginX + (ev.clientX - this.panStartX);
+      this.panY = this.panOriginY + (ev.clientY - this.panStartY);
+      this.emitViewport();
+      this.requestVisibleTiles();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (
+      (this.isPainting || this.paintStarting) &&
+      ev.pointerId === this.paintPointerId
+    ) {
+      const events =
+        typeof ev.getCoalescedEvents === "function"
+          ? ev.getCoalescedEvents()
+          : [ev];
+      const list = events.length > 0 ? events : [ev];
+      for (const sample of list) {
+        const spt = this.screenToDoc(sample.clientX, sample.clientY);
+        this.pendingPaintPoints.push({
+          x: spt.x,
+          y: spt.y,
+          pressure: this.extractPressure(sample),
+          xtilt: (sample.tiltX || 0) / 90,
+          ytilt: (sample.tiltY || 0) / 90,
+          timeMs: Math.round(sample.timeStamp),
+        });
+        this.provisionalStroke.push({ x: spt.x, y: spt.y });
+      }
+      if (this.isPainting) {
+        void this.flushPaintQueue();
+      }
+      this.scheduleDraw();
+      return;
+    }
+
+    this.emitViewport();
+    this.scheduleDraw();
+  };
+
+  private async flushPaintQueue(): Promise<void> {
+    if (this.paintFlushing || !this.isPainting) return;
+    this.paintFlushing = true;
+    try {
+      while (this.isPainting && this.pendingPaintPoints.length > 0) {
+        const batch = this.pendingPaintPoints.splice(0, 64);
+        await this.callbacks.onStrokeAppend(batch);
+      }
+    } finally {
+      this.paintFlushing = false;
+    }
+  }
+
+  private onPointerUp = (ev: PointerEvent): void => {
+    if (this.isPanning && ev.pointerId === this.panPointerId) {
+      this.isPanning = false;
+      this.panPointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
+      return;
+    }
+
+    if (
+      (this.isPainting || this.paintStarting) &&
+      ev.pointerId === this.paintPointerId
+    ) {
+      void this.finishStroke(ev.pointerId);
+    }
+  };
+
+  private async finishStroke(pointerId: number): Promise<void> {
+    const wasStarting = this.paintStarting;
+    this.paintStarting = false;
+    try {
+      this.glCanvas.releasePointerCapture(pointerId);
+    } catch {
+      // ignore
+    }
+    this.paintPointerId = null;
+
+    if (wasStarting) {
+      // Wait one microtask if begin is still settling
+      this.provisionalStroke = [];
+      this.pendingPaintPoints = [];
+      this.isPainting = false;
+      this.scheduleDraw();
+      return;
+    }
+
+    if (!this.isPainting) return;
+    if (this.pendingPaintPoints.length > 0) {
+      await this.flushPaintQueue();
+    }
+    this.isPainting = false;
+    this.provisionalStroke = [];
+    await this.callbacks.onStrokeCommit();
+    this.scheduleDraw();
+  }
+
+  private onPointerCancel = (ev: PointerEvent): void => {
+    if (this.isPanning && ev.pointerId === this.panPointerId) {
+      this.isPanning = false;
+      this.panPointerId = null;
+      this.updateCursorStyle();
+      return;
+    }
+    if (ev.pointerId === this.paintPointerId) {
+      void this.cancelActiveStroke();
+    }
+  };
+
+  private onLostPointerCapture = (ev: PointerEvent): void => {
+    if (this.isPanning && ev.pointerId === this.panPointerId) {
+      this.isPanning = false;
+      this.panPointerId = null;
+      this.updateCursorStyle();
+    }
+    if (
+      (this.isPainting || this.paintStarting) &&
+      ev.pointerId === this.paintPointerId
+    ) {
+      void this.cancelActiveStroke();
+    }
+  };
+
+  private onPointerLeave = (): void => {
+    this.cursorDocX = null;
+    this.cursorDocY = null;
+    this.emitViewport();
+    this.scheduleDraw();
+  };
+
+  private onWheel = (ev: WheelEvent): void => {
+    if (!this.doc) return;
+    ev.preventDefault();
+    const rect = this.glCanvas.getBoundingClientRect();
+    const cssX = ev.clientX - rect.left;
+    const cssY = ev.clientY - rect.top;
+
+    if (ev.ctrlKey || ev.metaKey || Math.abs(ev.deltaX) < 0.01) {
+      const factor = Math.exp(-ev.deltaY * 0.0022);
+      this.zoomByFactor(factor, cssX, cssY);
+    } else {
+      this.panX -= ev.deltaX;
+      this.panY -= ev.deltaY;
+      this.emitViewport();
+      this.requestVisibleTiles();
+      this.scheduleDraw();
+    }
+  };
+
+  private emitViewport(): void {
+    this.callbacks.onViewportChange({
+      zoom: this.zoom,
+      panX: this.panX,
+      panY: this.panY,
+      cursorDocX: this.cursorDocX,
+      cursorDocY: this.cursorDocY,
+    });
+  }
+
+  private tileKey(
+    incarnation: number,
+    scale: number,
+    tx: number,
+    ty: number
+  ): string {
+    return `${incarnation}:${scale.toFixed(2)}:${tx}:${ty}`;
+  }
+
+  private requestVisibleTiles(): void {
+    if (!this.doc || this.destroyed) return;
+    const doc = this.doc;
+    const scale = chooseScaleTier(this.zoom);
+    const scaledW = Math.max(1, Math.ceil(doc.width * scale));
+    const scaledH = Math.max(1, Math.ceil(doc.height * scale));
+
+    const visDocX0 = Math.max(0, Math.floor(-this.panX / this.zoom));
+    const visDocY0 = Math.max(0, Math.floor(-this.panY / this.zoom));
+    const visDocX1 = Math.min(
+      doc.width,
+      Math.ceil((this.cssWidth - this.panX) / this.zoom)
+    );
+    const visDocY1 = Math.min(
+      doc.height,
+      Math.ceil((this.cssHeight - this.panY) / this.zoom)
+    );
+
+    if (visDocX1 <= visDocX0 || visDocY1 <= visDocY0) return;
+
+    const minTx = Math.max(0, Math.floor((visDocX0 * scale) / TILE_SIZE));
+    const minTy = Math.max(0, Math.floor((visDocY0 * scale) / TILE_SIZE));
+    const maxTx = Math.min(
+      Math.floor((scaledW - 1) / TILE_SIZE),
+      Math.floor((visDocX1 * scale) / TILE_SIZE)
+    );
+    const maxTy = Math.min(
+      Math.floor((scaledH - 1) / TILE_SIZE),
+      Math.floor((visDocY1 * scale) / TILE_SIZE)
+    );
+
+    const centerTx = ((visDocX0 + visDocX1) * 0.5 * scale) / TILE_SIZE;
+    const centerTy = ((visDocY0 + visDocY1) * 0.5 * scale) / TILE_SIZE;
+
+    const needed: typeof this.pendingQueue = [];
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const key = this.tileKey(doc.incarnation, scale, tx, ty);
+        const cached = this.tiles.get(key);
+        if (cached && !cached.dirty && cached.generation === this.docGeneration) {
+          cached.lastUsed = ++this.lruTick;
+          continue;
+        }
+        if (this.inFlight.has(key)) continue;
+        const dx = tx + 0.5 - centerTx;
+        const dy = ty + 0.5 - centerTy;
+        needed.push({
+          key,
+          incarnation: doc.incarnation,
+          scale,
+          tx,
+          ty,
+          generation: this.docGeneration,
+          distSq: dx * dx + dy * dy,
+        });
+      }
+    }
+
+    needed.sort((a, b) => a.distSq - b.distSq);
+    this.pendingQueue = needed;
+    this.pumpTileQueue();
+  }
+
+  private pumpTileQueue(): void {
+    if (this.destroyed || !this.doc) return;
+    while (
+      this.inFlight.size < MAX_IN_FLIGHT &&
+      this.pendingQueue.length > 0
+    ) {
+      const next = this.pendingQueue.shift();
+      if (!next) break;
+      if (this.inFlight.has(next.key)) continue;
+      if (next.incarnation !== this.doc.incarnation) continue;
+      void this.fetchTile(next);
+    }
+  }
+
+  private async fetchTile(job: {
+    key: string;
+    incarnation: number;
+    scale: number;
+    tx: number;
+    ty: number;
+    generation: number;
+  }): Promise<void> {
+    if (!this.doc || this.destroyed) return;
+    const doc = this.doc;
+    this.inFlight.add(job.key);
+
+    const scaledW = Math.max(1, Math.ceil(doc.width * job.scale));
+    const scaledH = Math.max(1, Math.ceil(doc.height * job.scale));
+    const x = job.tx * TILE_SIZE;
+    const y = job.ty * TILE_SIZE;
+    const width = Math.min(TILE_SIZE, scaledW - x);
+    const height = Math.min(TILE_SIZE, scaledH - y);
+
+    if (width <= 0 || height <= 0) {
+      this.inFlight.delete(job.key);
+      return;
+    }
+
+    try {
+      const payload = await readProjectionTile({
+        document: doc.document,
+        incarnation: job.incarnation,
+        x,
+        y,
+        width,
+        height,
+        scale: job.scale,
+      });
+
+      if (this.destroyed || !this.doc) return;
+      if (this.doc.incarnation !== job.incarnation) return;
+
+      const t0 = performance.now();
+      this.uploadTile(job, payload.meta.width, payload.meta.height, payload.pixels);
+      const uploadMs = performance.now() - t0;
+
+      this.totalTilesFetched += 1;
+      this.callbacks.onTileMetrics({
+        workerMs: payload.meta.workerMs ?? 0,
+        hostMs: payload.meta.hostMs ?? 0,
+        uploadMs: Math.round(uploadMs * 100) / 100,
+        bytes: payload.meta.bytes ?? payload.pixels.byteLength,
+        cachedTiles: this.tiles.size,
+        totalTilesFetched: this.totalTilesFetched,
+        activeScale: job.scale,
+      });
+
+      this.scheduleDraw();
+    } catch {
+      // Errors (stale incarnation or worker exit) are handled by doc commands
+    } finally {
+      this.inFlight.delete(job.key);
+      if (this.doc && this.doc.incarnation === job.incarnation && job.generation < this.docGeneration) {
+        const existing = this.tiles.get(job.key);
+        if (existing) existing.dirty = true;
+        this.requestVisibleTiles();
+      } else {
+        this.pumpTileQueue();
+      }
+    }
+  }
+
+  private uploadTile(
+    job: {
+      key: string;
+      incarnation: number;
+      scale: number;
+      tx: number;
+      ty: number;
+      generation: number;
+    },
+    width: number,
+    height: number,
+    pixels: Uint8Array
+  ): void {
+    const gl = this.gl;
+    let entry = this.tiles.get(job.key);
+    if (!entry) {
+      const tex = gl.createTexture();
+      if (!tex) return;
+      entry = {
+        key: job.key,
+        incarnation: job.incarnation,
+        scale: job.scale,
+        tx: job.tx,
+        ty: job.ty,
+        width,
+        height,
+        texture: tex,
+        generation: job.generation,
+        dirty: false,
+        lastUsed: ++this.lruTick,
+      };
+      this.tiles.set(job.key, entry);
+      this.evictOldTiles();
+    } else if (entry.generation > job.generation) {
+      return;
+    }
+
+    gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      width,
+      height,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      pixels
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    entry.width = width;
+    entry.height = height;
+    entry.generation = job.generation;
+    entry.dirty = job.generation < this.docGeneration;
+    entry.lastUsed = ++this.lruTick;
+  }
+
+  private evictOldTiles(): void {
+    if (this.tiles.size <= MAX_CACHED_TILES) return;
+    const entries = Array.from(this.tiles.values()).sort(
+      (a, b) => a.lastUsed - b.lastUsed
+    );
+    const excess = this.tiles.size - MAX_CACHED_TILES;
+    for (let i = 0; i < excess; i++) {
+      this.gl.deleteTexture(entries[i].texture);
+      this.tiles.delete(entries[i].key);
+    }
+  }
+
+  private clearAllTiles(): void {
+    for (const entry of this.tiles.values()) {
+      this.gl.deleteTexture(entry.texture);
+    }
+    this.tiles.clear();
+    this.pendingQueue = [];
+    this.inFlight.clear();
+  }
+
+  private scheduleDraw(): void {
+    this.needsDraw = true;
+    if (this.rafId === null && !this.destroyed) {
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
+  }
+
+  private renderFrame = (ts: number): void => {
+    this.rafId = null;
+    if (this.destroyed || !this.needsDraw) return;
+    this.needsDraw = false;
+
+    if (this.lastRenderTs > 0) {
+      const dt = ts - this.lastRenderTs;
+      if (dt > 0 && dt < 1000) {
+        this.callbacks.onFrameInterval(Math.round(dt * 10) / 10);
+      }
+    }
+    this.lastRenderTs = ts;
+
+    this.drawWebGL();
+    this.drawOverlay();
+  };
+
+  private drawWebGL(): void {
+    const gl = this.gl;
+    const physW = this.glCanvas.width;
+    const physH = this.glCanvas.height;
+
+    gl.viewport(0, 0, physW, physH);
+    // Neutral surround distinct from transparency checkerboard (#18191B dark / #E1E4E8 light)
+    const isLight =
+      window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: light)").matches &&
+      document.documentElement.dataset.theme !== "dark";
+    if (isLight) {
+      gl.clearColor(0.88, 0.89, 0.91, 1.0);
+    } else {
+      gl.clearColor(0.094, 0.098, 0.106, 1.0);
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    if (!this.doc) return;
+
+    const doc = this.doc;
+    const docRectX = this.panX * this.dpr;
+    const docRectY = this.panY * this.dpr;
+    const docRectW = doc.width * this.zoom * this.dpr;
+    const docRectH = doc.height * this.zoom * this.dpr;
+
+    gl.bindVertexArray(this.quadVao);
+
+    // 1. Transparency checkerboard within document bounds
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.checkerProg);
+    gl.uniform4f(
+      gl.getUniformLocation(this.checkerProg, "u_rect"),
+      docRectX,
+      docRectY,
+      docRectW,
+      docRectH
+    );
+    gl.uniform2f(
+      gl.getUniformLocation(this.checkerProg, "u_viewport"),
+      physW,
+      physH
+    );
+    gl.uniform2f(
+      gl.getUniformLocation(this.checkerProg, "u_docSize"),
+      doc.width,
+      doc.height
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.checkerProg, "u_zoom"),
+      this.zoom * this.dpr
+    );
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // 2. Real GIMP projection tiles blended over checkerboard
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(
+      gl.SRC_ALPHA,
+      gl.ONE_MINUS_SRC_ALPHA,
+      gl.ONE,
+      gl.ONE_MINUS_SRC_ALPHA
+    );
+
+    gl.useProgram(this.tileProg);
+    const uRect = gl.getUniformLocation(this.tileProg, "u_rect");
+    const uViewport = gl.getUniformLocation(this.tileProg, "u_viewport");
+    const uTex = gl.getUniformLocation(this.tileProg, "u_tex");
+    gl.uniform2f(uViewport, physW, physH);
+    gl.uniform1i(uTex, 0);
+    gl.activeTexture(gl.TEXTURE0);
+
+    const activeScale = chooseScaleTier(this.zoom);
+    const filter = this.zoom >= 2.0 ? gl.NEAREST : gl.LINEAR;
+
+    // Draw fallback scales first, then active scale on top
+    const drawScalePass = (matchActive: boolean) => {
+      for (const tile of this.tiles.values()) {
+        if (tile.incarnation !== doc.incarnation) continue;
+        const isActiveTier = Math.abs(tile.scale - activeScale) < 0.001;
+        if (isActiveTier !== matchActive) continue;
+
+        const docX = (tile.tx * TILE_SIZE) / tile.scale;
+        const docY = (tile.ty * TILE_SIZE) / tile.scale;
+        const docW = tile.width / tile.scale;
+        const docH = tile.height / tile.scale;
+
+        const sx = (this.panX + docX * this.zoom) * this.dpr;
+        const sy = (this.panY + docY * this.zoom) * this.dpr;
+        const sw = docW * this.zoom * this.dpr;
+        const sh = docH * this.zoom * this.dpr;
+
+        gl.bindTexture(gl.TEXTURE_2D, tile.texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.uniform4f(uRect, sx, sy, sw, sh);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    };
+
+    drawScalePass(false);
+    drawScalePass(true);
+    gl.bindVertexArray(null);
+  }
+
+  private drawOverlay(): void {
+    const ctx = this.overlayCtx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
+
+    if (!this.doc) return;
+
+    // Subtle document frame border
+    const dx = Math.round(this.panX) + 0.5;
+    const dy = Math.round(this.panY) + 0.5;
+    const dw = Math.round(this.doc.width * this.zoom);
+    const dh = Math.round(this.doc.height * this.zoom);
+    ctx.strokeStyle = "rgba(241, 243, 245, 0.22)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(dx, dy, dw, dh);
+
+    // Active layer bounds dashed guide
+    if (this.activeLayerBounds) {
+      const lx = this.panX + this.activeLayerBounds.x * this.zoom;
+      const ly = this.panY + this.activeLayerBounds.y * this.zoom;
+      const lw = this.activeLayerBounds.width * this.zoom;
+      const lh = this.activeLayerBounds.height * this.zoom;
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(145, 191, 255, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
+      ctx.restore();
+    }
+
+    // Ephemeral in-flight stroke centerline guide
+    if (this.provisionalStroke.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(145, 191, 255, 0.65)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      const first = this.provisionalStroke[0];
+      ctx.moveTo(
+        this.panX + first.x * this.zoom,
+        this.panY + first.y * this.zoom
+      );
+      for (let i = 1; i < this.provisionalStroke.length; i++) {
+        const p = this.provisionalStroke[i];
+        ctx.lineTo(this.panX + p.x * this.zoom, this.panY + p.y * this.zoom);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Brush size outline + center indicator
+    if (
+      this.tool === "brush" &&
+      !this.spaceHeld &&
+      !this.isPanning &&
+      this.cursorDocX !== null &&
+      this.cursorDocY !== null
+    ) {
+      const cx = this.panX + this.cursorDocX * this.zoom;
+      const cy = this.panY + this.cursorDocY * this.zoom;
+      const r = Math.max(2, (this.brushSize * this.zoom) * 0.5);
+
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(241, 243, 245, 0.92)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Center dot
+      ctx.fillStyle = "#91BFFF";
+      ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      ctx.restore();
+    }
+  }
+}

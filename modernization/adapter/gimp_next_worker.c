@@ -1,0 +1,1304 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * GIMP-next protocol v1. All native objects live on the dispatch thread.
+ */
+#include "config.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <cairo.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <json-glib/json-glib.h>
+
+#include "gimp_next_session.h"
+
+#include "core/gimp-utils.h"
+#include "core/gimpcontainer.h"
+#include "core/gimpdrawable-filters.h"
+#include "core/gimpdrawablefilter.h"
+#include "core/gimpimage.h"
+#include "core/gimpimage-private.h"
+#include "core/gimpimage-undo.h"
+#include "core/gimplayer.h"
+#include "core/gimppickable.h"
+#include "core/gimpundostack.h"
+#include "text/gimptextlayer.h"
+
+#ifdef G_OS_WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <signal.h>
+#include <unistd.h>
+#endif
+
+#define MAX_JSON    (4u * 1024 * 1024)
+#define MAX_BINARY (32u * 1024 * 1024)
+
+typedef struct
+{
+  GimpNextSession *session;
+  gchar           *session_id;
+  GHashTable      *documents;
+  guint64          next_document;
+  guint64          next_interaction;
+} Worker;
+
+typedef struct
+{
+  GimpImage          *image;
+  gchar              *id;
+  gchar              *path;
+  guint64             incarnation;
+  guint64             revision;
+  GPtrArray          *open_warnings;
+
+  /* At most one transaction may be active in a document. */
+  gchar              *interaction;
+  GimpNextOpacity    *opacity;
+  GimpLayer          *opacity_layer; /* borrowed from the gesture */
+  gdouble             baseline;
+  GimpNextPaint      *paint;
+  GimpDrawableFilter *preview;
+} Document;
+
+typedef struct
+{
+  Worker      *worker;
+  Document    *doc;
+  const gchar *command;
+  JsonObject  *args;
+  JsonObject  *data;
+  JsonObject  *error;
+  guchar      *pixels;
+  guint32      length;
+} Request;
+
+static gboolean
+fail (Request     *r,
+      const gchar *code,
+      const gchar *message,
+      const gchar *target)
+{
+  r->error = json_object_new ();
+  json_object_set_string_member (r->error, "code", code);
+  json_object_set_string_member (r->error, "message", message);
+  json_object_set_string_member (r->error, "target", target);
+  return FALSE;
+}
+
+static gboolean
+invalid (Request     *r,
+         const gchar *target)
+{
+  return fail (r, "INVALID_ARGUMENT", "Missing or invalid argument", target);
+}
+
+static gboolean
+native_error (Request     *r,
+              GError      *error,
+              const gchar *target)
+{
+  const gchar *code = "FAILED";
+
+  if (g_error_matches (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_TARGET_LOCKED))
+    code = "TARGET_LOCKED";
+  else if (g_error_matches (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT))
+    code = "INVALID_ARGUMENT";
+
+  fail (r, code, error ? error->message : "GIMP operation failed", target);
+  g_clear_error (&error);
+  return FALSE;
+}
+
+/* Check JSON types before reading them. Malformed input must not trigger
+ * GLib precondition diagnostics or silently turn into a zero/false edit.
+ */
+static const gchar *
+get_string (JsonObject  *object,
+            const gchar *key)
+{
+  JsonNode *node = json_object_get_member (object, key);
+
+  if (! node || json_node_get_value_type (node) != G_TYPE_STRING)
+    return NULL;
+  return json_node_get_string (node);
+}
+
+static gboolean
+get_bool (JsonObject  *object,
+          const gchar *key,
+          gboolean    *value)
+{
+  JsonNode *node = json_object_get_member (object, key);
+
+  if (! node || json_node_get_value_type (node) != G_TYPE_BOOLEAN)
+    return FALSE;
+  *value = json_node_get_boolean (node);
+  return TRUE;
+}
+
+static gboolean
+get_int (JsonObject  *object,
+         const gchar *key,
+         gint64      *value)
+{
+  JsonNode *node = json_object_get_member (object, key);
+
+  if (! node || json_node_get_value_type (node) != G_TYPE_INT64)
+    return FALSE;
+  *value = json_node_get_int (node);
+  return TRUE;
+}
+
+static gboolean
+get_number (JsonObject  *object,
+            const gchar *key,
+            gdouble     *value)
+{
+  JsonNode *node = json_object_get_member (object, key);
+
+  if (! node || (json_node_get_value_type (node) != G_TYPE_DOUBLE &&
+                 json_node_get_value_type (node) != G_TYPE_INT64))
+    return FALSE;
+  *value = json_node_get_double (node);
+  return isfinite (*value);
+}
+
+static void
+set_id (JsonObject  *object,
+        const gchar *key,
+        const gchar *prefix,
+        gint         id)
+{
+  g_autofree gchar *name = g_strdup_printf ("%s-%d", prefix, id);
+
+  json_object_set_string_member (object, key, name);
+}
+
+static gint
+parse_id (const gchar *value,
+          const gchar *prefix)
+{
+  guint64 id;
+
+  if (! value || ! g_str_has_prefix (value, prefix) ||
+      ! g_ascii_string_to_unsigned (value + strlen (prefix), 10, 1, G_MAXINT, &id, NULL))
+    return 0;
+  return id;
+}
+
+static GimpLayer *
+lookup_layer (Request *r)
+{
+  GimpImage *image = r->doc->image;
+  gint       id = parse_id (get_string (r->args, "layerId"), "layer-");
+  GimpItem  *item = id ? gimp_item_get_by_id (image->gimp, id) : NULL;
+
+  if (! GIMP_IS_LAYER (item) || gimp_item_get_image (item) != image ||
+      ! gimp_item_is_attached (item))
+    {
+      fail (r, "INVALID_TARGET", "Layer not found in document", "layerId");
+      return NULL;
+    }
+  return GIMP_LAYER (item);
+}
+
+static GimpDrawableFilter *
+lookup_filter (Request      *r,
+               GimpDrawable *drawable)
+{
+  gint                id = parse_id (get_string (r->args, "filterId"), "filter-");
+  GimpDrawableFilter *filter;
+
+  filter = id ? gimp_drawable_filter_get_by_id (r->doc->image->gimp, id) : NULL;
+  if (! filter || gimp_drawable_filter_get_temporary (filter) ||
+      gimp_drawable_filter_get_drawable (filter) != drawable ||
+      ! gimp_drawable_has_filter (drawable, GIMP_FILTER (filter)))
+    {
+      fail (r, "INVALID_TARGET", "Filter not found on layer", "filterId");
+      return NULL;
+    }
+  return filter;
+}
+
+static GimpItem *
+component (Request   *r,
+           GimpLayer *layer)
+{
+  const gchar *name = get_string (r->args, "component");
+
+  if (g_strcmp0 (name, "layer") == 0)
+    return GIMP_ITEM (layer);
+  if (g_strcmp0 (name, "mask") == 0 && gimp_layer_get_mask (layer))
+    return GIMP_ITEM (gimp_layer_get_mask (layer));
+
+  fail (r, "INVALID_TARGET", "No such layer component", "component");
+  return NULL;
+}
+
+static JsonArray *
+snapshot_filters (GimpDrawable *drawable)
+{
+  GimpContainer *filters = gimp_drawable_get_filters (drawable);
+  JsonArray     *result = json_array_new ();
+  gint           i;
+
+  for (i = 0; i < gimp_container_get_n_children (filters); i++)
+    {
+      GimpObject         *item = gimp_container_get_child_by_index (filters, i);
+      GimpDrawableFilter *filter;
+      GeglNode           *node;
+      const gchar        *operation;
+      JsonObject         *entry;
+      JsonObject         *props;
+
+      if (! GIMP_IS_DRAWABLE_FILTER (item))
+        continue;
+      filter = GIMP_DRAWABLE_FILTER (item);
+      if (gimp_drawable_filter_get_temporary (filter))
+        continue;
+
+      node = gimp_drawable_filter_get_operation (filter);
+      operation = gegl_node_get_operation (node);
+      entry = json_object_new ();
+      props = json_object_new ();
+      set_id (entry, "id", "filter", gimp_drawable_filter_get_id (filter));
+      json_object_set_string_member (entry, "name", gimp_object_get_name (item));
+      json_object_set_string_member (entry, "operation", operation);
+      json_object_set_boolean_member (entry, "visible", gimp_filter_get_active (GIMP_FILTER (filter)));
+      if (g_strcmp0 (operation, "gegl:gaussian-blur") == 0)
+        {
+          gdouble x, y;
+
+          gegl_node_get (node, "std-dev-x", &x, "std-dev-y", &y, NULL);
+          json_object_set_double_member (props, "stdDevX", x);
+          json_object_set_double_member (props, "stdDevY", y);
+        }
+      json_object_set_object_member (entry, "properties", props);
+      json_array_add_object_element (result, entry);
+    }
+  return result;
+}
+
+static JsonArray *
+snapshot_layers (GimpContainer *layers)
+{
+  JsonArray *result = json_array_new ();
+  gint       i;
+
+  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
+    {
+      GimpLayer     *layer = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      GimpItem      *item = GIMP_ITEM (layer);
+      GimpLayerMask *mask = gimp_layer_get_mask (layer);
+      GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (layer));
+      const gchar   *kind = children ? "group" : GIMP_IS_TEXT_LAYER (layer) ? "text" : "layer";
+      JsonObject    *entry = json_object_new ();
+      gint           x, y;
+
+      gimp_item_get_offset (item, &x, &y);
+      set_id (entry, "id", "layer", gimp_item_get_id (item));
+      json_object_set_string_member (entry, "name", gimp_object_get_name (layer));
+      json_object_set_string_member (entry, "kind", kind);
+      json_object_set_int_member (entry, "offsetX", x);
+      json_object_set_int_member (entry, "offsetY", y);
+      json_object_set_int_member (entry, "width", gimp_item_get_width (item));
+      json_object_set_int_member (entry, "height", gimp_item_get_height (item));
+      json_object_set_double_member (entry, "opacity", gimp_layer_get_opacity (layer));
+      json_object_set_boolean_member (entry, "visible", gimp_item_get_visible (item));
+      json_object_set_boolean_member (entry, "lockContent", gimp_item_get_lock_content (item));
+      json_object_set_boolean_member (entry, "hasMask", mask != NULL);
+      if (mask)
+        set_id (entry, "maskId", "mask", gimp_item_get_id (GIMP_ITEM (mask)));
+      else
+        json_object_set_null_member (entry, "maskId");
+      json_object_set_boolean_member (entry, "maskLockContent",
+                                      mask && gimp_item_get_lock_content (GIMP_ITEM (mask)));
+      json_object_set_array_member (entry, "filters", snapshot_filters (GIMP_DRAWABLE (layer)));
+      json_object_set_array_member (entry, "children", snapshot_layers (children));
+      json_array_add_object_element (result, entry);
+    }
+  return result;
+}
+
+static void
+snapshot_stack (JsonObject    *history,
+                GimpUndoStack *stack,
+                gboolean       redo)
+{
+  GimpUndo    *top = gimp_undo_stack_peek (stack);
+  const gchar *label = redo ? "redoLabel" : "undoLabel";
+
+  json_object_set_boolean_member (history, redo ? "canRedo" : "canUndo", top != NULL);
+  json_object_set_int_member (history, redo ? "redoDepth" : "undoDepth",
+                              gimp_undo_stack_get_depth (stack));
+  if (top && gimp_object_get_name (top))
+    json_object_set_string_member (history, label, gimp_object_get_name (top));
+  else
+    json_object_set_null_member (history, label);
+}
+
+static void
+snapshot (Request *r)
+{
+  Document         *doc = r->doc;
+  GimpImage        *image = doc->image;
+  JsonObject       *state = json_object_new ();
+  JsonObject       *history = json_object_new ();
+  JsonArray        *warnings = json_array_new ();
+  g_autofree gchar *name = g_path_get_basename (doc->path);
+  const gchar      *precision = NULL;
+  guint             i;
+
+  gimp_enum_get_value (GIMP_TYPE_PRECISION, gimp_image_get_precision (image),
+                       NULL, &precision, NULL, NULL);
+  json_object_set_string_member (state, "document", doc->id);
+  json_object_set_int_member (state, "incarnation", doc->incarnation);
+  json_object_set_int_member (state, "revision", doc->revision);
+  json_object_set_string_member (state, "path", doc->path);
+  json_object_set_string_member (state, "name", name);
+  json_object_set_int_member (state, "width", gimp_image_get_width (image));
+  json_object_set_int_member (state, "height", gimp_image_get_height (image));
+  json_object_set_string_member (state, "precision", precision);
+  json_object_set_boolean_member (state, "dirty", gimp_image_is_dirty (image));
+  json_object_set_int_member (state, "dirtyCount", GIMP_IMAGE_GET_PRIVATE (image)->dirty);
+  for (i = 0; i < doc->open_warnings->len; i++)
+    json_array_add_string_element (warnings, g_ptr_array_index (doc->open_warnings, i));
+  json_object_set_array_member (state, "warnings", warnings);
+  snapshot_stack (history, gimp_image_get_undo_stack (image), FALSE);
+  snapshot_stack (history, gimp_image_get_redo_stack (image), TRUE);
+  json_object_set_object_member (state, "history", history);
+  json_object_set_array_member (state, "layers", snapshot_layers (gimp_image_get_layers (image)));
+  json_object_set_object_member (r->data, "snapshot", state);
+}
+
+static void
+flush_projection (GimpImage *image)
+{
+  gimp_image_flush (image);
+  gimp_pickable_flush (GIMP_PICKABLE (gimp_image_get_projection (image)));
+}
+
+static void
+set_rect (JsonObject *object,
+          gint        x,
+          gint        y,
+          gint        width,
+          gint        height)
+{
+  json_object_set_int_member (object, "x", x);
+  json_object_set_int_member (object, "y", y);
+  json_object_set_int_member (object, "width", width);
+  json_object_set_int_member (object, "height", height);
+}
+
+static void
+finish_damage (Request *r,
+               GArray  *damage)
+{
+  GimpImage     *image = r->doc->image;
+  GeglRectangle   bounds = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
+  cairo_region_t *region = cairo_region_create ();
+  JsonArray      *rects = json_array_new ();
+  guint           i;
+  gint            j;
+
+  /* Projection updates can be deferred until the pickable is flushed. */
+  flush_projection (image);
+  gimp_next_damage_stop (image, damage);
+  for (i = 0; i < damage->len; i++)
+    {
+      GimpNextDamage *entry = &g_array_index (damage, GimpNextDamage, i);
+      GeglRectangle   rect;
+
+      if (gegl_rectangle_intersect (&rect, &entry->rect, &bounds))
+        {
+          cairo_rectangle_int_t clipped = { rect.x, rect.y, rect.width, rect.height };
+
+          cairo_region_union_rectangle (region, &clipped);
+        }
+    }
+  g_array_unref (damage);
+
+  for (j = 0; j < cairo_region_num_rectangles (region); j++)
+    {
+      cairo_rectangle_int_t rect;
+      JsonObject           *object = json_object_new ();
+
+      cairo_region_get_rectangle (region, j, &rect);
+      set_rect (object, rect.x, rect.y, rect.width, rect.height);
+      json_array_add_object_element (rects, object);
+    }
+  cairo_region_destroy (region);
+  json_object_set_array_member (r->data, "dirtyRegions", rects);
+}
+
+static gboolean
+read_rect (Request *r)
+{
+  GimpImage     *image = r->doc->image;
+  gint64         x, y, width, height;
+  gdouble        scale = 1.0;
+  gint           right, bottom;
+  GeglRectangle  rect;
+  guint64        length;
+
+  if (! get_int (r->args, "x", &x) || ! get_int (r->args, "y", &y) ||
+      ! get_int (r->args, "width", &width) || ! get_int (r->args, "height", &height) ||
+      x < G_MININT || x > G_MAXINT || y < G_MININT || y > G_MAXINT ||
+      width <= 0 || width > G_MAXINT || height <= 0 || height > G_MAXINT)
+    return invalid (r, "rect");
+  if (json_object_has_member (r->args, "scale") &&
+      (! get_number (r->args, "scale", &scale) || scale <= 0.05 || scale > 1.0))
+    return invalid (r, "scale");
+
+  /* Clip both endpoints in output space, using 64-bit sums before narrowing.
+   * A completely clipped request has an empty payload.
+   */
+  right = ceil (gimp_image_get_width (image) * scale);
+  bottom = ceil (gimp_image_get_height (image) * scale);
+  rect.x = CLAMP (x, 0, right);
+  rect.y = CLAMP (y, 0, bottom);
+  rect.width = CLAMP (x + width, 0, right) - rect.x;
+  rect.height = CLAMP (y + height, 0, bottom) - rect.y;
+  length = (guint64) rect.width * rect.height * 4;
+  if (length > MAX_BINARY)
+    return fail (r, "FRAME_TOO_LARGE", "RGBA8 data exceeds 32 MiB", "rect");
+
+  if (length)
+    {
+      r->pixels = g_malloc (length);
+      r->length = length;
+      gimp_next_projection_read_rgba8_scaled (image, &rect, scale,
+                                              r->pixels, rect.width * 4);
+    }
+
+  set_rect (r->data, rect.x, rect.y, rect.width, rect.height);
+  json_object_set_int_member (r->data, "stride", rect.width * 4);
+  json_object_set_double_member (r->data, "scale", scale);
+  json_object_set_string_member (r->data, "format", "RGBA8");
+  json_object_set_int_member (r->data, "revision", r->doc->revision);
+  return TRUE;
+}
+
+static void
+cancel_interaction (Document *doc)
+{
+  g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
+  doc->opacity_layer = NULL;
+  g_clear_pointer (&doc->paint, gimp_next_paint_cancel);
+  if (doc->preview)
+    {
+      gimp_next_filter_preview_abort (doc->preview);
+      g_clear_object (&doc->preview);
+    }
+  g_clear_pointer (&doc->interaction, g_free);
+}
+
+static void
+free_document (gpointer data)
+{
+  Document *doc = data;
+
+  cancel_interaction (doc);
+  g_object_unref (doc->image);
+  g_ptr_array_unref (doc->open_warnings);
+  g_free (doc->path);
+  g_free (doc->id);
+  g_free (doc);
+}
+
+static gboolean
+open_document (Request *r)
+{
+  Worker          *worker = r->worker;
+  GimpNextSession *session = worker->session;
+  const gchar     *path = get_string (r->args, "path");
+  GError          *error = NULL;
+  GimpImage       *image;
+  Document        *doc;
+  guint            i;
+
+  if (! path || ! *path)
+    return invalid (r, "path");
+
+  gimp_next_session_clear_warnings (session);
+  image = gimp_next_open_xcf (session, path, &error);
+  if (! image)
+    return native_error (r, error, "path");
+
+  doc = g_new0 (Document, 1);
+  doc->image = image;
+  doc->incarnation = ++worker->next_document;
+  doc->id = g_strdup_printf ("doc-%" G_GUINT64_FORMAT, doc->incarnation);
+  doc->path = g_strdup (path);
+  doc->open_warnings = g_ptr_array_new_with_free_func (g_free);
+  for (i = 0; i < gimp_next_session_get_warning_count (session); i++)
+    g_ptr_array_add (doc->open_warnings, g_strdup (gimp_next_session_get_warning (session, i)));
+  gimp_next_session_clear_warnings (session);
+
+  /* Drain the initial invalidation before recording the first edit. */
+  flush_projection (image);
+  g_hash_table_insert (worker->documents, doc->id, doc);
+  r->doc = doc;
+  json_object_set_string_member (r->data, "document", doc->id);
+  json_object_set_int_member (r->data, "incarnation", doc->incarnation);
+  json_object_set_int_member (r->data, "revision", doc->revision);
+  snapshot (r);
+  return TRUE;
+}
+
+static gboolean
+save_copy (Request *r)
+{
+  const gchar *path = get_string (r->args, "destPath");
+  GError      *error = NULL;
+
+  if (! path || ! *path)
+    return invalid (r, "destPath");
+  if (! gimp_next_save_xcf_copy (r->worker->session, r->doc->image, path, &error))
+    return native_error (r, error, "destPath");
+
+  json_object_set_string_member (r->data, "destPath", path);
+  snapshot (r);
+  return TRUE;
+}
+
+static gboolean
+change_layer (Request   *r,
+              GimpLayer *layer)
+{
+  GimpItem *target = GIMP_ITEM (layer);
+  gboolean  value;
+
+  if (g_str_equal (r->command, "layer.setVisibility"))
+    {
+      if (! get_bool (r->args, "visible", &value))
+        return invalid (r, "visible");
+      if (gimp_item_get_visible (target) == value)
+        return TRUE;
+      if (! gimp_item_set_visible (target, value, TRUE))
+        return fail (r, "TARGET_LOCKED", "Layer visibility is locked", "layerId");
+    }
+  else
+    {
+      target = component (r, layer);
+      if (! target)
+        return FALSE;
+      if (! get_bool (r->args, "locked", &value))
+        return invalid (r, "locked");
+      if (gimp_item_get_lock_content (target) == value)
+        return TRUE;
+      gimp_item_set_lock_content (target, value, FALSE);
+    }
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+history (Request *r)
+{
+  Document      *doc = r->doc;
+  GimpImage     *image = doc->image;
+  gboolean       redo = g_str_equal (r->command, "history.redo");
+  GimpUndoStack *stack;
+
+  cancel_interaction (doc);
+  stack = redo ? gimp_image_get_redo_stack (image) : gimp_image_get_undo_stack (image);
+  /* The native calls also return TRUE for an empty stack. */
+  if (gimp_undo_stack_peek (stack))
+    {
+      if (! (redo ? gimp_image_redo (image) : gimp_image_undo (image)))
+        return fail (r, "FAILED", "Cannot move through history", "history");
+      doc->revision++;
+    }
+  return TRUE;
+}
+
+static void
+start_interaction (Request     *r,
+                   const gchar *key,
+                   const gchar *prefix)
+{
+  r->doc->interaction = g_strdup_printf ("%s-%" G_GUINT64_FORMAT, prefix,
+                                         ++r->worker->next_interaction);
+  json_object_set_string_member (r->data, key, r->doc->interaction);
+}
+
+static gboolean
+check_interaction (Request     *r,
+                   const gchar *key,
+                   gboolean     active)
+{
+  if (! active || g_strcmp0 (r->doc->interaction, get_string (r->args, key)) != 0)
+    return fail (r, "STALE_INTERACTION", "No matching active interaction", key);
+
+  json_object_set_string_member (r->data, key, r->doc->interaction);
+  return TRUE;
+}
+
+static gboolean
+opacity_command (Request *r)
+{
+  Document *doc = r->doc;
+
+  if (! check_interaction (r, "gestureId", doc->opacity != NULL))
+    return FALSE;
+
+  if (g_str_equal (r->command, "opacity.update"))
+    {
+      gdouble value;
+
+      if (! get_number (r->args, "opacity", &value) || value < 0.0 || value > 1.0)
+        return invalid (r, "opacity");
+      gimp_next_opacity_update (doc->opacity, value);
+      json_object_set_double_member (r->data, "opacity", gimp_layer_get_opacity (doc->opacity_layer));
+    }
+  else if (g_str_equal (r->command, "opacity.cancel"))
+    {
+      cancel_interaction (doc);
+      json_object_set_boolean_member (r->data, "canceled", TRUE);
+    }
+  else
+    {
+      gboolean changed = gimp_layer_get_opacity (doc->opacity_layer) != doc->baseline;
+
+      g_clear_pointer (&doc->opacity, gimp_next_opacity_commit);
+      doc->opacity_layer = NULL;
+      g_clear_pointer (&doc->interaction, g_free);
+      if (changed)
+        doc->revision++;
+      json_object_set_boolean_member (r->data, "committed", changed);
+    }
+  return TRUE;
+}
+
+static gboolean
+parse_coords (JsonNode   *node,
+              GimpCoords *coords,
+              guint32    *time_ms)
+{
+  GimpCoords  defaults = GIMP_COORDS_DEFAULT_VALUES;
+  JsonObject *point;
+  gint64      time;
+
+  if (! node || ! JSON_NODE_HOLDS_OBJECT (node))
+    return FALSE;
+
+  point = json_node_get_object (node);
+  *coords = defaults;
+  if (! get_number (point, "x", &coords->x) ||
+      ! get_number (point, "y", &coords->y) ||
+      ! get_number (point, "pressure", &coords->pressure) ||
+      fabs (coords->x) > GIMP_MAX_IMAGE_SIZE || fabs (coords->y) > GIMP_MAX_IMAGE_SIZE ||
+      coords->pressure < 0.0 || coords->pressure > 1.0 ||
+      (json_object_has_member (point, "xtilt") &&
+       (! get_number (point, "xtilt", &coords->xtilt) || fabs (coords->xtilt) > 1.0)) ||
+      (json_object_has_member (point, "ytilt") &&
+       (! get_number (point, "ytilt", &coords->ytilt) || fabs (coords->ytilt) > 1.0)))
+    return FALSE;
+
+  if (time_ms)
+    {
+      if (! get_int (point, "timeMs", &time) || time < 0 || time > G_MAXUINT32)
+        return FALSE;
+      *time_ms = time;
+    }
+  return TRUE;
+}
+
+static gboolean
+paint_begin (Request   *r,
+             GimpLayer *layer)
+{
+  GimpItem    *target = component (r, layer);
+  GimpCoords   coords;
+  gdouble      size, hardness;
+  gboolean     pressure;
+  const gchar *color = "#ff00ff";
+  GError      *error = NULL;
+
+  if (! target)
+    return FALSE;
+  if (gimp_viewable_get_children (GIMP_VIEWABLE (target)))
+    return fail (r, "INVALID_TARGET", "Cannot paint a layer group", "component");
+  if (! get_number (r->args, "brushSize", &size) ||
+      ! get_number (r->args, "hardness", &hardness) ||
+      ! get_bool (r->args, "pressureToOpacity", &pressure))
+    return invalid (r, "brush");
+  if (! parse_coords (json_object_get_member (r->args, "coords"), &coords, NULL))
+    return invalid (r, "coords");
+  if (json_object_has_member (r->args, "colorHex"))
+    color = get_string (r->args, "colorHex");
+
+  r->doc->paint = gimp_next_paint_begin_with_color (r->worker->session, r->doc->image,
+                                                    GIMP_DRAWABLE (target), size, hardness,
+                                                    pressure, color, &coords, &error);
+  if (! r->doc->paint)
+    return native_error (r, error, "component");
+  start_interaction (r, "strokeId", "stroke");
+  return TRUE;
+}
+
+static gboolean
+paint_append (Request *r)
+{
+  typedef struct
+  {
+    GimpCoords coords;
+    guint32    time;
+  } Point;
+
+  JsonNode         *node = json_object_get_member (r->args, "points");
+  JsonArray        *points;
+  g_autofree Point *batch = NULL;
+  guint             i, count;
+
+  if (! node || ! JSON_NODE_HOLDS_ARRAY (node))
+    return invalid (r, "points");
+
+  points = json_node_get_array (node);
+  count = json_array_get_length (points);
+  batch = g_new (Point, count);
+  for (i = 0; i < count; i++)
+    {
+      if (! parse_coords (json_array_get_element (points, i), &batch[i].coords, &batch[i].time))
+        return invalid (r, "points");
+    }
+  for (i = 0; i < count; i++)
+    gimp_next_paint_append (r->doc->paint, &batch[i].coords, batch[i].time);
+  return TRUE;
+}
+
+static gboolean
+paint_command (Request *r)
+{
+  Document *doc = r->doc;
+
+  if (! check_interaction (r, "strokeId", doc->paint != NULL))
+    return FALSE;
+  if (g_str_equal (r->command, "paint.append"))
+    return paint_append (r);
+
+  if (g_str_equal (r->command, "paint.cancel"))
+    {
+      cancel_interaction (doc);
+      json_object_set_boolean_member (r->data, "canceled", TRUE);
+    }
+  else
+    {
+      g_clear_pointer (&doc->paint, gimp_next_paint_commit);
+      g_clear_pointer (&doc->interaction, g_free);
+      doc->revision++;
+      json_object_set_boolean_member (r->data, "committed", TRUE);
+    }
+  return TRUE;
+}
+
+static const gchar * const blur_props[] = { "std-dev-x", "std-dev-y" };
+
+static gboolean
+blur_values (Request *r,
+             gdouble *values)
+{
+  if (! get_number (r->args, "stdDevX", &values[0]))
+    return invalid (r, "stdDevX");
+  if (! get_number (r->args, "stdDevY", &values[1]))
+    return invalid (r, "stdDevY");
+  return TRUE;
+}
+
+static gboolean
+preview_begin (Request      *r,
+               GimpDrawable *drawable)
+{
+  const gchar *op = get_string (r->args, "operation");
+  const gchar *name = get_string (r->args, "name");
+  gdouble      values[2];
+  GError      *error = NULL;
+
+  if (! op || ! *op)
+    return invalid (r, "operation");
+  if (! name && json_object_has_member (r->args, "name"))
+    return invalid (r, "name");
+  if (! blur_values (r, values))
+    return FALSE;
+
+  r->doc->preview = gimp_next_filter_preview_begin (r->worker->session, drawable,
+                                                   op, name, blur_props, values,
+                                                   G_N_ELEMENTS (blur_props), &error);
+  if (! r->doc->preview)
+    return native_error (r, error, "operation");
+
+  /* Keep the preview out of snapshots until commit makes it persistent. */
+  gimp_drawable_filter_set_temporary (r->doc->preview, TRUE);
+  start_interaction (r, "previewId", "preview");
+  return TRUE;
+}
+
+static gboolean
+preview_command (Request *r)
+{
+  Document *doc = r->doc;
+
+  if (! check_interaction (r, "previewId", doc->preview != NULL))
+    return FALSE;
+  if (g_str_equal (r->command, "filter.previewUpdate"))
+    {
+      gdouble  values[2];
+      GError  *error = NULL;
+
+      if (! blur_values (r, values))
+        return FALSE;
+      if (! gimp_next_filter_preview_update_doubles (doc->preview, blur_props, values,
+                                                     G_N_ELEMENTS (blur_props), &error))
+        return native_error (r, error, "previewId");
+    }
+  else if (g_str_equal (r->command, "filter.previewAbort"))
+    {
+      cancel_interaction (doc);
+      json_object_set_boolean_member (r->data, "aborted", TRUE);
+    }
+  else
+    {
+      gboolean committed;
+
+      /* Native filter undo requires a non-temporary filter. */
+      gimp_drawable_filter_set_temporary (doc->preview, FALSE);
+      committed = gimp_next_filter_commit_live (doc->preview);
+      set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (doc->preview));
+      g_clear_object (&doc->preview);
+      g_clear_pointer (&doc->interaction, g_free);
+      if (! committed)
+        return fail (r, "FAILED", "Cannot commit live filter", "previewId");
+      doc->revision++;
+    }
+  return TRUE;
+}
+
+static gboolean
+change_filter (Request      *r,
+               GimpDrawable *drawable)
+{
+  GimpDrawableFilter *filter = lookup_filter (r, drawable);
+
+  if (! filter)
+    return FALSE;
+
+  set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (filter));
+  if (g_str_equal (r->command, "filter.setVisible"))
+    {
+      gboolean visible;
+
+      if (! get_bool (r->args, "visible", &visible))
+        return invalid (r, "visible");
+      if (visible == gimp_filter_get_active (GIMP_FILTER (filter)))
+        return TRUE;
+
+      /* 3.2.8's GIMP_UNDO_FILTER_MODIFIED does not store the active flag.
+       * Use the same active/update path as the native filter editor.
+       */
+      gimp_filter_set_active (GIMP_FILTER (filter), visible);
+      gimp_drawable_update (drawable, 0, 0, -1, -1);
+    }
+  else
+    {
+      gdouble  values[2];
+      GError  *error = NULL;
+
+      if (! blur_values (r, values))
+        return FALSE;
+      if (! gimp_next_filter_revise_doubles (filter, blur_props, values,
+                                             G_N_ELEMENTS (blur_props), &error))
+        return native_error (r, error, "filterId");
+    }
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+mutate (Request *r)
+{
+  Document    *doc = r->doc;
+  const gchar *cmd = r->command;
+  GimpLayer   *layer;
+
+  if (g_str_equal (cmd, "history.undo") || g_str_equal (cmd, "history.redo"))
+    return history (r);
+  if (g_str_equal (cmd, "document.close"))
+    {
+      cancel_interaction (doc);
+      json_object_set_boolean_member (r->data, "closed", TRUE);
+      return TRUE;
+    }
+  if (g_str_equal (cmd, "opacity.update") || g_str_equal (cmd, "opacity.cancel") ||
+      g_str_equal (cmd, "opacity.commit"))
+    return opacity_command (r);
+  if (g_str_equal (cmd, "paint.append") || g_str_equal (cmd, "paint.cancel") ||
+      g_str_equal (cmd, "paint.commit"))
+    return paint_command (r);
+  if (g_str_equal (cmd, "filter.previewUpdate") || g_str_equal (cmd, "filter.previewAbort") ||
+      g_str_equal (cmd, "filter.commitLive"))
+    return preview_command (r);
+
+  if (doc->interaction)
+    return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", doc->id);
+
+  if (! (g_str_equal (cmd, "layer.setVisibility") || g_str_equal (cmd, "layer.setLockContent") ||
+         g_str_equal (cmd, "opacity.begin") || g_str_equal (cmd, "paint.begin") ||
+         g_str_equal (cmd, "filter.previewBegin") || g_str_equal (cmd, "filter.revise") ||
+         g_str_equal (cmd, "filter.setVisible")))
+    return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
+
+  layer = lookup_layer (r);
+  if (! layer)
+    return FALSE;
+  if (g_str_equal (cmd, "opacity.begin"))
+    {
+      doc->opacity_layer = layer;
+      doc->baseline = gimp_layer_get_opacity (layer);
+      doc->opacity = gimp_next_opacity_begin (layer);
+      start_interaction (r, "gestureId", "gesture");
+      json_object_set_double_member (r->data, "baseline", doc->baseline);
+      return TRUE;
+    }
+  if (g_str_equal (cmd, "paint.begin"))
+    return paint_begin (r, layer);
+  if (g_str_equal (cmd, "filter.previewBegin"))
+    return preview_begin (r, GIMP_DRAWABLE (layer));
+  if (g_str_equal (cmd, "filter.revise") || g_str_equal (cmd, "filter.setVisible"))
+    return change_filter (r, GIMP_DRAWABLE (layer));
+  return change_layer (r, layer);
+}
+
+static gboolean
+dispatch (Request    *r,
+          JsonObject *envelope)
+{
+  Worker      *worker = r->worker;
+  const gchar *id = get_string (envelope, "document");
+  const gchar *session = get_string (envelope, "session");
+  JsonNode    *args = json_object_get_member (envelope, "arguments");
+  gint64       protocol, incarnation, revision = -1;
+  GArray      *damage;
+  gboolean     ok;
+
+  if (! get_int (envelope, "protocol", &protocol) || protocol != 1)
+    return fail (r, "UNSUPPORTED_PROTOCOL", "Expected protocol version 1", "protocol");
+  if (! get_string (envelope, "requestId"))
+    return invalid (r, "requestId");
+  if (! r->command)
+    return invalid (r, "command");
+  if (! args || ! JSON_NODE_HOLDS_OBJECT (args))
+    return invalid (r, "arguments");
+  r->args = json_node_get_object (args);
+
+  if (! worker->session_id)
+    worker->session_id = session && *session ? g_strdup (session) : g_uuid_string_random ();
+  if (session && *session && ! g_str_equal (session, worker->session_id))
+    return fail (r, "STALE_SESSION", "Session does not match this worker", "session");
+
+  if (g_str_equal (r->command, "session.ping"))
+    {
+      json_object_set_boolean_member (r->data, "pong", TRUE);
+      json_object_set_int_member (r->data, "protocol", 1);
+      json_object_set_string_member (r->data, "gimpVersion", GIMP_VERSION);
+      return TRUE;
+    }
+  if (g_str_equal (r->command, "document.open"))
+    return open_document (r);
+
+  r->doc = id ? g_hash_table_lookup (worker->documents, id) : NULL;
+  if (! r->doc || ! get_int (envelope, "incarnation", &incarnation) ||
+      incarnation < 1 || (guint64) incarnation != r->doc->incarnation)
+    return fail (r, "STALE_INCARNATION", "Document is closed or has changed", "incarnation");
+  if (json_object_has_member (envelope, "baseRevision") &&
+      (! get_int (envelope, "baseRevision", &revision) || revision < -1))
+    return invalid (r, "baseRevision");
+  if (revision >= 0 && (guint64) revision != r->doc->revision)
+    return fail (r, "STALE_REVISION", "Document revision has changed", "baseRevision");
+
+  if (g_str_equal (r->command, "document.snapshot"))
+    {
+      snapshot (r);
+      return TRUE;
+    }
+  if (g_str_equal (r->command, "projection.readRect"))
+    return read_rect (r);
+  if (g_str_equal (r->command, "document.saveCopy"))
+    {
+      if (r->doc->interaction)
+        return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
+      return save_copy (r);
+    }
+
+  damage = gimp_next_damage_start (r->doc->image);
+  ok = mutate (r);
+  finish_damage (r, damage);
+  if (! ok)
+    return FALSE;
+  if (g_str_equal (r->command, "document.close"))
+    {
+      g_hash_table_remove (worker->documents, id);
+      r->doc = NULL;
+    }
+  else if (! r->doc->interaction)
+    snapshot (r);
+  return TRUE;
+}
+
+/* The only clean EOF is between complete frames. */
+static gboolean
+read_exact (gpointer  buffer,
+            gsize     length,
+            gboolean *clean_eof)
+{
+  guchar *p = buffer;
+  gsize   offset = 0;
+
+  while (offset < length)
+    {
+      gssize n = read (0, p + offset, length - offset);
+
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        {
+          if (clean_eof && n == 0 && offset == 0)
+            *clean_eof = TRUE;
+          return FALSE;
+        }
+      offset += n;
+    }
+  return TRUE;
+}
+
+static gboolean
+write_exact (gint          fd,
+             gconstpointer buffer,
+             gsize         length)
+{
+  const guchar *p = buffer;
+  gsize         offset = 0;
+
+  while (offset < length)
+    {
+      gssize n = write (fd, p + offset, length - offset);
+
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        return FALSE;
+      offset += n;
+    }
+  return TRUE;
+}
+
+static gchar *
+encode_response (Request     *r,
+                 const gchar *request_id,
+                 gdouble      elapsed,
+                 gsize       *length)
+{
+  JsonBuilder   *builder = json_builder_new ();
+  JsonGenerator *generator = json_generator_new ();
+  JsonNode      *body = json_node_new (JSON_NODE_OBJECT);
+  JsonNode      *root;
+  gchar         *json;
+
+  json_builder_begin_object (builder);
+  json_builder_set_member_name (builder, "protocol");
+  json_builder_add_int_value (builder, 1);
+  json_builder_set_member_name (builder, "requestId");
+  json_builder_add_string_value (builder, request_id ? request_id : "");
+  json_builder_set_member_name (builder, "session");
+  json_builder_add_string_value (builder, r->worker->session_id ? r->worker->session_id : "");
+  json_builder_set_member_name (builder, "ok");
+  json_builder_add_boolean_value (builder, ! r->error);
+  json_builder_set_member_name (builder, "workerMs");
+  json_builder_add_double_value (builder, elapsed);
+  json_builder_set_member_name (builder, r->error ? "error" : "data");
+  json_node_set_object (body, r->error ? r->error : r->data);
+  json_builder_add_value (builder, body);
+  json_builder_end_object (builder);
+  root = json_builder_get_root (builder);
+  json_generator_set_root (generator, root);
+  json = json_generator_to_data (generator, length);
+  json_node_free (root);
+  g_object_unref (generator);
+  g_object_unref (builder);
+  return json;
+}
+
+static gboolean
+handle_frame (Worker      *worker,
+              gint         output,
+              const gchar *json,
+              guint32      json_len,
+              guint32      bin_len)
+{
+  gint64       start = g_get_monotonic_time ();
+  JsonParser  *parser = json_parser_new ();
+  JsonNode    *root = NULL;
+  Request      r = { 0 };
+  const gchar *request_id = NULL;
+  gchar       *response;
+  gsize        length;
+  gdouble      elapsed;
+  guint32      header[2];
+  gboolean     written;
+
+  r.worker = worker;
+  r.data = json_object_new ();
+  if (json_len && g_utf8_validate (json, json_len, NULL) &&
+      json_parser_load_from_data (parser, json, json_len, NULL))
+    root = json_parser_get_root (parser);
+  if (root && JSON_NODE_HOLDS_OBJECT (root))
+    {
+      JsonObject *envelope = json_node_get_object (root);
+
+      request_id = get_string (envelope, "requestId");
+      r.command = get_string (envelope, "command");
+      if (bin_len)
+        fail (&r, "INVALID_ARGUMENT", "This command takes no binary input", "bin_len");
+      else
+        dispatch (&r, envelope);
+    }
+  else
+    fail (&r, "INVALID_JSON", "Expected a UTF-8 JSON object", "json");
+
+  elapsed = (g_get_monotonic_time () - start) / 1000.0;
+  response = encode_response (&r, request_id, elapsed, &length);
+  if (length > MAX_JSON)
+    {
+      g_free (response);
+      g_clear_pointer (&r.error, json_object_unref);
+      fail (&r, "FRAME_TOO_LARGE", "Response JSON exceeds 4 MiB", "json");
+      response = encode_response (&r, request_id, elapsed, &length);
+    }
+
+  header[0] = GUINT32_TO_LE ((guint32) length);
+  header[1] = GUINT32_TO_LE (r.error ? 0 : r.length);
+  written = length <= MAX_JSON &&
+            write_exact (output, header, sizeof (header)) &&
+            write_exact (output, response, length) &&
+            (r.error || write_exact (output, r.pixels, r.length));
+  fflush (stdout);
+  g_free (response);
+  g_free (r.pixels);
+  g_clear_pointer (&r.error, json_object_unref);
+  json_object_unref (r.data);
+  g_object_unref (parser);
+  return written;
+}
+
+static gboolean
+serve (Worker *worker,
+       gint    output)
+{
+  for (;;)
+    {
+      guint32           header[2];
+      guint32           json_len, bin_len, remaining;
+      gboolean          eof = FALSE;
+      g_autofree gchar *json = NULL;
+
+      if (! read_exact (header, sizeof (header), &eof))
+        return eof;
+
+      json_len = GUINT32_FROM_LE (header[0]);
+      bin_len = GUINT32_FROM_LE (header[1]);
+      if (json_len > MAX_JSON || bin_len > MAX_BINARY)
+        {
+          g_printerr ("Input frame exceeds protocol v1 limits\n");
+          return FALSE;
+        }
+      json = g_malloc (json_len + 1);
+      if (! read_exact (json, json_len, NULL))
+        return FALSE;
+      json[json_len] = '\0';
+
+      /* No v1 command consumes binary input. Drain it before reporting
+       * the error so the next header still starts at a frame boundary.
+       */
+      remaining = bin_len;
+      while (remaining)
+        {
+          guchar chunk[8192];
+          gsize  count = MIN (remaining, sizeof (chunk));
+
+          if (! read_exact (chunk, count, NULL))
+            return FALSE;
+          remaining -= count;
+        }
+      if (! handle_frame (worker, output, json, json_len, bin_len))
+        return FALSE;
+    }
+}
+
+int
+main (int    argc,
+      char **argv)
+{
+  Worker            worker = { 0 };
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *dir = NULL;
+  g_autofree gchar *cache = NULL;
+  gint              result = 1;
+  gint              output;
+
+  /* Reserve the original stdout exclusively for frames. Also redirect
+   * printf/g_print from libraries, including during startup and teardown.
+   */
+#ifdef G_OS_WIN32
+  _setmode (0, _O_BINARY);
+  _setmode (1, _O_BINARY);
+#else
+  signal (SIGPIPE, SIG_IGN);
+#endif
+  output = dup (1);
+  if (output < 0 || dup2 (2, 1) < 0)
+    {
+      g_printerr ("Cannot reserve protocol output: %s\n", g_strerror (errno));
+      return 1;
+    }
+
+  if (argc == 1)
+    dir = g_dir_make_tmp ("gimp-next-worker-XXXXXX", &error);
+  else if (argc == 3 && g_str_equal (argv[1], "--gimpdir") && *argv[2])
+    dir = g_canonicalize_filename (argv[2], NULL);
+  else
+    g_printerr ("Usage: gimp-next-worker [--gimpdir DIR]\n");
+  if (! dir)
+    goto out;
+
+  g_setenv ("GIMP3_DATADIR", M1_SOURCE_ROOT "/data", FALSE);
+  g_setenv ("GIMP3_SYSCONFDIR", M1_SOURCE_ROOT "/etc", FALSE);
+  cache = g_build_filename (dir, ".cache", NULL);
+  g_setenv ("XDG_CACHE_HOME", cache, TRUE);
+
+  worker.session = gimp_next_session_new (dir, &error);
+  if (worker.session)
+    {
+      worker.documents = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, free_document);
+      result = serve (&worker, output) ? 0 : 1;
+      g_hash_table_unref (worker.documents);
+      g_free (worker.session_id);
+      gimp_next_session_free (worker.session);
+    }
+
+out:
+  close (output);
+  if (error)
+    g_printerr ("%s\n", error->message);
+  if (dir && argc == 1)
+    {
+      g_autoptr (GFile) profile = g_file_new_for_path (dir);
+
+      if (! gimp_file_delete_recursive (profile, NULL))
+        g_printerr ("Cannot remove temporary profile %s\n", dir);
+    }
+  return result;
+}
