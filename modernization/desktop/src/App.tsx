@@ -10,8 +10,10 @@ import {
   DocumentSnapshot,
   EMPTY_TELEMETRY,
   Envelope,
+  ExportRecipe,
   FilterNode,
   FilterProperties,
+  HistogramResult,
   LayerNode,
   PaintCoord,
   RecoveryEntry,
@@ -19,6 +21,7 @@ import {
   TelemetryStats,
   WorkerStatus,
   WorkspacePrefs,
+  deleteExportRecipe,
   discardRecovery,
   docCommand,
   findLayerById,
@@ -27,9 +30,11 @@ import {
   getDefaultFixtures,
   getWorkerStatus,
   getWorkspacePrefs,
+  listExportRecipes,
   listRecoverable,
   pickDefaultLayer,
   restartWorker,
+  saveExportRecipe,
   saveRecoveryCheckpoint,
   saveWorkspacePrefs,
 } from "./protocol";
@@ -42,8 +47,10 @@ import {
 } from "./canvas/TileCanvasController";
 import { LayerTree } from "./components/LayerTree";
 import { EffectsInspector } from "./components/EffectsInspector";
+import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector } from "./components/TextInspector";
 import { ExportDialog, ExportRequest } from "./components/ExportDialog";
+import { ExportRecipesDialog } from "./components/ExportRecipesDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
@@ -115,6 +122,12 @@ export const App: React.FC = () => {
   const [sampledColor, setSampledColor] = useState<ColorSampleResult | null>(null);
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
   const [cropDeletePixels, setCropDeletePixels] = useState(false);
+  const [cloneSource, setCloneSource] = useState<{ x: number; y: number } | null>(null);
+  const [draftPathPoints, setDraftPathPoints] = useState<Array<{ x: number; y: number }>>([]);
+  const [bottomTab, setBottomTab] = useState<"layers" | "paths">("layers");
+  const [histogram, setHistogram] = useState<HistogramResult | null>(null);
+  const [recipes, setRecipes] = useState<ExportRecipe[]>([]);
+  const [recipesOpen, setRecipesOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
@@ -530,6 +543,7 @@ export const App: React.FC = () => {
     wandThreshold,
     wandSampleMerged,
     sampleScope,
+    cloneSource,
     translateActiveLayer,
     handleRectSelect,
     handleWandSelect,
@@ -548,6 +562,7 @@ export const App: React.FC = () => {
     wandThreshold,
     wandSampleMerged,
     sampleScope,
+    cloneSource,
     translateActiveLayer,
     handleRectSelect,
     handleWandSelect,
@@ -601,6 +616,17 @@ export const App: React.FC = () => {
       onCropRectChange: (rect) => {
         setCropRect(rect);
       },
+      onSetCloneSource: (pt) => {
+        setCloneSource(pt);
+        announce(`Clone/Heal source set to ${pt.x}, ${pt.y}`);
+      },
+      onAddPathPoint: (pt) => {
+        setDraftPathPoints((prev) => {
+          const next = [...prev, pt];
+          controllerRef.current?.setDraftPathPoints(next);
+          return next;
+        });
+      },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
         if (!st.doc || !st.activeTarget) return false;
@@ -609,7 +635,40 @@ export const App: React.FC = () => {
             ? "eraser"
             : st.tool === "pencil"
             ? "pencil"
+            : st.tool === "clone"
+            ? "clone"
+            : st.tool === "heal"
+            ? "heal"
             : "brush";
+        if ((paintTool === "clone" || paintTool === "heal") && !st.cloneSource) {
+          setBanner({
+            severity: "warning",
+            message: `Alt+click on the canvas first to set a ${paintTool} source point.`,
+          });
+          return false;
+        }
+        const strokeArgs: Record<string, unknown> = {
+          tool: paintTool,
+          layerId: st.activeTarget.layerId,
+          component: st.activeTarget.component,
+          brushSize: st.brushSize,
+          hardness: paintTool === "pencil" ? 1.0 : st.brushHardness,
+          pressureToOpacity: paintTool === "pencil" ? false : st.pressureToOpacity,
+          colorHex: st.brushColor,
+          coords: {
+            x: coord.x,
+            y: coord.y,
+            pressure: coord.pressure,
+            xtilt: coord.xtilt ?? 0,
+            ytilt: coord.ytilt ?? 0,
+          },
+        };
+        if ((paintTool === "clone" || paintTool === "heal") && st.cloneSource) {
+          strokeArgs.sourceX = st.cloneSource.x;
+          strokeArgs.sourceY = st.cloneSource.y;
+          strokeArgs.aligned = true;
+          strokeArgs.sampleMerged = false;
+        }
         const env = await docCommand<{
           strokeId: string;
           dirtyRegions?: DirtyRect[];
@@ -617,22 +676,7 @@ export const App: React.FC = () => {
           document: st.doc.document,
           incarnation: st.doc.incarnation,
           baseRevision: st.doc.revision,
-          arguments: {
-            tool: paintTool,
-            layerId: st.activeTarget.layerId,
-            component: st.activeTarget.component,
-            brushSize: st.brushSize,
-            hardness: paintTool === "pencil" ? 1.0 : st.brushHardness,
-            pressureToOpacity: paintTool === "pencil" ? false : st.pressureToOpacity,
-            colorHex: st.brushColor,
-            coords: {
-              x: coord.x,
-              y: coord.y,
-              pressure: coord.pressure,
-              xtilt: coord.xtilt ?? 0,
-              ytilt: coord.ytilt ?? 0,
-            },
-          },
+          arguments: strokeArgs,
         });
         recordCommandTiming("paint.begin", env);
         if (!env.ok || !env.data?.strokeId) {
@@ -788,6 +832,9 @@ export const App: React.FC = () => {
     void listRecoverable()
       .then((entries) => setRecoverable(entries))
       .catch(() => {});
+    void listExportRecipes()
+      .then((list) => setRecipes(list))
+      .catch(() => {});
   }, [refreshWorkerStatus]);
 
   // Periodic idle crash-recovery checkpoint for dirty documents (Section 8)
@@ -840,7 +887,9 @@ export const App: React.FC = () => {
         lower.endsWith(".png") ||
         lower.endsWith(".jpg") ||
         lower.endsWith(".jpeg") ||
-        lower.endsWith(".webp");
+        lower.endsWith(".webp") ||
+        lower.endsWith(".tif") ||
+        lower.endsWith(".tiff");
       const cmd = isRaster ? "document.importImage" : "document.open";
 
       setBusyCmd(true);
@@ -995,7 +1044,7 @@ export const App: React.FC = () => {
           quality: req.quality,
           matteHex: req.matteHex,
         };
-        if (req.format === "png") {
+        if (req.format === "png" || req.format === "tiff") {
           exportArgs.bitDepth = req.bitDepth;
         }
         const env = await docCommand<{
@@ -1356,6 +1405,291 @@ export const App: React.FC = () => {
     setCropRect(null);
     controllerRef.current?.setCropRect(null);
   }, []);
+
+  // M5: Histogram, Retained Links (A04), Export Recipes (W3/A06), Vector Paths
+  const handleRefreshHistogram = useCallback(async () => {
+    if (!doc) return;
+    const env = await docCommand<HistogramResult>("image.histogram", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      arguments: { scope: "merged", bins: 64 },
+    });
+    recordCommandTiming("image.histogram", env);
+    if (env.ok && env.data) {
+      setHistogram(env.data);
+    }
+  }, [doc, recordCommandTiming]);
+
+  const handlePlaceLinked = useCallback(async () => {
+    if (!doc) return;
+    const picked = await openDialog({
+      title: "Place Linked Asset (Retained Transform)",
+      multiple: false,
+      filters: [
+        { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"] },
+      ],
+    });
+    if (!picked || Array.isArray(picked)) return;
+    setBusyCmd(true);
+    try {
+      const env = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.placeLinked", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { path: picked, x: 0, y: 0 },
+      });
+      recordCommandTiming("layer.placeLinked", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce("Placed retained linked asset");
+      } else {
+        handleProtocolFailure("layer.placeLinked", env);
+      }
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleSetTransform = useCallback(
+    async (
+      layerId: string,
+      scaleX: number,
+      scaleY: number,
+      allowResample: boolean
+    ) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.setTransform", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, scaleX, scaleY, allowResample },
+      });
+      recordCommandTiming("layer.setTransform", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Scaled layer to ${Math.round(scaleX * 100)}%`);
+      } else {
+        handleProtocolFailure("layer.setTransform", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRepairLink = useCallback(
+    async (layerId: string) => {
+      if (!doc) return;
+      const picked = await openDialog({
+        title: "Locate Replacement Asset for Linked Layer",
+        multiple: false,
+        filters: [
+          { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"] },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.repairLink", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, path: picked },
+      });
+      recordCommandTiming("layer.repairLink", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Repaired linked layer source");
+      } else {
+        handleProtocolFailure("layer.repairLink", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRunRecipe = useCallback(
+    async (recipe: ExportRecipe) => {
+      if (!doc) return;
+      const destDir = await openDialog({
+        title: `Choose Output Folder for Recipe "${recipe.name}"`,
+        directory: true,
+        multiple: false,
+      });
+      if (!destDir || Array.isArray(destDir)) return;
+      setBusyCmd(true);
+      try {
+        const sep = destDir.endsWith("/") || destDir.endsWith("\\") ? "" : "/";
+        const env = await docCommand<{
+          revision: number;
+          outputs: Array<{
+            destPath: string;
+            scale: number;
+            width: number;
+            height: number;
+            bytes: number;
+          }>;
+        }>("export.recipeRun", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: {
+            source: {
+              kind: recipe.sourceKind,
+              ...(recipe.sourceKind !== "document" && recipe.sourceLayerId
+                ? { layerId: recipe.sourceLayerId }
+                : {}),
+            },
+            bounds:
+              recipe.boundsMode === "fixed"
+                ? {
+                    mode: "fixed",
+                    x: recipe.boundsX,
+                    y: recipe.boundsY,
+                    width: recipe.boundsWidth,
+                    height: recipe.boundsHeight,
+                  }
+                : { mode: recipe.boundsMode },
+            sampling: recipe.sampling,
+            trim: recipe.trim,
+            outputs: recipe.outputs.map((o) => ({
+              scale: o.scale,
+              destPath: `${destDir}${sep}${o.filename}`,
+              format: recipe.format,
+              quality: recipe.quality,
+              matteHex: recipe.matteHex,
+              ...(recipe.format === "png" || recipe.format === "tiff"
+                ? { bitDepth: recipe.bitDepth }
+                : {}),
+            })),
+          },
+        });
+        recordCommandTiming("export.recipeRun", env);
+        if (!env.ok || !env.data) {
+          handleProtocolFailure("export.recipeRun", env);
+          return;
+        }
+        setBanner({
+          severity: "info",
+          message: `Exported ${env.data.outputs.length} recipe output(s) (${env.data.outputs
+            .map((o) => `${o.width}×${o.height}`)
+            .join(", ")}) to ${destDir}.`,
+        });
+        announce(`Exported ${env.data.outputs.length} recipe outputs`);
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleCommitPath = useCallback(
+    async (closed: boolean) => {
+      if (!doc || draftPathPoints.length < 2) return;
+      const env = await docCommand<{
+        pathId: string;
+        snapshot: DocumentSnapshot;
+      }>("path.create", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: {
+          name: `Path ${(doc.paths?.length ?? 0) + 1}`,
+          points: draftPathPoints,
+          closed,
+        },
+      });
+      recordCommandTiming("path.create", env);
+      if (env.ok && env.data?.snapshot) {
+        setDraftPathPoints([]);
+        controllerRef.current?.setDraftPathPoints([]);
+        setBottomTab("paths");
+        applySnapshot(env.data.snapshot);
+        announce("Created vector path");
+      } else {
+        handleProtocolFailure("path.create", env);
+      }
+    },
+    [announce, applySnapshot, doc, draftPathPoints, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handlePathToSelection = useCallback(
+    async (pathId: string) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("path.toSelection", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { pathId, mode: "replace" },
+      });
+      recordCommandTiming("path.toSelection", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Converted path to selection");
+      } else {
+        handleProtocolFailure("path.toSelection", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleStrokePath = useCallback(
+    async (pathId: string) => {
+      if (!doc || !activeLayer) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("path.stroke", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: {
+          pathId,
+          layerId: activeLayer.id,
+          colorHex: brushColor,
+          lineWidth: Math.max(1, Math.min(200, Math.round(brushSize / 4))),
+        },
+      });
+      recordCommandTiming("path.stroke", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Stroked path onto active layer");
+      } else {
+        handleProtocolFailure("path.stroke", env);
+      }
+    },
+    [activeLayer, announce, applySnapshot, brushColor, brushSize, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleDeletePath = useCallback(
+    async (pathId: string) => {
+      if (!doc) return;
+      const env = await docCommand<{ snapshot: DocumentSnapshot }>("path.delete", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { pathId },
+      });
+      recordCommandTiming("path.delete", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot);
+        announce("Deleted path");
+      } else {
+        handleProtocolFailure("path.delete", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
 
   const handleCloseDoc = useCallback(
     async (targetDocId: string) => {
@@ -2436,6 +2770,74 @@ export const App: React.FC = () => {
         run: () => setDiagnosticsOpen(true),
       },
       {
+        id: "file.placeLinked",
+        label: "Place Linked Asset (Retained Transform A04)…",
+        category: "File",
+        synonyms: ["place", "smart object", "link layer", "retained"],
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => void handlePlaceLinked(),
+      },
+      {
+        id: "file.recipes",
+        label: "Export Recipes & Batch Variants (W3 / A06)…",
+        category: "File",
+        synonyms: ["icons", "batch export", "scales", "nearest", "variants"],
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => setRecipesOpen(true),
+      },
+      {
+        id: "tool.clone",
+        label: "Clone Tool (Alt+click sets source)",
+        category: "Tools",
+        synonyms: ["stamp", "clone stamp", "repair"],
+        shortcut: "S",
+        enabled: true,
+        run: () => setTool("clone"),
+      },
+      {
+        id: "tool.heal",
+        label: "Healing Brush Tool (Alt+click sets source)",
+        category: "Tools",
+        synonyms: ["healing", "retouch", "spot"],
+        shortcut: "J",
+        enabled: true,
+        run: () => setTool("heal"),
+      },
+      {
+        id: "tool.pen",
+        label: "Pen / Vector Path Tool",
+        category: "Tools",
+        synonyms: ["bezier", "vector", "path"],
+        shortcut: "N",
+        enabled: true,
+        run: () => setTool("pen"),
+      },
+      {
+        id: "fx.curves",
+        label: "Preview Live Curves Adjustment (16-bit Spline)",
+        category: "Effects",
+        synonyms: ["gimp:curves", "tone curve", "contrast", "histogram", "w2"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        disabledReason: blurPreview
+          ? "Live effect preview already active"
+          : "Select a raster layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind === "layer") {
+            void handleRefreshHistogram();
+            void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", {
+              channel: "value",
+              points: [
+                [0, 0],
+                [0.5, 0.58],
+                [1, 1],
+              ],
+            });
+          }
+        },
+      },
+      {
         id: "view.inspectCycle",
         label: "Cycle Inspect Edges Backdrop (Checker / White / Black / Garment)",
         category: "View",
@@ -2755,7 +3157,9 @@ export const App: React.FC = () => {
       handleDeleteLayer,
       handleDuplicateLayer,
       handleMaskBackground,
+      handlePlaceLinked,
       handleRedo,
+      handleRefreshHistogram,
       handleRestartWorker,
       handleSaveCopy,
       handleSaveProject,
@@ -2827,11 +3231,22 @@ export const App: React.FC = () => {
           handleCancelCrop();
           return;
         }
+        if (draftPathPoints.length > 0) {
+          e.preventDefault();
+          setDraftPathPoints([]);
+          controllerRef.current?.setDraftPathPoints([]);
+          return;
+        }
       }
 
       if (e.key === "Enter" && cropRect && !isEditableField(e.target)) {
         e.preventDefault();
         void handleCommitCrop();
+        return;
+      }
+      if (e.key === "Enter" && draftPathPoints.length >= 2 && !isEditableField(e.target)) {
+        e.preventDefault();
+        void handleCommitPath(true);
         return;
       }
 
@@ -2943,6 +3358,9 @@ export const App: React.FC = () => {
         else if (k === "b") setTool("brush");
         else if (k === "e") setTool("eraser");
         else if (k === "p") setTool("pencil");
+        else if (k === "s") setTool("clone");
+        else if (k === "j") setTool("heal");
+        else if (k === "n") setTool("pen");
         else if (k === "i") setTool("eyedropper");
         else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
@@ -2977,11 +3395,13 @@ export const App: React.FC = () => {
     compatOpen,
     cropRect,
     doc,
+    draftPathPoints,
     exportOpen,
     handleAbortBlurPreview,
     handleBrowseOpen,
     handleCancelCrop,
     handleCommitCrop,
+    handleCommitPath,
     handleCreateLayer,
     handleDuplicateLayer,
     handleRedo,
@@ -3080,9 +3500,27 @@ export const App: React.FC = () => {
             className="btn btn-secondary"
             disabled={!doc || busyCmd}
             onClick={() => setExportOpen(true)}
-            title="Export PNG, JPEG, or WebP (⇧⌘E)"
+            title="Export PNG, TIFF, JPEG, or WebP (⇧⌘E)"
           >
             Export…
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!doc || busyCmd}
+            onClick={() => setRecipesOpen(true)}
+            title="Multi-scale Export Recipes (W3 / A06)"
+          >
+            Recipes
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!doc || busyCmd}
+            onClick={() => void handlePlaceLinked()}
+            title="Place retained linked asset (A04)"
+          >
+            Place…
           </button>
           <button
             type="button"
@@ -3125,13 +3563,25 @@ export const App: React.FC = () => {
         </div>
 
         <div className="options-group">
-          {(tool === "brush" || tool === "eraser" || tool === "pencil") && (
+          {(tool === "brush" ||
+            tool === "eraser" ||
+            tool === "pencil" ||
+            tool === "clone" ||
+            tool === "heal") && (
             <>
               <span className="inline-label">
                 {tool === "eraser"
                   ? "Eraser"
                   : tool === "pencil"
                   ? "Pencil"
+                  : tool === "clone"
+                  ? cloneSource
+                    ? `Clone (${cloneSource.x},${cloneSource.y})`
+                    : "Clone (Alt+click source)"
+                  : tool === "heal"
+                  ? cloneSource
+                    ? `Heal (${cloneSource.x},${cloneSource.y})`
+                    : "Heal (Alt+click source)"
                   : "Brush"}
               </span>
               <label htmlFor="opt-brush-size" className="inline-label">
@@ -3231,6 +3681,46 @@ export const App: React.FC = () => {
             <span className="inline-label">
               Click canvas to place live editable Type layer
             </span>
+          )}
+
+          {tool === "pen" && (
+            <>
+              <span className="inline-label tabular">
+                Pen ({draftPathPoints.length} pts)
+              </span>
+              {draftPathPoints.length >= 2 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyCmd}
+                    onClick={() => void handleCommitPath(true)}
+                  >
+                    Create Closed Path
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyCmd}
+                    onClick={() => void handleCommitPath(false)}
+                  >
+                    Open Path
+                  </button>
+                </>
+              )}
+              {draftPathPoints.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setDraftPathPoints([]);
+                    controllerRef.current?.setDraftPathPoints([]);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </>
           )}
 
           {tool === "eyedropper" && (
@@ -3512,6 +4002,36 @@ export const App: React.FC = () => {
               onClick={() => setTool("pencil")}
             >
               P
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "clone" ? "is-active" : ""}`}
+              aria-label="Clone tool (S)"
+              aria-pressed={tool === "clone"}
+              title="Clone Stamp (S · Alt+click sets source)"
+              onClick={() => setTool("clone")}
+            >
+              S
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "heal" ? "is-active" : ""}`}
+              aria-label="Heal tool (J)"
+              aria-pressed={tool === "heal"}
+              title="Healing Brush (J · Alt+click sets source)"
+              onClick={() => setTool("heal")}
+            >
+              J
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "pen" ? "is-active" : ""}`}
+              aria-label="Pen Vector Path tool (N)"
+              aria-pressed={tool === "pen"}
+              title="Pen / Vector Paths (N)"
+              onClick={() => setTool("pen")}
+            >
+              N
             </button>
             <button
               type="button"
@@ -4206,12 +4726,25 @@ export const App: React.FC = () => {
                 />
               )}
 
+              {activeLayer && (activeLayer.kind === "link" || activeLayer.kind === "layer") && (
+                <LinkLayerInspector
+                  layer={activeLayer}
+                  busy={busyCmd}
+                  onSetTransform={(id, sx, sy, resample) =>
+                    void handleSetTransform(id, sx, sy, resample)
+                  }
+                  onRepairLink={(id) => void handleRepairLink(id)}
+                />
+              )}
+
               <EffectsInspector
                 layer={activeLayer}
                 selectedFilter={selectedFilter}
                 activePreviewId={blurPreview?.previewId ?? null}
                 previewLayerId={blurPreview?.layerId ?? null}
+                histogram={histogram}
                 busy={busyCmd}
+                onRefreshHistogram={() => void handleRefreshHistogram()}
                 onStartPreview={(layerId, op, name, props) =>
                   void handleStartEffectPreview(layerId, op, name, props)
                 }
@@ -4270,7 +4803,26 @@ export const App: React.FC = () => {
               className="inspector-bottom"
             >
               <div className="layers-header">
-                <h2 className="section-title">Layers</h2>
+                <div className="panel-tab-row" role="tablist" aria-label="Inspector bottom panels">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bottomTab === "layers"}
+                    className={`btn btn-ghost ${bottomTab === "layers" ? "is-active" : ""}`}
+                    onClick={() => setBottomTab("layers")}
+                  >
+                    Layers
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bottomTab === "paths"}
+                    className={`btn btn-ghost ${bottomTab === "paths" ? "is-active" : ""}`}
+                    onClick={() => setBottomTab("paths")}
+                  >
+                    Paths ({doc?.paths?.length ?? 0})
+                  </button>
+                </div>
                 {doc && (
                   <span className="meta-dim tabular">
                     Rev {doc.revision} · Undo {doc.history.undoDepth} / Redo{" "}
@@ -4279,45 +4831,97 @@ export const App: React.FC = () => {
                 )}
               </div>
               <div className="layers-scroll scroller">
-                <LayerTree
-                  documentId={doc?.document ?? null}
-                  incarnation={doc?.incarnation ?? 0}
-                  revision={doc?.revision ?? 0}
-                  layers={doc?.layers ?? []}
-                  target={activeTarget}
-                  selectedIds={selectedIds}
-                  selectedFilterId={activeTab?.selectedFilterId ?? null}
-                  disabled={busyCmd}
-                  onSelectTarget={handleSelectTarget}
-                  onToggleVisibility={(id, vis) =>
-                    void handleToggleVisibility(id, vis)
-                  }
-                  onRenameLayer={(id, next) => void handleRenameLayer(id, next)}
-                  onReorderLayer={(id, dir) => void handleReorderLayer(id, dir)}
-                  onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
-                  onDeleteLayer={(id) => void handleDeleteLayer(id)}
-                  onToggleFilterVisible={(layerId, filterId, vis) =>
-                    void handleToggleFilterVisible(layerId, filterId, vis)
-                  }
-                  onRemoveFilter={(layerId, filterId) =>
-                    void handleRemoveFilter(layerId, filterId)
-                  }
-                  onSelectFilter={(layerId, fx) => {
-                    if (!doc) return;
-                    setTabs((prev) =>
-                      prev.map((t) =>
-                        t.snapshot.document === doc.document
-                          ? {
-                              ...t,
-                              target: { layerId, component: "layer" },
-                              selectedIds: [layerId],
-                              selectedFilterId: fx.id,
-                            }
-                          : t
-                      )
-                    );
-                  }}
-                />
+                {bottomTab === "layers" ? (
+                  <LayerTree
+                    documentId={doc?.document ?? null}
+                    incarnation={doc?.incarnation ?? 0}
+                    revision={doc?.revision ?? 0}
+                    layers={doc?.layers ?? []}
+                    target={activeTarget}
+                    selectedIds={selectedIds}
+                    selectedFilterId={activeTab?.selectedFilterId ?? null}
+                    disabled={busyCmd}
+                    onSelectTarget={handleSelectTarget}
+                    onToggleVisibility={(id, vis) =>
+                      void handleToggleVisibility(id, vis)
+                    }
+                    onRenameLayer={(id, next) => void handleRenameLayer(id, next)}
+                    onReorderLayer={(id, dir) => void handleReorderLayer(id, dir)}
+                    onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
+                    onDeleteLayer={(id) => void handleDeleteLayer(id)}
+                    onToggleFilterVisible={(layerId, filterId, vis) =>
+                      void handleToggleFilterVisible(layerId, filterId, vis)
+                    }
+                    onRemoveFilter={(layerId, filterId) =>
+                      void handleRemoveFilter(layerId, filterId)
+                    }
+                    onSelectFilter={(layerId, fx) => {
+                      if (!doc) return;
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.snapshot.document === doc.document
+                            ? {
+                                ...t,
+                                target: { layerId, component: "layer" },
+                                selectedIds: [layerId],
+                                selectedFilterId: fx.id,
+                              }
+                            : t
+                        )
+                      );
+                    }}
+                  />
+                ) : (
+                  <div className="paths-panel">
+                    {!doc || !doc.paths || doc.paths.length === 0 ? (
+                      <p className="empty-hint">
+                        No vector paths yet. Use the Pen tool (N) to place points and press Enter.
+                      </p>
+                    ) : (
+                      <ul className="path-list">
+                        {doc.paths.map((pth) => (
+                          <li key={pth.id} className="path-row">
+                            <div>
+                              <strong>{pth.name}</strong>
+                              <div className="meta-dim tabular">
+                                {pth.strokeCount} stroke · {pth.anchorCount} anchors
+                              </div>
+                            </div>
+                            <div className="btn-group">
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                disabled={busyCmd}
+                                onClick={() => void handlePathToSelection(pth.id)}
+                                title="Convert vector path to selection"
+                              >
+                                Select
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                disabled={busyCmd || !activeLayer || activeLayer.kind === "group"}
+                                onClick={() => void handleStrokePath(pth.id)}
+                                title="Stroke path onto active layer"
+                              >
+                                Stroke
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn mini-btn"
+                                aria-label={`Delete path ${pth.name}`}
+                                disabled={busyCmd}
+                                onClick={() => void handleDeletePath(pth.id)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Layer Footer Action Bar (Section 4) */}
@@ -4431,6 +5035,27 @@ export const App: React.FC = () => {
           doc={doc}
           onClose={() => setExportOpen(false)}
           onExport={(req) => void handleExportImage(req)}
+        />
+      )}
+
+      {doc && (
+        <ExportRecipesDialog
+          open={recipesOpen}
+          doc={doc}
+          recipes={recipes}
+          busy={busyCmd}
+          onClose={() => setRecipesOpen(false)}
+          onSaveRecipe={async (rec) => {
+            const next = await saveExportRecipe(rec);
+            setRecipes(next);
+            announce(`Saved export recipe ${rec.name}`);
+          }}
+          onDeleteRecipe={async (id) => {
+            const next = await deleteExportRecipe(id);
+            setRecipes(next);
+            announce("Deleted export recipe");
+          }}
+          onRunRecipe={handleRunRecipe}
         />
       )}
 

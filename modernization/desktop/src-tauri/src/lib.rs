@@ -1,8 +1,10 @@
 mod prefs;
+mod recipes;
 mod recovery;
 mod worker;
 
 use prefs::{load_prefs, save_prefs, WorkspacePrefs};
+use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
     discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
 };
@@ -35,6 +37,26 @@ fn get_workspace_prefs(app: AppHandle) -> WorkspacePrefs {
 #[tauri::command]
 fn save_workspace_prefs(app: AppHandle, prefs: WorkspacePrefs) -> Result<WorkspacePrefs, String> {
     save_prefs(&resolve_config_dir(&app), prefs)
+}
+
+#[tauri::command]
+fn recipes_list(app: AppHandle) -> Vec<ExportRecipe> {
+    load_recipes(&resolve_config_dir(&app))
+}
+
+#[tauri::command]
+fn recipes_upsert(app: AppHandle, recipe: ExportRecipe) -> Result<Vec<ExportRecipe>, String> {
+    upsert_recipe(&resolve_config_dir(&app), recipe)
+}
+
+#[tauri::command]
+fn recipes_delete(app: AppHandle, recipe_id: String) -> Result<Vec<ExportRecipe>, String> {
+    delete_recipe(&resolve_config_dir(&app), &recipe_id)
+}
+
+#[tauri::command]
+fn recipes_portable_json(recipe: ExportRecipe) -> Value {
+    portable_recipe_json(&recipe)
 }
 
 #[tauri::command]
@@ -294,6 +316,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_workspace_prefs,
             save_workspace_prefs,
+            recipes_list,
+            recipes_upsert,
+            recipes_delete,
+            recipes_portable_json,
             recovery_list,
             recovery_discard,
             recovery_checkpoint,
@@ -722,5 +748,165 @@ mod m3_recovery_rehearsal {
         assert_eq!(er_commit["ok"], true);
 
         host.shutdown();
+    }
+
+    #[test]
+    fn m5_host_curves_recipes_linked_and_paths() {
+        let work_dir = std::env::temp_dir().join("gimp-next-m5-host-e2e");
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("mkdir");
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "M5Host", "width": 64, "height": 64, "background": "#4080c0", "precision": "u16-non-linear" }),
+            )
+            .expect("create");
+        assert_eq!(created["ok"], true);
+        let doc_id = created["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let layer_id = created["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+
+        // 1. Histogram + Live Curves (W2)
+        let (hist, _, _) = host
+            .request(
+                "image.histogram",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "scope": "merged", "bins": 64 }),
+            )
+            .expect("histogram");
+        assert_eq!(hist["ok"], true, "histogram failed: {hist}");
+        assert_eq!(hist["data"]["bins"], 64);
+
+        let (c_prev, _, _) = host
+            .request(
+                "filter.previewBegin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "operation": "gimp:curves",
+                    "name": "Curves",
+                    "properties": { "channel": "value", "points": [[0.0, 0.0], [0.5, 0.7], [1.0, 1.0]] }
+                }),
+            )
+            .expect("curves preview");
+        assert_eq!(c_prev["ok"], true, "curves preview failed: {c_prev}");
+        let c_pid = c_prev["data"]["previewId"].as_str().unwrap().to_string();
+        let (c_commit, _, _) = host
+            .request("filter.commitLive", Some(&doc_id), Some(inc), None, json!({ "previewId": c_pid }))
+            .expect("curves commit");
+        assert_eq!(c_commit["ok"], true);
+        assert_eq!(c_commit["data"]["snapshot"]["layers"][0]["filters"][0]["operation"], "gimp:curves");
+
+        // 2. Export 16-bit TIFF + Export Recipe (W3/A06)
+        let tiff_path = work_dir.join("out16.tiff");
+        let (exp_tif, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": tiff_path.display().to_string(), "format": "tiff", "bitDepth": 16 }),
+            )
+            .expect("export tiff");
+        assert_eq!(exp_tif["ok"], true, "export tiff failed: {exp_tif}");
+        assert!(tiff_path.is_file());
+
+        let out1 = work_dir.join("r1.png");
+        let out2 = work_dir.join("r2.png");
+        let (rec_ok, _, _) = host
+            .request(
+                "export.recipeRun",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "source": { "kind": "layer", "layerId": layer_id },
+                    "bounds": { "mode": "fixed", "x": 0, "y": 0, "width": 32, "height": 32 },
+                    "sampling": "nearest",
+                    "outputs": [
+                        { "scale": 1.0, "destPath": out1.display().to_string(), "format": "png" },
+                        { "scale": 2.0, "destPath": out2.display().to_string(), "format": "png" }
+                    ]
+                }),
+            )
+            .expect("recipeRun");
+        assert_eq!(rec_ok["ok"], true, "recipeRun failed: {rec_ok}");
+        assert!(out1.is_file() && out2.is_file());
+
+        // Missing target must fail with MISSING_TARGET (A06)
+        let (rec_miss, _, _) = host
+            .request(
+                "export.recipeRun",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "source": { "kind": "group", "layerId": "layer-99999" },
+                    "outputs": [
+                        { "scale": 1.0, "destPath": work_dir.join("never.png").display().to_string(), "format": "png" }
+                    ]
+                }),
+            )
+            .expect("missing recipeRun");
+        assert_eq!(rec_miss["ok"], false);
+        assert_eq!(rec_miss["error"]["code"], "MISSING_TARGET");
+
+        // 3. Retained Link Layer (A04) + Vector Path
+        let (placed, _, _) = host
+            .request(
+                "layer.placeLinked",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "path": out1.display().to_string(), "name": "LinkedAsset", "x": 4, "y": 4 }),
+            )
+            .expect("placeLinked");
+        assert_eq!(placed["ok"], true, "placeLinked failed: {placed}");
+        let link_id = placed["data"]["layerId"].as_str().unwrap().to_string();
+        let (scaled, _, _) = host
+            .request(
+                "layer.setTransform",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": link_id, "scaleX": 0.2, "scaleY": 0.2 }),
+            )
+            .expect("setTransform");
+        assert_eq!(scaled["ok"], true);
+
+        let (pth, _, _) = host
+            .request(
+                "path.create",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "name": "Box",
+                    "points": [{ "x": 8, "y": 8 }, { "x": 48, "y": 8 }, { "x": 48, "y": 48 }],
+                    "closed": true
+                }),
+            )
+            .expect("path.create");
+        assert_eq!(pth["ok"], true, "path.create failed: {pth}");
+        let pid = pth["data"]["pathId"].as_str().unwrap().to_string();
+        let (p2s, _, _) = host
+            .request("path.toSelection", Some(&doc_id), Some(inc), None, json!({ "pathId": pid }))
+            .expect("path.toSelection");
+        assert_eq!(p2s["ok"], true);
+        assert_eq!(p2s["data"]["snapshot"]["selection"]["empty"], false);
+
+        host.shutdown();
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

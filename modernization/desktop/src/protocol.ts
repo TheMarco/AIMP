@@ -19,14 +19,71 @@ export interface FilterProperties {
   stdDev?: number;
   scale?: number;
   threshold?: number;
-  [key: string]: number | string | boolean | undefined;
+  channel?: "value" | "red" | "green" | "blue" | "alpha";
+  points?: Array<[number, number]>;
+  [key: string]: unknown;
 }
 
 export type SupportedFilterOp =
   | "gegl:gaussian-blur"
   | "gegl:exposure"
   | "gegl:levels"
-  | "gegl:unsharp-mask";
+  | "gegl:unsharp-mask"
+  | "gimp:curves";
+
+export interface LayerLinkInfo {
+  path: string;
+  broken: boolean;
+  scaleX: number;
+  scaleY: number;
+  originalWidth: number;
+  originalHeight: number;
+}
+
+export interface PathNode {
+  id: string;
+  name: string;
+  visible: boolean;
+  strokeCount: number;
+  anchorCount: number;
+}
+
+export interface HistogramResult {
+  scope: "merged" | "layer";
+  bins: number;
+  pixelCount: number;
+  value: number[];
+  red: number[];
+  green: number[];
+  blue: number[];
+  precision: string;
+}
+
+export interface RecipeOutputSpec {
+  scale: number;
+  filename: string;
+}
+
+export interface ExportRecipe {
+  id: string;
+  schema: number;
+  name: string;
+  sourceKind: "document" | "group" | "layer";
+  sourceLayerId: string | null;
+  sourceLabel: string;
+  boundsMode: "document" | "layer" | "fixed";
+  boundsX: number;
+  boundsY: number;
+  boundsWidth: number;
+  boundsHeight: number;
+  sampling: "nearest" | "linear" | "cubic";
+  format: "png" | "jpeg" | "webp" | "tiff";
+  quality: number;
+  bitDepth: number;
+  matteHex: string;
+  trim: boolean;
+  outputs: RecipeOutputSpec[];
+}
 
 export interface CompatibilityIssue {
   classification: "needs-resource" | "appearance-only" | "approximate" | "editable";
@@ -85,7 +142,7 @@ export interface LayerTextInfo {
 export interface LayerNode {
   id: string;
   name: string;
-  kind: "group" | "text" | "layer";
+  kind: "group" | "text" | "link" | "layer";
   mode?: string;
   offsetX: number;
   offsetY: number;
@@ -101,6 +158,7 @@ export interface LayerNode {
   maskApplied?: boolean;
   showMask?: boolean;
   text?: LayerTextInfo;
+  link?: LayerLinkInfo;
   filters: FilterNode[];
   children: LayerNode[];
 }
@@ -149,6 +207,7 @@ export interface DocumentSnapshot {
   compatibility?: CompatibilityReport;
   history: HistorySummary;
   layers: LayerNode[];
+  paths?: PathNode[];
 }
 
 export interface RecoveryEntry {
@@ -361,6 +420,24 @@ export async function saveWorkspacePrefs(
   prefs: WorkspacePrefs
 ): Promise<WorkspacePrefs> {
   return invoke<WorkspacePrefs>("save_workspace_prefs", { prefs });
+}
+
+export async function listExportRecipes(): Promise<ExportRecipe[]> {
+  return invoke<ExportRecipe[]>("recipes_list");
+}
+
+export async function saveExportRecipe(recipe: ExportRecipe): Promise<ExportRecipe[]> {
+  return invoke<ExportRecipe[]>("recipes_upsert", { recipe });
+}
+
+export async function deleteExportRecipe(recipeId: string): Promise<ExportRecipe[]> {
+  return invoke<ExportRecipe[]>("recipes_delete", { recipeId });
+}
+
+export async function getPortableRecipeJson(
+  recipe: ExportRecipe
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("recipes_portable_json", { recipe });
 }
 
 export async function listRecoverable(): Promise<RecoveryEntry[]> {

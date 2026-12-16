@@ -1192,6 +1192,47 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **Cross-platform interactive QA:** Linux WebKitGTK and Windows WebView2 builds are defined in `.github/workflows/modernization-ci.yml` but unexecuted on this macOS-only workstation; real pressure tablets and assistive technology (VoiceOver/NVDA/Orca) remain manual verification items.
 - **Next milestone (M5 · Professional artwork):** Complete **W2** (16-bit photograph workflow with Curves & histogram), **W3** (Export Recipes + multi-scale nearest/cubic batch export + **A06** group binding / missing-target refusal), **A04** (retained/linked asset transform round-trip `20% → 100%` or explicit resample-copy honesty based on native GIMP 3.2.8 `GimpLinkLayer` verification), Vector Paths, Clone & Heal tools, linked-resource repair, and **A11** keyboard/200%-scale accessibility suite.
 
+---
+
+## 29. M5 professional artwork evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Stock GIMP + Rust + TypeScript + Tauri 2 + A11 + full A15 W1/W3 gate)** on macOS Apple Silicon (`aarch64 darwin`). Completes **W2** (16-bit TIFF + live `gimp:curves` + authoritative histogram), **W3 + A06** (isolated-group multi-scale Export Recipes with strict ID binding & collision checks), **A04** (native `GimpLinkLayer` retained transform `20% → 100%` across XCF save/reopen + broken-link repair), **Clone & Heal**, **Vector Paths**, **A11** automated accessibility & 200%-scale layout audit, and **full A15** (both W1 and W3 offline on an isolated clean profile).
+
+### Engine & protocol expansion (64 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`, `modernization/protocol/protocol-v1.md`):** Added 9 new commands and extended paint, filter, import/export, and snapshot schemas (55 retained + 9 new = **64 commands**, zero upstream GIMP source modifications, strict GNU C89 `-Werror`):
+  - **W2 (16-bit TIFF + Histogram + Live `gimp:curves`):** Extended `document.importImage` (`.tif`/`.tiff` via `gegl:tiff-load`, auto-detecting `u16-non-linear`) and `document.exportImage` (`format: "tiff"`, 8/16-bit with `GeglMetadataHash` DPI + alpha + atomic `fsync`); added `image.histogram` (`16–256` bins, suppressing view-only `showMask` overlays without dirtying); added native live **`gimp:curves`** filter backed by `GimpCurvesConfig` (`channel`, `points`, multi-channel preservation across XCF save/reopen).
+  - **W3 + A06 (`export.recipeRun`):** Isolated temporary-image rendering of a bound group/layer over transparency (preserving group masks and live filters with zero sibling bleed and zero document mutation), `fixed`/`layer`/`document` bounds (including negative offsets and optional transparent trim), exact GEGL `nearest`/`linear`/`cubic` sampling, pre-write case-insensitive filename collision & source-alias rejection, and strict native ID binding returning `MISSING_TARGET` with zero files written when the bound target is deleted.
+  - **A04 (`layer.placeLinked`, `layer.setTransform`, `layer.repairLink`):** Native GIMP 3.2.8 **`GimpLinkLayer`** with in-process raster loader registration (`register_raster_loader`) and adapter-only broken-link XCF preservation (no upstream code changes). Scaling a linked asset `1.0 → 0.2 → Save XCF → Close → Reopen → 1.0` matches the fresh 100% render pixel-for-pixel; moving the external file opens cleanly with `broken: true` and cached preview, and `layer.repairLink` replaces the source preserving the retained transform matrix and offset. Plain raster layers return `RESAMPLE_REQUIRED` unless `allowResample: true`.
+  - **Clone & Heal (`paint.begin` `tool: "clone" | "heal"`):** Native `GimpClone` and `GimpHeal` with explicit `sourceX`/`sourceY`, optional `sourceLayerId`, `aligned`, and `sampleMerged`, single-step undo, and exact cancel restoration.
+  - **Vector Paths (`path.create`, `path.delete`, `path.toSelection`, `path.stroke` + `snapshot.paths`):** Native `GimpPath` + `GimpBezierStroke` persisted in XCF, convertible to selections and strokeable onto raster layers respecting locks.
+  - **Dynamic linkage audit (`otool -L`):** **zero `libgtk-3` / `libgdk-3` linkage** (`libgdk_pixbuf-2.0` and `libgegl-0.4` only).
+
+### Desktop professional workbench (`modernization/desktop/`) [observed]
+
+- **Rust Export Recipes store (`src-tauri/src/recipes.rs`):** Schema v1 atomic storage (`export-recipes.json`), case-insensitive collision validation, and portable JSON export stripping local paths and private layer IDs.
+- **Professional UI (`src/components/{EffectsInspector,ExportRecipesDialog,LinkLayerInspector,ExportDialog,LayerTree}.tsx`, `src/canvas/TileCanvasController.ts`, `src/App.tsx`):**
+  - Interactive SVG **Curves + live Histogram** editor inside `EffectsInspector` (click/drag control points, channel selector, Reset, Hold Compare).
+  - **Export Recipes** dialog (`Recipes` button / `⌘K`) with explicit stable-ID binding, missing-target repair alert (A06), multi-scale dimension preview, portable JSON copy, and folder run.
+  - **Retained Linked Asset** inspector (`Place…` + `LinkLayerInspector` with 20%/100% presets, Relink…, and explicit **Resample Copy** labeling for plain raster layers).
+  - **Clone (`S`) & Heal (`J`)** tools with `Alt+click` visible canvas source crosshair, **Pen (`N`)** vector path draft overlay, and **Layers | Paths** bottom inspector tabs.
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **18 / 18 PASS** (`G_DEBUG=fatal-warnings`) | All 9 suites × 2 pass: `m1-harness-f0` (`1.33 s`), `m1-stock-gimp-roundtrip` (`5.61 s`), `m1-worker-protocol` (`1.62 s`), `m1-fault-probes` (`2.74–3.82 s`), `m3-workflows` (`1.65 s`), `m4-acceptance` (`2.14 s`), **`m4-smoke-a15`** (`1.48 s`, full W1 + W3 offline clean-profile isolation), **`m5-artwork`** (`1.60 s`, W2 16-bit TIFF + Curves + histogram + W3/A06 isolated recipes + A04 linked 20%→100% round-trip & broken-link repair + Clone/Heal + Vector Paths), and **`m5-a11-accessibility`** (`0.04 s`, 7 native `<dialog>`s, keyboard tree/splitter/F6 & 200%-scale scroll checks). |
+| Stock GIMP 3.2.8 cross-editor M5 check | **PASS** | Reference `_build-ref/app/gimp-console-3.2` opened M5-authored 16-bit XCF and confirmed `u16-non-linear`, live native `gimp:curves` filter, and native `SkyMaskPath` (`STOCK_GIMP_M5_VERIFY_OK`). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.40 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **14 / 14 PASS** (`2.38 s`) | Includes `recipes::tests::recipes_crud_collision_and_portable_export` and `m5_host_curves_recipes_linked_and_paths` E2E test. |
+| `pnpm tauri build --debug --no-bundle` + full A15 desktop smoke | **PASS** | `tsc --noEmit` + Vite (`528 ms`, `396.43 kB` JS / `21.76 kB` CSS) + Tauri 2 binary (`17.12 s`); full W1 + W3 + desktop binary clean-profile smoke test verified with untouched stock GIMP profile. |
+
+### Remaining untested items & next milestone (M6) [untested]
+
+- **Manual hardware & assistive QA:** VoiceOver/NVDA/Orca screen-reader walkthrough, physical tablet tilt/pressure testing across macOS/Linux/Windows, and interactive 200% macOS/Windows display zoom screenshot review remain manual gates.
+- **Next milestone (M6 · Optional local assistance):** Implement **W4** and **A12** behind an explicit capability flag (`local-assist` disabled by default): local/configurable provider settings (defaulting offline/disabled, zero implicit network calls), **Repair with model** crop/mask selection preview, background job execution keeping other layers responsive, candidate strip comparison without modifying history, alignment check if source pixels changed while job ran, single-undo named masked candidate insertion with offline redo using stored pixels, and full automated **A12** test coverage.
+
+
 
 
 

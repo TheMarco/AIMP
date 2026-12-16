@@ -24,6 +24,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_m3_workflows import Workflow, check_png, illustration  # noqa: E402
+from test_m5_artwork import decode_png, write_rgba_png  # noqa: E402
 
 
 def tree_digest(root: Path) -> list[tuple[str, str]]:
@@ -87,6 +88,34 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
                 exp = wf.call("document.exportImage", destPath=str(out_png), format="png", bitDepth=8)
                 assert exp["hasAlpha"] is True and exp["width"] == 450 and exp["height"] == 540
                 wf.call("document.close")
+
+                # Full A15: also verify W3 offline multi-scale nearest-neighbor icon export
+                icon_src = work_dir / "marker-src.png"
+                red = (220, 40, 60, 255)
+                write_rgba_png(
+                    icon_src,
+                    32,
+                    32,
+                    lambda x, y: red if 1 <= x < 31 and 1 <= y < 31 else (0, 0, 0, 0),
+                )
+                wf.call("document.importImage", path=str(icon_src))
+                icon_id = wf.state["layers"][0]["id"]
+                grp_id = wf.call("layer.create", name="marker-art", kind="group")["layerId"]
+                wf.call("layer.reorder", layerId=icon_id, parentId=grp_id, position=0)
+                m1 = work_dir / "marker.png"
+                m4 = work_dir / "marker@4x.png"
+                rec = wf.call(
+                    "export.recipeRun",
+                    source={"kind": "group", "layerId": grp_id},
+                    bounds={"mode": "fixed", "x": 0, "y": 0, "width": 32, "height": 32},
+                    sampling="nearest",
+                    outputs=[
+                        {"scale": 1.0, "destPath": str(m1), "format": "png"},
+                        {"scale": 4.0, "destPath": str(m4), "format": "png"},
+                    ],
+                )
+                assert [(o["width"], o["height"]) for o in rec["outputs"]] == [(32, 32), (128, 128)]
+                wf.call("document.close")
                 proc.stdin.close()
                 assert proc.stdout.read() == b""
                 assert proc.wait(timeout=15) == 0
@@ -94,9 +123,13 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
                 if proc.poll() is None:
                     proc.kill()
 
-        # Verify outputs & untouched stock GIMP profile
+        # Verify W1 + W3 outputs & untouched stock GIMP profile
         assert out_xcf.is_file() and out_xcf.read_bytes().startswith(b"gimp xcf")
         check_png(out_png, 8)
+        w1, h1, _ = decode_png(m1)
+        w4, h4, px4 = decode_png(m4)
+        assert (w1, h1, w4, h4) == (32, 32, 128, 128)
+        assert px4[0:4] == b"\x00\x00\x00\x00" and px4[(4 * 128 + 4) * 4 : (4 * 128 + 4) * 4 + 4] == bytes(red)
         assert source_png.read_bytes() == illustration(), "Source raster was altered"
         stock_after = tree_digest(stock_gimp_dir)
         assert stock_after == stock_before, f"Stock GIMP profile modified: {stock_before} -> {stock_after}"
@@ -119,7 +152,7 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
             assert err == b"", f"Desktop binary stderr under clean profile: {err!r}"
             assert tree_digest(stock_gimp_dir) == stock_before, "Desktop binary touched stock GIMP profile"
 
-    print("A15_W1_OFFLINE_CLEAN_PROFILE_SMOKE_PASS")
+    print("A15_W1_W3_OFFLINE_CLEAN_PROFILE_SMOKE_PASS")
 
 
 def main() -> None:

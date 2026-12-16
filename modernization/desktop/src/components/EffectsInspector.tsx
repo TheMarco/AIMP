@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   FilterNode,
   FilterProperties,
+  HistogramResult,
   LayerNode,
   SupportedFilterOp,
 } from "../protocol";
@@ -11,7 +12,9 @@ interface EffectsInspectorProps {
   selectedFilter: FilterNode | null;
   activePreviewId: string | null;
   previewLayerId: string | null;
+  histogram: HistogramResult | null;
   busy: boolean;
+  onRefreshHistogram: () => void;
   onStartPreview: (
     layerId: string,
     operation: SupportedFilterOp,
@@ -28,6 +31,12 @@ interface EffectsInspectorProps {
   ) => void;
   onClearSelectedFilter: () => void;
 }
+
+const DEFAULT_CURVE: Array<[number, number]> = [
+  [0, 0],
+  [0.5, 0.58],
+  [1, 1],
+];
 
 const OP_META: Record<
   SupportedFilterOp,
@@ -49,6 +58,10 @@ const OP_META: Record<
     label: "Sharpen (Unsharp Mask)",
     defaults: { stdDev: 3.0, scale: 0.8, threshold: 0.0 },
   },
+  "gimp:curves": {
+    label: "Curves",
+    defaults: { channel: "value", points: DEFAULT_CURVE },
+  },
 };
 
 function isSupportedOp(op: string): op is SupportedFilterOp {
@@ -60,7 +73,9 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   selectedFilter,
   activePreviewId,
   previewLayerId,
+  histogram,
   busy,
+  onRefreshHistogram,
   onStartPreview,
   onUpdatePreview,
   onCommitPreview,
@@ -74,6 +89,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   );
   const [linkedBlur, setLinkedBlur] = useState(true);
   const [comparing, setComparing] = useState(false);
+  const [dragPtIdx, setDragPtIdx] = useState<number | null>(null);
 
   useEffect(() => {
     if (selectedFilter && isSupportedOp(selectedFilter.operation) && !activePreviewId) {
@@ -108,6 +124,9 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
     setOp(nextOp);
     setProps({ ...OP_META[nextOp].defaults });
     if (selectedFilter) onClearSelectedFilter();
+    if (nextOp === "gimp:curves" || nextOp === "gegl:levels") {
+      onRefreshHistogram();
+    }
   };
 
   const identityPropsForCompare = (): FilterProperties => {
@@ -120,6 +139,14 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         return { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 };
       case "gegl:unsharp-mask":
         return { stdDev: 0.1, scale: 0, threshold: 0 };
+      case "gimp:curves":
+        return {
+          channel: props.channel ?? "value",
+          points: [
+            [0, 0],
+            [1, 1],
+          ],
+        };
     }
   };
 
@@ -171,6 +198,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               onChange={(e) => handleOpSelect(e.target.value as SupportedFilterOp)}
             >
               <option value="gegl:gaussian-blur">Gaussian Blur</option>
+              <option value="gimp:curves">Curves (16-bit Spline + Histogram)</option>
               <option value="gegl:exposure">Exposure</option>
               <option value="gegl:levels">Levels</option>
               <option value="gegl:unsharp-mask">Sharpen (Unsharp Mask)</option>
@@ -420,6 +448,176 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               </div>
             </>
           )}
+
+          {op === "gimp:curves" && (() => {
+            const pts: Array<[number, number]> =
+              Array.isArray(props.points) && props.points.length >= 2
+                ? (props.points as Array<[number, number]>)
+                : DEFAULT_CURVE;
+            const ch = (props.channel as "value" | "red" | "green" | "blue") ?? "value";
+            const histArr =
+              histogram
+                ? ch === "red"
+                  ? histogram.red
+                  : ch === "green"
+                  ? histogram.green
+                  : ch === "blue"
+                  ? histogram.blue
+                  : histogram.value
+                : [];
+            const maxBin = Math.max(1, ...histArr);
+            const W = 220;
+            const H = 136;
+
+            const handleSvgPointer = (
+              ev: React.PointerEvent<SVGSVGElement>,
+              isDown: boolean
+            ) => {
+              const rect = ev.currentTarget.getBoundingClientRect();
+              const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+              const ny = Math.max(0, Math.min(1, 1 - (ev.clientY - rect.top) / rect.height));
+              if (isDown) {
+                let nearest = -1;
+                let bestD = 0.08;
+                pts.forEach(([px, py], idx) => {
+                  const d = Math.hypot(px - nx, py - ny);
+                  if (d < bestD) {
+                    bestD = d;
+                    nearest = idx;
+                  }
+                });
+                if (nearest >= 0) {
+                  setDragPtIdx(nearest);
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                  return;
+                }
+                if (pts.length < 16) {
+                  const next = [...pts, [nx, ny] as [number, number]].sort(
+                    (a, b) => a[0] - b[0]
+                  );
+                  const addedIdx = next.findIndex((p) => p[0] === nx && p[1] === ny);
+                  setDragPtIdx(addedIdx);
+                  updateProp({ channel: ch, points: next });
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                }
+              } else if (dragPtIdx !== null) {
+                const next = pts.map((p, idx): [number, number] => {
+                  if (idx !== dragPtIdx) return p;
+                  const lo = idx === 0 ? 0 : pts[idx - 1][0] + 0.02;
+                  const hi = idx === pts.length - 1 ? 1 : pts[idx + 1][0] - 0.02;
+                  return [Math.max(lo, Math.min(hi, nx)), ny];
+                });
+                updateProp({ channel: ch, points: next });
+              }
+            };
+
+            const polyline = pts
+              .map(([x, y]) => `${(x * W).toFixed(1)},${((1 - y) * H).toFixed(1)}`)
+              .join(" ");
+
+            return (
+              <div className="curves-editor">
+                <div className="control-row" style={{ marginBottom: 6 }}>
+                  <label htmlFor="curve-chan" className="field-label">
+                    Channel
+                  </label>
+                  <select
+                    id="curve-chan"
+                    className="select-input"
+                    value={ch}
+                    onChange={(e) =>
+                      updateProp({
+                        channel: e.target.value as "value" | "red" | "green" | "blue",
+                        points: pts,
+                      })
+                    }
+                  >
+                    <option value="value">Value (Luma)</option>
+                    <option value="red">Red</option>
+                    <option value="green">Green</option>
+                    <option value="blue">Blue</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() =>
+                      updateProp({
+                        channel: ch,
+                        points: [
+                          [0, 0],
+                          [1, 1],
+                        ],
+                      })
+                    }
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                <svg
+                  className="curves-svg"
+                  viewBox={`0 0 ${W} ${H}`}
+                  role="application"
+                  aria-label="Curves control point graph — click to add or drag points"
+                  onPointerDown={(e) => handleSvgPointer(e, true)}
+                  onPointerMove={(e) => handleSvgPointer(e, false)}
+                  onPointerUp={() => setDragPtIdx(null)}
+                  onPointerCancel={() => setDragPtIdx(null)}
+                >
+                  {/* Histogram backdrop */}
+                  {histArr.length > 0 &&
+                    histArr.map((count, i) => {
+                      const bw = W / histArr.length;
+                      const bh = (count / maxBin) * (H - 4);
+                      return (
+                        <rect
+                          key={i}
+                          x={i * bw}
+                          y={H - bh}
+                          width={Math.max(1, bw - 0.3)}
+                          height={bh}
+                          fill="rgba(145, 191, 255, 0.22)"
+                        />
+                      );
+                    })}
+                  {/* Diagonal reference */}
+                  <line
+                    x1={0}
+                    y1={H}
+                    x2={W}
+                    y2={0}
+                    stroke="rgba(255,255,255,0.16)"
+                    strokeDasharray="3 3"
+                  />
+                  {/* Curve polyline */}
+                  <polyline
+                    fill="none"
+                    stroke="#91BFFF"
+                    strokeWidth={2}
+                    points={polyline}
+                  />
+                  {/* Control points */}
+                  {pts.map(([x, y], idx) => (
+                    <circle
+                      key={idx}
+                      cx={x * W}
+                      cy={(1 - y) * H}
+                      r={4.5}
+                      fill={idx === dragPtIdx ? "#FFFFFF" : "#91BFFF"}
+                      stroke="#18191B"
+                      strokeWidth={1.5}
+                    />
+                  ))}
+                </svg>
+                <div className="meta-dim tabular" style={{ marginTop: 4 }}>
+                  {pts.length} points ·{" "}
+                  {histogram
+                    ? `Histogram (${histogram.precision}, ${histogram.pixelCount.toLocaleString()} px)`
+                    : "Click graph to add/drag points"}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="blur-actions" style={{ marginTop: 8 }}>
             {isPreviewing ? (

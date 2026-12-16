@@ -160,7 +160,13 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     const isCollapsed = !!collapsed[node.id];
     const isRenaming = renamingId === node.id;
     const kindGlyph =
-      node.kind === "group" ? "G" : node.kind === "text" ? "T" : "L";
+      node.kind === "group"
+        ? "G"
+        : node.kind === "text"
+        ? "T"
+        : node.kind === "link"
+        ? "Lk"
+        : "L";
 
     return (
       <div
@@ -379,7 +385,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 fx.operation === "gegl:gaussian-blur" ||
                 fx.operation === "gegl:exposure" ||
                 fx.operation === "gegl:levels" ||
-                fx.operation === "gegl:unsharp-mask";
+                fx.operation === "gegl:unsharp-mask" ||
+                fx.operation === "gimp:curves";
               let summary = "";
               if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
                 summary = `${Number(fx.properties.stdDevX).toFixed(1)} px`;
@@ -392,6 +399,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 ).toFixed(2)}`;
               } else if (fx.operation === "gegl:unsharp-mask" && fx.properties.stdDev !== undefined) {
                 summary = `${Number(fx.properties.stdDev).toFixed(1)} px`;
+              } else if (fx.operation === "gimp:curves") {
+                const pts = Array.isArray(fx.properties.points) ? fx.properties.points.length : 2;
+                summary = `${String(fx.properties.channel ?? "value")} (${pts}pt)`;
               }
               return (
                 <div

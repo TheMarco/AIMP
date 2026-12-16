@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { DocumentSnapshot } from "../protocol";
 
 export interface ExportRequest {
-  format: "png" | "jpeg" | "webp";
+  format: "png" | "jpeg" | "webp" | "tiff";
   quality: number;
   matteHex: string;
   bitDepth: 8 | 16;
@@ -22,7 +22,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   onExport,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [format, setFormat] = useState<"png" | "jpeg" | "webp">("png");
+  const [format, setFormat] = useState<"png" | "jpeg" | "webp" | "tiff">("png");
   const [quality, setQuality] = useState(90);
   const [matteHex, setMatteHex] = useState("#ffffff");
   const [bitDepth, setBitDepth] = useState<8 | 16>(8);
@@ -76,15 +76,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               className="select-input"
               value={format}
               onChange={(e) =>
-                setFormat(e.target.value as "png" | "jpeg" | "webp")
+                setFormat(e.target.value as "png" | "jpeg" | "webp" | "tiff")
               }
             >
               <option value="png">PNG (Lossless · Transparent Alpha)</option>
+              <option value="tiff">TIFF (8/16-bit Lossless · Print / Photo)</option>
               <option value="jpeg">JPEG (Lossy · Matte Flattened)</option>
               <option value="webp">WebP (Alpha Supported)</option>
             </select>
 
-            {format === "png" && (
+            {(format === "png" || format === "tiff") && (
               <>
                 <label htmlFor="exp-bitdepth" className="field-label">
                   Bit depth
@@ -97,8 +98,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                     setBitDepth(parseInt(e.target.value, 10) as 8 | 16)
                   }
                 >
-                  <option value={8}>8-bit RGBA (sRGB)</option>
-                  <option value={16}>16-bit RGBA</option>
+                  <option value={8}>8-bit RGBA</option>
+                  <option value={16}>16-bit RGBA (High Precision)</option>
                 </select>
               </>
             )}

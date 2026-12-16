@@ -16,7 +16,9 @@ typedef enum
 {
   GIMP_NEXT_BRUSH,
   GIMP_NEXT_PENCIL,
-  GIMP_NEXT_ERASER
+  GIMP_NEXT_ERASER,
+  GIMP_NEXT_CLONE,
+  GIMP_NEXT_HEAL
 } GimpNextPaintTool;
 
 typedef struct
@@ -59,9 +61,32 @@ GimpImage * gimp_next_create_image       (GimpNextSession  *session,
 GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
+const gchar * gimp_next_raster_format    (const gchar       *path);
 GimpImage * gimp_next_import_image       (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
+
+/* The recipe fills width, height and bytes after validating the complete batch. */
+typedef struct
+{
+  const gchar *dest_path;
+  const gchar *format;
+  gint         quality;
+  const gchar *matte_hex;
+  gint         bit_depth;
+  gdouble      scale;
+  gint         width, height;
+  goffset      bytes;
+} GimpNextOutput;
+
+gboolean    gimp_next_export_recipe      (GimpImage           *image,
+                                          GimpLayer           *layer,
+                                          const GeglRectangle *bounds,
+                                          gboolean             trim,
+                                          GeglSamplerType      sampler,
+                                          GimpNextOutput      *outputs,
+                                          guint                count,
+                                          GError             **error);
 gboolean    gimp_next_export_image       (GimpImage        *image,
                                           const gchar      *dest_path,
                                           const gchar      *format,
@@ -94,6 +119,14 @@ void              gimp_next_opacity_update (GimpNextOpacity *gesture,
 void              gimp_next_opacity_cancel (GimpNextOpacity *gesture);
 void              gimp_next_opacity_commit (GimpNextOpacity *gesture);
 
+typedef struct
+{
+  GimpDrawable *drawable;
+  gint          x, y;
+  gboolean      aligned;
+  gboolean      sample_merged;
+} GimpNextPaintSource;
+
 /* Coordinates are in image space. Cancel and commit consume the stroke. */
 GimpNextPaint * gimp_next_paint_begin  (GimpNextSession   *session,
                                         GimpImage         *image,
@@ -125,6 +158,18 @@ GimpNextPaint * gimp_next_paint_begin_tool
                                         const gchar       *color_hex,
                                         const GimpCoords  *first_coords,
                                         GError           **error);
+GimpNextPaint * gimp_next_paint_begin_source
+                                       (GimpNextSession         *session,
+                                        GimpImage               *image,
+                                        GimpDrawable            *drawable,
+                                        GimpNextPaintTool        tool,
+                                        const GimpNextPaintSource *source,
+                                        gdouble                  brush_size,
+                                        gdouble                  hardness,
+                                        gboolean                 pressure_to_opacity,
+                                        const gchar             *color_hex,
+                                        const GimpCoords        *first_coords,
+                                        GError                 **error);
 void            gimp_next_paint_append (GimpNextPaint     *tx,
                                         const GimpCoords  *coords,
                                         guint32            time_ms);
@@ -140,6 +185,12 @@ GimpDrawableFilter * gimp_next_filter_preview_begin  (GimpNextSession     *sessi
                                                       const gdouble       *prop_doubles,
                                                       guint                n_props,
                                                       GError             **error);
+GimpDrawableFilter * gimp_next_filter_preview_config (GimpNextSession     *session,
+                                                      GimpDrawable        *drawable,
+                                                      const gchar         *op_name,
+                                                      const gchar         *undo_desc,
+                                                      GObject             *config,
+                                                      GError             **error);
 gboolean             gimp_next_filter_preview_update_doubles
                                                      (GimpDrawableFilter  *filter,
                                                       const gchar * const *prop_names,
@@ -154,6 +205,11 @@ gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filte
                                                       const gdouble       *prop_doubles,
                                                       guint                n_props,
                                                       GError             **error);
+
+guint64  gimp_next_histogram             (GimpImage           *image,
+                                          GimpLayer           *layer,
+                                          gint                 bins,
+                                          guint64              counts[4][256]);
 
 /* Sample straight RGBA before display quantization. NULL layer means merged. */
 #define GIMP_NEXT_MAX_SAMPLE_RADIUS 10

@@ -61,7 +61,7 @@ Error:
 }
 ```
 
-Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`, `IMPORTED_DOCUMENT`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
+Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`, `IMPORTED_DOCUMENT`, `MISSING_TARGET`, `RESAMPLE_REQUIRED`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
 
 ## Snapshot Schema
 
@@ -147,16 +147,19 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 - Item IDs derive from native GIMP IDs (`"layer-<gimp_item_id>"`, `"mask-<gimp_item_id>"`, `"filter-<gimp_drawable_filter_id>"`) so handles stay stable across reorders, snapshots, and undo/redo within a document incarnation.
 - `dirtyRegions` is an array of `{"x": int, "y": int, "width": int, "height": int}` in image coordinates captured from `GimpProjection::update` during the command.
 - Editable text layers (`kind: "text"`) include `"text": { "content": string, "font": string, "fontSize": number, "colorHex": "#rrggbb" }`.
+- Retained linked layers (`kind: "link"`) include `"link": { "path": string, "broken": bool, "scaleX": number, "scaleY": number, "originalWidth": int, "originalHeight": int }`.
+- Vector paths appear in top-level `"paths": [{ "id": "path-<id>", "name": string, "visible": bool, "strokeCount": int, "anchorCount": int }]`.
 
-## Supported Commands (M1.3 + M2 + M3 + M4: 55 Commands)
+## Supported Commands (M1.3–M5: 64 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
 | `session.ping` | `{}` | `{ pong: true, protocol: 1, gimpVersion }` |
 | `document.create` | `{ name?, width, height, precision?, background?, resolutionX?, resolutionY? }` | `{ document, incarnation, revision, snapshot }` |
 | `document.open` | `{ path }` | `{ document, incarnation, revision, snapshot }` |
-| `document.importImage` | `{ path }` (`.png`, `.jpg`/`.jpeg`, `.webp` via in-process GEGL) | `{ document, incarnation, revision, snapshot }` (`snapshot.imported: true`, `snapshot.path: ""`) |
-| `document.exportImage` | `{ destPath, format: "png"\|"jpeg"\|"webp", quality?, matteHex?, bitDepth? }` | `{ destPath, format, width, height, resolutionX, resolutionY, hasAlpha, bytes }` (atomic sibling temp + `fsync`, PNG `pHYs` DPI chunk, view overlays excluded, dirty/undo unchanged) |
+| `document.importImage` | `{ path }` (`.png`, `.jpg`/`.jpeg`, `.webp`, `.tif`/`.tiff` via in-process GEGL) | `{ document, incarnation, revision, snapshot }` (`snapshot.imported: true`, `snapshot.path: ""`) |
+| `document.exportImage` | `{ destPath, format: "png"\|"jpeg"\|"webp"\|"tiff", quality?, matteHex?, bitDepth? }` | `{ destPath, format, width, height, resolutionX, resolutionY, hasAlpha, bytes }` (atomic sibling temp + `fsync`, PNG/TIFF DPI metadata, view overlays excluded, dirty/undo unchanged) |
+| `export.recipeRun` | `{ source: { kind: "document"\|"group"\|"layer", layerId? }, bounds?: { mode, x?, y?, width?, height? }, sampling?: "nearest"\|"linear"\|"cubic", trim?, outputs: [{ scale, destPath, format?, quality?, matteHex?, bitDepth? }] }` | `{ revision, outputs: [{ destPath, format, scale, width, height, bytes }] }` (strict ID binding returning `MISSING_TARGET`, case-insensitive collision check, isolated group render, zero document mutation) |
 | `document.snapshot` | `{}` | `{ snapshot }` |
 | `document.save` | `{ destPath?, expectedRevision? }` | `{ destPath, savedRevision, snapshot }` (atomic sibling temp + `fsync`; blocks `PROTECTED_DOCUMENT` and `IMPORTED_DOCUMENT` without explicit new `destPath`; clears `dirty` for saved state) |
 | `document.saveCopy` | `{ destPath }` | `{ destPath, snapshot }` |
@@ -164,8 +167,12 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `image.setResolution` | `{ resolutionX, resolutionY }` (`1..=2400`) | `{ snapshot }` (pixels untouched) |
 | `image.resizeCanvas` | `{ width, height, offsetX?, offsetY? }` (centers existing content if offsets omitted) | `{ snapshot, dirtyRegions }` |
 | `image.crop` | `{ x, y, width, height, deletePixels?: bool }` (`deletePixels` defaults `false` = non-destructive canvas crop) | `{ snapshot, dirtyRegions }` |
+| `image.histogram` | `{ scope?: "merged"\|"layer", layerId?, bins? }` (`16..=256`, default `64`) | `{ scope, bins, pixelCount, value, red, green, blue, precision }` (authoritative, excludes view overlays) |
 | `color.sample` | `{ x, y, scope?: "merged"\|"layer", layerId?, radius? }` (`0..=10`) | `{ x, y, scope, radius, documentRgba, srgb8, srgbHex, outOfGamut, profile, precision }` (authoritative pre-quantization pixels, excludes view overlays) |
 | `layer.create` | `{ name?, kind?: "layer"\|"group", fill?: "transparent"\|"white"\|"black", parentId?, position? }` | `{ layerId, snapshot, dirtyRegions }` |
+| `layer.placeLinked` | `{ path, name?, x?, y? }` | `{ layerId, snapshot, dirtyRegions }` (native `GimpLinkLayer` retained asset) |
+| `layer.setTransform` | `{ layerId, scaleX, scaleY, allowResample? }` | `{ snapshot, dirtyRegions }` (non-destructive retained matrix on `link` layers; `RESAMPLE_REQUIRED` on raster unless `allowResample: true`) |
+| `layer.repairLink` | `{ layerId, path }` | `{ snapshot, dirtyRegions }` (replaces linked source preserving retained transform & offset) |
 | `layer.duplicate` | `{ layerId }` | `{ layerId, snapshot, dirtyRegions }` |
 | `layer.delete` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
 | `layer.rename` | `{ layerId, name }` | `{ snapshot, dirtyRegions }` |
@@ -174,6 +181,10 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `layer.translate` | `{ layerId, dx, dy }` | `{ snapshot, dirtyRegions }` |
 | `layer.alignCenter` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
 | `layer.addAlpha` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
+| `path.create` | `{ name?, points: [{ x, y, handleInX?, handleInY?, handleOutX?, handleOutY? }], closed? }` | `{ pathId, snapshot, dirtyRegions }` (native `GimpPath` persisted in XCF) |
+| `path.delete` | `{ pathId }` | `{ snapshot, dirtyRegions }` |
+| `path.toSelection` | `{ pathId, mode?: "replace"\|"add"\|"subtract"\|"intersect" }` | `{ snapshot, dirtyRegions }` |
+| `path.stroke` | `{ pathId, layerId, colorHex?, lineWidth? }` | `{ snapshot, dirtyRegions }` |
 | `layer.setVisibility` | `{ layerId, visible }` | `{ snapshot, dirtyRegions }` |
 | `layer.setLockContent` | `{ layerId, component: "layer"\|"mask", locked }` | `{ snapshot, dirtyRegions }` |
 | `layer.thumbnail` | `{ layerId, component: "layer"\|"mask", maxSize? }` | `{ layerId, component, width, height, stride, format: "RGBA8", revision }` + **raw RGBA8 binary payload** |
@@ -193,11 +204,11 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `opacity.update` | `{ gestureId, opacity }` | `{ gestureId, opacity, dirtyRegions }` |
 | `opacity.cancel` | `{ gestureId }` | `{ gestureId, canceled: true, snapshot, dirtyRegions }` |
 | `opacity.commit` | `{ gestureId }` | `{ gestureId, committed: bool, snapshot, dirtyRegions }` |
-| `paint.begin` | `{ tool?: "brush"\|"eraser"\|"pencil", layerId, component: "layer"\|"mask", brushSize, hardness, pressureToOpacity, colorHex?, coords: { x, y, pressure, xtilt?, ytilt? } }` | `{ strokeId, dirtyRegions }` (`eraser` on layer without alpha returns `NO_ALPHA_CHANNEL`) |
+| `paint.begin` | `{ tool?: "brush"\|"eraser"\|"pencil"\|"clone"\|"heal", layerId, component: "layer"\|"mask", brushSize, hardness, pressureToOpacity, colorHex?, sourceX?, sourceY?, sourceLayerId?, aligned?, sampleMerged?, coords: { x, y, pressure, xtilt?, ytilt? } }` | `{ strokeId, dirtyRegions }` (`eraser` on layer without alpha returns `NO_ALPHA_CHANNEL`; `clone`/`heal` require valid `sourceX`/`sourceY`) |
 | `paint.append` | `{ strokeId, points: [{ x, y, pressure, xtilt?, ytilt?, timeMs }] }` | `{ strokeId, dirtyRegions }` |
 | `paint.cancel` | `{ strokeId }` | `{ strokeId, canceled: true, snapshot, dirtyRegions }` |
 | `paint.commit` | `{ strokeId }` | `{ strokeId, committed: true, snapshot, dirtyRegions }` |
-| `filter.previewBegin` | `{ layerId, operation: "gegl:gaussian-blur"\|"gegl:exposure"\|"gegl:levels"\|"gegl:unsharp-mask", name?, properties? }` | `{ previewId, dirtyRegions }` |
+| `filter.previewBegin` | `{ layerId, operation: "gegl:gaussian-blur"\|"gegl:exposure"\|"gegl:levels"\|"gegl:unsharp-mask"\|"gimp:curves", name?, properties? }` | `{ previewId, dirtyRegions }` |
 | `filter.previewUpdate` | `{ previewId, properties? }` | `{ previewId, dirtyRegions }` |
 | `filter.previewAbort` | `{ previewId }` | `{ previewId, aborted: true, snapshot, dirtyRegions }` |
 | `filter.commitLive` | `{ previewId }` | `{ previewId, filterId, snapshot, dirtyRegions }` |

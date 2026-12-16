@@ -13,6 +13,9 @@ export type ActiveTool =
   | "brush"
   | "eraser"
   | "pencil"
+  | "clone"
+  | "heal"
+  | "pen"
   | "eyedropper"
   | "text"
   | "hand"
@@ -60,6 +63,8 @@ export interface CanvasCallbacks {
   onPlaceText: (x: number, y: number) => Promise<void>;
   onSampleColor: (x: number, y: number) => Promise<void>;
   onCropRectChange: (rect: CropRect | null) => void;
+  onSetCloneSource: (pt: { x: number; y: number }) => void;
+  onAddPathPoint: (pt: { x: number; y: number }) => void;
 }
 
 interface CachedTile {
@@ -213,6 +218,8 @@ export class TileCanvasController {
   private cropStartDocX = 0;
   private cropStartDocY = 0;
   private cropRect: CropRect | null = null;
+  private cloneSource: { x: number; y: number } | null = null;
+  private draftPathPoints: Array<{ x: number; y: number }> = [];
 
   private zoom = 1.0;
   private panX = 0;
@@ -398,6 +405,16 @@ export class TileCanvasController {
 
   public setCropRect(rect: CropRect | null): void {
     this.cropRect = rect;
+    this.scheduleDraw();
+  }
+
+  public setCloneSource(pt: { x: number; y: number } | null): void {
+    this.cloneSource = pt;
+    this.scheduleDraw();
+  }
+
+  public setDraftPathPoints(pts: Array<{ x: number; y: number }>): void {
+    this.draftPathPoints = pts;
     this.scheduleDraw();
   }
 
@@ -697,8 +714,32 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.tool === "pen" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.callbacks.onAddPathPoint({
+        x: Math.round(pt.x),
+        y: Math.round(pt.y),
+      });
+      return;
+    }
+
+    if ((this.tool === "clone" || this.tool === "heal") && ev.button === 0 && ev.altKey) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const src = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      this.cloneSource = src;
+      this.callbacks.onSetCloneSource(src);
+      this.scheduleDraw();
+      return;
+    }
+
     if (
-      (this.tool === "brush" || this.tool === "eraser" || this.tool === "pencil") &&
+      (this.tool === "brush" ||
+        this.tool === "eraser" ||
+        this.tool === "pencil" ||
+        this.tool === "clone" ||
+        this.tool === "heal") &&
       ev.button === 0
     ) {
       ev.preventDefault();
@@ -1546,9 +1587,54 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Brush / Eraser / Pencil size outline + center indicator
+    // Clone / Heal source crosshair overlay
+    if ((this.tool === "clone" || this.tool === "heal") && this.cloneSource) {
+      const sx = this.panX + this.cloneSource.x * this.zoom;
+      const sy = this.panY + this.cloneSource.y * this.zoom;
+      ctx.save();
+      ctx.strokeStyle = "#FFD086";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+      ctx.moveTo(sx - 11, sy);
+      ctx.lineTo(sx + 11, sy);
+      ctx.moveTo(sx, sy - 11);
+      ctx.lineTo(sx, sy + 11);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Pen tool draft Bezier path preview overlay
+    if (this.draftPathPoints.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = "#91BFFF";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      this.draftPathPoints.forEach((p, idx) => {
+        const px = this.panX + p.x * this.zoom;
+        const py = this.panY + p.y * this.zoom;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      for (const p of this.draftPathPoints) {
+        const px = this.panX + p.x * this.zoom;
+        const py = this.panY + p.y * this.zoom;
+        ctx.fillStyle = "#FFFFFF";
+        ctx.strokeStyle = "#18191B";
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+        ctx.strokeRect(px - 3, py - 3, 6, 6);
+      }
+      ctx.restore();
+    }
+
+    // Brush / Eraser / Pencil / Clone / Heal size outline + center indicator
     if (
-      (this.tool === "brush" || this.tool === "eraser" || this.tool === "pencil") &&
+      (this.tool === "brush" ||
+        this.tool === "eraser" ||
+        this.tool === "pencil" ||
+        this.tool === "clone" ||
+        this.tool === "heal") &&
       !this.spaceHeld &&
       !this.isPanning &&
       this.cursorDocX !== null &&

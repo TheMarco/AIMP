@@ -27,6 +27,8 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "image.setResolution",
     "image.resizeCanvas",
     "image.crop",
+    "image.histogram",
+    "export.recipeRun",
     "color.sample",
     "layer.create",
     "layer.duplicate",
@@ -37,8 +39,15 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.translate",
     "layer.alignCenter",
     "layer.addAlpha",
+    "layer.placeLinked",
+    "layer.setTransform",
+    "layer.repairLink",
     "layer.setVisibility",
     "layer.setLockContent",
+    "path.create",
+    "path.delete",
+    "path.toSelection",
+    "path.stroke",
     "text.create",
     "text.update",
     "select.rect",
@@ -135,9 +144,29 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
     }
 
     match command {
-        "document.open" | "document.importImage" => validate_abs_path(arguments.get("path"), "path"),
+        "document.open" | "document.importImage" | "layer.placeLinked" | "layer.repairLink" => {
+            validate_abs_path(arguments.get("path"), "path")
+        }
         "document.saveCopy" | "document.exportImage" => {
             validate_abs_path(arguments.get("destPath"), "destPath")
+        }
+        "export.recipeRun" => {
+            let outputs = arguments
+                .get("outputs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    HostError::new("INVALID_ARGUMENT", "Missing array field 'outputs'")
+                })?;
+            if outputs.is_empty() || outputs.len() > 16 {
+                return Err(HostError::new(
+                    "INVALID_ARGUMENT",
+                    "Recipe outputs must contain 1..=16 entries",
+                ));
+            }
+            for item in outputs {
+                validate_abs_path(item.get("destPath"), "outputs[].destPath")?;
+            }
+            Ok(())
         }
         "document.save" => {
             if let Some(dest) = arguments.get("destPath") {

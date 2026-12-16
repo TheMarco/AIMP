@@ -92,6 +92,27 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  test('m5-artwork',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_m5_artwork.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
+  test('m5-a11-accessibility',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_m5_a11_accessibility.py',
+      meson.project_source_root() / 'modernization/desktop',
+    ],
+    suite: 'modernization',
+    timeout: 60,
+  )
+
   # The crash and short-write probes require SIGKILL and RLIMIT_FSIZE.
   if not platform_windows
     test('m1-fault-probes',
