@@ -1,0 +1,92 @@
+{
+  "fixture": "F0",
+  "width": 1024,
+  "height": 768,
+  "xcf_sha256": "0eeeaf3098df04716d39c20988109af19e43b4b85d1e887ff7fffdddc93a5fdb",
+  "rgba_sha256": "33a68037e91bed2d93865226ff2a5c15f07adaf98368ddad0b18e5ed47fa52f0",
+  "rgba_bytes": 3145728,
+  "layers": [
+    {
+      "name": "Title",
+      "type": "TextLayer",
+      "width": 330,
+      "height": 60,
+      "offset": [
+        64,
+        650
+      ],
+      "opacity": 100.0,
+      "visible": true,
+      "has_mask": false,
+      "filters": []
+    },
+    {
+      "name": "OverlayGroup",
+      "type": "GroupLayer",
+      "width": 160,
+      "height": 120,
+      "offset": [
+        760,
+        80
+      ],
+      "opacity": 100.0,
+      "visible": true,
+      "has_mask": false,
+      "filters": [],
+      "children": [
+        {
+          "name": "Badge",
+          "type": "Layer",
+          "width": 160,
+          "height": 120,
+          "offset": [
+            760,
+            80
+          ],
+          "opacity": 89.99999761581421,
+          "visible": true,
+          "has_mask": false,
+          "filters": []
+        }
+      ]
+    },
+    {
+      "name": "Subject",
+      "type": "Layer",
+      "width": 512,
+      "height": 384,
+      "offset": [
+        180,
+        120
+      ],
+      "opacity": 85.00000238418579,
+      "visible": true,
+      "has_mask": true,
+      "filters": [
+        {
+          "name": "F0 Subject Blur",
+          "operation": "gegl:gaussian-blur",
+          "visible": true,
+          "properties": {
+            "std-dev-x": 3.0,
+            "std-dev-y": 3.0
+          }
+        }
+      ]
+    },
+    {
+      "name": "Background",
+      "type": "Layer",
+      "width": 1024,
+      "height": 768,
+      "offset": [
+        0,
+        0
+      ],
+      "opacity": 100.0,
+      "visible": true,
+      "has_mask": false,
+      "filters": []
+    }
+  ]
+}

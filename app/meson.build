@@ -153,6 +153,17 @@ gui_libapps = [
   libgimpwidgets,
 ]
 
+if get_option('modernization-harness')
+  # Resolve libapp_sources here, using the console flags and no main.c.
+  libapp_console = static_library('app-console',
+    libapp_sources,
+    include_directories: [ rootInclude, rootAppInclude ],
+    c_args: [ libapp_c_args, '-DGIMP_CONSOLE_COMPILATION' ],
+    dependencies: gimpconsole_deps,
+    link_with: [ console_libapps, app_libgimps ],
+  )
+endif
+
 # Executables
 
 if platform_windows

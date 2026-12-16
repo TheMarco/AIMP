@@ -1,0 +1,52 @@
+m1_harness_exe = executable('gimp-next-m1-harness',
+  'gimp_next_session.c',
+  'm1_harness.c',
+  include_directories: [ rootInclude, rootAppInclude ],
+  c_args: [
+    libapp_c_args,
+    '-DGIMP_CONSOLE_COMPILATION',
+    '-DM1_SOURCE_ROOT="@0@"'.format(meson.project_source_root()),
+  ],
+  dependencies: gimpconsole_deps,
+  link_with: [ libapp_console, console_libapps, app_libgimps ],
+  link_args: link_args,
+  win_subsystem: 'console',
+  install: false,
+)
+
+test('m1-harness-f0',
+  m1_harness_exe,
+  args: [
+    '--f0',             meson.project_source_root() / 'modernization/fixtures/f0/f0.xcf',
+    '--out-dir',        meson.current_build_dir() / 'm1-out',
+    '--ref-rgba',       meson.project_source_root() / 'modernization/fixtures/f0/f0-reference.rgba',
+    '--missing-op-xcf', meson.project_source_root() / 'modernization/fixtures/f0/f0-missing-op.xcf',
+  ],
+  env: [
+    'G_DEBUG=fatal-warnings',
+  ],
+  suite: 'modernization',
+  is_parallel: false,
+  priority: 100,
+  timeout: 120,
+)
+
+if meson.can_run_host_binaries()
+  test('m1-stock-gimp-roundtrip',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/fixtures/run_in_build_gimp.py',
+      meson.project_build_root(),
+      meson.project_source_root() / 'modernization/tests/verify_f0_roundtrip.py',
+    ],
+    env: [
+      'GIMP_NEXT_VERIFY_XCF='          + (meson.current_build_dir() / 'm1-out/f0-revised-2.xcf'),
+      'GIMP_NEXT_VERIFY_HARNESS_RGBA=' + (meson.current_build_dir() / 'm1-out/f0-revised-2-harness.rgba'),
+      'GIMP_NEXT_VERIFY_MERGED_RGBA='  + (meson.current_build_dir() / 'm1-out/f0-revised-2-merged.rgba'),
+    ],
+    suite: 'modernization',
+    is_parallel: false,
+    priority: 50,
+    timeout: 120,
+  )
+endif

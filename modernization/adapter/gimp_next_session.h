@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include <gio/gio.h>
+#include <gegl.h>
+#include "libgimpbase/gimpbase.h"
+#include "core/core-types.h"
+
+G_BEGIN_DECLS
+
+typedef struct _GimpNextSession GimpNextSession;
+typedef struct _GimpNextOpacity GimpNextOpacity;
+typedef struct _GimpNextPaint   GimpNextPaint;
+
+typedef struct
+{
+  gboolean      now;
+  GeglRectangle rect;
+} GimpNextDamage;
+
+#define GIMP_NEXT_ERROR (gimp_next_error_quark ())
+
+typedef enum
+{
+  GIMP_NEXT_ERROR_TARGET_LOCKED,
+  GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+  GIMP_NEXT_ERROR_FAILED
+} GimpNextError;
+
+GQuark gimp_next_error_quark (void);
+
+/* One session per worker process. Use the owning thread for every call.
+ * Close images and finish transactions before shutting the session down.
+ */
+GimpNextSession * gimp_next_session_new               (const gchar      *temp_gimpdir,
+                                                       GError          **error);
+void              gimp_next_session_free              (GimpNextSession  *session);
+void              gimp_next_session_clear_warnings    (GimpNextSession  *session);
+guint             gimp_next_session_get_warning_count (GimpNextSession  *session);
+const gchar     * gimp_next_session_get_warning       (GimpNextSession  *session,
+                                                       guint             index);
+
+/* Caller owns the opened image. Layer lookup returns a borrowed reference. */
+GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
+                                          const gchar      *path,
+                                          GError          **error);
+gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
+                                          GimpImage        *image,
+                                          const gchar      *dest_path,
+                                          GError          **error);
+GimpLayer * gimp_next_find_layer_by_name (GimpImage        *image,
+                                          const gchar      *name);
+
+/* Cancel and commit consume the gesture. Commit uses the last update. */
+GimpNextOpacity * gimp_next_opacity_begin  (GimpLayer       *layer);
+void              gimp_next_opacity_update (GimpNextOpacity *gesture,
+                                            gdouble          opacity);
+void              gimp_next_opacity_cancel (GimpNextOpacity *gesture);
+void              gimp_next_opacity_commit (GimpNextOpacity *gesture);
+
+/* Coordinates are in image space. Cancel and commit consume the stroke. */
+GimpNextPaint * gimp_next_paint_begin  (GimpNextSession   *session,
+                                        GimpImage         *image,
+                                        GimpDrawable      *drawable,
+                                        gdouble            brush_size,
+                                        gdouble            hardness,
+                                        gboolean           pressure_to_opacity,
+                                        const GimpCoords  *first_coords,
+                                        GError           **error);
+void            gimp_next_paint_append (GimpNextPaint     *tx,
+                                        const GimpCoords  *coords,
+                                        guint32            time_ms);
+void            gimp_next_paint_cancel (GimpNextPaint     *tx);
+void            gimp_next_paint_commit (GimpNextPaint     *tx);
+
+/* Unref the returned filter after abort or commit. Revision borrows it. */
+GimpDrawableFilter * gimp_next_filter_preview_begin  (GimpNextSession     *session,
+                                                      GimpDrawable        *drawable,
+                                                      const gchar         *op_name,
+                                                      const gchar         *undo_desc,
+                                                      const gchar * const *prop_names,
+                                                      const gdouble       *prop_doubles,
+                                                      guint                n_props,
+                                                      GError             **error);
+void                 gimp_next_filter_preview_abort  (GimpDrawableFilter  *filter);
+gboolean             gimp_next_filter_commit_live    (GimpDrawableFilter  *filter);
+gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filter,
+                                                      const gchar * const *prop_names,
+                                                      const gdouble       *prop_doubles,
+                                                      guint                n_props,
+                                                      GError             **error);
+
+void     gimp_next_projection_read_rgba8 (GimpImage           *image,
+                                          const GeglRectangle *rect,
+                                          guchar              *out_buf,
+                                          gint                 out_stride);
+gboolean gimp_next_export_merged_rgba8   (GimpNextSession     *session,
+                                          GimpImage           *image,
+                                          const GeglRectangle *rect,
+                                          guchar              *out_buf,
+                                          gint                 out_stride,
+                                          GError             **error);
+
+/* Stop recording before iterating over the GimpNextDamage array or
+ * releasing it with g_array_unref(). Keep the image alive until then.
+ */
+GArray * gimp_next_damage_start          (GimpImage           *image);
+void     gimp_next_damage_stop           (GimpImage           *image,
+                                          GArray              *damage);
+
+G_END_DECLS

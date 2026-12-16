@@ -2132,6 +2132,9 @@ subdir('gimp-data/images/')
 
 # Unit testing
 subdir('app/tests')
+if get_option('modernization-harness')
+  subdir('modernization/adapter')
+endif
 subdir('libgimp/tests')
 
 # UI testing (real gimp under headless mutter, driven over AT-SPI)

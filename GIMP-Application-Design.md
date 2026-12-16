@@ -55,6 +55,7 @@ That return visit is the first measure of success. A fast demo that loses the ab
 - [20. Starting the coding agent](#20-starting-the-coding-agent)
 - [21. Source notes and references](#21-source-notes-and-references)
 - [22. M0 local discovery and evidence](#22-m0-local-discovery-and-evidence)
+- [23. M1.1–M1.2 headless engine gate evidence](#23-m11m12-headless-engine-gate-evidence)
 
 ## 1. Product contract
 
@@ -959,3 +960,40 @@ All four M0 editing flows exist inside `console_libapps` (`app/meson.build:79-11
   3. Live `gegl:gaussian-blur`: preview → abort → apply + freeze mask + live commit + undo → save copy via `file_save` / XCF → reopen → revise `std-dev-x`/`std-dev-y` + undo/redo → reopen in reference GIMP binary.
   4. Main-thread projection read verification: full-frame vs. tiled reads vs. damage-driven updates (including painting beneath a committed blur across a tile seam).
 - **Fallback:** If console-linked session initialization, paint/filter transactions, or projection reads cannot stay faithful without pulling in `libappdisplay`/`libapptools`, pivot to **Option A** (redesign inside the native GTK application) while retaining the fixture and verification harness.
+
+---
+
+## 23. M1.1–M1.2 headless engine gate evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS** — M1.1 and M1.2 verified end-to-end on macOS Apple Silicon (`aarch64 darwin`). Ready for **M1.3 (minimal Tauri 2 + React shell & Rust worker host)**.
+
+### Deliverables [observed]
+
+- **Meson wiring (zero impact when disabled):** `-Dmodernization-harness=true` (`meson_options.txt`, `app/meson.build` `libapp-console`, `meson.build`, `modernization/adapter/meson.build`).
+- **Zero-GTK console adapter & harness:** `modernization/adapter/gimp_next_session.h`, `modernization/adapter/gimp_next_session.c`, `modernization/adapter/m1_harness.c`.
+  - Compiled with `-DGIMP_CONSOLE_COMPILATION` under GIMP's strict Apple Clang flags with zero warnings.
+  - Dynamic library audit (`otool -L _build-ref/modernization/adapter/gimp-next-m1-harness`): **zero `libgtk-3` / `libgdk-3` linkage**.
+- **Synthetic fixture F0 & cross-editor verifier:** `modernization/fixtures/generate_f0.py`, `modernization/fixtures/run_in_build_gimp.py`, `modernization/fixtures/f0/` (`f0.xcf`, `f0-reference.png`, `f0-reference.rgba`, `f0-manifest.json`, `f0-missing-op.xcf`), and `modernization/tests/verify_f0_roundtrip.py`.
+
+### Measured test results (`meson test -C _build-ref --suite modernization`, `G_DEBUG=fatal-warnings`) [observed]
+
+| Test | Result | Duration | Verified behavior |
+|---|---|---|---|
+| `T1_f0_open_and_reference_parity` | **PASS** | ~165–170 ms | Opened real stock-GIMP `1024×768` F0 with 0 warnings; verified `Background`, `Subject` (soft mask + live `gegl:gaussian-blur`), `OverlayGroup/Badge`, editable `Title` (`GimpTextLayer`); merged export matched stock reference within 0–2 bytes (`max_diff=1`), live projection within `max_diff=1`. |
+| `T2_a01_locked_mask_rejects_paint` | **PASS** | ~0.44 ms | Locked `Subject` mask rejected paint with `GIMP_NEXT_ERROR_TARGET_LOCKED`; byte-exact mask & projection; unchanged undo depth and dirty count. |
+| `T3_a02_opacity_scrub_cancel_and_commit` | **PASS** | ~43–48 ms | 50-step opacity scrub + cancel restored exact baseline opacity & projection, zero dirty/undo change, and **preserved non-empty redo stack**; 50-step scrub + commit created 1 native undo step with byte-exact undo & redo. |
+| `T4_pressure_stroke_cancel_zerodamage_and_commit` | **PASS** | ~28 ms | Pressure→opacity `GimpPaintbrush` stroke cancel restored byte-exact pixels/bounds/undo; zero-pressure/zero-damage cancel guarded preview thaw (`!preview_is_frozen`); committed stroke produced increasing pressure coverage (`0.2780, 0.6135, 0.9082`), 1 undo step, and byte-exact undo/redo. |
+| `T5_a03_live_blur_roundtrip_and_revise` | **PASS** | ~311–325 ms | Live `gegl:gaussian-blur` (`4.5`) preview left raw layer bytes untouched; abort restored exact projection; atomic commit + frozen mask + Save Copy left original `f0.xcf` untouched and clean state unchanged; reopened copy retained live blur & mask; revised to `9.0` with byte-exact undo/redo. |
+| `T6_projection_tiled_and_damage_parity` | **PASS** | ~27 ms | Painting across the `x=256` tile boundary beneath committed `std-dev=9.0` live blur yielded **byte-exact** agreement across full read, `256×256` tiled reconstruction, `GimpProjection::update` incremental damage (`rects=1, now=0`), and `gimp_image_invalidate_all()` full refresh. |
+| `T7_missing_gegl_op_warning_capture` | **PASS** | ~9–11 ms | Opening `f0-missing-op.xcf` captured upstream `XCF Warning: the filter "F0 Subject Blur" (gegl:missing-op-xx) was discarded` via `gimp->gui.show_message`, enabling protected-open UI handling. |
+| `m1-stock-gimp-roundtrip` | **PASS** | ~5.1–5.2 s | Reference `gimp-console-3.2` opened harness-authored `f0-revised-2.xcf`; verified `Background` live blur `std-dev=(9.000, 9.000)`, `Subject` mask & blur, `OverlayGroup/Badge`, editable `Title` (`TextLayer`), and pixel parity (`max_diff=1`, 19/3,145,728 bytes on merged export). |
+
+### Key empirical imaging findings [observed]
+
+1. **Live projection vs. merged 8-bit export (1 LSB):** Stock GIMP's `file-png` / `gimp_image_merge_visible_layers()` merges live filters into an 8-bit `R'G'B'A u8` layer before compositing (`libgimp/gimpexportoptions.c:111`), whereas `gimp_image_get_projection()` retains higher intermediate precision for live filters before final U8 read (`app/core/gimpdrawablefilter.c:1690-1720`). Across all non-filtered pixels (marker, grid, `OverlayGroup/Badge`, `Title`) the two match with 0 diff; on live-blurred pixels they differ by at most 1 code value (`max_diff=1`), matching Section 17's 1-code-value tolerance.
+2. **Cross-process babl fish startup variance (≤1 LSB on ~0–23 bytes):** Controlled testing of stock `gimp-console-3.2` run twice consecutively on the same `f0-revised-2.xcf` (even with `GEGL_THREADS=1`) exhibited 0–23 byte `max_diff=1` variance out of 3,145,728 bytes (0.0007%) from babl's startup conversion-path benchmarking. All **in-process** invariant checks remain strictly byte-exact (`0` bytes difference); cross-process blurred 8-bit comparisons enforce `max_diff <= 1` and a tight byte-count cap (`<= 128` bytes on merged export).
+3. **Damage expansion under spatial live filters works natively:** In `T6`, painting across a tile seam beneath a `std-dev=9.0` live Gaussian blur emitted `GimpProjection::update` damage already covering the full blur radius so incremental tile reconstruction matched full-frame refresh byte-for-byte.
+
+### Next milestone: M1.3–M1.5
+
+Build the minimal **Tauri 2 + React/TypeScript shell + thin Rust host** communicating with a persistent `gimp-next-worker` built over `gimp_next_session.c`, with one canvas (WebGL2 native tile renderer), layer list, opacity slider (scrub/cancel/commit), live Gaussian blur inspector, Undo/Redo, Save Copy, and instrumentation to benchmark F1/F2/F5/F6 and fault probes (late reply, interrupted save, worker restart).
