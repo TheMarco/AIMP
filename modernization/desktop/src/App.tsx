@@ -952,6 +952,7 @@ export const App: React.FC = () => {
       _layerId: string,
       _mods?: { shift?: boolean; toggle?: boolean }
     ) => {},
+    clearLayerSelection: () => {},
     toggleVisibility: (_id: string, _vis: boolean) => Promise.resolve(),
     setLock: (_id: string, _comp: "layer" | "mask", _locked: boolean) =>
       Promise.resolve(),
@@ -1024,6 +1025,9 @@ export const App: React.FC = () => {
         stateRef.current.setLayerSelected(layerId, modifiers);
         setUnstuckNotice(null);
       },
+      onClearLayerSelection: () => {
+        stateRef.current.clearLayerSelection();
+      },
       onDoubleClickLayer: (layerId) => {
         const st = stateRef.current;
         if (!st.doc) return;
@@ -1084,7 +1088,39 @@ export const App: React.FC = () => {
       },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
-        if (!st.doc || !st.activeTarget || !st.activeLayer) return false;
+        if (!st.doc) return false;
+        if (!st.activeTarget || !st.activeLayer) {
+          const topLayer = pickDefaultLayer(st.doc.layers);
+          setUnstuckNotice({
+            id: "no-layer-selected",
+            tone: "info",
+            title: "No layer is currently selected.",
+            detail: "Pick a layer to paint on or create a fresh transparent paint layer.",
+            actions: [
+              ...(topLayer
+                ? [
+                    {
+                      label: `Select “${topLayer.name}”`,
+                      primary: true,
+                      onClick: () => {
+                        setUnstuckNotice(null);
+                        stateRef.current.setLayerSelected(topLayer.id);
+                      },
+                    },
+                  ]
+                : []),
+              {
+                label: "New Paint Layer",
+                primary: !topLayer,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.createPaintLayer();
+                },
+              },
+            ],
+          });
+          return false;
+        }
         const layer = st.activeLayer;
         const isMask = st.activeTarget.component === "mask";
         const paintTool =
@@ -3519,9 +3555,25 @@ export const App: React.FC = () => {
     }
   }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
+  const handleClearLayerSelection = useCallback(() => {
+    if (!doc) return;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.snapshot.document === doc.document
+          ? { ...tab, target: null, selectedIds: [], selectedFilterId: null }
+          : tab
+      )
+    );
+    setUnstuckNotice(null);
+    announce("Cleared layer selection");
+  }, [announce, doc]);
+
   // Keep Unstuck Coach callbacks fresh inside stateRef without re-mounting WebGL2
   stateRef.current.setLayerSelected = (layerId, mods) => {
     handleSelectTarget({ layerId, component: "layer" }, mods);
+  };
+  stateRef.current.clearLayerSelection = () => {
+    handleClearLayerSelection();
   };
   stateRef.current.toggleVisibility = async (id, vis) => {
     await handleToggleVisibility(id, vis);
@@ -4535,6 +4587,16 @@ export const App: React.FC = () => {
           controllerRef.current?.setDraftPathPoints([]);
           return;
         }
+        if (doc?.selection && !doc.selection.empty) {
+          e.preventDefault();
+          void handleSelectAction("select.clear");
+          return;
+        }
+        if (activeTarget && !isEditableField(e.target)) {
+          e.preventDefault();
+          handleClearLayerSelection();
+          return;
+        }
       }
 
       if (e.key === "Enter" && cropRect && !isEditableField(e.target)) {
@@ -4691,6 +4753,7 @@ export const App: React.FC = () => {
     };
   }, [
     activeLayer,
+    activeTarget,
     cancelOpacityGesture,
     canvasSizeOpen,
     compatOpen,
@@ -4701,6 +4764,7 @@ export const App: React.FC = () => {
     handleAbortBlurPreview,
     handleBrowseOpen,
     handleCancelCrop,
+    handleClearLayerSelection,
     handleCommitCrop,
     handleCommitPath,
     handleCreateLayer,
@@ -6350,8 +6414,10 @@ export const App: React.FC = () => {
                   >
                     <section className="inspector-section" aria-label="Target properties">
                       <div className="section-header">
-                        <h2 className="section-title">Properties</h2>
-                        {activeLayer && (
+                        <h2 className="section-title">
+                          {activeLayer ? "Properties" : "Canvas"}
+                        </h2>
+                        {activeLayer ? (
                           <span
                             className={`target-chip ${isTargetMask ? "is-mask" : ""}`}
                           >
@@ -6363,12 +6429,33 @@ export const App: React.FC = () => {
                               ? "Group"
                               : "Pixels"}
                           </span>
+                        ) : (
+                          <span className="target-chip">Nothing selected</span>
                         )}
                       </div>
 
-                      <div className="breadcrumb-box" aria-live="polite">
-                        {targetBreadcrumb}
-                      </div>
+                      {activeLayer ? (
+                        <div className="breadcrumb-box" aria-live="polite">
+                          {targetBreadcrumb}
+                        </div>
+                      ) : (
+                        <div className="canvas-empty-props">
+                          <div className="breadcrumb-box tabular">
+                            {doc.width} × {doc.height} px · {Math.round(doc.resolutionX ?? 300)} ppi
+                          </div>
+                          <p className="field-hint" style={{ margin: "4px 0 8px" }}>
+                            {doc.colorProfile?.name ?? "sRGB"} · Click a layer on canvas or in
+                            Layers to edit, or press <kbd>Esc</kbd> anytime to clear selection.
+                          </p>
+                          <button
+                            type="button"
+                            className="pill-toggle"
+                            onClick={() => setCanvasSizeOpen(true)}
+                          >
+                            Canvas Size &amp; Resolution…
+                          </button>
+                        </div>
+                      )}
 
                       {activeLayer && (
                         <>
@@ -6660,7 +6747,14 @@ export const App: React.FC = () => {
                         Rev {doc.revision}
                       </span>
                     </div>
-                    <div className="layers-scroll scroller">
+                    <div
+                      className="layers-scroll scroller"
+                      onClick={(e) => {
+                        if (e.target === e.currentTarget) {
+                          handleClearLayerSelection();
+                        }
+                      }}
+                    >
                       {bottomTab === "layers" ? (
                         <LayerTree
                           documentId={doc?.document ?? null}

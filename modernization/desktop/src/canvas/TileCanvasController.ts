@@ -93,6 +93,7 @@ export interface CanvasCallbacks {
     layerId: string,
     modifiers?: { shift?: boolean; toggle?: boolean }
   ) => void;
+  onClearLayerSelection?: () => void;
   onDoubleClickLayer?: (layerId: string) => void;
   onResizeLayerCommit?: (
     layerId: string,
@@ -966,9 +967,13 @@ export class TileCanvasController {
         return;
       }
 
-      // 3. Auto-select layer under cursor (Figma-like predictability, text bbox never clicks through)
+      // 3. Clicking the dark studio surround outside the canvas always deselects everything (Figma-style)
+      const outsideCanvas =
+        pt.x < 0 || pt.y < 0 || pt.x > this.doc.width || pt.y > this.doc.height;
+
+      // Auto-select layer under cursor (text bbox never clicks through)
       if (this.moveTargetMode === "auto") {
-        const hit = this.hitTestLayerAt(pt.x, pt.y);
+        const hit = outsideCanvas ? null : this.hitTestLayerAt(pt.x, pt.y);
         if (hit) {
           if (hit.id !== this.activeLayerId || ev.shiftKey || ev.metaKey || ev.ctrlKey) {
             this.callbacks.onSelectLayerByHit?.(hit.id, {
@@ -983,8 +988,24 @@ export class TileCanvasController {
               height: hit.height,
             };
           }
+        } else {
+          this.activeLayerId = null;
+          this.activeLayerBounds = null;
+          this.hoveredLayer = null;
+          this.callbacks.onClearLayerSelection?.();
+          this.scheduleDraw();
+          return;
         }
+      } else if (outsideCanvas) {
+        this.activeLayerId = null;
+        this.activeLayerBounds = null;
+        this.hoveredLayer = null;
+        this.callbacks.onClearLayerSelection?.();
+        this.scheduleDraw();
+        return;
       }
+
+      if (!this.activeLayerId) return;
 
       this.isMoving = true;
       this.movePointerId = ev.pointerId;
