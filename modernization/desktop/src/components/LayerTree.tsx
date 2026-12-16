@@ -13,6 +13,7 @@ import {
   LinkSimple,
   LockSimple,
   MagnifyingGlass,
+  Shapes,
   Sparkle,
   TextT,
   Trash,
@@ -43,6 +44,7 @@ interface LayerTreeProps {
   onToggleVisibility: (layerId: string, visible: boolean) => void;
   onRenameLayer: (layerId: string, nextName: string) => void;
   onReorderLayer: (layerId: string, direction: "up" | "down") => void;
+  onMoveLayerTo?: (layerId: string, parentId: string | null, index: number) => void;
   onDuplicateLayer: (layerId: string) => void;
   onDeleteLayer: (layerId: string) => void;
   onExpandLayerToCanvas?: (layerId: string) => void;
@@ -66,6 +68,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onToggleVisibility,
   onRenameLayer,
   onReorderLayer,
+  onMoveLayerTo,
   onDuplicateLayer,
   onDeleteLayer,
   onExpandLayerToCanvas,
@@ -78,7 +81,27 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   const [renameDraft, setRenameDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<LayerFilterKind>("all");
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<{
+    targetId: string;
+    position: "before" | "inside" | "after";
+  } | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isDescendant = useCallback(
+    (ancestorId: string, candidateId: string): boolean => {
+      const walk = (nodes: LayerNode[], inside: boolean): boolean => {
+        for (const n of nodes) {
+          const nextInside = inside || n.id === ancestorId;
+          if (inside && n.id === candidateId) return true;
+          if (n.children.length > 0 && walk(n.children, nextInside)) return true;
+        }
+        return false;
+      };
+      return walk(layers, false);
+    },
+    [layers]
+  );
 
   const matchesNode = useCallback(
     (node: LayerNode): boolean => {
@@ -205,7 +228,12 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     ]
   );
 
-  const renderNode = (node: LayerNode, depth: number): React.ReactNode => {
+  const renderNode = (
+    node: LayerNode,
+    depth: number,
+    parentId: string | null,
+    siblingIndex: number
+  ): React.ReactNode => {
     const isPrimary = target?.layerId === node.id;
     const isSelected = selectedIds.includes(node.id) || isPrimary;
     const isLayerActive = isPrimary && target?.component === "layer";
@@ -213,11 +241,15 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     const isGroup = node.kind === "group";
     const isCollapsed = !!collapsed[node.id];
     const isRenaming = renamingId === node.id;
+    const isDragging = draggedId === node.id;
+    const dropPos = dropHint?.targetId === node.id ? dropHint.position : null;
     const kindGlyph =
       node.kind === "group"
         ? "G"
         : node.kind === "text"
         ? "T"
+        : node.shape
+        ? "S"
         : node.kind === "link"
         ? "Lk"
         : "L";
@@ -233,8 +265,58 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         <div
           className={`layer-row ${isSelected ? "is-selected" : ""} ${
             isPrimary ? "is-primary" : ""
-          } ${!node.visible ? "is-hidden" : ""}`}
+          } ${!node.visible ? "is-hidden" : ""} ${isDragging ? "is-dragging" : ""} ${
+            dropPos ? `drop-${dropPos}` : ""
+          }`}
           style={{ paddingLeft: `${8 + depth * 16}px` }}
+          draggable={!disabled && !isRenaming && Boolean(onMoveLayerTo)}
+          onDragStart={(ev) => {
+            if (disabled || isRenaming || !onMoveLayerTo) return;
+            setDraggedId(node.id);
+            ev.dataTransfer.effectAllowed = "move";
+            ev.dataTransfer.setData("text/plain", node.id);
+          }}
+          onDragOver={(ev) => {
+            if (!draggedId || !onMoveLayerTo) return;
+            if (draggedId === node.id || isDescendant(draggedId, node.id)) return;
+            ev.preventDefault();
+            ev.dataTransfer.dropEffect = "move";
+            const rect = ev.currentTarget.getBoundingClientRect();
+            const relY = (ev.clientY - rect.top) / Math.max(1, rect.height);
+            let pos: "before" | "inside" | "after";
+            if (isGroup && relY > 0.28 && relY < 0.72) {
+              pos = "inside";
+            } else {
+              pos = relY < 0.5 ? "before" : "after";
+            }
+            if (dropHint?.targetId !== node.id || dropHint?.position !== pos) {
+              setDropHint({ targetId: node.id, position: pos });
+            }
+          }}
+          onDragLeave={(ev) => {
+            if (ev.currentTarget.contains(ev.relatedTarget as Node | null)) return;
+            if (dropHint?.targetId === node.id) setDropHint(null);
+          }}
+          onDrop={(ev) => {
+            ev.preventDefault();
+            const srcId = draggedId || ev.dataTransfer.getData("text/plain");
+            const pos = dropHint?.targetId === node.id ? dropHint.position : "before";
+            setDraggedId(null);
+            setDropHint(null);
+            if (!srcId || !onMoveLayerTo) return;
+            if (srcId === node.id || isDescendant(srcId, node.id)) return;
+            if (pos === "inside" && isGroup) {
+              onMoveLayerTo(srcId, node.id, 0);
+            } else if (pos === "after") {
+              onMoveLayerTo(srcId, parentId, siblingIndex + 1);
+            } else {
+              onMoveLayerTo(srcId, parentId, siblingIndex);
+            }
+          }}
+          onDragEnd={() => {
+            setDraggedId(null);
+            setDropHint(null);
+          }}
           onClick={(ev) =>
             onSelectTarget(
               { layerId: node.id, component: "layer" },
@@ -377,11 +459,16 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             ) : (
               <>
                 <span className="layer-name-row">
-                  <span className={`layer-kind-pill is-${node.kind}`} title={`Layer type: ${node.kind}`}>
+                  <span
+                    className={`layer-kind-pill ${node.shape ? "is-shape" : `is-${node.kind}`}`}
+                    title={`Layer type: ${node.shape ? "parametric shape" : node.kind}`}
+                  >
                     {node.kind === "group" ? (
                       <FolderSimple size={10} weight="fill" aria-hidden="true" />
                     ) : node.kind === "text" ? (
                       <TextT size={10} weight="bold" aria-hidden="true" />
+                    ) : node.shape ? (
+                      <Shapes size={10} weight="fill" aria-hidden="true" />
                     ) : node.kind === "link" ? (
                       <LinkSimple size={10} weight="bold" aria-hidden="true" />
                     ) : (
@@ -498,6 +585,10 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 fx.operation === "gegl:levels" ||
                 fx.operation === "gegl:unsharp-mask" ||
                 fx.operation === "gegl:dropshadow" ||
+                fx.operation === "gegl:hue-chroma" ||
+                fx.operation === "gegl:color-temperature" ||
+                fx.operation === "gegl:shadows-highlights" ||
+                fx.operation === "gegl:vignette" ||
                 fx.operation === "gimp:curves";
               let summary = "";
               if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
@@ -515,6 +606,18 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 ).toFixed(2)}`;
               } else if (fx.operation === "gegl:unsharp-mask" && fx.properties.stdDev !== undefined) {
                 summary = `${Number(fx.properties.stdDev).toFixed(1)} px`;
+              } else if (fx.operation === "gegl:hue-chroma") {
+                const h = Math.round(Number(fx.properties.hue ?? 0));
+                const c = Math.round(Number(fx.properties.chroma ?? 0));
+                summary = `H ${h >= 0 ? "+" : ""}${h}° · C ${c >= 0 ? "+" : ""}${c}`;
+              } else if (fx.operation === "gegl:color-temperature") {
+                summary = `${Math.round(Number(fx.properties.intendedTemp ?? 6500))}K`;
+              } else if (fx.operation === "gegl:shadows-highlights") {
+                const sh = Math.round(Number(fx.properties.shadows ?? 0));
+                const hi = Math.round(Number(fx.properties.highlights ?? 0));
+                summary = `S ${sh >= 0 ? "+" : ""}${sh} · H ${hi >= 0 ? "+" : ""}${hi}`;
+              } else if (fx.operation === "gegl:vignette") {
+                summary = `r${Number(fx.properties.radius ?? 1.05).toFixed(2)}`;
               } else if (fx.operation === "gimp:curves") {
                 const pts = Array.isArray(fx.properties.points) ? fx.properties.points.length : 2;
                 summary = `${String(fx.properties.channel ?? "value")} (${pts}pt)`;
@@ -578,7 +681,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           <div role="group" className="layer-children">
             {node.children
               .filter((child) => (!searchQuery.trim() && kindFilter === "all") || matchesNode(child))
-              .map((child) => renderNode(child, depth + 1))}
+              .map((child, childIdx) => renderNode(child, depth + 1, node.id, childIdx))}
           </div>
         )}
       </div>
@@ -649,7 +752,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         {visibleLayers.length === 0 ? (
           <p className="empty-hint">No layers match “{searchQuery || kindFilter}”.</p>
         ) : (
-          visibleLayers.map((layer) => renderNode(layer, 0))
+          visibleLayers.map((layer, idx) => renderNode(layer, 0, null, idx))
         )}
       </div>
     </div>

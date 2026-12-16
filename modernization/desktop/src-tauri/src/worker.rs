@@ -32,6 +32,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "image.crop",
     "image.histogram",
     "export.recipeRun",
+    "export.estimateSize",
     "color.sample",
     "layer.create",
     "layer.duplicate",
@@ -43,6 +44,9 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.alignCenter",
     "layer.align",
     "layer.resizeToImage",
+    "layer.rotate",
+    "layer.pickAt",
+    "layer.groupSelected",
     "layer.addAlpha",
     "layer.placeLinked",
     "layer.setTransform",
@@ -50,6 +54,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.setVisibility",
     "layer.setLockContent",
     "shape.create",
+    "shape.update",
     "path.create",
     "path.delete",
     "path.toSelection",
@@ -61,6 +66,8 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "text.update",
     "select.rect",
     "select.contiguous",
+    "select.lasso",
+    "select.refine",
     "select.all",
     "select.clear",
     "select.invert",
@@ -88,6 +95,8 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "filter.remove",
     "history.undo",
     "history.redo",
+    "history.list",
+    "history.jump",
 ];
 
 #[derive(Debug, Clone, Serialize)]

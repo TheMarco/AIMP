@@ -1733,7 +1733,7 @@ mod m3_recovery_rehearsal {
 
             let (cmds, _, _) = h.request("session.commands", None, None, None, json!({})).expect("cmds");
             assert_eq!(cmds["ok"], true, "commands failed: {cmds}");
-            assert_eq!(cmds["data"]["count"], 75);
+            assert_eq!(cmds["data"]["count"], 84);
         }
 
         // Dry run on f0.xcf + missing-op XCF -> zero files written, accurate dimensions & warnings

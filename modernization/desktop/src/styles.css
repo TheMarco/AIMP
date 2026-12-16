@@ -4439,3 +4439,719 @@ dialog::backdrop {
 :root[data-density="compact"] .effect-card {
   padding: 4px 3px;
 }
+
+
+/* ============================================================================
+ * Apple Pro / Adobe Lightroom / Photoshop Hardware Craft Elevation (v1.1)
+ * Double-bezel obsidian glass, recessed anodized wells, tonal Lightroom sliders,
+ * jewel-lit tool accents, and complete Track 1/2/3 Studio Component styles.
+ * ============================================================================ */
+
+:root {
+  --surface-window: light-dark(#e3e6ec, #0f1115);
+  --surface-panel: light-dark(#f5f7fa, #191c22);
+  --surface-raised: light-dark(#ffffff, #232730);
+  --surface-well: light-dark(rgba(15, 22, 34, 0.055), rgba(8, 10, 14, 0.56));
+  --surface-island-grad: light-dark(
+    linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(241, 244, 249, 0.91) 100%),
+    linear-gradient(180deg, rgba(37, 41, 50, 0.91) 0%, rgba(21, 24, 30, 0.94) 100%)
+  );
+  --bezel-outer: light-dark(rgba(15, 22, 34, 0.14), rgba(0, 0, 0, 0.62));
+  --bezel-rim: light-dark(rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.13));
+  --bezel-side: light-dark(rgba(15, 22, 34, 0.08), rgba(255, 255, 255, 0.075));
+  --shadow-hardware: light-dark(
+    0 14px 36px rgba(15, 22, 34, 0.13), 0 3px 10px rgba(15, 22, 34, 0.08),
+    0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 14px rgba(0, 0, 0, 0.42)
+  );
+  --shadow-well: light-dark(
+    inset 0 1px 2px rgba(15, 22, 34, 0.09), 0 1px 0 rgba(255, 255, 255, 0.7),
+    inset 0 1px 2.5px rgba(0, 0, 0, 0.52), 0 1px 0 rgba(255, 255, 255, 0.06)
+  );
+  --cta-primary-grad: light-dark(
+    linear-gradient(180deg, #3b82f6 0%, #1d5ed6 100%),
+    linear-gradient(180deg, #5da6ff 0%, #2c71e6 100%)
+  );
+}
+
+/* Neutral dark-room studio light-table surround (achromatic, zero color cast) */
+.studio-shell .canvas-stage {
+  background:
+    radial-gradient(
+      ellipse 72% 66% at 48% 48%,
+      light-dark(rgba(255, 255, 255, 0.55), rgba(46, 51, 62, 0.32)) 0%,
+      transparent 72%
+    ),
+    radial-gradient(
+      circle at 1px 1px,
+      light-dark(rgba(15, 22, 34, 0.055), rgba(255, 255, 255, 0.04)) 1px,
+      transparent 0
+    ) 0 0 / 24px 24px,
+    var(--surface-window);
+}
+
+/* Machined Double-Bezel Obsidian-Glass Floating Islands */
+.glass-island,
+.floating-tool-island,
+.floating-inspector-island,
+.canvas-zoom-hud,
+.color-popover,
+.workspace-popover,
+.canvas-context-menu,
+.tool-rich-tooltip,
+.canvas-unstuck-card {
+  background: var(--surface-island-grad);
+  border: 1px solid var(--bezel-side);
+  box-shadow:
+    inset 0 1px 0 var(--bezel-rim),
+    0 0 0 1px var(--bezel-outer),
+    var(--shadow-hardware);
+}
+
+.floating-inspector-island {
+  border-radius: 17px;
+}
+
+.floating-tool-island {
+  border-radius: 16px;
+  padding: 9px 0 11px;
+}
+
+.floating-inspector-island .inspector-section {
+  border-bottom: 1px solid light-dark(rgba(15, 22, 34, 0.07), rgba(255, 255, 255, 0.065));
+}
+
+.floating-inspector-island .section-title {
+  font-size: 11.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+  color: light-dark(#3b4454, #c5cddb);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Recessed Anodized Control Wells */
+.breadcrumb-box,
+.search-pill-btn,
+.layer-search-input-wrap,
+.segmented-mini,
+.typo-dim-field,
+.select-input,
+.text-input,
+.text-area-input {
+  background: var(--surface-well);
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.1), rgba(255, 255, 255, 0.075));
+  box-shadow: var(--shadow-well);
+}
+
+.segmented-mini button {
+  transition: background var(--transition-ui), color var(--transition-ui), box-shadow var(--transition-ui);
+}
+
+.segmented-mini button.is-active {
+  background: light-dark(#ffffff, linear-gradient(180deg, #343a47 0%, #282d38 100%));
+  color: var(--ink-primary);
+  box-shadow:
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.14)),
+    0 1px 3px rgba(0, 0, 0, 0.34);
+}
+
+/* Crafted Top-Lit Primary CTAs */
+.studio-pill-btn.is-accent,
+.studio-cta-primary,
+.btn-primary,
+.coach-btn.is-primary {
+  background: var(--cta-primary-grad);
+  border: 1px solid light-dark(rgba(21, 78, 185, 0.45), rgba(145, 195, 255, 0.34));
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 3px 12px light-dark(rgba(29, 94, 214, 0.28), rgba(44, 113, 230, 0.38));
+}
+
+@media (hover: hover) {
+  .studio-pill-btn.is-accent:hover:not(:disabled),
+  .studio-cta-primary:hover:not(:disabled),
+  .btn-primary:hover:not(:disabled),
+  .coach-btn.is-primary:hover:not(:disabled) {
+    filter: brightness(1.09);
+  }
+}
+
+.doc-tab-pill.is-active {
+  background: light-dark(
+    #ffffff,
+    linear-gradient(180deg, rgba(56, 63, 78, 0.9) 0%, rgba(39, 44, 55, 0.92) 100%)
+  );
+  border-color: light-dark(rgba(15, 22, 34, 0.12), rgba(255, 255, 255, 0.13));
+  box-shadow:
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.16)),
+    0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+/* Jewel-Lit Left Tool Dock Active States with Group-Coded Color Accents */
+.floating-tool-island .tool-btn {
+  transition: background 130ms var(--ease-studio), color 130ms var(--ease-studio),
+    border-color 130ms var(--ease-studio), box-shadow 130ms var(--ease-studio),
+    transform 100ms var(--ease-studio);
+}
+
+.floating-tool-island .tool-cluster.is-group-select .tool-btn.is-active {
+  background: light-dark(
+    linear-gradient(180deg, rgba(46, 124, 246, 0.2), rgba(46, 124, 246, 0.12)),
+    linear-gradient(180deg, rgba(94, 163, 255, 0.34), rgba(52, 119, 235, 0.2))
+  );
+  border-color: light-dark(rgba(27, 98, 216, 0.42), rgba(120, 180, 255, 0.52));
+  color: light-dark(#1554c0, #9bc8ff);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 12px rgba(64, 138, 255, 0.26);
+}
+
+.floating-tool-island .tool-cluster.is-group-paint .tool-btn.is-active {
+  background: light-dark(
+    linear-gradient(180deg, rgba(16, 185, 129, 0.2), rgba(16, 185, 129, 0.12)),
+    linear-gradient(180deg, rgba(52, 211, 153, 0.32), rgba(16, 185, 129, 0.18))
+  );
+  border-color: light-dark(rgba(5, 150, 105, 0.42), rgba(110, 231, 183, 0.48));
+  color: light-dark(#047857, #6ee7b7);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 12px rgba(52, 211, 153, 0.24);
+}
+
+.floating-tool-island .tool-cluster.is-group-vector .tool-btn.is-active {
+  background: light-dark(
+    linear-gradient(180deg, rgba(168, 85, 247, 0.2), rgba(168, 85, 247, 0.12)),
+    linear-gradient(180deg, rgba(192, 132, 252, 0.32), rgba(147, 51, 234, 0.18))
+  );
+  border-color: light-dark(rgba(126, 34, 206, 0.4), rgba(216, 180, 254, 0.48));
+  color: light-dark(#7e22ce, #e2c4ff);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 12px rgba(192, 132, 252, 0.24);
+}
+
+.floating-tool-island .tool-cluster.is-group-view .tool-btn.is-active {
+  background: light-dark(rgba(15, 22, 34, 0.1), rgba(255, 255, 255, 0.14));
+  border-color: light-dark(rgba(15, 22, 34, 0.22), rgba(255, 255, 255, 0.24));
+  color: var(--ink-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+/* Lightroom Tonal Spectrum Sliders (Modern Web Guidance high-specificity rules) */
+input[type="range"].studio-range.has-gradient {
+  --slider-track-size: 6px;
+  --slider-thumb-size: 14px;
+}
+
+input[type="range"].studio-range.has-gradient::-webkit-slider-runnable-track {
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--slider-track-gradient);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.42),
+    0 0 0 1px light-dark(rgba(15, 22, 34, 0.16), rgba(255, 255, 255, 0.14));
+}
+
+input[type="range"].studio-range.has-gradient::-webkit-slider-thumb {
+  inline-size: 14px;
+  block-size: 14px;
+  margin-block-start: -4px;
+  background: linear-gradient(180deg, #ffffff 0%, #dce3ee 100%);
+  border: 1.5px solid rgba(12, 15, 22, 0.72);
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.55);
+}
+
+input[type="range"].studio-range.has-gradient::-moz-range-track {
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--slider-track-gradient);
+}
+
+input[type="range"].studio-range.has-gradient::-moz-range-progress {
+  background: transparent;
+}
+
+input[type="range"].studio-range.has-gradient::-moz-range-thumb {
+  inline-size: 14px;
+  block-size: 14px;
+  background: linear-gradient(180deg, #ffffff 0%, #dce3ee 100%);
+  border: 1.5px solid rgba(12, 15, 22, 0.72);
+}
+
+/* Upgraded Color-Lit 10-Effect Grid + Color/Optics Category Switch */
+.fx-cat-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-well);
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.08), rgba(255, 255, 255, 0.07));
+  box-shadow: var(--shadow-well);
+}
+
+.fx-cat-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--transition-ui), color var(--transition-ui);
+}
+
+.fx-cat-btn.is-active {
+  background: light-dark(#ffffff, linear-gradient(180deg, #353b48 0%, #282d38 100%));
+  color: var(--ink-primary);
+  box-shadow:
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.14)),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.effect-visual-grid.is-optics {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.effect-card {
+  border-radius: 10px;
+  padding: 6px 5px 5px;
+  gap: 4px;
+  background: light-dark(
+    linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(242, 245, 250, 0.72)),
+    linear-gradient(180deg, rgba(38, 43, 54, 0.52), rgba(24, 27, 35, 0.65))
+  );
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.09), rgba(255, 255, 255, 0.08));
+  box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.06));
+}
+
+.effect-card.is-active {
+  background: light-dark(
+    linear-gradient(180deg, rgba(222, 236, 255, 0.95), rgba(206, 226, 255, 0.9)),
+    linear-gradient(180deg, rgba(66, 133, 244, 0.26), rgba(42, 98, 200, 0.18))
+  );
+  border-color: light-dark(rgba(27, 98, 216, 0.5), rgba(110, 174, 255, 0.65));
+  color: var(--ink-primary);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 10px light-dark(rgba(27, 98, 216, 0.14), rgba(66, 133, 244, 0.24));
+}
+
+.fx-thumb-svg {
+  width: 36px;
+  height: 22px;
+  border-radius: 4px;
+  display: block;
+}
+
+.fx-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.fx-status-row .field-hint {
+  margin: 0;
+  font-size: 11px;
+}
+
+.btn-ghost.is-active-chip {
+  background: var(--surface-selected);
+  border-color: var(--accent-focus);
+  color: var(--accent-focus);
+}
+
+/* --- Track 1: Parametric Shape Inspector & Badge --- */
+.shape-kind-seg {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  margin-bottom: 8px;
+}
+
+.shape-kind-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+}
+
+.shape-style-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.shape-style-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface-well);
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.08), rgba(255, 255, 255, 0.065));
+}
+
+.shape-swatch-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.shape-quick-fx {
+  margin-top: 8px;
+  display: flex;
+  gap: 6px;
+}
+
+.layer-kind-pill.is-shape {
+  background: rgba(251, 146, 60, 0.2);
+  color: light-dark(#c2410c, #fdba74);
+}
+
+/* --- Track 1: Direct On-Canvas Live Typography Editor --- */
+.canvas-inline-text-wrap {
+  position: absolute;
+  z-index: 38;
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  border: 1.5px solid var(--accent-focus);
+  background: rgba(14, 18, 26, 0.56);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.52);
+  padding: 4px 6px;
+}
+
+.canvas-inline-text-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 4px 5px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 11px;
+  font-weight: 500;
+  color: #dcebff;
+  white-space: nowrap;
+}
+
+.canvas-inline-text-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.canvas-inline-textarea {
+  width: 100%;
+  min-height: 44px;
+  border: none;
+  background: transparent;
+  outline: none;
+  resize: both;
+  padding: 2px;
+  margin: 0;
+  overflow: hidden;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+/* --- Track 2: Grouped Blend Mode Picker with Live Hover Preview --- */
+.blend-picker-wrap {
+  position: relative;
+  grid-column: 2 / -1;
+}
+
+.blend-picker-trigger {
+  width: 100%;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.12), rgba(255, 255, 255, 0.1));
+  background: var(--surface-well);
+  box-shadow: var(--shadow-well);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  transition: border-color var(--transition-ui), background var(--transition-ui);
+}
+
+.blend-picker-trigger:hover:not(:disabled),
+.blend-picker-trigger.is-open {
+  border-color: var(--accent-focus);
+}
+
+.blend-picker-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  right: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  z-index: 65;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface-island-grad);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: 1px solid var(--bezel-side);
+  box-shadow:
+    inset 0 1px 0 var(--bezel-rim),
+    0 0 0 1px var(--bezel-outer),
+    var(--shadow-hardware);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.blend-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.blend-group-title {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-secondary);
+  padding: 3px 8px 2px;
+}
+
+.blend-option {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  cursor: pointer;
+  transition: background 90ms ease, color 90ms ease;
+}
+
+.blend-option:hover,
+.blend-option.is-hovered {
+  background: var(--accent-fill);
+  color: #ffffff;
+}
+
+.blend-option.is-selected {
+  font-weight: 600;
+  color: var(--accent-focus);
+}
+
+.blend-option.is-selected:hover {
+  color: #ffffff;
+}
+
+/* --- Track 2: Layer Stack Drag-and-Drop Reorder & Nesting Indicators --- */
+.layer-row {
+  transition: background 110ms ease, opacity 110ms ease;
+}
+
+.layer-row.is-dragging {
+  opacity: 0.42;
+}
+
+.layer-row.drop-before::before,
+.layer-row.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent-focus);
+  box-shadow: 0 0 8px var(--accent-focus);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.layer-row.drop-before::before {
+  top: 0;
+}
+
+.layer-row.drop-after::after {
+  bottom: 0;
+}
+
+.layer-row.drop-inside {
+  background: light-dark(rgba(27, 98, 216, 0.16), rgba(94, 163, 255, 0.24));
+  outline: 1.5px dashed var(--accent-focus);
+  outline-offset: -2px;
+  border-radius: 7px;
+}
+
+/* --- Track 2: Visual Undo / Redo History Timeline --- */
+.history-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+}
+
+.history-row {
+  position: relative;
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-ui), border-color var(--transition-ui), opacity var(--transition-ui);
+}
+
+.history-row::before {
+  content: "";
+  position: absolute;
+  left: 13.5px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: light-dark(rgba(15, 22, 34, 0.12), rgba(255, 255, 255, 0.1));
+}
+
+.history-row:first-child::before {
+  top: 50%;
+}
+
+.history-row:last-child::before {
+  bottom: 50%;
+}
+
+.history-dot {
+  position: relative;
+  z-index: 1;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: light-dark(#94a3b8, #556070);
+  border: 1.5px solid light-dark(#f5f7fa, #1c2028);
+  flex-shrink: 0;
+}
+
+.history-row.is-current {
+  background: var(--surface-selected);
+  border-color: light-dark(rgba(27, 98, 216, 0.35), rgba(94, 163, 255, 0.42));
+  font-weight: 600;
+}
+
+.history-row.is-current .history-dot {
+  background: var(--accent-focus);
+  box-shadow: 0 0 8px var(--accent-focus);
+}
+
+.history-row.is-future {
+  opacity: 0.56;
+}
+
+.history-row.is-future:hover:not(:disabled) {
+  opacity: 0.96;
+}
+
+@media (hover: hover) {
+  .history-row:hover:not(:disabled) {
+    background: light-dark(rgba(15, 22, 34, 0.06), rgba(255, 255, 255, 0.06));
+  }
+}
+
+.history-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-now-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-fill);
+  color: #ffffff;
+}
+
+.history-step-meta {
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+/* --- Track 3: Export Dialog Live File-Size Estimate Pill --- */
+.dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.export-size-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-selected);
+  border: 1px solid light-dark(rgba(27, 98, 216, 0.32), rgba(94, 163, 255, 0.4));
+  color: var(--accent-focus);
+  white-space: nowrap;
+}
+
+/* --- Upgraded Welcome Studio Double-Bezel Cards --- */
+.welcome-studio {
+  background:
+    radial-gradient(ellipse 68% 58% at 22% 16%, light-dark(rgba(27, 98, 216, 0.09), rgba(76, 148, 255, 0.12)), transparent 65%),
+    radial-gradient(ellipse 52% 48% at 84% 78%, light-dark(rgba(168, 85, 247, 0.05), rgba(168, 85, 247, 0.07)), transparent 65%),
+    var(--surface-window);
+}
+
+.preset-card,
+.welcome-card {
+  background: var(--surface-island-grad);
+  border: 1px solid var(--bezel-side);
+  box-shadow:
+    inset 0 1px 0 var(--bezel-rim),
+    0 0 0 1px var(--bezel-outer),
+    0 10px 28px light-dark(rgba(15, 22, 34, 0.08), rgba(0, 0, 0, 0.42));
+}
+
+.preset-preview-stage {
+  box-shadow: var(--shadow-well);
+}
+
+.welcome-app-icon {
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}

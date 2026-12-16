@@ -33,6 +33,7 @@ import {
   FolderSimplePlus,
   Hand,
   Info,
+  Lasso,
   Layout,
   LineSegment,
   LockSimple,
@@ -50,6 +51,7 @@ import {
   Selection,
   Shapes,
   Sliders,
+  SplitHorizontal,
   SquareHalf,
   Stamp,
   Sun,
@@ -75,7 +77,9 @@ import {
   FilterNode,
   FilterProperties,
   HistogramResult,
+  HistoryTimeline as HistoryTimelineData,
   LayerNode,
+  LayerShapeInfo,
   PaintCoord,
   RecoveryEntry,
   SafeModeStatus,
@@ -123,6 +127,10 @@ import { LayerTree } from "./components/LayerTree";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
+import { ShapeInspector } from "./components/ShapeInspector";
+import { HistoryTimeline } from "./components/HistoryTimeline";
+import { BlendModePicker } from "./components/BlendModePicker";
+import { CanvasTextEditor } from "./components/CanvasTextEditor";
 import { ExportDialog, ExportRequest } from "./components/ExportDialog";
 import { ExportRecipesDialog } from "./components/ExportRecipesDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
@@ -236,7 +244,13 @@ export const App: React.FC = () => {
   const [cropDeletePixels, setCropDeletePixels] = useState(false);
   const [cloneSource, setCloneSource] = useState<{ x: number; y: number } | null>(null);
   const [draftPathPoints, setDraftPathPoints] = useState<Array<{ x: number; y: number }>>([]);
-  const [bottomTab, setBottomTab] = useState<"layers" | "paths">("layers");
+  const [bottomTab, setBottomTab] = useState<"layers" | "paths" | "history">("layers");
+  const [historyTimeline, setHistoryTimeline] = useState<HistoryTimelineData>({
+    undo: [],
+    redo: [],
+  });
+  const [splitCompareActive, setSplitCompareActive] = useState(false);
+  const [inlineTextEditId, setInlineTextEditId] = useState<string | null>(null);
   const [histogram, setHistogram] = useState<HistogramResult | null>(null);
   const [recipes, setRecipes] = useState<ExportRecipe[]>([]);
   const [recipesOpen, setRecipesOpen] = useState(false);
@@ -329,6 +343,7 @@ export const App: React.FC = () => {
   const activeStrokeIdRef = useRef<string | null>(null);
   const opacityGestureRef = useRef<OpacityGestureState | null>(null);
   const blurPreviewRef = useRef<EffectPreviewState | null>(null);
+  const blendPreviewOrigRef = useRef<{ layerId: string; mode: string } | null>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.snapshot.document === activeDocId) ?? null,
@@ -541,26 +556,200 @@ export const App: React.FC = () => {
     [announce, refreshWorkerStatus]
   );
 
-  // Move / translate layer (used by Move tool drag & Arrow key nudges)
+  // Move / translate active or multi-selected layers (Move tool drag & Arrow key nudges)
   const translateActiveLayer = useCallback(
     async (dx: number, dy: number) => {
       const st = stateRef.current;
       if (!st.doc || !st.activeTarget || (dx === 0 && dy === 0)) return;
+      const ids =
+        st.selectedIds.length > 1
+          ? st.selectedIds.filter((id) => {
+              const l = findLayerById(st.doc!.layers, id);
+              return l && l.kind !== "group";
+            })
+          : [st.activeTarget.layerId];
+      if (ids.length === 0) return;
+
+      let curDoc = st.doc;
+      for (const layerId of ids) {
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.translate", {
+          document: curDoc.document,
+          incarnation: curDoc.incarnation,
+          baseRevision: curDoc.revision,
+          arguments: { layerId, dx, dy },
+        });
+        recordCommandTiming("layer.translate", env);
+        if (env.ok && env.data?.snapshot) {
+          curDoc = env.data.snapshot;
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        } else {
+          handleProtocolFailure("layer.translate", env);
+          return;
+        }
+      }
+      announce(
+        ids.length > 1
+          ? `Moved ${ids.length} layers by ${dx}, ${dy} pixels`
+          : `Moved layer by ${dx}, ${dy} pixels`
+      );
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRotateLayerCommit = useCallback(
+    async (layerId: string, angleDeg: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
-      }>("layer.translate", {
+      }>("layer.rotate", {
         document: st.doc.document,
         incarnation: st.doc.incarnation,
         baseRevision: st.doc.revision,
-        arguments: { layerId: st.activeTarget.layerId, dx, dy },
+        arguments: { layerId, angleDeg, autoResize: true },
       });
-      recordCommandTiming("layer.translate", env);
+      recordCommandTiming("layer.rotate", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce(`Moved layer by ${dx}, ${dy} pixels`);
+        announce(`Rotated layer by ${angleDeg.toFixed(1)}°`);
       } else {
-        handleProtocolFailure("layer.translate", env);
+        handleProtocolFailure("layer.rotate", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handlePickLayerAt = useCallback(
+    async (x: number, y: number): Promise<string | null> => {
+      const st = stateRef.current;
+      if (!st.doc) return null;
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) return null;
+      const env = await docCommand<{ layerId: string | null }>("layer.pickAt", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: { x, y },
+      });
+      recordCommandTiming("layer.pickAt", env);
+      return env.ok ? env.data?.layerId ?? null : null;
+    },
+    [recordCommandTiming]
+  );
+
+  const handleLassoSelect = useCallback(
+    async (points: Array<{ x: number; y: number }>) => {
+      const st = stateRef.current;
+      if (!st.doc || points.length < 3) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.lasso", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: { points, mode: "replace", feather: 0, antialias: true },
+      });
+      recordCommandTiming("select.lasso", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Freehand lasso selection created");
+      } else {
+        handleProtocolFailure("select.lasso", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRefineSelection = useCallback(
+    async (mode: "feather" | "grow" | "shrink", radius: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.refine", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: { mode, radius },
+      });
+      recordCommandTiming("select.refine", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Selection ${mode} (${radius}px)`);
+      } else {
+        handleProtocolFailure("select.refine", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleUpdateShape = useCallback(
+    async (layerId: string, patch: Partial<LayerShapeInfo>) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const layer = findLayerById(st.doc.layers, layerId);
+      if (!layer?.shape) return;
+      const merged: LayerShapeInfo = { ...layer.shape, ...patch };
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) {
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.snapshot.document !== st.doc!.document) return tab;
+            const updateLayers = (nodes: LayerNode[]): LayerNode[] =>
+              nodes.map((n) =>
+                n.id === layerId
+                  ? { ...n, shape: merged }
+                  : { ...n, children: updateLayers(n.children) }
+              );
+            return {
+              ...tab,
+              snapshot: {
+                ...tab.snapshot,
+                revision: tab.snapshot.revision + 1,
+                layers: updateLayers(tab.snapshot.layers),
+              },
+            };
+          })
+        );
+        return;
+      }
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("shape.update", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: {
+          layerId,
+          kind: merged.kind,
+          x: merged.x,
+          y: merged.y,
+          width: merged.width,
+          height: merged.height,
+          x1: merged.x1,
+          y1: merged.y1,
+          x2: merged.x2,
+          y2: merged.y2,
+          cornerRadius: merged.cornerRadius,
+          fillEnabled: merged.fillEnabled,
+          fillHex: merged.fillHex,
+          strokeEnabled: merged.strokeEnabled,
+          strokeHex: merged.strokeHex,
+          strokeWidth: merged.strokeWidth,
+        },
+      });
+      recordCommandTiming("shape.update", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Updated parametric shape");
+      } else {
+        handleProtocolFailure("shape.update", env);
       }
     },
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
@@ -948,6 +1137,9 @@ export const App: React.FC = () => {
     handleMoveSelectionContent,
     handleCreateShape,
     handleResizeLayerCommit,
+    handleRotateLayerCommit,
+    handlePickLayerAt,
+    handleLassoSelect,
     setLayerSelected: (
       _layerId: string,
       _mods?: { shift?: boolean; toggle?: boolean }
@@ -988,6 +1180,9 @@ export const App: React.FC = () => {
     handleMoveSelectionContent,
     handleCreateShape,
     handleResizeLayerCommit,
+    handleRotateLayerCommit,
+    handlePickLayerAt,
+    handleLassoSelect,
   };
 
   // Mount imperative WebGL2 canvas controller once
@@ -1035,20 +1230,21 @@ export const App: React.FC = () => {
         if (hit) {
           st.setLayerSelected(hit.id);
           if (hit.kind === "text") {
-            setFocusMode(false);
-            setPanelVisibility((p) => ({ ...p, inspector: true }));
-            requestAnimationFrame(() => {
-              const el = document.getElementById("text-content-edit");
-              if (el instanceof HTMLTextAreaElement) {
-                el.focus();
-                el.select();
-              }
-            });
+            setInlineTextEditId(hit.id);
           }
         }
       },
       onResizeLayerCommit: async (layerId, sx, sy, dx, dy) => {
         await stateRef.current.handleResizeLayerCommit(layerId, sx, sy, dx, dy);
+      },
+      onRotateLayerCommit: async (layerId, angleDeg) => {
+        await stateRef.current.handleRotateLayerCommit(layerId, angleDeg);
+      },
+      onPickLayerAt: async (x, y) => {
+        return await stateRef.current.handlePickLayerAt(x, y);
+      },
+      onLassoSelect: async (points) => {
+        await stateRef.current.handleLassoSelect(points);
       },
       onMoveSelectionCommit: async (dx, dy, outlineOnly) => {
         await stateRef.current.handleMoveSelectionContent(dx, dy, outlineOnly, false);
@@ -1638,6 +1834,42 @@ export const App: React.FC = () => {
     document.documentElement.lang = activeLocale;
   }, [activeLocale]);
 
+  // Keep History Timeline synchronized with the active document revision
+  useEffect(() => {
+    if (!doc) {
+      setHistoryTimeline({ undo: [], redo: [] });
+      return;
+    }
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) {
+      setHistoryTimeline({
+        undo: [
+          { steps: 1, label: "Drop Shadow" },
+          { steps: 2, label: "Accent Badge Shape" },
+          { steps: 3, label: "Studio Headline Type" },
+          { steps: 4, label: "Color Balance +0.4 EV" },
+        ],
+        redo: [{ steps: 1, label: "Lens Vignette" }],
+      });
+      return;
+    }
+    let cancelled = false;
+    void docCommand<HistoryTimelineData>("history.list", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+    })
+      .then((res) => {
+        if (!cancelled && res.ok && res.data) {
+          setHistoryTimeline(res.data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [doc?.document, doc?.incarnation, doc?.revision, bottomTab]);
+
   // Poll background local assistance jobs only while one is running (zero background probes when idle/disabled)
   useEffect(() => {
     if (!assistConfig.enabled) return;
@@ -1834,6 +2066,44 @@ export const App: React.FC = () => {
                   properties: { x: 8, y: 12, radius: 18, opacity: 0.55 },
                 },
               ],
+              children: [],
+            },
+            {
+              id: "preview-badge",
+              name: "Accent Badge",
+              kind: "layer",
+              visible: true,
+              opacity: 1,
+              mode: "normal",
+              width: Math.round(req.width * 0.24),
+              height: Math.round(req.height * 0.16),
+              offsetX: Math.round(req.width * 0.64),
+              offsetY: Math.round(req.height * 0.14),
+              hasAlpha: true,
+              hasMask: false,
+              maskId: null,
+              maskApplied: false,
+              showMask: false,
+              lockContent: false,
+              maskLockContent: false,
+              shape: {
+                kind: "rounded-rect",
+                x: Math.round(req.width * 0.64),
+                y: Math.round(req.height * 0.14),
+                width: Math.round(req.width * 0.24),
+                height: Math.round(req.height * 0.16),
+                x1: Math.round(req.width * 0.64),
+                y1: Math.round(req.height * 0.14),
+                x2: Math.round(req.width * 0.88),
+                y2: Math.round(req.height * 0.3),
+                cornerRadius: 24,
+                fillEnabled: true,
+                fillHex: "#5ea3ff",
+                strokeEnabled: true,
+                strokeHex: "#ffffff",
+                strokeWidth: 3,
+              },
+              filters: [],
               children: [],
             },
             {
@@ -2040,6 +2310,103 @@ export const App: React.FC = () => {
       }
     },
     [announce, doc, fixtures, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleEstimateExportSize = useCallback(
+    async (req: ExportRequest): Promise<number | null> => {
+      if (!doc) return null;
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) {
+        const px = doc.width * doc.height;
+        const factor =
+          req.format === "png"
+            ? req.bitDepth === 16
+              ? 1.9
+              : 0.72
+            : req.format === "tiff"
+            ? req.bitDepth === 16
+              ? 4.2
+              : 2.1
+            : (req.quality / 100) * 0.24;
+        return Math.max(4096, Math.round(px * factor));
+      }
+      const args: Record<string, unknown> = {
+        format: req.format,
+        quality: req.quality,
+        matteHex: req.matteHex,
+      };
+      if (req.format === "png" || req.format === "tiff") {
+        args.bitDepth = req.bitDepth;
+      }
+      const env = await docCommand<{ bytes: number }>("export.estimateSize", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: args,
+      });
+      return env.ok && env.data ? env.data.bytes : null;
+    },
+    [doc]
+  );
+
+  const handleOverwriteOriginal = useCallback(
+    async (req: ExportRequest) => {
+      if (!doc || !doc.path) return;
+      setBusyCmd(true);
+      try {
+        const lower = doc.path.toLowerCase();
+        const inferredFormat = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+          ? "jpeg"
+          : lower.endsWith(".webp")
+          ? "webp"
+          : lower.endsWith(".tif") || lower.endsWith(".tiff")
+          ? "tiff"
+          : "png";
+        const exportArgs: Record<string, unknown> = {
+          destPath: doc.path,
+          format: inferredFormat,
+          quality: req.quality,
+          matteHex: req.matteHex,
+        };
+        if (inferredFormat === "png" || inferredFormat === "tiff") {
+          exportArgs.bitDepth = req.bitDepth;
+        }
+        const env = await docCommand<{
+          destPath: string;
+          format: string;
+          width: number;
+          height: number;
+          bytes: number;
+        }>("document.exportImage", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: exportArgs,
+        });
+        recordCommandTiming("document.exportImage", env);
+        if (!env.ok || !env.data) {
+          handleProtocolFailure("document.exportImage", env);
+          return;
+        }
+        setExportRecords((prev) => ({
+          ...prev,
+          [doc.document]: {
+            revision: doc.revision,
+            format: env.data!.format,
+            path: env.data!.destPath,
+          },
+        }));
+        setBanner({
+          severity: "info",
+          message: `Updated ${env.data.destPath.split("/").pop()} (${(
+            env.data.bytes / 1024
+          ).toFixed(1)} KiB).`,
+        });
+        announce("Overwrote source image");
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, doc, handleProtocolFailure, recordCommandTiming]
   );
 
   // M3/UX6 Unified Typography, Selection, Canvas Size & Align handlers
@@ -2976,9 +3343,96 @@ export const App: React.FC = () => {
     [activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
+  const handleMoveLayerTo = useCallback(
+    async (layerId: string, parentId: string | null, position: number) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.reorder", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: {
+          layerId,
+          parentId,
+          position: Math.max(0, position),
+        },
+      });
+      recordCommandTiming("layer.reorder", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId,
+          component: activeTarget?.component ?? "layer",
+        });
+        announce("Reordered layer");
+      } else {
+        handleProtocolFailure("layer.reorder", env);
+      }
+    },
+    [activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleGroupSelected = useCallback(async () => {
+    if (!doc) return;
+    if (selectedIds.length >= 2) {
+      const env = await docCommand<{
+        groupId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.groupSelected", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerIds: selectedIds, name: "Group" },
+      });
+      recordCommandTiming("layer.groupSelected", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.groupId,
+          component: "layer",
+        });
+        announce(`Grouped ${selectedIds.length} layers`);
+      } else {
+        handleProtocolFailure("layer.groupSelected", env);
+      }
+    } else {
+      await handleCreateLayer("group");
+    }
+  }, [
+    announce,
+    applySnapshot,
+    doc,
+    handleCreateLayer,
+    handleProtocolFailure,
+    recordCommandTiming,
+    selectedIds,
+  ]);
+
   const handleSetBlendMode = useCallback(
     async (mode: string) => {
       if (!doc || !activeLayer) return;
+      blendPreviewOrigRef.current = null;
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) {
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.snapshot.document !== doc.document) return tab;
+            const patchMode = (nodes: LayerNode[]): LayerNode[] =>
+              nodes.map((n) =>
+                n.id === activeLayer.id
+                  ? { ...n, mode }
+                  : { ...n, children: patchMode(n.children) }
+              );
+            return {
+              ...tab,
+              snapshot: { ...tab.snapshot, layers: patchMode(tab.snapshot.layers) },
+            };
+          })
+        );
+        return;
+      }
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -2997,6 +3451,51 @@ export const App: React.FC = () => {
       }
     },
     [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleBlendModeHover = useCallback(
+    (mode: string | null) => {
+      if (!doc || !activeLayer) return;
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) return;
+      if (mode !== null) {
+        if (!blendPreviewOrigRef.current) {
+          blendPreviewOrigRef.current = {
+            layerId: activeLayer.id,
+            mode: activeLayer.mode ?? "normal",
+          };
+        }
+        void docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.setMode", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: { layerId: activeLayer.id, mode },
+        }).then((env) => {
+          if (env.ok && env.data?.dirtyRegions) {
+            controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          }
+        });
+      } else if (blendPreviewOrigRef.current) {
+        const orig = blendPreviewOrigRef.current;
+        blendPreviewOrigRef.current = null;
+        void docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.setMode", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: { layerId: orig.layerId, mode: orig.mode },
+        }).then((env) => {
+          if (env.ok && env.data?.snapshot) {
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          }
+        });
+      }
+    },
+    [activeLayer, applySnapshot, doc]
   );
 
   const handleToggleVisibility = useCallback(
@@ -3372,6 +3871,10 @@ export const App: React.FC = () => {
     }
     blurPreviewRef.current = null;
     setBlurPreview(null);
+    if (splitCompareActive) {
+      setSplitCompareActive(false);
+      controllerRef.current?.setSplitCompare(false);
+    }
     const env = await docCommand<{
       filterId: string;
       snapshot: DocumentSnapshot;
@@ -3410,6 +3913,10 @@ export const App: React.FC = () => {
     bp.pending = null;
     blurPreviewRef.current = null;
     setBlurPreview(null);
+    if (splitCompareActive) {
+      setSplitCompareActive(false);
+      controllerRef.current?.setSplitCompare(false);
+    }
     const env = await docCommand<{
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
@@ -3554,6 +4061,38 @@ export const App: React.FC = () => {
       handleProtocolFailure("history.redo", env);
     }
   }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleHistoryJump = useCallback(
+    async (direction: "undo" | "redo", steps: number) => {
+      if (!doc || steps <= 0) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("history.jump", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { direction, steps },
+      });
+      recordCommandTiming("history.jump", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`${direction === "undo" ? "Rewound" : "Redid"} ${steps} history steps`);
+      } else {
+        handleProtocolFailure("history.jump", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleToggleSplitCompare = useCallback(() => {
+    if (!doc) return;
+    setSplitCompareActive((prev) => {
+      const next = !prev;
+      controllerRef.current?.setSplitCompare(next);
+      announce(next ? "Split-screen before/after compare enabled" : "Split compare closed");
+      return next;
+    });
+  }, [announce, doc]);
 
   const handleClearLayerSelection = useCallback(() => {
     if (!doc) return;
@@ -3980,6 +4519,108 @@ export const App: React.FC = () => {
         run: () => setTool("rect-select"),
       },
       {
+        id: "tool.lasso",
+        label: "Freehand Lasso Select Tool",
+        category: "Tools",
+        synonyms: ["lasso", "free select", "polygon", "trace", "cutout"],
+        shortcut: "L",
+        enabled: true,
+        run: () => setTool("lasso"),
+      },
+      {
+        id: "select.feather",
+        label: "Feather Selection Edge (4px)",
+        category: "Select",
+        synonyms: ["soften selection", "blur edge", "refine selection"],
+        enabled: !!doc && !!doc.selection && !doc.selection.empty,
+        disabledReason: "Make a selection first",
+        run: () => void handleRefineSelection("feather", 4),
+      },
+      {
+        id: "view.splitWipe",
+        label: splitCompareActive
+          ? "Close Before/After Split Wipe"
+          : "Before/After Split-Screen Wipe",
+        category: "View",
+        synonyms: ["before after", "compare", "split screen", "wipe", "lightroom"],
+        shortcut: "\\",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => handleToggleSplitCompare(),
+      },
+      {
+        id: "fx.colorTemp",
+        label: "Preview White Balance / Color Temperature",
+        category: "Effects & Filters",
+        synonyms: ["temperature", "warmth", "cool", "kelvin", "white balance", "lightroom"],
+        enabled: !!activeLayer && activeLayer.kind !== "group" && !blurPreview,
+        disabledReason: "Select a non-group layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind !== "group") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:color-temperature",
+              "White Balance",
+              { originalTemp: 6500, intendedTemp: 7600 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.hueChroma",
+        label: "Preview Hue & Saturation (HSL)",
+        category: "Effects & Filters",
+        synonyms: ["hsl", "hue", "saturation", "chroma", "vibrance", "color grade"],
+        enabled: !!activeLayer && activeLayer.kind !== "group" && !blurPreview,
+        disabledReason: "Select a non-group layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind !== "group") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:hue-chroma",
+              "Hue & Chroma",
+              { hue: 0, chroma: 18, lightness: 0 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.shadowsHighlights",
+        label: "Preview Shadows & Highlights Recovery",
+        category: "Effects & Filters",
+        synonyms: ["shadows", "highlights", "hdr", "tone recovery", "dynamic range"],
+        enabled: !!activeLayer && activeLayer.kind !== "group" && !blurPreview,
+        disabledReason: "Select a non-group layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind !== "group") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:shadows-highlights",
+              "Shadows & Highlights",
+              { shadows: 24, highlights: -18, whitepoint: 0, radius: 100 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.vignette",
+        label: "Preview Lens Vignette",
+        category: "Effects & Filters",
+        synonyms: ["vignette", "lens", "darken edges", "portrait"],
+        enabled: !!activeLayer && activeLayer.kind !== "group" && !blurPreview,
+        disabledReason: "Select a non-group layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind !== "group") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:vignette",
+              "Lens Vignette",
+              { radius: 1.05, softness: 0.72, gamma: 2.0, proportion: 1.0 }
+            );
+          }
+        },
+      },
+      {
         id: "tool.wand",
         label: "Contiguous Select (Fuzzy / Magic Wand)",
         category: "Tools",
@@ -4260,13 +4901,16 @@ export const App: React.FC = () => {
       },
       {
         id: "layer.group",
-        label: "New Layer Group",
+        label:
+          selectedIds.length >= 2
+            ? `Group ${selectedIds.length} Selected Layers`
+            : "New Layer Group",
         category: "Layer",
-        synonyms: ["folder", "add group"],
+        synonyms: ["folder", "add group", "group layers"],
         shortcut: "⌘G",
         enabled: !!doc,
         disabledReason: "Open a document first",
-        run: () => void handleCreateLayer("group"),
+        run: () => void handleGroupSelected(),
       },
       {
         id: "layer.duplicate",
@@ -4494,9 +5138,11 @@ export const App: React.FC = () => {
       handleCreateLayer,
       handleDeleteLayer,
       handleDuplicateLayer,
+      handleGroupSelected,
       handleMaskBackground,
       handlePlaceLinked,
       handleRedo,
+      handleRefineSelection,
       handleRefreshHistogram,
       handleRestartWorker,
       handleSaveCopy,
@@ -4504,9 +5150,12 @@ export const App: React.FC = () => {
       handleSelectAction,
       handleStartEffectPreview,
       handleToggleShowMask,
+      handleToggleSplitCompare,
       handleUndo,
       prefs.theme,
+      selectedIds.length,
       showTelemetry,
+      splitCompareActive,
       updatePrefs,
     ]
   );
@@ -4557,6 +5206,17 @@ export const App: React.FC = () => {
       if (e.key === "Escape") {
         setContextMenu(null);
         setWorkspaceMenuOpen(false);
+        if (inlineTextEditId) {
+          e.preventDefault();
+          setInlineTextEditId(null);
+          return;
+        }
+        if (splitCompareActive) {
+          e.preventDefault();
+          setSplitCompareActive(false);
+          controllerRef.current?.setSplitCompare(false);
+          return;
+        }
         if (controllerRef.current?.cancelActiveGesture()) {
           e.preventDefault();
           return;
@@ -4663,7 +5323,7 @@ export const App: React.FC = () => {
       }
       if (mod && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        void handleCreateLayer("group");
+        void handleGroupSelected();
         return;
       }
 
@@ -4714,7 +5374,9 @@ export const App: React.FC = () => {
         if (k === "v") setTool("move");
         else if (k === "u") setTool("shape");
         else if (k === "m") setTool("rect-select");
+        else if (k === "l") setTool("lasso");
         else if (k === "w") setTool("wand");
+        else if (e.key === "\\") handleToggleSplitCompare();
         else if (k === "c") setTool("crop");
         else if (k === "b") setTool("brush");
         else if (k === "e") setTool("eraser");
@@ -4769,15 +5431,19 @@ export const App: React.FC = () => {
     handleCommitPath,
     handleCreateLayer,
     handleDuplicateLayer,
+    handleGroupSelected,
     handleRedo,
     handleSaveCopy,
     handleSaveProject,
     handleSelectAction,
+    handleToggleSplitCompare,
     handleUndo,
+    inlineTextEditId,
     keyboardHelpOpen,
     newDocOpen,
     paletteOpen,
     resetColorsBW,
+    splitCompareActive,
     swapColors,
     tool,
     translateActiveLayer,
@@ -5027,6 +5693,36 @@ export const App: React.FC = () => {
               className="overlay-canvas"
               aria-hidden="true"
             />
+
+            {doc &&
+              inlineTextEditId &&
+              (() => {
+                const textLayer = findLayerById(doc.layers, inlineTextEditId);
+                if (!textLayer || textLayer.kind !== "text" || !controllerRef.current) {
+                  return null;
+                }
+                const rect = controllerRef.current.docToScreenRect({
+                  x: textLayer.offsetX,
+                  y: textLayer.offsetY,
+                  width: textLayer.width,
+                  height: textLayer.height,
+                });
+                return (
+                  <CanvasTextEditor
+                    layer={textLayer}
+                    screenRect={rect}
+                    zoom={viewport.zoom}
+                    onCommit={(nextContent) => {
+                      setInlineTextEditId(null);
+                      void handleUpdateText({
+                        layerId: textLayer.id,
+                        content: nextContent,
+                      });
+                    }}
+                    onCancel={() => setInlineTextEditId(null)}
+                  />
+                );
+              })()}
 
             {!doc && (
               <WelcomeStudio
@@ -5376,7 +6072,7 @@ export const App: React.FC = () => {
                   className="icon-btn header-icon-btn"
                   aria-label="Diagnostics and Engine Inventory"
                   onClick={() => setDiagnosticsOpen(true)}
-                  title="Diagnostics, Engine Inventory & 75 Commands"
+                  title="Diagnostics, Engine Inventory & 84 Commands"
                 >
                   <Info size={16} weight="regular" aria-hidden="true" />
                 </button>
@@ -5533,6 +6229,16 @@ export const App: React.FC = () => {
                     {...hoverToolProps("rect-select")}
                   >
                     <Selection size={18} weight={tool === "rect-select" ? "bold" : "regular"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn ${tool === "lasso" ? "is-active" : ""}`}
+                    aria-label="Freehand Lasso selection tool (L)"
+                    aria-pressed={tool === "lasso"}
+                    onClick={() => setTool("lasso")}
+                    {...hoverToolProps("lasso")}
+                  >
+                    <Lasso size={18} weight={tool === "lasso" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
                   <button
                     type="button"
@@ -6209,10 +6915,19 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
+                {tool === "lasso" && (
+                  <div className="glass-island context-pill">
+                    <span className="context-tool-name">Freehand Lasso</span>
+                    <span className="inline-label">
+                      Drag freely around a subject · release to close selection
+                    </span>
+                  </div>
+                )}
+
                 {tool === "text" && (
                   <div className="glass-island context-pill">
                     <span className="context-tool-name">Type</span>
-                    <span className="inline-label">Click canvas to place editable vector text</span>
+                    <span className="inline-label">Click canvas to place · double-click any text to edit live</span>
                   </div>
                 )}
 
@@ -6225,6 +6940,33 @@ export const App: React.FC = () => {
                       onClick={() => void handleMaskBackground()}
                     >
                       Mask Background
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Soften selection edge by 4px"
+                      onClick={() => void handleRefineSelection("feather", 4)}
+                    >
+                      Feather
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Expand selection by 2px"
+                      onClick={() => void handleRefineSelection("grow", 2)}
+                    >
+                      Grow
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Contract selection by 2px"
+                      onClick={() => void handleRefineSelection("shrink", 2)}
+                    >
+                      Shrink
                     </button>
                     {assistConfig.enabled && (
                       <button
@@ -6326,6 +7068,15 @@ export const App: React.FC = () => {
                   {blurPreview && (
                     <div className="view-pill is-accent inline-pill-actions">
                       <span>Live Effect Preview</span>
+                      <button
+                        type="button"
+                        className={`btn btn-ghost btn-xs ${splitCompareActive ? "is-active-chip" : ""}`}
+                        onClick={handleToggleSplitCompare}
+                        title="Toggle Before/After Split Wipe (\)"
+                      >
+                        <SplitHorizontal size={12} aria-hidden="true" />
+                        Split
+                      </button>
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -6463,27 +7214,15 @@ export const App: React.FC = () => {
                             <label htmlFor="prop-blend" className="field-label">
                               Blend
                             </label>
-                            <select
+                            <BlendModePicker
                               id="prop-blend"
-                              className="select-input"
-                              value={mixedMode ? "__mixed__" : activeLayer.mode ?? "normal"}
+                              value={activeLayer.mode ?? "normal"}
+                              mixed={mixedMode}
+                              options={availableBlendModes}
                               disabled={busyCmd}
-                              onChange={(e) => {
-                                if (e.target.value !== "__mixed__") {
-                                  void handleSetBlendMode(e.target.value);
-                                }
-                              }}
-                            >
-                              {mixedMode && <option value="__mixed__">— (Mixed)</option>}
-                              {availableBlendModes.map((m) => (
-                                <option key={m.nick} value={m.nick}>
-                                  {m.label}
-                                </option>
-                              ))}
-                            </select>
-                            <span className="value-readout meta-dim">
-                              {mixedMode ? "—" : ""}
-                            </span>
+                              onSelect={(mode) => void handleSetBlendMode(mode)}
+                              onHoverPreview={handleBlendModeHover}
+                            />
                           </div>
 
                           <StudioSlider
@@ -6646,7 +7385,19 @@ export const App: React.FC = () => {
                       />
                     )}
 
-                    {activeLayer && (activeLayer.kind === "link" || activeLayer.kind === "layer") && (
+                    {activeLayer?.shape && (
+                      <ShapeInspector
+                        layer={activeLayer}
+                        shape={activeLayer.shape}
+                        busy={busyCmd}
+                        onUpdateShape={(patch) =>
+                          void handleUpdateShape(activeLayer.id, patch)
+                        }
+                        onAddDropShadow={() => void handleAddDropShadow()}
+                      />
+                    )}
+
+                    {activeLayer && (activeLayer.kind === "link" || activeLayer.kind === "layer") && !activeLayer.shape && (
                       <LinkLayerInspector
                         layer={activeLayer}
                         busy={busyCmd}
@@ -6662,9 +7413,11 @@ export const App: React.FC = () => {
                       selectedFilter={selectedFilter}
                       activePreviewId={blurPreview?.previewId ?? null}
                       previewLayerId={blurPreview?.layerId ?? null}
+                      splitCompareActive={splitCompareActive}
                       histogram={histogram}
                       busy={busyCmd}
                       onRefreshHistogram={() => void handleRefreshHistogram()}
+                      onToggleSplitCompare={handleToggleSplitCompare}
                       onStartPreview={(layerId, op, name, props) =>
                         void handleStartEffectPreview(layerId, op, name, props)
                       }
@@ -6742,6 +7495,15 @@ export const App: React.FC = () => {
                         >
                           Paths ({doc?.paths?.length ?? 0})
                         </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={bottomTab === "history"}
+                          className={bottomTab === "history" ? "is-active" : ""}
+                          onClick={() => setBottomTab("history")}
+                        >
+                          History
+                        </button>
                       </div>
                       <span className="meta-dim tabular">
                         Rev {doc.revision}
@@ -6773,6 +7535,9 @@ export const App: React.FC = () => {
                           }
                           onRenameLayer={(id, next) => void handleRenameLayer(id, next)}
                           onReorderLayer={(id, dir) => void handleReorderLayer(id, dir)}
+                          onMoveLayerTo={(id, parentId, idx) =>
+                            void handleMoveLayerTo(id, parentId, idx)
+                          }
                           onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
                           onDeleteLayer={(id) => void handleDeleteLayer(id)}
                           onExpandLayerToCanvas={(id) =>
@@ -6799,6 +7564,12 @@ export const App: React.FC = () => {
                               )
                             );
                           }}
+                        />
+                      ) : bottomTab === "history" ? (
+                        <HistoryTimeline
+                          timeline={historyTimeline}
+                          busy={busyCmd}
+                          onJump={(dir, steps) => void handleHistoryJump(dir, steps)}
                         />
                       ) : (
                         <div className="paths-panel">
@@ -6876,10 +7647,18 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="icon-btn footer-icon-btn"
-                        aria-label="New Layer Group (⌘G)"
-                        title="New Layer Group (⌘G)"
+                        aria-label={
+                          selectedIds.length >= 2
+                            ? `Group ${selectedIds.length} Selected Layers (⌘G)`
+                            : "New Layer Group (⌘G)"
+                        }
+                        title={
+                          selectedIds.length >= 2
+                            ? `Group ${selectedIds.length} Selected Layers (⌘G)`
+                            : "New Layer Group (⌘G)"
+                        }
                         disabled={busyCmd}
-                        onClick={() => void handleCreateLayer("group")}
+                        onClick={() => void handleGroupSelected()}
                       >
                         <FolderSimplePlus size={15} weight="regular" aria-hidden="true" />
                       </button>
@@ -7016,6 +7795,8 @@ export const App: React.FC = () => {
           doc={doc}
           onClose={() => setExportOpen(false)}
           onExport={(req) => void handleExportImage(req)}
+          onEstimateSize={handleEstimateExportSize}
+          onOverwriteOriginal={(req) => void handleOverwriteOriginal(req)}
         />
       )}
 

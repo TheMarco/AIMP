@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <cairo.h>
+#include <glib/gstdio.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <json-glib/json-glib.h>
 
@@ -404,6 +405,23 @@ static const FilterSpec filter_specs[] =
     { "y",       "y",       -200, 200, 10 },
     { "radius",  "radius",  0,    100, 16 },
     { "opacity", "opacity", 0,    2,   0.55 } } },
+  { "gegl:hue-chroma", "Hue & Saturation", {
+    { "hue",       "hue",       -180, 180, 0 },
+    { "chroma",    "chroma",    -100, 100, 0 },
+    { "lightness", "lightness", -100, 100, 0 } } },
+  { "gegl:color-temperature", "White Balance", {
+    { "originalTemperature", "original-temperature", 1000, 25000, 6500 },
+    { "intendedTemperature", "intended-temperature", 1000, 25000, 6500 } } },
+  { "gegl:shadows-highlights", "Shadows & Highlights", {
+    { "shadows",    "shadows",    -100, 100, 0 },
+    { "highlights", "highlights", -100, 100, 0 },
+    { "whitepoint", "whitepoint", -10,  10,  0 },
+    { "radius",     "radius",     0.5,  300, 100 } } },
+  { "gegl:vignette", "Vignette", {
+    { "radius",     "radius",     0.1, 3.0, 1.05 },
+    { "softness",   "softness",   0.0, 1.0, 0.75 },
+    { "gamma",      "gamma",      0.5, 5.0, 2.0 },
+    { "proportion", "proportion", 0.0, 1.0, 1.0 } } },
   { "gimp:curves", "Curves", { { NULL } } }
 };
 
@@ -654,6 +672,35 @@ snapshot_link (GimpLinkLayer *layer)
   return result;
 }
 
+#define SHAPE_PARASITE_NAME "gimp-next-shape-v1"
+
+static JsonObject *
+snapshot_shape (GimpItem *item)
+{
+  const GimpParasite *parasite = gimp_item_parasite_find (item, SHAPE_PARASITE_NAME);
+  guint32             size = 0;
+  const gchar        *data;
+  g_autoptr (JsonParser) parser = NULL;
+  JsonNode           *root;
+
+  if (! parasite)
+    return NULL;
+  data = gimp_parasite_get_data (parasite, &size);
+  if (! data || size == 0)
+    return NULL;
+  while (size > 0 && data[size - 1] == '\0')
+    size--;
+  if (size == 0)
+    return NULL;
+  parser = json_parser_new ();
+  if (! json_parser_load_from_data (parser, data, (gssize) size, NULL))
+    return NULL;
+  root = json_parser_get_root (parser);
+  if (! root || ! JSON_NODE_HOLDS_OBJECT (root))
+    return NULL;
+  return json_object_ref (json_node_get_object (root));
+}
+
 static JsonArray *
 snapshot_layers (GimpContainer *layers)
 {
@@ -684,6 +731,13 @@ snapshot_layers (GimpContainer *layers)
       json_object_set_string_member (entry, "kind", kind);
       if (GIMP_IS_TEXT_LAYER (layer))
         json_object_set_object_member (entry, "text", snapshot_text (GIMP_TEXT_LAYER (layer)));
+      else
+        {
+          JsonObject *shape = snapshot_shape (item);
+
+          if (shape)
+            json_object_set_object_member (entry, "shape", shape);
+        }
       json_object_set_string_member (entry, "mode", mode);
       json_object_set_int_member (entry, "offsetX", x);
       json_object_set_int_member (entry, "offsetY", y);
@@ -1421,6 +1475,49 @@ output_result (JsonObject     *object,
 }
 
 static gboolean
+export_estimate_size (Request *r)
+{
+  GimpImage      *image = r->doc->image;
+  const gchar    *format = optional_string (r->args, "format", "jpeg");
+  const gchar    *matte = optional_string (r->args, "matteHex", "#ffffff");
+  gint64          quality = 90, depth = 8;
+  g_autofree gchar *tmp_path = NULL;
+  goffset         bytes = 0;
+  GError         *error = NULL;
+  gboolean        ok;
+
+  if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
+                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff")))
+    return invalid (r, "format");
+  if (json_object_has_member (r->args, "quality") &&
+      (! get_int (r->args, "quality", &quality) || quality < 1 || quality > 100))
+    return invalid (r, "quality");
+  if (! valid_hex (matte))
+    return invalid (r, "matteHex");
+  if (json_object_has_member (r->args, "bitDepth") &&
+      (! get_int (r->args, "bitDepth", &depth) ||
+       (depth != 8 && depth != 16) ||
+       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff"))))
+    return invalid (r, "bitDepth");
+
+  tmp_path = g_strdup_printf ("%s%cgimp-next-est-%" G_GINT64_FORMAT ".%s",
+                              g_get_tmp_dir (), G_DIR_SEPARATOR,
+                              g_get_monotonic_time (),
+                              g_str_equal (format, "jpeg") ? "jpg" : format);
+  ok = gimp_next_export_image (image, tmp_path, format, (gint) quality, matte, (gint) depth,
+                               &bytes, &error);
+  g_unlink (tmp_path);
+  if (! ok)
+    return native_error (r, error, "format");
+
+  json_object_set_string_member (r->data, "format", format);
+  json_object_set_int_member (r->data, "width", gimp_image_get_width (image));
+  json_object_set_int_member (r->data, "height", gimp_image_get_height (image));
+  json_object_set_int_member (r->data, "bytes", bytes);
+  return TRUE;
+}
+
+static gboolean
 export_image (Request *r)
 {
   GimpImage      *image = r->doc->image;
@@ -2044,6 +2141,40 @@ change_layer (Request   *r,
       gimp_layer_resize_to_image (layer, gimp_get_user_context (r->doc->image->gimp),
                                   GIMP_FILL_TRANSPARENT);
     }
+  else if (g_str_equal (r->command, "layer.rotate"))
+    {
+      gdouble     angle_deg = 0.0;
+      gdouble     rad;
+      gint        ox, oy, lw, lh;
+      gdouble     cx, cy;
+      GimpMatrix3 matrix;
+
+      if (! get_number (r->args, "angleDeg", &angle_deg) ||
+          angle_deg < -360.0 || angle_deg > 360.0)
+        return invalid (r, "angleDeg");
+      if (GIMP_IS_GROUP_LAYER (layer))
+        return fail (r, "INVALID_TARGET", "Rotate requires an individual layer", "layerId");
+      if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
+        return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
+      if (fabs (angle_deg) < 0.01)
+        return TRUE;
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
+      gimp_item_get_offset (target, &ox, &oy);
+      lw = gimp_item_get_width (target);
+      lh = gimp_item_get_height (target);
+      cx = ox + lw * 0.5;
+      cy = oy + lh * 0.5;
+      rad = angle_deg * G_PI / 180.0;
+      gimp_matrix3_identity (&matrix);
+      gimp_matrix3_translate (&matrix, -cx, -cy);
+      gimp_matrix3_rotate (&matrix, rad);
+      gimp_matrix3_translate (&matrix, cx, cy);
+      gimp_item_transform (target, gimp_get_user_context (r->doc->image->gimp),
+                           &matrix, GIMP_TRANSFORM_FORWARD,
+                           GIMP_INTERPOLATION_CUBIC,
+                           GIMP_TRANSFORM_RESIZE_ADJUST, NULL);
+    }
   else if (g_str_equal (r->command, "layer.rename"))
     {
       const gchar *name = get_string (r->args, "name");
@@ -2192,6 +2323,82 @@ change_mask (Request   *r,
       gimp_layer_set_apply_mask (layer, ! value, TRUE);
     }
   r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+history_list (Request *r)
+{
+  GimpImage     *image = r->doc->image;
+  GimpUndoStack *undo_stack = gimp_image_get_undo_stack (image);
+  GimpUndoStack *redo_stack = gimp_image_get_redo_stack (image);
+  JsonArray     *undo_arr = json_array_new ();
+  JsonArray     *redo_arr = json_array_new ();
+  gint           i, n;
+
+  /* Top of stack is child index 0 in GimpList. */
+  n = undo_stack && undo_stack->undos ? gimp_container_get_n_children (undo_stack->undos) : 0;
+  for (i = 0; i < n && i < 64; i++)
+    {
+      GimpObject *obj = gimp_container_get_child_by_index (undo_stack->undos, i);
+      JsonObject *entry = json_object_new ();
+
+      json_object_set_int_member (entry, "steps", i + 1);
+      json_object_set_string_member (entry, "label",
+                                     obj && gimp_object_get_name (obj) ? gimp_object_get_name (obj) : "Edit");
+      json_array_add_object_element (undo_arr, entry);
+    }
+
+  n = redo_stack && redo_stack->undos ? gimp_container_get_n_children (redo_stack->undos) : 0;
+  for (i = 0; i < n && i < 64; i++)
+    {
+      GimpObject *obj = gimp_container_get_child_by_index (redo_stack->undos, i);
+      JsonObject *entry = json_object_new ();
+
+      json_object_set_int_member (entry, "steps", i + 1);
+      json_object_set_string_member (entry, "label",
+                                     obj && gimp_object_get_name (obj) ? gimp_object_get_name (obj) : "Edit");
+      json_array_add_object_element (redo_arr, entry);
+    }
+
+  json_object_set_array_member (r->data, "undo", undo_arr);
+  json_object_set_array_member (r->data, "redo", redo_arr);
+  return TRUE;
+}
+
+static gboolean
+history_jump (Request *r)
+{
+  Document    *doc = r->doc;
+  GimpImage   *image = doc->image;
+  const gchar *dir = get_string (r->args, "direction");
+  gint64       steps = 1;
+  gboolean     redo;
+  gint64       i;
+
+  if (! dir || (! g_str_equal (dir, "undo") && ! g_str_equal (dir, "redo")))
+    return invalid (r, "direction");
+  if (! get_int (r->args, "steps", &steps) || steps < 1 || steps > 128)
+    return invalid (r, "steps");
+
+  cancel_interaction (doc);
+  redo = g_str_equal (dir, "redo");
+  {
+    gboolean moved = FALSE;
+
+    for (i = 0; i < steps; i++)
+      {
+        GimpUndoStack *stack = redo ? gimp_image_get_redo_stack (image) : gimp_image_get_undo_stack (image);
+
+        if (! gimp_undo_stack_peek (stack))
+          break;
+        if (! (redo ? gimp_image_redo (image) : gimp_image_undo (image)))
+          return fail (r, "FAILED", "Cannot jump through history", "steps");
+        moved = TRUE;
+      }
+    if (moved)
+      doc->revision++;
+  }
   return TRUE;
 }
 
@@ -3350,75 +3557,104 @@ cairo_rounded_rect (cairo_t *cr,
   cairo_close_path (cr);
 }
 
-static gboolean
-create_shape (Request *r)
+static void
+attach_shape_parasite (GimpLayer   *layer,
+                       const gchar *kind,
+                       gdouble      x,
+                       gdouble      y,
+                       gdouble      w,
+                       gdouble      h,
+                       gdouble      x1,
+                       gdouble      y1,
+                       gdouble      x2,
+                       gdouble      y2,
+                       gdouble      corner_radius,
+                       gboolean     fill_enabled,
+                       const gchar *fill_hex,
+                       gboolean     stroke_enabled,
+                       const gchar *stroke_hex,
+                       gdouble      stroke_width,
+                       gboolean     push_undo)
 {
-  GimpImage       *image = r->doc->image;
-  JsonObject      *args = r->args;
-  const gchar     *kind = get_string (args, "kind");
-  const gchar     *name = get_string (args, "name");
-  const gchar     *fill_hex = optional_string (args, "fillHex", "#5ea3ff");
-  const gchar     *stroke_hex = optional_string (args, "strokeHex", "#ffffff");
-  gboolean         is_open;
-  gboolean         fill_enabled;
-  gboolean         stroke_enabled;
-  gdouble          x = 0, y = 0, w = 0, h = 0;
-  gdouble          x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-  gdouble          corner_radius = 0.0;
-  gdouble          stroke_width = 4.0;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  g_autoptr (JsonGenerator) gen = json_generator_new ();
+  g_autoptr (JsonNode) root = NULL;
+  g_autofree gchar *json = NULL;
+  GimpParasite     *parasite;
+
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "kind");
+  json_builder_add_string_value (b, kind);
+  json_builder_set_member_name (b, "x");
+  json_builder_add_double_value (b, x);
+  json_builder_set_member_name (b, "y");
+  json_builder_add_double_value (b, y);
+  json_builder_set_member_name (b, "width");
+  json_builder_add_double_value (b, w);
+  json_builder_set_member_name (b, "height");
+  json_builder_add_double_value (b, h);
+  json_builder_set_member_name (b, "x1");
+  json_builder_add_double_value (b, x1);
+  json_builder_set_member_name (b, "y1");
+  json_builder_add_double_value (b, y1);
+  json_builder_set_member_name (b, "x2");
+  json_builder_add_double_value (b, x2);
+  json_builder_set_member_name (b, "y2");
+  json_builder_add_double_value (b, y2);
+  json_builder_set_member_name (b, "cornerRadius");
+  json_builder_add_double_value (b, corner_radius);
+  json_builder_set_member_name (b, "fillEnabled");
+  json_builder_add_boolean_value (b, fill_enabled);
+  json_builder_set_member_name (b, "fillHex");
+  json_builder_add_string_value (b, fill_hex);
+  json_builder_set_member_name (b, "strokeEnabled");
+  json_builder_add_boolean_value (b, stroke_enabled);
+  json_builder_set_member_name (b, "strokeHex");
+  json_builder_add_string_value (b, stroke_hex);
+  json_builder_set_member_name (b, "strokeWidth");
+  json_builder_add_double_value (b, stroke_width);
+  json_builder_end_object (b);
+
+  root = json_builder_get_root (b);
+  json_generator_set_root (gen, root);
+  json = json_generator_to_data (gen, NULL);
+  parasite = gimp_parasite_new (SHAPE_PARASITE_NAME,
+                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                                (guint32) strlen (json) + 1, json);
+  gimp_item_parasite_attach (GIMP_ITEM (layer), parasite, push_undo);
+  gimp_parasite_free (parasite);
+}
+
+static cairo_surface_t *
+render_shape_cairo (const gchar *kind,
+                    gdouble      x,
+                    gdouble      y,
+                    gdouble      w,
+                    gdouble      h,
+                    gdouble      x1,
+                    gdouble      y1,
+                    gdouble      x2,
+                    gdouble      y2,
+                    gdouble      corner_radius,
+                    gboolean     fill_enabled,
+                    const gchar *fill_hex,
+                    gboolean     stroke_enabled,
+                    const gchar *stroke_hex,
+                    gdouble      stroke_width,
+                    gint        *out_ox,
+                    gint        *out_oy,
+                    gint        *out_bw,
+                    gint        *out_bh)
+{
+  gboolean         is_open = g_str_equal (kind, "line") || g_str_equal (kind, "arrow");
   gdouble          min_x, min_y, max_x, max_y, pad;
   gint             ox, oy, bw, bh;
   cairo_surface_t *surface;
   cairo_t         *cr;
-  GimpLayer       *layer;
-  GeglRectangle    rect;
   gdouble          fr, fg, fb, sr, sg, sb;
-
-  if (! kind || (! g_str_equal (kind, "rect") &&
-                 ! g_str_equal (kind, "rounded-rect") &&
-                 ! g_str_equal (kind, "ellipse") &&
-                 ! g_str_equal (kind, "line") &&
-                 ! g_str_equal (kind, "arrow")))
-    return invalid (r, "kind");
-
-  is_open = g_str_equal (kind, "line") || g_str_equal (kind, "arrow");
-  fill_enabled = ! is_open;
-  stroke_enabled = is_open;
-
-  if (json_object_has_member (args, "name") && ! valid_name (name))
-    return invalid (r, "name");
-  if (! valid_hex (fill_hex))
-    return invalid (r, "fillHex");
-  if (! valid_hex (stroke_hex))
-    return invalid (r, "strokeHex");
-  if (json_object_has_member (args, "fillEnabled") &&
-      ! get_bool (args, "fillEnabled", &fill_enabled))
-    return invalid (r, "fillEnabled");
-  if (json_object_has_member (args, "strokeEnabled") &&
-      ! get_bool (args, "strokeEnabled", &stroke_enabled))
-    return invalid (r, "strokeEnabled");
-  if (json_object_has_member (args, "strokeWidth") &&
-      (! get_number (args, "strokeWidth", &stroke_width) || stroke_width < 0.5 || stroke_width > 120.0))
-    return invalid (r, "strokeWidth");
-  if (json_object_has_member (args, "cornerRadius") &&
-      (! get_number (args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
-    return invalid (r, "cornerRadius");
-  if (g_str_equal (kind, "rounded-rect") && ! json_object_has_member (args, "cornerRadius"))
-    corner_radius = 18.0;
 
   if (is_open)
     {
-      if (! get_number (args, "x1", &x1) || ! get_number (args, "y1", &y1) ||
-          ! get_number (args, "x2", &x2) || ! get_number (args, "y2", &y2))
-        {
-          if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
-              ! get_number (args, "width", &w) || ! get_number (args, "height", &h))
-            return invalid (r, "bounds");
-          x1 = x;
-          y1 = y;
-          x2 = x + w;
-          y2 = y + h;
-        }
       min_x = MIN (x1, x2);
       min_y = MIN (y1, y2);
       max_x = MAX (x1, x2);
@@ -3427,10 +3663,6 @@ create_shape (Request *r)
     }
   else
     {
-      if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
-          ! get_number (args, "width", &w) || ! get_number (args, "height", &h) ||
-          w < 2.0 || h < 2.0 || w > GIMP_MAX_IMAGE_SIZE || h > GIMP_MAX_IMAGE_SIZE)
-        return invalid (r, "bounds");
       min_x = x;
       min_y = y;
       max_x = x + w;
@@ -3443,13 +3675,13 @@ create_shape (Request *r)
   bw = MAX (4, (gint) ceil (max_x - min_x + pad * 2.0));
   bh = MAX (4, (gint) ceil (max_y - min_y + pad * 2.0));
   if (bw > GIMP_MAX_IMAGE_SIZE || bh > GIMP_MAX_IMAGE_SIZE)
-    return invalid (r, "bounds");
+    return NULL;
 
   surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, bw, bh);
   if (cairo_surface_status (surface) != CAIRO_STATUS_SUCCESS)
     {
       cairo_surface_destroy (surface);
-      return fail (r, "FAILED", "Cannot allocate shape surface", "bounds");
+      return NULL;
     }
   cr = cairo_create (surface);
   cairo_set_antialias (cr, CAIRO_ANTIALIAS_BEST);
@@ -3526,6 +3758,103 @@ create_shape (Request *r)
     }
 
   cairo_surface_flush (surface);
+  cairo_destroy (cr);
+  *out_ox = ox;
+  *out_oy = oy;
+  *out_bw = bw;
+  *out_bh = bh;
+  return surface;
+}
+
+static gboolean
+create_shape (Request *r)
+{
+  GimpImage       *image = r->doc->image;
+  JsonObject      *args = r->args;
+  const gchar     *kind = get_string (args, "kind");
+  const gchar     *name = get_string (args, "name");
+  const gchar     *fill_hex = optional_string (args, "fillHex", "#5ea3ff");
+  const gchar     *stroke_hex = optional_string (args, "strokeHex", "#ffffff");
+  gboolean         is_open;
+  gboolean         fill_enabled;
+  gboolean         stroke_enabled;
+  gdouble          x = 0, y = 0, w = 0, h = 0;
+  gdouble          x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  gdouble          corner_radius = 0.0;
+  gdouble          stroke_width = 4.0;
+  gint             ox, oy, bw, bh;
+  cairo_surface_t *surface;
+  GimpLayer       *layer;
+  GeglRectangle    rect;
+
+  if (! kind || (! g_str_equal (kind, "rect") &&
+                 ! g_str_equal (kind, "rounded-rect") &&
+                 ! g_str_equal (kind, "ellipse") &&
+                 ! g_str_equal (kind, "line") &&
+                 ! g_str_equal (kind, "arrow")))
+    return invalid (r, "kind");
+
+  is_open = g_str_equal (kind, "line") || g_str_equal (kind, "arrow");
+  fill_enabled = ! is_open;
+  stroke_enabled = is_open;
+
+  if (json_object_has_member (args, "name") && ! valid_name (name))
+    return invalid (r, "name");
+  if (! valid_hex (fill_hex))
+    return invalid (r, "fillHex");
+  if (! valid_hex (stroke_hex))
+    return invalid (r, "strokeHex");
+  if (json_object_has_member (args, "fillEnabled") &&
+      ! get_bool (args, "fillEnabled", &fill_enabled))
+    return invalid (r, "fillEnabled");
+  if (json_object_has_member (args, "strokeEnabled") &&
+      ! get_bool (args, "strokeEnabled", &stroke_enabled))
+    return invalid (r, "strokeEnabled");
+  if (json_object_has_member (args, "strokeWidth") &&
+      (! get_number (args, "strokeWidth", &stroke_width) || stroke_width < 0.5 || stroke_width > 120.0))
+    return invalid (r, "strokeWidth");
+  if (json_object_has_member (args, "cornerRadius") &&
+      (! get_number (args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
+    return invalid (r, "cornerRadius");
+  if (g_str_equal (kind, "rounded-rect") && ! json_object_has_member (args, "cornerRadius"))
+    corner_radius = 18.0;
+
+  if (is_open)
+    {
+      if (! get_number (args, "x1", &x1) || ! get_number (args, "y1", &y1) ||
+          ! get_number (args, "x2", &x2) || ! get_number (args, "y2", &y2))
+        {
+          if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
+              ! get_number (args, "width", &w) || ! get_number (args, "height", &h))
+            return invalid (r, "bounds");
+          x1 = x;
+          y1 = y;
+          x2 = x + w;
+          y2 = y + h;
+        }
+      x = MIN (x1, x2);
+      y = MIN (y1, y2);
+      w = MAX (2.0, fabs (x2 - x1));
+      h = MAX (2.0, fabs (y2 - y1));
+    }
+  else
+    {
+      if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
+          ! get_number (args, "width", &w) || ! get_number (args, "height", &h) ||
+          w < 2.0 || h < 2.0 || w > GIMP_MAX_IMAGE_SIZE || h > GIMP_MAX_IMAGE_SIZE)
+        return invalid (r, "bounds");
+      x1 = x;
+      y1 = y;
+      x2 = x + w;
+      y2 = y + h;
+    }
+
+  surface = render_shape_cairo (kind, x, y, w, h, x1, y1, x2, y2, corner_radius,
+                                fill_enabled, fill_hex, stroke_enabled, stroke_hex,
+                                stroke_width, &ox, &oy, &bw, &bh);
+  if (! surface)
+    return fail (r, "FAILED", "Cannot render shape surface", "bounds");
+
   if (! name)
     {
       name = g_str_equal (kind, "rect") ? "Rectangle" :
@@ -3546,14 +3875,259 @@ create_shape (Request *r)
                        cairo_image_surface_get_data (surface),
                        cairo_image_surface_get_stride (surface));
       gimp_item_set_offset (GIMP_ITEM (layer), ox, oy);
+      attach_shape_parasite (layer, kind, x - ox, y - oy, w, h,
+                             x1 - ox, y1 - oy, x2 - ox, y2 - oy,
+                             corner_radius, fill_enabled, fill_hex,
+                             stroke_enabled, stroke_hex, stroke_width, FALSE);
       if (! gimp_image_add_layer (image, layer, NULL, 0, TRUE))
         g_clear_object (&layer);
     }
-  cairo_destroy (cr);
   cairo_surface_destroy (surface);
   if (! layer)
     return fail (r, "FAILED", "Cannot create shape layer", "kind");
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+update_shape (Request *r)
+{
+  GimpImage       *image = r->doc->image;
+  GimpLayer       *layer = lookup_layer (r, "layerId");
+  JsonObject      *existing;
+  const gchar     *kind;
+  const gchar     *fill_hex;
+  const gchar     *stroke_hex;
+  gboolean         fill_enabled;
+  gboolean         stroke_enabled;
+  gdouble          x, y, w, h, x1, y1, x2, y2;
+  gdouble          corner_radius, stroke_width;
+  gint             cur_ox, cur_oy, new_ox, new_oy, bw, bh;
+  cairo_surface_t *surface;
+  GeglBuffer      *new_buf;
+  GeglRectangle    rect, bounds;
+
+  if (! layer)
+    return FALSE;
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  existing = snapshot_shape (GIMP_ITEM (layer));
+  if (! existing)
+    return fail (r, "INVALID_TARGET", "Layer is not an editable parametric shape", "layerId");
+
+  gimp_item_get_offset (GIMP_ITEM (layer), &cur_ox, &cur_oy);
+  kind = optional_string (r->args, "kind", optional_string (existing, "kind", "rounded-rect"));
+  fill_hex = optional_string (r->args, "fillHex", optional_string (existing, "fillHex", "#5ea3ff"));
+  stroke_hex = optional_string (r->args, "strokeHex", optional_string (existing, "strokeHex", "#ffffff"));
+  fill_enabled = TRUE;
+  stroke_enabled = FALSE;
+  get_bool (existing, "fillEnabled", &fill_enabled);
+  get_bool (existing, "strokeEnabled", &stroke_enabled);
+  if (json_object_has_member (r->args, "fillEnabled"))
+    get_bool (r->args, "fillEnabled", &fill_enabled);
+  if (json_object_has_member (r->args, "strokeEnabled"))
+    get_bool (r->args, "strokeEnabled", &stroke_enabled);
+
+  x = 0; y = 0; w = 100; h = 100; x1 = 0; y1 = 0; x2 = 100; y2 = 100;
+  corner_radius = 18.0; stroke_width = 4.0;
+  get_number (existing, "x", &x);
+  get_number (existing, "y", &y);
+  get_number (existing, "width", &w);
+  get_number (existing, "height", &h);
+  get_number (existing, "x1", &x1);
+  get_number (existing, "y1", &y1);
+  get_number (existing, "x2", &x2);
+  get_number (existing, "y2", &y2);
+  get_number (existing, "cornerRadius", &corner_radius);
+  get_number (existing, "strokeWidth", &stroke_width);
+
+  /* Stored coordinates are layer-local; shift to current image offset. */
+  x += cur_ox; y += cur_oy;
+  x1 += cur_ox; y1 += cur_oy;
+  x2 += cur_ox; y2 += cur_oy;
+
+  if (json_object_has_member (r->args, "width") &&
+      (! get_number (r->args, "width", &w) || w < 2.0 || w > GIMP_MAX_IMAGE_SIZE))
+    {
+      json_object_unref (existing);
+      return invalid (r, "width");
+    }
+  if (json_object_has_member (r->args, "height") &&
+      (! get_number (r->args, "height", &h) || h < 2.0 || h > GIMP_MAX_IMAGE_SIZE))
+    {
+      json_object_unref (existing);
+      return invalid (r, "height");
+    }
+  if (json_object_has_member (r->args, "cornerRadius") &&
+      (! get_number (r->args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
+    {
+      json_object_unref (existing);
+      return invalid (r, "cornerRadius");
+    }
+  if (json_object_has_member (r->args, "strokeWidth") &&
+      (! get_number (r->args, "strokeWidth", &stroke_width) || stroke_width < 0.5 || stroke_width > 120.0))
+    {
+      json_object_unref (existing);
+      return invalid (r, "strokeWidth");
+    }
+  if (! valid_hex (fill_hex) || ! valid_hex (stroke_hex))
+    {
+      json_object_unref (existing);
+      return invalid (r, "colorHex");
+    }
+
+  surface = render_shape_cairo (kind, x, y, w, h, x1, y1, x2, y2, corner_radius,
+                                fill_enabled, fill_hex, stroke_enabled, stroke_hex,
+                                stroke_width, &new_ox, &new_oy, &bw, &bh);
+  json_object_unref (existing);
+  if (! surface)
+    return fail (r, "FAILED", "Cannot re-render shape", "layerId");
+
+  rect.x = 0; rect.y = 0; rect.width = bw; rect.height = bh;
+  bounds.x = new_ox; bounds.y = new_oy; bounds.width = bw; bounds.height = bh;
+  new_buf = gegl_buffer_new (&rect, gimp_image_get_layer_format (image, TRUE));
+  gegl_buffer_set (new_buf, &rect, 0, babl_format ("cairo-ARGB32"),
+                   cairo_image_surface_get_data (surface),
+                   cairo_image_surface_get_stride (surface));
+  cairo_surface_destroy (surface);
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Edit shape");
+  gimp_drawable_set_buffer_full (GIMP_DRAWABLE (layer), TRUE, "Edit shape", new_buf, &bounds, TRUE);
+  attach_shape_parasite (layer, kind, x - new_ox, y - new_oy, w, h,
+                         x1 - new_ox, y1 - new_oy, x2 - new_ox, y2 - new_oy,
+                         corner_radius, fill_enabled, fill_hex,
+                         stroke_enabled, stroke_hex, stroke_width, TRUE);
+  gimp_image_undo_group_end (image);
+  g_object_unref (new_buf);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static GimpLayer *
+pick_layer_in_container (GimpContainer *layers,
+                         gdouble        x,
+                         gdouble        y)
+{
+  gint i;
+
+  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
+    {
+      GimpLayer     *layer = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      GimpItem      *item = GIMP_ITEM (layer);
+      GimpContainer *children;
+      gint           ox, oy, w, h;
+
+      if (! gimp_item_get_visible (item) || gimp_layer_get_opacity (layer) <= 0.005)
+        continue;
+      children = gimp_viewable_get_children (GIMP_VIEWABLE (layer));
+      if (children)
+        {
+          GimpLayer *hit = pick_layer_in_container (children, x, y);
+
+          if (hit)
+            return hit;
+          continue;
+        }
+      gimp_item_get_offset (item, &ox, &oy);
+      w = gimp_item_get_width (item);
+      h = gimp_item_get_height (item);
+      if (x < ox || x >= ox + w || y < oy || y >= oy + h)
+        continue;
+      /* Text layers always hit across full bounding box so clicking between letters works. */
+      if (GIMP_IS_TEXT_LAYER (layer))
+        return layer;
+      {
+        gint    lx = CLAMP ((gint) floor (x) - ox, 0, w - 1);
+        gint    ly = CLAMP ((gint) floor (y) - oy, 0, h - 1);
+        gdouble alpha = gimp_pickable_get_opacity_at (GIMP_PICKABLE (layer), lx, ly);
+
+        if (alpha >= 0.05)
+          return layer;
+      }
+    }
+  return NULL;
+}
+
+static gboolean
+pick_layer_at (Request *r)
+{
+  gdouble    x = 0, y = 0;
+  GimpLayer *hit;
+
+  if (! get_number (r->args, "x", &x) || ! get_number (r->args, "y", &y))
+    return invalid (r, "coords");
+  hit = pick_layer_in_container (gimp_image_get_layers (r->doc->image), x, y);
+  if (hit)
+    set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (hit)));
+  else
+    json_object_set_null_member (r->data, "layerId");
+  return TRUE;
+}
+
+static gboolean
+group_selected_layers (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  JsonNode    *ids_node = json_object_get_member (r->args, "layerIds");
+  const gchar *name = optional_string (r->args, "name", "Group");
+  JsonArray   *arr;
+  guint        len, i;
+  GPtrArray   *targets;
+  GimpLayer   *group;
+  GimpLayer   *first;
+  GimpLayer   *parent;
+  gint         insert_idx;
+
+  if (! valid_name (name))
+    return invalid (r, "name");
+  if (! ids_node || ! JSON_NODE_HOLDS_ARRAY (ids_node))
+    return invalid (r, "layerIds");
+  arr = json_node_get_array (ids_node);
+  len = json_array_get_length (arr);
+  if (len < 1 || len > 128)
+    return invalid (r, "layerIds");
+
+  targets = g_ptr_array_new ();
+  for (i = 0; i < len; i++)
+    {
+      const gchar *lid = json_array_get_string_element (arr, i);
+      gint         id = parse_id (lid, "layer-");
+      GimpItem    *item = id ? gimp_item_get_by_id (image->gimp, id) : NULL;
+
+      if (! GIMP_IS_LAYER (item) || gimp_item_get_image (item) != image ||
+          ! gimp_item_is_attached (item))
+        {
+          g_ptr_array_unref (targets);
+          return fail (r, "INVALID_TARGET", "Layer not found in document", "layerIds");
+        }
+      g_ptr_array_add (targets, item);
+    }
+
+  first = GIMP_LAYER (g_ptr_array_index (targets, 0));
+  parent = gimp_layer_get_parent (first);
+  insert_idx = gimp_item_get_index (GIMP_ITEM (first));
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Group layers");
+  group = gimp_group_layer_new (image);
+  gimp_object_set_name (GIMP_OBJECT (group), name);
+  if (! gimp_image_add_layer (image, group, parent, insert_idx, TRUE))
+    {
+      g_object_unref (group);
+      gimp_image_undo_group_end (image);
+      g_ptr_array_unref (targets);
+      return fail (r, "FAILED", "Cannot create group", "layerIds");
+    }
+  for (i = 0; i < targets->len; i++)
+    {
+      GimpItem *child = g_ptr_array_index (targets, i);
+
+      if (child != GIMP_ITEM (group))
+        gimp_image_reorder_item (image, child, GIMP_ITEM (group), (gint) i, TRUE, "Group layers");
+    }
+  gimp_image_undo_group_end (image);
+  g_ptr_array_unref (targets);
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (group)));
   r->doc->revision++;
   return TRUE;
 }
@@ -3670,6 +4244,26 @@ change_selection (Request *r)
     gimp_channel_clear (selection, NULL, TRUE);
   else if (g_str_equal (cmd, "select.invert"))
     gimp_channel_invert (selection, TRUE);
+  else if (g_str_equal (cmd, "select.refine"))
+    {
+      const gchar *refine_mode = get_string (args, "mode");
+      gdouble      radius = 4.0;
+
+      if (gimp_channel_is_empty (selection))
+        return fail (r, "NO_SELECTION", "No active selection to refine", "selection");
+      if (! refine_mode || (! g_str_equal (refine_mode, "feather") &&
+                            ! g_str_equal (refine_mode, "grow") &&
+                            ! g_str_equal (refine_mode, "shrink")))
+        return invalid (r, "mode");
+      if (! get_number (args, "radius", &radius) || radius < 1.0 || radius > 200.0)
+        return invalid (r, "radius");
+      if (g_str_equal (refine_mode, "feather"))
+        gimp_channel_feather (selection, radius, radius, TRUE, TRUE);
+      else if (g_str_equal (refine_mode, "grow"))
+        gimp_channel_grow (selection, (gint) llround (radius), (gint) llround (radius), TRUE);
+      else
+        gimp_channel_shrink (selection, (gint) llround (radius), (gint) llround (radius), FALSE, TRUE);
+    }
   else if (! enum_by_nick (GIMP_TYPE_CHANNEL_OPS, optional_string (args, "mode", "replace"), &op))
     return invalid (r, "mode");
   else if (g_str_equal (cmd, "select.rect"))
@@ -3694,6 +4288,38 @@ change_selection (Request *r)
     {
       if (! select_contiguous (r, op))
         return FALSE;
+    }
+  else if (g_str_equal (cmd, "select.lasso"))
+    {
+      JsonNode              *node = json_object_get_member (args, "points");
+      JsonArray             *arr;
+      guint                  n, i;
+      gdouble                feather = 0.0;
+      g_autofree GimpVector2 *pts = NULL;
+
+      if (! node || ! JSON_NODE_HOLDS_ARRAY (node))
+        return invalid (r, "points");
+      arr = json_node_get_array (node);
+      n = json_array_get_length (arr);
+      if (n < 3 || n > 4096)
+        return invalid (r, "points");
+      if (json_object_has_member (args, "feather") &&
+          (! get_number (args, "feather", &feather) || feather < 0 || feather > 500))
+        return invalid (r, "feather");
+      pts = g_new (GimpVector2, n);
+      for (i = 0; i < n; i++)
+        {
+          JsonNode   *el = json_array_get_element (arr, i);
+          JsonObject *pt;
+
+          if (! JSON_NODE_HOLDS_OBJECT (el))
+            return invalid (r, "points");
+          pt = json_node_get_object (el);
+          if (! get_number (pt, "x", &pts[i].x) || ! get_number (pt, "y", &pts[i].y))
+            return invalid (r, "points");
+        }
+      gimp_channel_select_polygon (selection, "Lasso Select", (gint) n, pts,
+                                   op, TRUE, feather > 0, feather, feather, TRUE);
     }
   else
     return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
@@ -4002,6 +4628,7 @@ static const CommandSpec commands[] =
   { "document.exportImage",   RUN_IDLE,    export_image,        0,        { "read:document", "write:destination" } },
   { "document.close",         RUN_ACTIVE,  close_document,      0,        { "edit:document" } },
   { "export.recipeRun",       RUN_IDLE,    export_recipe,       0,        { "read:document", "write:destination" } },
+  { "export.estimateSize",    RUN_IDLE,    export_estimate_size,0,        { "read:document" } },
   { "assist.capturePatch",    RUN_IDLE,    capture_patch,       0,        { "read:document", "read:selection", "write:destination" } },
   { "assist.insertCandidate", RUN_EDIT,    insert_candidate,    UNDOABLE, { "read:file", "edit:document" } },
   { "projection.readRect",    RUN_QUERY,   read_rect,           0,        { "read:document" } },
@@ -4023,11 +4650,15 @@ static const CommandSpec commands[] =
   { "layer.alignCenter",      RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.align",            RUN_EDIT,    align_layers,        UNDOABLE, { "edit:document" } },
   { "layer.resizeToImage",    RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.rotate",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.pickAt",           RUN_QUERY,   pick_layer_at,       0,        { "read:document" } },
+  { "layer.groupSelected",    RUN_EDIT,    group_selected_layers, UNDOABLE, { "edit:document" } },
   { "layer.addAlpha",         RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.setTransform",     RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.placeLinked",      RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
   { "layer.repairLink",       RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
   { "shape.create",           RUN_EDIT,    create_shape,        UNDOABLE, { "edit:document" } },
+  { "shape.update",           RUN_EDIT,    update_shape,        UNDOABLE, { "edit:document" } },
   { "mask.add",               RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "mask.delete",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "mask.setShow",           RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
@@ -4040,6 +4671,8 @@ static const CommandSpec commands[] =
   { "select.invert",          RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.rect",            RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.contiguous",      RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.lasso",           RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.refine",          RUN_EDIT,    change_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "select.moveContent",     RUN_EDIT,    move_selection_content, UNDOABLE, { "read:selection", "edit:document" } },
   { "select.stroke",          RUN_EDIT,    stroke_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "select.maskBackground",  RUN_EDIT,    layer_command,       UNDOABLE, { "read:selection", "edit:document" } },
@@ -4049,6 +4682,8 @@ static const CommandSpec commands[] =
   { "path.stroke",            RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },
   { "history.undo",           RUN_ACTIVE,  history,             MUTATES,  { "edit:document" } },
   { "history.redo",           RUN_ACTIVE,  history,             MUTATES,  { "edit:document" } },
+  { "history.list",           RUN_QUERY,   history_list,        0,        { "read:document" } },
+  { "history.jump",           RUN_ACTIVE,  history_jump,        MUTATES,  { "edit:document" } },
   { "opacity.begin",          RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
   { "opacity.update",         RUN_ACTIVE,  opacity_command,     PREVIEW,  { "edit:document" } },
   { "opacity.cancel",         RUN_ACTIVE,  opacity_command,     PREVIEW,  { "edit:document" } },

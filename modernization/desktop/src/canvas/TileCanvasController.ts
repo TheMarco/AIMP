@@ -11,6 +11,7 @@ export type ActiveTool =
   | "move"
   | "shape"
   | "rect-select"
+  | "lasso"
   | "wand"
   | "crop"
   | "brush"
@@ -102,6 +103,9 @@ export interface CanvasCallbacks {
     dx: number,
     dy: number
   ) => Promise<void>;
+  onRotateLayerCommit?: (layerId: string, angleDeg: number) => Promise<void>;
+  onPickLayerAt?: (docX: number, docY: number) => Promise<string | null>;
+  onLassoSelect?: (points: Array<{ x: number; y: number }>) => Promise<void>;
   onMoveSelectionCommit?: (
     dx: number,
     dy: number,
@@ -143,6 +147,7 @@ interface CachedTile {
   width: number;
   height: number;
   texture: WebGLTexture;
+  pixels?: Uint8Array;
   generation: number;
   dirty: boolean;
   lastUsed: number;
@@ -296,6 +301,23 @@ export class TileCanvasController {
   private resizePreviewBounds: { x: number; y: number; width: number; height: number } | null = null;
   private resizeStartDocX = 0;
   private resizeStartDocY = 0;
+
+  private isRotatingLayer = false;
+  private rotatePointerId: number | null = null;
+  private rotateStartAngle = 0;
+  private rotateDeltaDeg = 0;
+  private hoveredRotateCorner = false;
+  private moveDownModifiers: { shift?: boolean; toggle?: boolean } = {};
+
+  private isLassoSelecting = false;
+  private lassoPointerId: number | null = null;
+  private lassoPoints: Array<{ x: number; y: number }> = [];
+
+  private splitCompareActive = false;
+  private splitRatio = 0.5;
+  private isDraggingSplit = false;
+  private splitPointerId: number | null = null;
+  private beforeTiles = new Map<string, CachedTile>();
 
   private isMovingSelection = false;
   private moveSelectionOutlineOnly = false;
@@ -546,8 +568,83 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public docToScreenRect(rect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }): { left: number; top: number; width: number; height: number } {
+    return {
+      left: this.panX + rect.x * this.zoom,
+      top: this.panY + rect.y * this.zoom,
+      width: rect.width * this.zoom,
+      height: rect.height * this.zoom,
+    };
+  }
+
+  public setSplitCompare(active: boolean): void {
+    if (this.splitCompareActive === active) return;
+    this.splitCompareActive = active;
+    this.clearBeforeTiles();
+    if (active) {
+      this.splitRatio = 0.5;
+      const gl = this.gl;
+      for (const [key, tile] of this.tiles.entries()) {
+        if (!tile.pixels) continue;
+        const tex = gl.createTexture();
+        if (!tex) continue;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          tile.width,
+          tile.height,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          tile.pixels
+        );
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        this.beforeTiles.set(key, {
+          ...tile,
+          texture: tex,
+          pixels: undefined,
+        });
+      }
+    }
+    this.scheduleDraw();
+  }
+
+  private clearBeforeTiles(): void {
+    for (const entry of this.beforeTiles.values()) {
+      this.gl.deleteTexture(entry.texture);
+    }
+    this.beforeTiles.clear();
+  }
+
   public cancelActiveGesture(): boolean {
     let canceled = false;
+    if (this.isRotatingLayer) {
+      this.isRotatingLayer = false;
+      this.rotatePointerId = null;
+      this.rotateDeltaDeg = 0;
+      canceled = true;
+    }
+    if (this.isLassoSelecting) {
+      this.isLassoSelecting = false;
+      this.lassoPointerId = null;
+      this.lassoPoints = [];
+      canceled = true;
+    }
+    if (this.isDraggingSplit) {
+      this.isDraggingSplit = false;
+      this.splitPointerId = null;
+      canceled = true;
+    }
     if (this.isResizingLayer) {
       this.isResizingLayer = false;
       this.resizePointerId = null;
@@ -611,6 +708,41 @@ export class TileCanvasController {
       }
     }
     return null;
+  }
+
+  private hitTestRotateCorner(clientX: number, clientY: number): boolean {
+    if (!this.activeLayerBounds || !this.activeLayerResizable || this.tool !== "move") {
+      return false;
+    }
+    const rect = this.glCanvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const bx = this.panX + this.activeLayerBounds.x * this.zoom;
+    const by = this.panY + this.activeLayerBounds.y * this.zoom;
+    const bw = this.activeLayerBounds.width * this.zoom;
+    const bh = this.activeLayerBounds.height * this.zoom;
+    const corners: Array<[number, number]> = [
+      [bx, by],
+      [bx + bw, by],
+      [bx, by + bh],
+      [bx + bw, by + bh],
+    ];
+    for (const [cx, cy] of corners) {
+      const d = Math.hypot(sx - cx, sy - cy);
+      if (d > 9 && d <= 24) {
+        const outside = sx < bx || sx > bx + bw || sy < by || sy > by + bh;
+        if (outside) return true;
+      }
+    }
+    return false;
+  }
+
+  private hitTestSplitDivider(clientX: number): boolean {
+    if (!this.splitCompareActive) return false;
+    const rect = this.glCanvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const splitX = this.splitRatio * this.cssWidth;
+    return Math.abs(sx - splitX) <= 14;
   }
 
   private hitTestTransformHandle(
@@ -900,6 +1032,19 @@ export class TileCanvasController {
 
   private onPointerDown = (ev: PointerEvent): void => {
     if (!this.doc) return;
+    if (ev.button === 0 && this.splitCompareActive && this.hitTestSplitDivider(ev.clientX)) {
+      ev.preventDefault();
+      this.isDraggingSplit = true;
+      this.splitPointerId = ev.pointerId;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.glCanvas.style.cursor = "ew-resize";
+      return;
+    }
+
     if (ev.button === 1 || this.spaceHeld || this.tool === "hand") {
       ev.preventDefault();
       this.isPanning = true;
@@ -940,6 +1085,24 @@ export class TileCanvasController {
         } catch {
           // ignore
         }
+        this.scheduleDraw();
+        return;
+      }
+
+      // 1b. Corner rotation zone (just outside the 4 corners)
+      if (this.hitTestRotateCorner(ev.clientX, ev.clientY) && this.activeLayerBounds && this.activeLayerId) {
+        const cx = this.activeLayerBounds.x + this.activeLayerBounds.width * 0.5;
+        const cy = this.activeLayerBounds.y + this.activeLayerBounds.height * 0.5;
+        this.isRotatingLayer = true;
+        this.rotatePointerId = ev.pointerId;
+        this.rotateStartAngle = Math.atan2(pt.y - cy, pt.x - cx);
+        this.rotateDeltaDeg = 0;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.glCanvas.style.cursor = "grabbing";
         this.scheduleDraw();
         return;
       }
@@ -1011,6 +1174,7 @@ export class TileCanvasController {
       this.movePointerId = ev.pointerId;
       this.moveStartDocX = pt.x;
       this.moveStartDocY = pt.y;
+      this.moveDownModifiers = { shift: ev.shiftKey, toggle: ev.metaKey || ev.ctrlKey };
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
       this.snapGuideX = null;
@@ -1069,6 +1233,21 @@ export class TileCanvasController {
       this.rectStartDocY = pt.y;
       this.rectCurDocX = pt.x;
       this.rectCurDocY = pt.y;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.tool === "lasso" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.isLassoSelecting = true;
+      this.lassoPointerId = ev.pointerId;
+      this.lassoPoints = [{ x: pt.x, y: pt.y }];
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -1215,6 +1394,45 @@ export class TileCanvasController {
     const pt = this.screenToDoc(ev.clientX, ev.clientY);
     this.cursorDocX = pt.x;
     this.cursorDocY = pt.y;
+
+    if (this.isDraggingSplit && ev.pointerId === this.splitPointerId) {
+      const rect = this.glCanvas.getBoundingClientRect();
+      this.splitRatio = Math.max(
+        0.04,
+        Math.min(0.96, (ev.clientX - rect.left) / Math.max(1, this.cssWidth))
+      );
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isRotatingLayer && ev.pointerId === this.rotatePointerId && this.activeLayerBounds) {
+      const cx = this.activeLayerBounds.x + this.activeLayerBounds.width * 0.5;
+      const cy = this.activeLayerBounds.y + this.activeLayerBounds.height * 0.5;
+      const curAngle = Math.atan2(pt.y - cy, pt.x - cx);
+      let deg = ((curAngle - this.rotateStartAngle) * 180) / Math.PI;
+      while (deg > 180) deg -= 360;
+      while (deg < -180) deg += 360;
+      if (ev.shiftKey) {
+        deg = Math.round(deg / 15) * 15;
+      } else {
+        deg = Math.round(deg * 2) / 2;
+      }
+      this.rotateDeltaDeg = deg;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) {
+      const last = this.lassoPoints[this.lassoPoints.length - 1];
+      const minDist = Math.max(2, 3 / Math.max(this.zoom, 0.25));
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minDist) {
+        this.lassoPoints.push({ x: pt.x, y: pt.y });
+        this.emitViewport();
+        this.scheduleDraw();
+      }
+      return;
+    }
 
     if (this.isPanning && ev.pointerId === this.panPointerId) {
       this.panX = this.panOriginX + (ev.clientX - this.panStartX);
@@ -1399,10 +1617,15 @@ export class TileCanvasController {
       return;
     }
 
-    if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
+    if (this.splitCompareActive && this.hitTestSplitDivider(ev.clientX) && !this.isPanning) {
+      this.hoveredLayer = null;
+      this.hoveredRotateCorner = false;
+      this.glCanvas.style.cursor = "ew-resize";
+    } else if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
       const handleHit = this.hitTestTransformHandle(ev.clientX, ev.clientY);
       if (handleHit) {
         this.hoveredLayer = null;
+        this.hoveredRotateCorner = false;
         this.glCanvas.style.cursor =
           handleHit === "nw" || handleHit === "se"
             ? "nwse-resize"
@@ -1411,24 +1634,32 @@ export class TileCanvasController {
             : handleHit === "n" || handleHit === "s"
             ? "ns-resize"
             : "ew-resize";
+      } else if (this.hitTestRotateCorner(ev.clientX, ev.clientY)) {
+        this.hoveredLayer = null;
+        this.hoveredRotateCorner = true;
+        this.glCanvas.style.cursor = "grab";
       } else if (
         this.selectionRect &&
         this.pointInSelection(pt.x, pt.y) &&
         this.moveTargetMode !== "active-layer"
       ) {
         this.hoveredLayer = null;
+        this.hoveredRotateCorner = false;
         this.glCanvas.style.cursor = "move";
       } else {
+        this.hoveredRotateCorner = false;
         const hit = this.hitTestLayerAt(pt.x, pt.y);
         this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
         this.glCanvas.style.cursor = hit ? "move" : "default";
       }
     } else if (this.tool === "rect-select" && !this.spaceHeld && !this.isPanning) {
       this.hoveredLayer = null;
+      this.hoveredRotateCorner = false;
       this.glCanvas.style.cursor =
         this.selectionRect && this.pointInSelection(pt.x, pt.y) ? "move" : "crosshair";
     } else {
       this.hoveredLayer = null;
+      this.hoveredRotateCorner = false;
     }
 
     if (this.tool === "crop" && this.cropRect && !this.spaceHeld && !this.isPanning) {
@@ -1493,6 +1724,56 @@ export class TileCanvasController {
   }
 
   private onPointerUp = (ev: PointerEvent): void => {
+    if (this.isDraggingSplit && ev.pointerId === this.splitPointerId) {
+      this.isDraggingSplit = false;
+      this.splitPointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
+      return;
+    }
+
+    if (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) {
+      const layerId = this.activeLayerId;
+      const deg = this.rotateDeltaDeg;
+      this.isRotatingLayer = false;
+      this.rotatePointerId = null;
+      this.rotateDeltaDeg = 0;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
+      this.scheduleDraw();
+      if (layerId && Math.abs(deg) >= 0.25) {
+        void this.callbacks.onRotateLayerCommit?.(layerId, deg);
+      }
+      return;
+    }
+
+    if (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) {
+      const pts = this.lassoPoints;
+      this.isLassoSelecting = false;
+      this.lassoPointerId = null;
+      this.lassoPoints = [];
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      if (pts.length >= 3) {
+        void this.callbacks.onLassoSelect?.(
+          pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+        );
+      }
+      return;
+    }
+
     if (this.isPanning && ev.pointerId === this.panPointerId) {
       this.isPanning = false;
       this.panPointerId = null;
@@ -1590,6 +1871,19 @@ export class TileCanvasController {
       this.scheduleDraw();
       if (dx !== 0 || dy !== 0) {
         void this.callbacks.onMoveCommit(dx, dy);
+      } else if (
+        this.moveTargetMode === "auto" &&
+        this.callbacks.onPickLayerAt &&
+        !this.moveDownModifiers.shift &&
+        !this.moveDownModifiers.toggle
+      ) {
+        void this.callbacks
+          .onPickLayerAt(Math.round(this.moveStartDocX), Math.round(this.moveStartDocY))
+          .then((pickedId) => {
+            if (pickedId && pickedId !== this.activeLayerId) {
+              this.callbacks.onSelectLayerByHit?.(pickedId, {});
+            }
+          });
       }
       return;
     }
@@ -1674,6 +1968,9 @@ export class TileCanvasController {
       return;
     }
     if (
+      (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
+      (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
+      (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
       (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
       (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
       (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
@@ -1694,6 +1991,9 @@ export class TileCanvasController {
       this.updateCursorStyle();
     }
     if (
+      (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
+      (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
+      (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
       (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
       (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
       (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
@@ -2025,6 +2325,7 @@ export class TileCanvasController {
 
     entry.width = width;
     entry.height = height;
+    entry.pixels = pixels;
     entry.generation = job.generation;
     entry.dirty = job.generation < this.docGeneration;
     entry.lastUsed = ++this.lruTick;
@@ -2047,6 +2348,8 @@ export class TileCanvasController {
       this.gl.deleteTexture(entry.texture);
     }
     this.tiles.clear();
+    this.clearBeforeTiles();
+    this.splitCompareActive = false;
     this.pendingQueue = [];
     this.inFlight.clear();
   }
@@ -2169,8 +2472,8 @@ export class TileCanvasController {
     const filter = this.zoom >= 2.0 ? gl.NEAREST : gl.LINEAR;
 
     // Draw fallback scales first, then active scale on top
-    const drawScalePass = (matchActive: boolean) => {
-      for (const tile of this.tiles.values()) {
+    const drawScalePass = (source: Map<string, CachedTile>, matchActive: boolean) => {
+      for (const tile of source.values()) {
         if (tile.incarnation !== doc.incarnation) continue;
         const isActiveTier = Math.abs(tile.scale - activeScale) < 0.001;
         if (isActiveTier !== matchActive) continue;
@@ -2193,8 +2496,23 @@ export class TileCanvasController {
       }
     };
 
-    drawScalePass(false);
-    drawScalePass(true);
+    if (this.splitCompareActive && this.beforeTiles.size > 0) {
+      const splitPhysX = Math.max(
+        0,
+        Math.min(physW, Math.round(this.splitRatio * this.cssWidth * this.dpr))
+      );
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, splitPhysX, physH);
+      drawScalePass(this.beforeTiles, false);
+      drawScalePass(this.beforeTiles, true);
+      gl.scissor(splitPhysX, 0, Math.max(0, physW - splitPhysX), physH);
+      drawScalePass(this.tiles, false);
+      drawScalePass(this.tiles, true);
+      gl.disable(gl.SCISSOR_TEST);
+    } else {
+      drawScalePass(this.tiles, false);
+      drawScalePass(this.tiles, true);
+    }
     gl.bindVertexArray(null);
   }
 
@@ -2342,6 +2660,55 @@ export class TileCanvasController {
         ctx.strokeStyle = "rgba(145, 191, 255, 0.35)";
         ctx.lineWidth = 1;
         ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
+      }
+
+      if (this.isRotatingLayer) {
+        const cx = lx + lw * 0.5;
+        const cy = ly + lh * 0.5;
+        const rad = (this.rotateDeltaDeg * Math.PI) / 180;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rad);
+        ctx.strokeStyle = "#5EA3FF";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(-lw * 0.5, -lh * 0.5, lw, lh);
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "rgba(255,255,255,0.8)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(-6, 0);
+        ctx.lineTo(6, 0);
+        ctx.moveTo(0, -6);
+        ctx.lineTo(0, 6);
+        ctx.stroke();
+        ctx.restore();
+
+        const sign = this.rotateDeltaDeg > 0 ? "+" : "";
+        const badge = `${sign}${this.rotateDeltaDeg.toFixed(1)}°`;
+        ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(badge).width + 18;
+        const bx = cx - tw * 0.5;
+        const by = Math.max(8, ly - 32);
+        ctx.fillStyle = "rgba(18, 22, 30, 0.94)";
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, 24, 7);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(94, 163, 255, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#F1F3F5";
+        ctx.fillText(badge, bx + 9, by + 16);
+      } else if (this.hoveredRotateCorner && this.cursorDocX !== null && this.cursorDocY !== null) {
+        const mx = this.panX + this.cursorDocX * this.zoom;
+        const my = this.panY + this.cursorDocY * this.zoom;
+        ctx.save();
+        ctx.strokeStyle = "rgba(94, 163, 255, 0.92)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(mx, my, 9, -Math.PI * 0.75, Math.PI * 0.15);
+        ctx.stroke();
+        ctx.restore();
       }
 
       if (this.isResizingLayer && this.resizeOriginBounds) {
@@ -2548,6 +2915,88 @@ export class TileCanvasController {
         Math.abs(this.rectCurDocX - this.rectStartDocX),
         Math.abs(this.rectCurDocY - this.rectStartDocY)
       );
+    }
+
+    // Live freehand Lasso polygon overlay
+    if (this.isLassoSelecting && this.lassoPoints.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      this.lassoPoints.forEach((p, idx) => {
+        const px = this.panX + p.x * this.zoom;
+        const py = this.panY + p.y * this.zoom;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = "rgba(94, 163, 255, 0.14)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 5]);
+      ctx.stroke();
+      ctx.strokeStyle = "#F1F3F5";
+      ctx.lineDashOffset = 5;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Real-time Before / After Split-Screen Wipe divider + pills
+    if (this.splitCompareActive) {
+      const splitX = Math.round(this.splitRatio * this.cssWidth) + 0.5;
+      const midY = this.cssHeight * 0.5;
+      ctx.save();
+      // Luminous hairline divider
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, this.cssHeight);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, this.cssHeight);
+      ctx.stroke();
+
+      // Machined circular drag puck
+      ctx.fillStyle = "rgba(22, 26, 34, 0.94)";
+      ctx.beginPath();
+      ctx.arc(splitX, midY, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.48)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      ctx.fillStyle = "#F1F3F5";
+      ctx.beginPath();
+      ctx.moveTo(splitX - 9, midY);
+      ctx.lineTo(splitX - 4, midY - 4);
+      ctx.lineTo(splitX - 4, midY + 4);
+      ctx.closePath();
+      ctx.moveTo(splitX + 9, midY);
+      ctx.lineTo(splitX + 4, midY - 4);
+      ctx.lineTo(splitX + 4, midY + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // BEFORE / AFTER labels
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      const pillY = Math.max(76, dy + 14);
+      const drawSplitPill = (text: string, x: number) => {
+        const w = ctx.measureText(text).width + 16;
+        ctx.fillStyle = "rgba(18, 21, 28, 0.88)";
+        ctx.beginPath();
+        ctx.roundRect(x, pillY, w, 20, 999);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#E8ECF3";
+        ctx.fillText(text, x + 8, pillY + 13.5);
+      };
+      if (splitX > 100) drawSplitPill("BEFORE", splitX - 66);
+      if (splitX < this.cssWidth - 100) drawSplitPill("AFTER", splitX + 12);
+      ctx.restore();
     }
 
     // Interactive Crop overlay: outside dimming + rule-of-thirds grid + dimension readout

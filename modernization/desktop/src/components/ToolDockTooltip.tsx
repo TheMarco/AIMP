@@ -38,6 +38,13 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     hint: "⌥ drag moves selection outline only · ⌘D deselects",
     groupAccent: "select",
   },
+  lasso: {
+    name: "Freehand Lasso",
+    shortcut: "L",
+    summary: "Trace organic freehand selections directly around subjects and silhouettes.",
+    hint: "Release to close path · Feather or Grow in Selection HUD",
+    groupAccent: "select",
+  },
   wand: {
     name: "Magic Wand",
     shortcut: "W",
@@ -156,6 +163,19 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
         <svg viewBox="0 0 88 38" className="tool-tip-svg" aria-hidden="true">
           <rect x="16" y="7" width="38" height="24" fill="rgba(94,163,255,0.14)" stroke="#F1F3F5" strokeWidth="1.2" strokeDasharray="3 3" />
           <path d="M58 19 H74 M70 15 L75 19 L70 23" fill="none" stroke="#86EFAC" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "lasso":
+      return (
+        <svg viewBox="0 0 88 38" className="tool-tip-svg" aria-hidden="true">
+          <path
+            d="M22 25 C 12 12, 34 5, 50 11 C 68 17, 72 28, 52 31 C 36 33, 28 31, 22 25 Z"
+            fill="rgba(94,163,255,0.18)"
+            stroke="#F1F3F5"
+            strokeWidth="1.3"
+            strokeDasharray="3.5 2.5"
+          />
+          <circle cx="22" cy="25" r="2.6" fill="#5EA3FF" stroke="#FFF" strokeWidth="1" />
         </svg>
       );
     case "wand":

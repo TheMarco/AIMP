@@ -12,6 +12,7 @@ export interface StudioSliderProps {
   formatValue?: (v: number) => string;
   disabled?: boolean;
   compact?: boolean;
+  trackGradient?: string;
   onChange: (value: number) => void;
   onStart?: () => void;
   onEnd?: (value: number) => void;
@@ -37,6 +38,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   formatValue,
   disabled = false,
   compact = false,
+  trackGradient,
   onChange,
   onStart,
   onEnd,
@@ -206,7 +208,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       <input
         id={id}
         type="range"
-        className="studio-range"
+        className={`studio-range ${trackGradient ? "has-gradient" : ""}`}
         min={min}
         max={max}
         step={step}
@@ -214,7 +216,12 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
         disabled={disabled}
         aria-label={label}
         aria-valuetext={formatted}
-        style={{ "--slider-progress": `${pct.toFixed(2)}%` } as React.CSSProperties}
+        style={
+          {
+            "--slider-progress": `${pct.toFixed(2)}%`,
+            ...(trackGradient ? { "--slider-track-gradient": trackGradient } : {}),
+          } as React.CSSProperties
+        }
         onPointerDown={() => onStart?.()}
         onChange={(e) => onChange(parseFloat(e.target.value))}
         onPointerUp={(e) => onEnd?.(parseFloat((e.target as HTMLInputElement).value))}

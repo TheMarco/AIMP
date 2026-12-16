@@ -14,6 +14,14 @@ interface ExportDialogProps {
   doc: DocumentSnapshot;
   onClose: () => void;
   onExport: (req: ExportRequest) => void;
+  onEstimateSize?: (req: ExportRequest) => Promise<number | null>;
+  onOverwriteOriginal?: (req: ExportRequest) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export const ExportDialog: React.FC<ExportDialogProps> = ({
@@ -21,12 +29,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   doc,
   onClose,
   onExport,
+  onEstimateSize,
+  onOverwriteOriginal,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [format, setFormat] = useState<"png" | "jpeg" | "webp" | "tiff">("png");
   const [quality, setQuality] = useState(90);
   const [matteHex, setMatteHex] = useState("#ffffff");
   const [bitDepth, setBitDepth] = useState<8 | 16>(8);
+  const [estimatedBytes, setEstimatedBytes] = useState<number | null>(null);
+  const [estimating, setEstimating] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -39,10 +51,39 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     }
   }, [doc.precision, open]);
 
+  useEffect(() => {
+    if (!open || !onEstimateSize) {
+      setEstimatedBytes(null);
+      return;
+    }
+    let cancelled = false;
+    setEstimating(true);
+    const timer = window.setTimeout(() => {
+      void onEstimateSize({ format, quality, matteHex, bitDepth })
+        .then((bytes) => {
+          if (!cancelled) {
+            setEstimatedBytes(bytes);
+            setEstimating(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setEstimatedBytes(null);
+            setEstimating(false);
+          }
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, format, quality, matteHex, bitDepth, doc.revision, onEstimateSize]);
+
   const resX = doc.resolutionX ?? 300;
   const resY = doc.resolutionY ?? 300;
   const inchesW = (doc.width / resX).toFixed(2);
   const inchesH = (doc.height / resY).toFixed(2);
+  const canOverwriteSource = Boolean(doc.imported && doc.path && onOverwriteOriginal);
 
   return (
     <dialog
@@ -65,6 +106,15 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           <h2 id="export-dialog-title" className="dialog-title">
             Export Image — {doc.name}
           </h2>
+          {(estimating || estimatedBytes !== null) && (
+            <span className="export-size-pill tabular">
+              {estimating
+                ? "Estimating…"
+                : estimatedBytes !== null
+                ? `Est. ~${formatBytes(estimatedBytes)}`
+                : ""}
+            </span>
+          )}
         </div>
 
         <div className="dialog-body new-doc-body">
@@ -149,6 +199,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               <strong>Output:</strong> {doc.width.toLocaleString()} ×{" "}
               {doc.height.toLocaleString()} px · {inchesW} × {inchesH} in @{" "}
               {Math.round(resX)} ppi
+              {estimatedBytes !== null && ` · ~${formatBytes(estimatedBytes)}`}
             </div>
             <div>
               <strong>Color &amp; Alpha:</strong>{" "}
@@ -169,6 +220,19 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
+          {canOverwriteSource && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                onOverwriteOriginal?.({ format, quality, matteHex, bitDepth });
+                onClose();
+              }}
+              title={`Overwrite ${doc.path}`}
+            >
+              Overwrite Source
+            </button>
+          )}
           <button type="submit" className="btn btn-primary">
             Choose Destination &amp; Export…
           </button>

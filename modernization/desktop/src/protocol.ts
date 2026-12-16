@@ -23,6 +23,17 @@ export interface FilterProperties {
   y?: number;
   radius?: number;
   opacity?: number;
+  hue?: number;
+  chroma?: number;
+  lightness?: number;
+  originalTemperature?: number;
+  intendedTemperature?: number;
+  shadows?: number;
+  highlights?: number;
+  whitepoint?: number;
+  softness?: number;
+  gamma?: number;
+  proportion?: number;
   channel?: "value" | "red" | "green" | "blue" | "alpha";
   points?: Array<[number, number]>;
   [key: string]: unknown;
@@ -34,7 +45,39 @@ export type SupportedFilterOp =
   | "gegl:levels"
   | "gegl:unsharp-mask"
   | "gegl:dropshadow"
+  | "gegl:hue-chroma"
+  | "gegl:color-temperature"
+  | "gegl:shadows-highlights"
+  | "gegl:vignette"
   | "gimp:curves";
+
+export interface LayerShapeInfo {
+  kind: ShapeKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cornerRadius: number;
+  fillEnabled: boolean;
+  fillHex: string;
+  strokeEnabled: boolean;
+  strokeHex: string;
+  strokeWidth: number;
+}
+
+export interface HistoryTimelineEntry {
+  steps: number;
+  label: string;
+}
+
+export interface HistoryTimeline {
+  undo: HistoryTimelineEntry[];
+  redo: HistoryTimelineEntry[];
+}
 
 export type ShapeKind = "rect" | "rounded-rect" | "ellipse" | "line" | "arrow";
 
@@ -308,6 +351,7 @@ export interface LayerNode {
   maskApplied?: boolean;
   showMask?: boolean;
   text?: LayerTextInfo;
+  shape?: LayerShapeInfo;
   link?: LayerLinkInfo;
   filters: FilterNode[];
   children: LayerNode[];

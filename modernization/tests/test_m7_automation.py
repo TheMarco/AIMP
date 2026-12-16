@@ -21,7 +21,9 @@ CODECS = {"xcf": "gimp:xcf", "png": "gegl:png", "jpeg": "gegl:jpg",
           "webp": "gegl:webp", "tiff": "gegl:tiff"}
 GRANTS = {"read:file", "write:destination", "edit:document", "read:document", "read:selection"}
 FILTERS = ("gegl:gaussian-blur", "gegl:exposure", "gegl:levels",
-           "gegl:unsharp-mask", "gegl:dropshadow", "gimp:curves")
+           "gegl:unsharp-mask", "gegl:dropshadow", "gegl:hue-chroma",
+           "gegl:color-temperature", "gegl:shadows-highlights",
+           "gegl:vignette", "gimp:curves")
 TRIPLE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -40,7 +42,7 @@ def check_inventory(client):
         assert entry["loaderOp"] == prefix + "-load" and entry["saverOp"] == prefix + "-save"
         assert entry["required"] is (cid in ("xcf", "png", "jpeg"))
     filters = {entry["operation"]: entry for entry in inv["liveFilters"]}
-    assert len(inv["liveFilters"]) == len(filters) == 6
+    assert len(inv["liveFilters"]) == len(filters) == 10
     for op in FILTERS:
         entry = filters[op]
         assert entry["available"] is True and entry["label"], (op, entry)
@@ -49,9 +51,9 @@ def check_inventory(client):
 def check_commands(client):
     listed = client.call("session.commands")
     assert listed["protocol"] == 1
-    assert listed["count"] == 75 == len(listed["commands"])
+    assert listed["count"] == 84 == len(listed["commands"])
     commands = {entry["id"]: entry for entry in listed["commands"]}
-    assert len(commands) == 75
+    assert len(commands) == 84
     for cid, entry in commands.items():
         assert entry["version"] == 1, cid
         assert entry["category"] == cid.split(".")[0] and entry["category"] in CATEGORIES
@@ -263,6 +265,39 @@ def check_ux_studio_commands(client):
     assert txt_layer["text"]["justify"] == "right"
     assert txt_layer["text"]["boxMode"] == "fixed"
     assert abs(txt_layer["text"]["letterSpacing"] - 2.5) < 0.01
+
+    # Parametric re-editable shape update, rotation, pixel-alpha hit-test, grouping, lasso, refine, history, estimate
+    snap_shape = call("document.snapshot")["snapshot"]
+    shape_node = next(l for l in snap_shape["layers"] if l["id"] == rect_id)
+    assert shape_node["shape"]["kind"] == "rounded-rect"
+    call("shape.update", layerId=rect_id, fillHex="#22c55e", cornerRadius=24)
+    call("layer.rotate", layerId=arrow_id, angleDeg=15.0)
+    picked = call("layer.pickAt", x=120, y=50)["layerId"]
+    assert picked is not None
+    grp_id = call("layer.groupSelected", layerIds=[rect_id, arrow_id], name="Vector Set")["layerId"]
+    assert grp_id.startswith("layer-")
+
+    call("select.lasso", points=[dict(x=10, y=10), dict(x=90, y=15), dict(x=60, y=80)])
+    call("select.refine", mode="feather", radius=4.0)
+    call("select.refine", mode="grow", radius=2.0)
+    call("select.clear")
+
+    for op_name, props in (
+        ("gegl:hue-chroma", dict(hue=15, chroma=12, lightness=4)),
+        ("gegl:color-temperature", dict(originalTemperature=6500, intendedTemperature=7800)),
+        ("gegl:shadows-highlights", dict(shadows=25, highlights=-20, whitepoint=0, radius=80)),
+        ("gegl:vignette", dict(radius=0.9, softness=0.7, gamma=2.0, proportion=1.0)),
+    ):
+        p = call("filter.previewBegin", layerId=txt_id, operation=op_name, properties=props)
+        call("filter.commitLive", previewId=p["previewId"])
+
+    hist = call("history.list")
+    assert len(hist["undo"]) >= 5
+    call("history.jump", direction="undo", steps=2)
+    call("history.jump", direction="redo", steps=1)
+
+    est = call("export.estimateSize", format="jpeg", quality=85)
+    assert est["bytes"] > 100 and est["width"] == 320 and est["height"] == 240
     call("document.close")
 
 
