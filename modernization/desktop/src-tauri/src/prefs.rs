@@ -113,7 +113,7 @@ impl Default for SafeModeStatus {
             active: false,
             reason: None,
             consecutive_unclean_startups: 0,
-            channel: "rc".to_string(),
+            channel: "stable".to_string(),
             assist_suppressed: false,
         }
     }
@@ -141,11 +141,11 @@ pub fn resolve_channel_config_dir(
     channel_override: Option<&str>,
     explicit_dir: Option<&str>,
 ) -> (PathBuf, String) {
-    let channel = match channel_override.unwrap_or("rc").trim().to_ascii_lowercase().as_str() {
+    let channel = match channel_override.unwrap_or("stable").trim().to_ascii_lowercase().as_str() {
         "dev" | "development" => "dev".to_string(),
         "beta" => "beta".to_string(),
-        "stable" => "stable".to_string(),
-        _ => "rc".to_string(),
+        "rc" => "rc".to_string(),
+        _ => "stable".to_string(),
     };
     if let Some(dir) = explicit_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return (PathBuf::from(dir), channel);

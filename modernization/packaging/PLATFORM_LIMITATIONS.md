@@ -1,6 +1,6 @@
-# GIMP-next 1.0.0-rc.1 — Platform Support, Feature Matrix & Published Limitations
+# GIMP-next 1.0.0 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream files modified) · **Desktop shell:** Tauri 2 (`1.0.0-rc.1`, `org.gimpnext.desktop`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1 frozen at 69 commands).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.0.0`, `org.gimpnext.desktop`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1 frozen at 69 commands).
 
 ## 1. Platform & WebView Support Matrix
 

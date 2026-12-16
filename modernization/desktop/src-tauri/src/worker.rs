@@ -284,6 +284,17 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
         ));
     }
 
+    // Packaged standalone bundle (.app/Contents/MacOS/gimp-next-worker) takes priority
+    // over developer build trees so installed releases remain completely self-contained.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("gimp-next-worker");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
     if let Some(root) = locate_repo_root() {
         let candidate = root.join("_build-ref/modernization/adapter/gimp-next-worker");
         if candidate.is_file() {
@@ -292,12 +303,6 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
     }
 
     if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("gimp-next-worker");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
         for ancestor in exe.ancestors() {
             let candidate = ancestor.join("_build-ref/modernization/adapter/gimp-next-worker");
             if candidate.is_file() {
@@ -307,7 +312,7 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
     }
 
     Err(
-        "Could not locate gimp-next-worker binary. Build `_build-ref/modernization/adapter/gimp-next-worker` or set GIMP_NEXT_WORKER_BIN."
+        "Could not locate gimp-next-worker binary. Install GIMP-next.app, build `_build-ref/modernization/adapter/gimp-next-worker`, or set GIMP_NEXT_WORKER_BIN."
             .to_string(),
     )
 }

@@ -1,7 +1,7 @@
 [package]
 name = "gimp-next-desktop"
-version = "0.1.0"
-description = "GIMP-next M1.3 Tauri 2 desktop workbench powered by zero-GTK GIMP 3.2.8 C worker"
+version = "1.0.0"
+description = "GIMP-next 1.0.0 Tauri 2 desktop workbench powered by zero-GTK GIMP 3.2.8 C worker"
 edition = "2021"
 
 [lib]

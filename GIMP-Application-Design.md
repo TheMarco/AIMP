@@ -1336,6 +1336,39 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **Manual cross-platform & hardware QA:** Interactive Linux WebKitGTK, Windows WebView2/Win32 `FlushFileBuffers`, physical stylus tilt/pressure calibration, and VoiceOver/NVDA/Orca screen-reader walkthroughs remain manual release gates.
 - **Next milestone (M9 · Stable release and maintenance):** Finalize standalone release packaging (`modernization/packaging/build_macos_release.sh` producing a relocatable macOS `GIMP-next.app` bundle with bundled `gimp-next-worker` + 6 internal `libgimp*-3.0.0.dylib` frameworks + `otool -L` zero-GTK verification + SHA-256 release manifest), bump release version to `1.0.0`, publish `THIRD_PARTY_NOTICES.md` (full GPL-3.0 / LGPL / MIT / Apache-2.0 BOM & source correspondence), `RECOVERY_AND_COMPATIBILITY_GUIDE.md`, and `README-GIMP-NEXT.md`, verify the real release binary offline via A15 clean-profile smoke, and record final M9 release readiness evidence.
 
+---
+
+## 33. M9 stable release readiness and maintenance evidence
+
+**Recorded:** 16 December 2026 · **Release Version:** **`GIMP-next 1.0.0`** (`org.gimpnext.desktop`, Git tag `v1.0.0`) · **Status:** **PASS (macOS Apple Silicon `arm64` standalone release bundle verified; M0–M9 end-to-end delivery complete)**.
+
+### Release packaging, licensing compliance, and maintenance artifacts [observed]
+
+- **Standalone macOS `arm64` Release Packager (`modernization/packaging/build_macos_release.sh`):**
+  - Updated `locate_worker_binary()` (`src-tauri/src/worker.rs`) so packaged bundles resolve their sibling `Contents/MacOS/gimp-next-worker` ahead of developer `_build-ref/` trees (`GIMP_NEXT_WORKER_BIN` override remains highest priority), and promoted default release channel to `"stable"` and package version to **`1.0.0`** across `Cargo.toml`, `package.json`, `tauri.conf.json`, and `get_diagnostics_report`.
+  - Assembled and ad-hoc signed **`GIMP-next.app`** (`_build-ref/release/GIMP-next-1.0.0-macos-arm64.tar.gz`, **`4.8 MB`**): bundles optimized Rust release `gimp-next-desktop`, zero-GTK `gimp-next-worker`, all 6 internal GIMP shared libraries (`libgimp{base,color,config,math,module,thumb}-3.0.0.dylib` inside `Contents/Frameworks/` with `@executable_path/../Frameworks` and `@loader_path` rpaths and stripped build-tree rpaths), and all 5 compliance/recovery notices in `Contents/Resources/`.
+  - Generated verifiable **`SHA256SUMS.txt`** (3/3 digests verified via `shasum -a 256 -c`) and **`RELEASE_BOM.json`** (recording toolchain versions `rustc 1.93.0`, `Apple clang 21.0.0`, `node v22.23.4`, `gtkLinkedInWorker: false`, 69 frozen commands, and full worker dylib dependency graph).
+- **Licensing, Notices, Recovery Guidance & Root README:**
+  - `modernization/packaging/THIRD_PARTY_NOTICES.md`: Full Section 19 BOM covering GIMP 3.2.8 (`GPL-3.0-or-later`), `libgimp*` (`LGPL-3.0-or-later`), GEGL/babl/lcms2/GLib/Cairo/Pango, Tauri 2 + Rust crates (`MIT`/`Apache-2.0`), React/Vite/TypeScript, default CC0 brush data, non-endorsement notice, exact modification scope (**zero upstream GIMP C/C++ source files modified**; only 10 narrow Meson build files `+40/−7` lines), and corresponding-source coordinates (`https://github.com/TheMarco/GIMP-next`, baseline `upstream/gimp-3.2.8`).
+  - `modernization/packaging/RECOVERY_AND_COMPATIBILITY_GUIDE.md`: End-user guide for SHA-256 crash recovery (W5), external-save `Open Both`, Protected-Open compatibility alerts (W6/A13), Safe Mode (`--safe-mode`, `GIMP_NEXT_SAFE_MODE=1`, crash-loop recovery), channel isolation, side-by-side stock GIMP 3.2.8 coexistence, and rollback/incident response.
+  - `README-GIMP-NEXT.md`: Contributor and user quickstart at repository root (leaving upstream `README` untouched).
+
+### Final M9 end-to-end verification matrix [observed]
+
+| Suite / check | Result | Measured evidence |
+|---|---|---|
+| `bash modernization/packaging/build_macos_release.sh _build-ref` | **PASS** | Compiled optimized release `gimp-next-desktop v1.0.0` (`12.15 s` incremental / `37.59 s` cold), verified zero GTK/GDK3 linkage, relocated `libgimp*` frameworks, ad-hoc signed `GIMP-next.app`, passed standalone **A15 W1+W3 offline clean-profile smoke with `DYLD_LIBRARY_PATH` UNSET**, produced `4.8 MB` `GIMP-next-1.0.0-macos-arm64.tar.gz`, verified `SHA256SUMS.txt` (`3/3 OK`) and `RELEASE_BOM.json`. |
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **24 / 24 PASS** (`G_DEBUG=fatal-warnings`) | All 12 modernization suites × 2 green (`m1-harness-f0`, `m1-stock-gimp-roundtrip`, `m1-worker-protocol`, `m1-fault-probes`, `m3-workflows`, `m4-acceptance`, `m4-smoke-a15`, `m5-artwork`, `m5-a11-accessibility`, `m6-assist`, `m7-automation`, `m8-schema-upgrade`). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.43 s` — upstream GIMP 3.2.8 XCF test suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **26 / 26 PASS** (`2.60 s`) | Full Rust host unit & live-worker E2E matrix covering M1–M8 contracts (`v1.0.0`). |
+| Upstream isolation check (`git diff --stat upstream/gimp-3.2.8`) | **VERIFIED** | **0 upstream `.c`/`.h` source files modified**; only 10 Meson build definitions (`+40/−7` lines) preserving default `-Dmodernization-harness=false` upstream buildability. |
+
+### Remaining manual / multi-platform release gates [untested]
+
+- **Developer ID Notarization & Homebrew runtime bundling:** Local macOS builds use ad-hoc signing (`codesign --sign -`) and link Homebrew `/opt/homebrew` runtime libraries (`gegl`, `babl`, `glib`, `cairo`, `pango`, `lcms2`); public end-user macOS distribution requires Apple Developer ID signing/notarization and bundling or declaring Homebrew/MacPorts runtime dependencies.
+- **Linux & Windows binaries and hardware QA:** Cross-OS frontend/A11/Rust unit checks run in `.github/workflows/modernization-ci.yml`; native Linux WebKitGTK and Windows WebView2/MSYS2-UCRT64 release packaging, physical stylus tilt/pressure calibration, VoiceOver/NVDA/Orca screen-reader walkthroughs, and live third-party ComfyUI model testing remain manual QA gates before non-macOS stable binary publication.
+
+
 
 
 

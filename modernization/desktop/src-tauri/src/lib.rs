@@ -602,7 +602,7 @@ fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<
         .map_err(|_| "Worker host lock poisoned".to_string())?;
     let status = host.status();
     Ok(json!({
-        "appName": "GIMP-next Desktop (1.0.0-rc.1)",
+        "appName": "GIMP-next Desktop",
         "appVersion": env!("CARGO_PKG_VERSION"),
         "channel": channel,
         "frozenSchemaVersion": 1,
