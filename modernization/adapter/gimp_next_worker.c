@@ -13,11 +13,13 @@
 
 #include "gimp_next_session.h"
 
+#include "libgimpcolor/gimpcolor.h"
 #include "core/gimp-utils.h"
 #include "core/gimpcontainer.h"
 #include "core/gimpdrawable-filters.h"
 #include "core/gimpdrawablefilter.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-private.h"
 #include "core/gimpimage-undo.h"
 #include "core/gimplayer.h"
@@ -340,6 +342,24 @@ snapshot_stack (JsonObject    *history,
     json_object_set_null_member (history, label);
 }
 
+static JsonObject *
+snapshot_color_profile (GimpImage *image)
+{
+  GimpColorProfile *profile = gimp_image_get_color_profile (image);
+  GimpColorProfile *builtin = gimp_image_get_builtin_color_profile (image);
+  JsonObject       *result = json_object_new ();
+
+  /* Both profiles are borrowed. An untagged image uses its format's profile. */
+  if (! profile)
+    profile = builtin;
+
+  json_object_set_string_member (result, "name", gimp_color_profile_get_label (profile));
+  json_object_set_boolean_member (result, "isRgb", gimp_color_profile_is_rgb (profile));
+  json_object_set_boolean_member (result, "isLinear", gimp_color_profile_is_linear (profile));
+  json_object_set_boolean_member (result, "isBuiltin", gimp_color_profile_is_equal (profile, builtin));
+  return result;
+}
+
 static void
 snapshot (Request *r)
 {
@@ -362,6 +382,7 @@ snapshot (Request *r)
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
   json_object_set_int_member (state, "height", gimp_image_get_height (image));
   json_object_set_string_member (state, "precision", precision);
+  json_object_set_object_member (state, "colorProfile", snapshot_color_profile (image));
   json_object_set_boolean_member (state, "dirty", gimp_image_is_dirty (image));
   json_object_set_int_member (state, "dirtyCount", GIMP_IMAGE_GET_PRIVATE (image)->dirty);
   for (i = 0; i < doc->open_warnings->len; i++)
@@ -503,6 +524,7 @@ free_document (gpointer data)
   Document *doc = data;
 
   cancel_interaction (doc);
+  /* gimp->images is weak. The last unref also disconnects the image there. */
   g_object_unref (doc->image);
   g_ptr_array_unref (doc->open_warnings);
   g_free (doc->path);
@@ -991,6 +1013,8 @@ dispatch (Request    *r,
     return invalid (r, "requestId");
   if (! r->command)
     return invalid (r, "command");
+  if (json_object_has_member (envelope, "session") && ! session)
+    return invalid (r, "session");
   if (! args || ! JSON_NODE_HOLDS_OBJECT (args))
     return invalid (r, "arguments");
   r->args = json_node_get_object (args);
@@ -1133,6 +1157,28 @@ encode_response (Request     *r,
 }
 
 static gboolean
+valid_frame_text (const gchar *json,
+                  gsize        length)
+{
+  const gchar *escape;
+
+  if (! length || ! g_utf8_validate (json, length, NULL))
+    return FALSE;
+
+  /* JSON-GLib exposes NUL-terminated strings. Reject an escaped NUL before
+   * it can turn a longer command, ID or filename into a valid prefix.
+   * Skip escaped backslashes so a literal "\\u0000" remains usable.
+   */
+  while ((escape = strchr (json, '\\')))
+    {
+      if (! escape[1] || g_str_has_prefix (escape + 1, "u0000"))
+        return FALSE;
+      json = escape + 2;
+    }
+  return TRUE;
+}
+
+static gboolean
 handle_frame (Worker      *worker,
               gint         output,
               const gchar *json,
@@ -1152,7 +1198,10 @@ handle_frame (Worker      *worker,
 
   r.worker = worker;
   r.data = json_object_new ();
-  if (json_len && g_utf8_validate (json, json_len, NULL) &&
+#if JSON_CHECK_VERSION(1, 10, 0)
+  json_parser_set_strict (parser, TRUE);
+#endif
+  if (valid_frame_text (json, json_len) &&
       json_parser_load_from_data (parser, json, json_len, NULL))
     root = json_parser_get_root (parser);
   if (root && JSON_NODE_HOLDS_OBJECT (root))

@@ -865,4 +865,95 @@ mod tests {
 
         host.shutdown();
     }
+
+    #[test]
+    fn host_detects_worker_sigkill_and_recovers_cleanly() {
+        let bin = locate_worker_binary().expect("gimp-next-worker must be built");
+        assert!(bin.is_file());
+        let fixtures = default_fixtures();
+        assert!(Path::new(&fixtures.f0_path).is_file());
+
+        let mut host = WorkerHost::new();
+        let st1 = host.restart().expect("spawn worker #1");
+        assert!(st1.running);
+        let sess1 = st1.session.clone().expect("session 1");
+
+        // Open F0 and begin an active opacity scrub before crashing worker
+        let (open1, _, _) = host
+            .request("document.open", None, None, None, json!({ "path": fixtures.f0_path }))
+            .expect("open f0");
+        let doc1 = open1["data"]["snapshot"]["document"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inc1 = open1["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let subj_id = open1["data"]["snapshot"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "Subject")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = host
+            .request(
+                "opacity.begin",
+                Some(&doc1),
+                Some(inc1),
+                None,
+                json!({ "layerId": subj_id }),
+            )
+            .expect("opacity begin");
+
+        // Simulate abrupt worker crash (SIGKILL)
+        if let Some(child) = host.child.as_mut() {
+            child.kill().expect("kill worker child");
+            let _ = child.wait();
+        }
+
+        // Next request MUST surface ENGINE_EXITED (never hang or silently mask crash)
+        let err = host
+            .request("document.snapshot", Some(&doc1), Some(inc1), None, json!({}))
+            .expect_err("expected ENGINE_EXITED after worker kill");
+        assert_eq!(err.code, "ENGINE_EXITED");
+
+        let crashed_status = host.status();
+        assert!(!crashed_status.running);
+        assert!(crashed_status.crashed);
+
+        // Subsequent requests stay refused until explicit restart
+        let err2 = host
+            .request("session.ping", None, None, None, json!({}))
+            .expect_err("crashed host should refuse silent auto-restart");
+        assert_eq!(err2.code, "ENGINE_EXITED");
+
+        // Explicit restart creates a fresh session and opens F0 cleanly
+        let st2 = host.restart().expect("restart worker #2");
+        assert!(st2.running);
+        assert!(!st2.crashed);
+        assert_eq!(st2.spawn_count, 2);
+        let sess2 = st2.session.clone().expect("session 2");
+        assert_ne!(sess1, sess2);
+
+        let (open2, _, _) = host
+            .request("document.open", None, None, None, json!({ "path": fixtures.f0_path }))
+            .expect("reopen f0 after restart");
+        assert_eq!(open2["ok"], true);
+        assert_eq!(open2["data"]["snapshot"]["width"], 1024);
+
+        // Failed saveCopy to non-existent directory must leave document state & dirty=false intact
+        let (bad_save, _, _) = host
+            .request(
+                "document.saveCopy",
+                open2["data"]["snapshot"]["document"].as_str(),
+                open2["data"]["snapshot"]["incarnation"].as_u64(),
+                None,
+                json!({ "destPath": "/nonexistent-dir-m15-probe/should-fail.xcf" }),
+            )
+            .expect("transport succeeds with structured protocol error");
+        assert_eq!(bad_save["ok"], false);
+
+        host.shutdown();
+    }
 }

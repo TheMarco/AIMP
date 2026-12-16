@@ -9,6 +9,12 @@
 
 #include "gimp_next_session.h"
 
+#ifdef G_OS_UNIX
+#include <gio/gfiledescriptorbased.h>
+#include <unistd.h>
+#endif
+
+#include "libgimpcolor/gimpcolor.h"
 #include "core/gimp.h"
 #include "core/gimp-data-factories.h"
 #include "core/gimpbrush-header.h"
@@ -19,6 +25,7 @@
 #include "core/gimpdrawablefilter.h"
 #include "core/gimpdynamics.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-duplicate.h"
 #include "core/gimpimage-merge.h"
 #include "core/gimpimage-undo.h"
@@ -26,14 +33,16 @@
 #include "core/gimplayer.h"
 #include "core/gimppaintinfo.h"
 #include "core/gimppickable.h"
+#include "core/gimpprojectable.h"
 #include "file/file-open.h"
-#include "file/file-save.h"
 #include "gegl/gimp-gegl.h"
 #include "gegl/gimp-gegl-utils.h"
 #include "paint/gimppaintbrush.h"
 #include "paint/gimppaintoptions.h"
 #include "pdb/gimppdb.h"
 #include "plug-in/gimppluginprocedure.h"
+#include "xcf/xcf-private.h"
+#include "xcf/xcf-save.h"
 #include "gimp-log.h"
 
 struct _GimpNextSession
@@ -110,6 +119,7 @@ gimp_next_session_new (const gchar  *temp_gimpdir,
 
   gimp_log_init ();
   g_object_set (gegl_config (), "use-opencl", FALSE,
+                "mipmap-rendering", TRUE,
                 "application-license", "GPL3", NULL);
   gegl_init (NULL, NULL);
 
@@ -227,34 +237,146 @@ gimp_next_open_xcf (GimpNextSession  *session,
   return image;
 }
 
+static gboolean
+check_copy_path (GFile      *file,
+                 GFileType   type,
+                 GFile      *source,
+                 GError    **error)
+{
+  g_autoptr (GFileInfo) info = NULL;
+  g_autoptr (GError)    local_error = NULL;
+  gboolean              target = type == G_FILE_TYPE_REGULAR;
+
+  info = g_file_query_info (file,
+                            G_FILE_ATTRIBUTE_STANDARD_TYPE ","
+                            G_FILE_ATTRIBUTE_ACCESS_CAN_WRITE ","
+                            G_FILE_ATTRIBUTE_UNIX_MODE ","
+                            G_FILE_ATTRIBUTE_ID_FILE,
+                            target ? G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS :
+                                     G_FILE_QUERY_INFO_NONE,
+                            NULL, &local_error);
+  if (! info)
+    {
+      if (target && g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        return TRUE;
+      g_propagate_error (error, g_steal_pointer (&local_error));
+      return FALSE;
+    }
+
+  /* A rename alone would also replace a read-only file. Never follow a
+   * destination symlink or replace the source via a different path.
+   */
+  if (source)
+    {
+      g_autoptr (GFileInfo) original = g_file_query_info (source, G_FILE_ATTRIBUTE_ID_FILE,
+                                                         G_FILE_QUERY_INFO_NONE, NULL, NULL);
+      const gchar          *id = g_file_info_get_attribute_string (info, G_FILE_ATTRIBUTE_ID_FILE);
+
+      if (original && id &&
+          g_strcmp0 (id, g_file_info_get_attribute_string (original, G_FILE_ATTRIBUTE_ID_FILE)) == 0)
+        {
+          g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                               "Save Copy requires a different destination");
+          return FALSE;
+        }
+    }
+  if (g_file_info_get_file_type (info) != type ||
+      ! g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_WRITE) ||
+      (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_UNIX_MODE) &&
+       ! (g_file_info_get_attribute_uint32 (info, G_FILE_ATTRIBUTE_UNIX_MODE) & 0222)))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                   "Not a writable %s: %s", target ? "regular file" : "directory",
+                   g_file_peek_path (file));
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+write_xcf_copy (Gimp          *gimp,
+                GimpImage     *image,
+                GFile         *file,
+                GOutputStream *output,
+                GError       **error)
+{
+  XcfInfo  info = { 0 };
+  gboolean compress = gimp_image_get_xcf_compression (image);
+
+  /* Match 3.2.8's xcf_save_stream() format selection, but keep the write
+   * result. That wrapper overwrites it with the result of closing the stream,
+   * which can succeed even after a short write.
+   */
+  info.gimp             = gimp;
+  info.file             = file;
+  info.output           = output;
+  info.seekable         = G_SEEKABLE (output);
+  info.compression      = compress ? COMPRESS_ZLIB : COMPRESS_RLE;
+  info.file_version     = gimp_image_get_xcf_version (image, compress, NULL, NULL, NULL);
+  info.bytes_per_offset = info.file_version >= 11 ? 8 : 4;
+
+  if (! xcf_save_image (&info, image, error) ||
+      ! g_output_stream_flush (output, NULL, error))
+    return FALSE;
+
+#ifdef G_OS_UNIX
+  if (G_IS_FILE_DESCRIPTOR_BASED (output) &&
+      fsync (g_file_descriptor_based_get_fd (G_FILE_DESCRIPTOR_BASED (output))) < 0)
+    {
+      g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (errno),
+                   "Cannot sync XCF copy: %s", g_strerror (errno));
+      return FALSE;
+    }
+#endif
+  return TRUE;
+}
+
 gboolean
 gimp_next_save_xcf_copy (GimpNextSession  *session,
                          GimpImage        *image,
                          const gchar      *dest_path,
                          GError          **error)
 {
-  GimpPlugInProcedure *proc = xcf_procedure (session->gimp, "gimp-xcf-save", error);
-  GimpPDBStatusType    status;
-  GFile               *file;
+  GFile                    *source = gimp_image_get_file (image);
+  g_autoptr (GFile)         file = g_file_new_for_path (dest_path);
+  g_autoptr (GFile)         parent = g_file_get_parent (file);
+  g_autoptr (GFile)         stage = NULL;
+  g_autoptr (GOutputStream) output = NULL;
+  g_autofree gchar         *uuid = NULL;
+  g_autofree gchar         *name = NULL;
+  gboolean                  success;
 
-  if (! proc)
-    return FALSE;
-
-  file = g_file_new_for_path (dest_path);
-  if (gimp_image_get_file (image) && g_file_equal (file, gimp_image_get_file (image)))
+  if (! parent || (source && g_file_equal (file, source)))
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
                            "Save Copy requires a different destination");
-      g_object_unref (file);
       return FALSE;
     }
-  status = file_save (session->gimp, image, NULL, file, proc,
-                      GIMP_RUN_NONINTERACTIVE, FALSE, FALSE, FALSE, error);
-  g_object_unref (file);
-  if (status != GIMP_PDB_SUCCESS && error && ! *error)
-    g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
-                 "Saving %s failed (status %d)", dest_path, status);
-  return status == GIMP_PDB_SUCCESS;
+  if (! check_copy_path (parent, G_FILE_TYPE_DIRECTORY, NULL, error) ||
+      ! check_copy_path (file, G_FILE_TYPE_REGULAR, source, error))
+    return FALSE;
+
+  /* file_save() uses g_file_replace(), which can fall back to truncating a
+   * writable target in place. Stream XCF to a private sibling instead, with
+   * the final path for relative links and no saved-state or history changes.
+   */
+  uuid = g_uuid_string_random ();
+  name = g_strconcat (".gimp-next-", uuid, ".tmp", NULL);
+  stage = g_file_get_child (parent, name);
+  output = G_OUTPUT_STREAM (g_file_create (stage, G_FILE_CREATE_PRIVATE, NULL, error));
+  if (! output)
+    return FALSE;
+
+  success = write_xcf_copy (session->gimp, image, file, output, error);
+  if (! g_output_stream_close (output, NULL, success ? error : NULL))
+    success = FALSE;
+  if (success)
+    success = g_file_move (stage, file,
+                           G_FILE_COPY_OVERWRITE | G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
+                           NULL, NULL, NULL, error);
+  if (! success)
+    g_file_delete (stage, NULL, NULL);
+  return success;
 }
 
 GimpLayer *
@@ -678,6 +800,104 @@ gimp_next_projection_read_rgba8 (GimpImage           *image,
   gimp_next_projection_read_rgba8_scaled (image, rect, 1.0, out_buf, out_stride);
 }
 
+typedef struct
+{
+  GimpColorProfile   *src_profile;
+  GimpColorTransform *transform;
+} GimpNextDisplayColor;
+
+static void
+display_color_free (gpointer data)
+{
+  GimpNextDisplayColor *dc = data;
+
+  g_clear_object (&dc->src_profile);
+  g_clear_object (&dc->transform);
+  g_free (dc);
+}
+
+static GimpColorTransform *
+get_display_srgb_transform (GimpImage   *image,
+                            const Babl  *src_format,
+                            const Babl  *dst_format)
+{
+  GimpColorProfile     *src = gimp_image_get_color_profile (image);
+  GimpNextDisplayColor *cached;
+  GimpColorProfile     *dst;
+  GimpColorTransform   *transform;
+
+  if (! src)
+    return NULL;
+
+  cached = g_object_get_data (G_OBJECT (image), "gimp-next-display-srgb");
+  if (cached && cached->src_profile == src)
+    return cached->transform;
+
+  dst = gimp_color_profile_new_rgb_srgb ();
+  if (gimp_color_profile_is_equal (src, dst))
+    {
+      g_object_unref (dst);
+      return NULL;
+    }
+
+  transform = gimp_color_transform_new (src, src_format, dst, dst_format,
+                                        GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC,
+                                        GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION);
+  g_object_unref (dst);
+  if (! transform)
+    return NULL;
+
+  cached = g_new0 (GimpNextDisplayColor, 1);
+  cached->src_profile = g_object_ref (src);
+  cached->transform = transform;
+  g_object_set_data_full (G_OBJECT (image), "gimp-next-display-srgb",
+                          cached, display_color_free);
+  return transform;
+}
+
+static void
+read_projection_pixels (GimpImage           *image,
+                        GimpPickable        *projection,
+                        const GeglRectangle *rect,
+                        gdouble              scale,
+                        const Babl          *format,
+                        guchar              *out_buf,
+                        gint                 out_stride)
+{
+  if (scale < 0.9999)
+    {
+      GimpProjectable *projectable = GIMP_PROJECTABLE (image);
+      GeglNode        *graph = gimp_projectable_get_graph (projectable);
+
+      gimp_projectable_begin_render (projectable);
+      gegl_node_blit (graph, scale, rect, format, out_buf, out_stride,
+                      GEGL_BLIT_DEFAULT);
+      gimp_projectable_end_render (projectable);
+      return;
+    }
+
+  gimp_image_flush (image);
+  gimp_pickable_flush (projection);
+  {
+    GeglBuffer *buffer = gimp_pickable_get_buffer (projection);
+
+    /* GEGL's single-pixel fast path can reuse a stale projection tile after
+     * painting. Use a normal region read and return only the requested pixel.
+     */
+    if (rect && rect->width == 1 && rect->height == 1)
+      {
+        GeglRectangle pair = { rect->x, rect->y, 2, 1 };
+        gint          bpp = babl_format_get_bytes_per_pixel (format);
+        g_autofree guchar *pixels = g_malloc (bpp * 2);
+
+        gegl_buffer_get (buffer, &pair, scale, format, pixels, bpp * 2, GEGL_ABYSS_NONE);
+        memcpy (out_buf, pixels, bpp);
+      }
+    else
+      gegl_buffer_get (buffer, rect, scale, format, out_buf, out_stride, GEGL_ABYSS_NONE);
+  }
+}
+
 void
 gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
                                         const GeglRectangle *rect,
@@ -685,27 +905,28 @@ gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
                                         guchar              *out_buf,
                                         gint                 out_stride)
 {
-  GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
-  GeglBuffer   *buffer;
-  const Babl   *format = babl_format ("R'G'B'A u8");
+  GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
+  const Babl         *dst_format = babl_format ("R'G'B'A u8");
+  const Babl         *work_format = babl_format ("R'G'B'A float");
+  GimpColorTransform *transform = get_display_srgb_transform (image, work_format, dst_format);
 
-  gimp_image_flush (image);
-  gimp_pickable_flush (projection);
-  buffer = gimp_pickable_get_buffer (projection);
-
-  /* GEGL's single-pixel fast path can reuse a stale projection tile after
-   * painting. Use a normal region read and return only the requested pixel.
-   */
-  if (rect && rect->width == 1 && rect->height == 1)
+  if (transform && rect && rect->width > 0 && rect->height > 0)
     {
-      GeglRectangle pair = { rect->x, rect->y, 2, 1 };
-      guchar        pixels[8];
+      gint               work_stride = rect->width * 4 * (gint) sizeof (gfloat);
+      g_autofree guchar *work_buf = g_malloc ((gsize) work_stride * rect->height);
+      gint               y;
 
-      gegl_buffer_get (buffer, &pair, scale, format, pixels, 8, GEGL_ABYSS_NONE);
-      memcpy (out_buf, pixels, 4);
+      read_projection_pixels (image, projection, rect, scale, work_format, work_buf, work_stride);
+      for (y = 0; y < rect->height; y++)
+        gimp_color_transform_process_pixels (transform,
+                                             work_format,
+                                             work_buf + (gsize) y * work_stride,
+                                             dst_format,
+                                             out_buf + (gsize) y * out_stride,
+                                             (gsize) rect->width);
     }
   else
-    gegl_buffer_get (buffer, rect, scale, format, out_buf, out_stride, GEGL_ABYSS_NONE);
+    read_projection_pixels (image, projection, rect, scale, dst_format, out_buf, out_stride);
 }
 
 gboolean

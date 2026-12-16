@@ -59,6 +59,20 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  # The crash and short-write probes require SIGKILL and RLIMIT_FSIZE.
+  if not platform_windows
+    test('m1-fault-probes',
+      python,
+      args: [
+        meson.project_source_root() / 'modernization/tests/test_m15_faults.py',
+        m1_worker_exe,
+      ],
+      env: [ 'G_DEBUG=fatal-warnings' ],
+      suite: 'modernization',
+      timeout: 120,
+    )
+  endif
+
   test('m1-stock-gimp-roundtrip',
     python,
     args: [

@@ -1709,6 +1709,11 @@ export const App: React.FC = () => {
                 {doc.width} × {doc.height} px
               </span>
               <span>{doc.precision}</span>
+              {doc.colorProfile?.name && (
+                <span title={`ICC Profile (${doc.colorProfile.isBuiltin ? "built-in" : "embedded"})`}>
+                  {doc.colorProfile.name}
+                </span>
+              )}
               <span className="status-target">{targetBreadcrumb}</span>
             </>
           ) : (

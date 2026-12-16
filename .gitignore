@@ -15,6 +15,7 @@ modernization/desktop/src-tauri/gen/
 target/
 
 # Test & benchmark scratch outputs
+modernization/fixtures/generated/
 modernization/tests/out/
 modernization/benchmarks/out/
 *.log

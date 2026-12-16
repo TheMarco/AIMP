@@ -75,6 +75,12 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
   "width": 1024,
   "height": 768,
   "precision": "u8-non-linear",
+  "colorProfile": {
+    "name": "GIMP built-in sRGB",
+    "isRgb": true,
+    "isLinear": false,
+    "isBuiltin": true
+  },
   "dirty": false,
   "dirtyCount": 0,
   "warnings": [],

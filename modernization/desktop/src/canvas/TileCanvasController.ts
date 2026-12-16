@@ -136,8 +136,10 @@ function linkProgram(
 
 function chooseScaleTier(zoom: number): number {
   if (zoom >= 0.65) return 1.0;
-  if (zoom >= 0.32) return 0.5;
-  return 0.25;
+  if (zoom >= 0.35) return 0.5;
+  if (zoom >= 0.18) return 0.25;
+  if (zoom >= 0.09) return 0.125;
+  return 0.0625;
 }
 
 export class TileCanvasController {
@@ -403,7 +405,7 @@ export class TileCanvasController {
     const availW = Math.max(120, this.cssWidth - pad * 2);
     const availH = Math.max(120, this.cssHeight - pad * 2);
     const scale = Math.min(availW / this.doc.width, availH / this.doc.height, 1.0);
-    this.zoom = Math.max(0.1, Math.min(scale, 8.0));
+    this.zoom = Math.max(0.05, Math.min(scale, 8.0));
     this.panX = (this.cssWidth - this.doc.width * this.zoom) * 0.5;
     this.panY = (this.cssHeight - this.doc.height * this.zoom) * 0.5;
     this.emitViewport();
@@ -426,7 +428,7 @@ export class TileCanvasController {
     const cy = anchorCssY ?? this.cssHeight * 0.5;
     const docX = (cx - this.panX) / this.zoom;
     const docY = (cy - this.panY) / this.zoom;
-    const nextZoom = Math.max(0.1, Math.min(16.0, this.zoom * factor));
+    const nextZoom = Math.max(0.05, Math.min(16.0, this.zoom * factor));
     this.zoom = nextZoom;
     this.panX = cx - docX * nextZoom;
     this.panY = cy - docY * nextZoom;

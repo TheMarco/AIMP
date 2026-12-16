@@ -48,6 +48,13 @@ export interface HistorySummary {
   redoDepth: number;
 }
 
+export interface ColorProfileSummary {
+  name: string;
+  isRgb: boolean;
+  isLinear: boolean;
+  isBuiltin: boolean;
+}
+
 export interface DocumentSnapshot {
   document: string;
   incarnation: number;
@@ -57,6 +64,7 @@ export interface DocumentSnapshot {
   width: number;
   height: number;
   precision: string;
+  colorProfile?: ColorProfileSummary;
   dirty: boolean;
   dirtyCount: number;
   warnings: string[];
