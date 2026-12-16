@@ -1,0 +1,962 @@
+# GIMP modernization | Application design
+
+**Project specification 1.0 · 16 December 2026 · Product, interaction design, engineering and release**
+
+A designer opens an illustration, cuts out the subject, checks the edge against a dark shirt, adds editable type and exports a transparent print file. The next day the client asks for a larger title. The designer reopens the project, changes one text layer and exports again. The mask, type, color profile and source artwork have survived. The designer can do all of this offline on Windows, macOS or Linux.
+
+That return visit is the first measure of success. A fast demo that loses the ability to revise the artwork fails it.
+
+| Decision | Direction |
+|---|---|
+| Starting point | Work from the supplied stable GIMP source. Preserve the upstream editor as a buildable reference. Keep the document engine, GEGL, babl and proven tools wherever they meet the product requirements. |
+| Product | A professional, open-source desktop image editor for compositing, illustration, retouching, production graphics and game assets. Local editing needs no account or network. |
+| First engineering bet | Test a Tauri 2 shell with React and TypeScript, a thin Rust host and a GIMP-derived native editing session. Build a small native control experiment against the same files. Decide on measured evidence. |
+| First user-visible release | A complete editing loop through save, reopen, revise and export. Existing documents and original assets are protected. |
+| Long-term direction | Precise non-destructive editing, optional local AI, reproducible asset exports and a versioned command interface shared by people, scripts and agents. |
+| Authority | This is a proposed product baseline for the entire project. Requirements describe desired behavior. Performance numbers are targets. No benchmark, platform certification or local source audit is implied. |
+
+**How to use this document.** Product and design decisions live in sections 1–9. Engineering and delivery decisions follow in sections 10–19. A coding agent should read the decision summary and [section 20](#20-starting-the-coding-agent) first, then follow the relevant sections for its current milestone. Keep decisions, exceptions and superseded assumptions in this file. Test fixtures, source code and measurement logs belong alongside the implementation.
+
+## Contents
+
+**Product and users**
+
+- [1. Product contract](#1-product-contract)
+- [2. Release scope and success](#2-release-scope-and-success)
+- [3. End-to-end workflows](#3-end-to-end-workflows)
+
+**Experience and editing**
+
+- [4. Workspace and navigation](#4-workspace-and-navigation)
+- [5. Visual and interaction standards](#5-visual-and-interaction-standards)
+- [6. Document, layer and history behavior](#6-document-layer-and-history-behavior)
+- [7. Editing tools and inspectors](#7-editing-tools-and-inspectors)
+- [8. Projects, file compatibility and production output](#8-projects-file-compatibility-and-production-output)
+- [9. Imaging fidelity and color](#9-imaging-fidelity-and-color)
+
+**Implementation**
+
+- [10. Upstream evidence and architectural choice](#10-upstream-evidence-and-architectural-choice)
+- [11. Runtime architecture and boundaries](#11-runtime-architecture-and-boundaries)
+- [12. Commands, state synchronization and jobs](#12-commands-state-synchronization-and-jobs)
+- [13. Canvas, input and performance architecture](#13-canvas-input-and-performance-architecture)
+- [14. Optional AI, automation and extensions](#14-optional-ai-automation-and-extensions)
+- [15. Platforms, packaging and operational boundaries](#15-platforms-packaging-and-operational-boundaries)
+
+**Evaluation and delivery**
+
+- [16. Measurement plan and release budgets](#16-measurement-plan-and-release-budgets)
+- [17. Verification and product evaluation](#17-verification-and-product-evaluation)
+- [18. Implementation sequence and decision gates](#18-implementation-sequence-and-decision-gates)
+- [19. Release, distribution and maintenance](#19-release-distribution-and-maintenance)
+
+**Agent handoff and evidence**
+
+- [20. Starting the coding agent](#20-starting-the-coding-agent)
+- [21. Source notes and references](#21-source-notes-and-references)
+- [22. M0 local discovery and evidence](#22-m0-local-discovery-and-evidence)
+
+## 1. Product contract
+
+### Who uses it and what they need
+
+| User and situation | Job the editor must support | Most expensive failure |
+|---|---|---|
+| Production designer revising a client file | Isolate artwork, adjust type, check size and export variants | A seemingly successful save silently flattens or substitutes content |
+| Photographer or retoucher working at high precision | Make a local adjustment, compare with the original, refine its mask and revisit the settings later | A preview silently becomes the exported image |
+| Illustrator working with a pen | Paint fluidly, swap between pixels and masks and recover a stroke | Ink lands on the wrong target or a delayed preview hides the real mark |
+| Game developer updating a set of textures or icons | Adjust an asset and rerun a named, repeatable export | A one-pixel shift, changed alpha or resampling breaks registration |
+| Generative artist repairing a small area | Offer a selected region to a local model, compare results in context and blend one in | A delayed result replaces work done in the meantime |
+| Experienced GIMP user | Bring over layered XCF work and familiar commands, discover differences and return to stock GIMP if needed | An unsupported feature vanishes on a round trip |
+
+These are design hypotheses drawn from the intended workflows. Validate them with the task studies in section 17. Product priorities, in order, are protection of work, visual correctness, responsiveness, clarity of interaction, breadth of tools and optional automation.
+
+### Principles that resolve design disputes
+
+1. **Show the target before the edit.** The layer tree, inspector and status area agree on the active document, layer and editable component. A tool explains incompatibility where the user encounters it.
+2. **Preserve the ability to revise.** Prefer parameters, masks and original assets where storage supports them. Distinguish a reversible preview, an undoable pixel change and an edit that survives reopening.
+3. **Keep the canvas stable.** Switching tools changes controls in place. Opening a panel preserves the image point under the center of the viewport. Previewing an effect never moves the artwork.
+4. **Make deliberate operations repeatable.** Named commands take explicit targets and units. A repeated export has the same bounds and sampling unless the user changes them.
+5. **Protect existing documents.** Detect possible loss before writing. Preserve the source file. Give the user a useful way out of every compatibility warning.
+6. **Deliver the same work across platforms.** Use native conventions for menus, files, keyboard and window management. Equal capability matters more than identical window chrome.
+7. **Let the user choose where work goes.** Network providers, plugin access and diagnostic sharing are opt-in. The editor works offline from first launch.
+
+### Boundaries
+
+The primary deliverable is a desktop raster editor with integrated type and vector tools. Full vector publishing, multipage layout, real-time multiuser editing, a mobile editor, video editing, raw development parity, an online marketplace and a model training suite are outside the initial release. Preserve upstream capability when practical, including pathways to the reference editor. Avoid an untested promise of full Photoshop, plugin or XCF compatibility.
+
+## 2. Release scope and success
+
+This is the proposed scope for the first release and the versions that follow. The stages below define when specific behaviors become release requirements. A feature inherits the earliest applicable data-protection and accessibility requirements even if it ships ahead of schedule.
+
+| Area | Proof of feasibility | Public alpha | Version 1.0 commitment | Later development |
+|---|---|---|---|---|
+| Documents | Open a real layered XCF, revise, write a copy and compare after reopen | New, open, place, save as, recovery and explicit compatibility report | Multiple documents, reliable saves, resource repair and published support matrix | Broader interchange, improved archival packaging |
+| Canvas | Pan, zoom, preview, tiles and one pressure stroke | Fit, 100%, rulers, guides, snapping, accurate selection overlay | Rotate view, tablet controls, pixel grid, mixed-DPI and focus modes | Wide-gamut presentation on certified paths, advanced proofing |
+| Layers | Two real layers, opacity, visibility and undo | Groups, reorder, locks, editable masks, blend modes | Multi-edit, effect stack, text, placed assets and editable shapes within verified storage | Linked instances, advanced adjustment stacks |
+| Tools | Brush, mask targeting, blur | Select, move, crop, scale, brush, erase, fill, text, levels and blur | Tool set in section 7 including clone, heal, curves, gradients, paths and precision exports | Advanced warps, specialist painting tools and prepress |
+| Outputs | Reference PNG and reopened project | PNG, JPEG and safe project copies | Named variants, WebP, TIFF and supported PSD imports with a loss report | Layered PSD export when validated, atlas packing and additional codecs |
+| Automation | A test client exercises the same edits | Searchable commands and shortcut remapping | Scoped batch recipes, replay log and versioned interface for a small supported command set | Third-party runtime, extension browser and broader scripting |
+| AI | No model dependency | Manual workflows complete with AI disabled | Optional local masked editing with one tested provider, separately disableable | Selection assistance, upscaling, outpainting, alternative providers and reviewed agent plans |
+| Platforms | Run the same early probes on macOS, Windows and Linux | Install, edit, recover and export on all three primary targets | Signed or otherwise verifiable packages, stable updates and support policy | Additional CPU targets based on test coverage |
+
+**Release policy.** A missing optional provider cannot prevent the editor from launching. Ship an unavailable experimental integration disabled and declare it deferred if it fails. Loss of committed artwork, selection of the wrong edit target, silent precision reduction or a broken supported project round trip blocks the affected release. A platform that has only built successfully is still unverified.
+
+**Outcome measures.** For the initial moderated evaluation, at least four of five participants in each tested cohort should complete the core revision workflow unaided, and all should be able to tell whether their original file changed. Count targeting errors, repair steps and use of help. Compare task times against stock GIMP on the same machine, separating novices and regular users. Treat this as formative evidence. Quantitative performance and fidelity tests are specified separately.
+
+## 3. End-to-end workflows
+
+### W1 · Turn a white-backed illustration into a print asset
+
+1. Open an opaque illustration. The tab identifies it as imported. The first Save proposes a layered project and leaves the original image alone.
+2. Select the contiguous white background, adjust the threshold, then choose **Mask background**. The command stores the inverse selection as a layer mask, activates the mask and clears the working selection in one undo group.
+3. Enter **Inspect edges**. At 100% zoom, cycle white, black, transparency and a sampled garment color. Switch to mask-only view, paint corrections and adjust the edge. A separate optional color cleanup preview targets a new layer. The inspection color never appears in a file.
+4. Add a live title, align both objects to the canvas center and set the canvas to 4,500 × 5,400 px at 300 ppi. Preflight shows 15 × 18 inches. Changing resolution alone to 150 ppi shows 30 × 36 inches and leaves the pixel dimensions unchanged.
+5. Save, export transparent PNG and close. Reopen, edit the title and export a second version. Verify the mask remains editable, the source pixels match the original and no backdrop was baked in.
+
+**Recovery branch.** If the font is absent on another computer, show its name, affected layers and available stored appearance. Offer Locate font, Preview replacement and Keep unresolved. Preserve original text and font data until the user explicitly accepts a change. Block an appearance-dependent export if no accurate rendering is available unless the user approves a labeled approximation.
+
+### W2 · Correct a 16-bit photograph
+
+Open a tagged 16-bit RGB TIFF, retain its profile and inspect the histogram. Add a curves effect, restrict it to the sky with a mask supported by the engine and hold Compare to bypass the pending edit. Drag a control point through ten positions, cancel, then repeat and commit. The first gesture leaves history unchanged. The second creates one undo entry. Reopen the saved project and change that curve. Export a 16-bit TIFF and a converted sRGB JPEG. Confirm output dimensions, encoding and profiles independently. The JPEG conversion leaves the project precision intact.
+
+If an operation cannot persist as a live effect, label the available alternative **Apply to duplicate** before it runs. Keep the source layer and explain which settings cannot be edited later.
+
+### W3 · Export an icon at two scales
+
+Create a 32 × 32 px export area containing an icon with a transparent one-pixel margin. Target a named group by stable identity. Set fixed bounds, nearest-neighbor sampling, PNG transparency, no trim and scales 1× and 4×. The output list previews `marker.png` and `marker@4x.png`. Export, reorder unrelated layers and repeat. Expect 32 × 32 and 128 × 128 outputs with matching registration, no interpolated colors and a four-pixel transparent margin in the larger image. A renamed target remains bound when identity is available. A missing or ambiguous target requires explicit repair.
+
+### W4 · Repair one area with optional local generation
+
+Select a damaged part of a photograph. **Repair with model** outlines the transmitted crop and mask, names the configured service and offers a prompt with optional seed. Start the job, continue working on another layer and return to a strip of candidates. Compare in place without modifying history. Accept one as a named, masked layer. Undo removes exactly that insertion. Redo uses stored result pixels even when the provider is offline. If the selected area changed while the job ran, the user reviews alignment against the captured version before insertion. Section 14 defines the failure cases.
+
+### W5 · Recover interrupted work without losing a newer save
+
+Paint a mask on an existing XCF, save it, then add a title. Interrupt the editor after recovery data includes the title. At launch the recovery view shows the saved time, recovered time, source location and preview. **Open recovered copy** opens an unsaved document with the title, leaving the saved XCF intact. If the original has changed independently, open both for comparison. The recovery record stays available until the recovered copy is saved or explicitly discarded.
+
+### W6 · Bring existing GIMP work across
+
+Open a project with nested groups, a linked logo, text, an editable effect and an unavailable third-party operation. The compatibility report groups issues by layer and explains what can be displayed, edited and saved. Offer repair, protected inspection, opening the original with the user's chosen compatible editor or an explicitly converted copy. Never claim the displayed composite is faithful when a required effect could not run. Reopen the converted copy alongside the original and compare the layer tree and rendered reference.
+
+## 4. Workspace and navigation
+
+### First launch and document lifecycle
+
+Launch directly into a useful empty window. Show **New**, **Open**, **From Clipboard** when available and local recent documents with thumbnail, name and location. Dragging files onto the empty window opens them. Show recoverable work first after a crash. No sign-in, tour, provider installation or mandatory preferences dialog. A short **Find a GIMP command** link opens searchable aliases for experienced users. Recent items can be cleared, individually removed or disabled.
+
+**New** offers pixels, inches, millimeters and centimeters with width, height, linked aspect, resolution, background, RGB or grayscale, precision and profile. Start with an editable 1,920 × 1,080 px sRGB preset, use the last confirmed settings thereafter and offer Clipboard, Print graphic and Pixel icon presets. Changing unit display preserves dimensions. Physical dimensions resolve to whole pixels with rounding shown before creation. Invalid values explain the allowed range derived from the engine and resource limits.
+
+**Open** creates a document tab. **Place** inserts an embedded copy in the current document by default. **Place linked** keeps a reference with a visible link indicator. Dropping on a tab strip opens documents. Dropping on a canvas previews placement and offers Open instead. Dropping onto a layer insertion line places above the indicated sibling. Escape throughout a drag cancels. Multiple inputs preserve the visible source order with a preview before insertion.
+
+**Close** resolves any in-progress edit, then prompts only for unsaved project changes. Buttons use the document name with Save, Discard changes and Cancel. When quitting with several dirty tabs, list them with individual choices. A failed save leaves the affected document open. Exporting an image does not acknowledge an unsaved project.
+
+### Default workbench
+
+The composition below specifies relationships and approximate proportions. Ordinary buttons and menus receive native labels and accessible names. Numbers are logical pixels at the default UI scale.
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  File   Edit   Image   Layer   Select   Effects   View   Window   Help      │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  Brush   36 px    Hardness 60%    Opacity 80%    Pressure ✓      Search     │
+├──────┬────────────────────────────────────────────┬─────────────────────────┤
+│ Move │  Finch.xcf •       Oak.xcf                 │ Properties      Color   │
+│ Pick ├────────────────────────────────────────────┤                         │
+│ Crop │                                            │ Finch / Mask            │
+│      │          ┌──────────────────────┐          │ View       Color        │
+│ Draw │          │                      │          │ Inspect edges           │
+│ Heal │          │                      │          ├─────────────────────────┤
+│ Fill │          │       Artwork        │          │ Layers   Paths  History │
+│      │          │                      │          │ Normal          100%    │
+│ Type │          │                      │          │   Title                 │
+│ Path │          └──────────────────────┘          │ ▾ Finch    [img] [mask] │
+│      │                                            │     Curves              │
+│ Hand │                                            │   Background            │
+│ Zoom │                                            │ + Layer  Mask  Group    │
+├──────┴────────────────────────────────────────────┴─────────────────────────┤
+│  100%    4500 × 5400 px    RGB 16-bit    Finch / Mask    Painting reveals   │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Region | Behavior |
+|---|---|
+| Application menu | Use native menu placement on macOS. Keep editing verbs and command IDs equivalent elsewhere. Preferences, About and Quit follow platform conventions. |
+| Tool options | One 40 px contextual row with the active tool, frequent settings and an overflow menu. Explicit Apply and Cancel appear for staged edits. Reserve space so the canvas stays put. |
+| Document tabs | 32 px high. Show a dirty indicator with a spoken equivalent, progress and read-only state. Two same-named files expose disambiguating parent folders. Each tab preserves viewport, selection and checked editing target. |
+| Tool rail | 48 px wide with 32 px targets. Group selection, repair and drawing tools. Show a disclosure affordance and keyboard-accessible list of hidden tools. Keep foreground and background swatches reachable. |
+| Canvas | Neutral surround distinct from transparent pixels. Brushes, selections and transform handles appear in an independent overlay. A view-only status label identifies proofing, mask-only and approximate preview modes. |
+| Inspector | Start at 320 px wide, adjustable from 260 to 480. Properties above, Layers below, with draggable split and keyboard resizing. The inspector follows the actual target. Keep layer selection visible while editing effects. |
+| Status | 24 px minimum. Zoom, size, precision, edit target and short context hint. Put details such as profile, memory, pending operations and color readout in an expandable status area. |
+
+**Layout behavior.** At 1,280 logical pixels or wider keep both docks visible. Below that width shorten labels before hiding actions. Below 1,024 use an inspector drawer with pin and close controls. Below 800 allow an overlaid, keyboard-accessible tool drawer and scrollable dialog bodies. Use available canvas width after UI scaling, including 200% text. Preserve at least a visible route to the active target and Apply or Cancel. No horizontal scrolling of the entire window. Closing a dock does not disable its commands.
+
+**Workspaces.** Default is Edit. Paint enlarges the brush and color areas. Assets exposes export areas, sampling and the pixel grid. Focus hides docks until toggled again. Store panel order, size and visibility per workspace locally. Provide reset and safe restoration after display removal. Floating multiwindow docks wait until focus, accessibility and screen restoration are verified. Avoid treating saved UI layout as project content.
+
+### Information architecture
+
+| Menu | Primary actions |
+|---|---|
+| File | New, Open, Recent, Place, Place linked, Save, Save As, Save a Copy, Export, Repeat Export, Export Variants, Close |
+| Edit | Undo with operation name, Redo, Cut, Copy, Copy Visible, Paste as Layer, Paste into Mask, Fill, shortcuts and preferences as appropriate |
+| Image | Canvas Size, Image Size, Print Size, Precision, Mode, Assign Profile, Convert Profile, metadata and image transforms |
+| Layer | New, Group, Duplicate, Arrange, Align, Transform, Mask, Effects, Replace source, Rasterize Copy, Merge, Delete |
+| Select | All, None, Invert, By color, Grow, Shrink, Feather, Refine, Save Selection, Load Selection |
+| Effects | Recent, find effects, color, blur, sharpen, noise, distort, effect stack and optional providers when configured |
+| View | Fit, 100%, zoom, orientation, grid, guides, snapping, edge inspection, proof preview, focus |
+| Window | Documents, workspaces, Properties, Layers, Color, Brushes, History, Paths, Channels, Export, Jobs |
+| Help | Context help, search commands, compatibility, diagnostics, report issue, attribution and versions |
+
+**Search.** The palette ranks an exact command name first, followed by synonyms, applicable tools and recent commands. Typing “unsharp” finds Sharpen and its specific operation. “Alpha to selection” finds Select Opaque Pixels. Disabled results give a reason and a way to fix it. A selection opens the same inspector or action as the menu. Escape restores focus to the invoker. An optional shortcut profile maps verified GIMP bindings and reports conflicts.
+
+**Progress.** Small foreground changes update the object directly. After 250 ms show local feedback for an unfinished operation. After two seconds expose a job row with operation, target, stage and cancellation when safe. Indeterminate progress stays indeterminate. Short success notifications never obscure the pointer. Recovery, missing assets, blocked writes and compatibility problems stay visible until addressed or dismissed.
+
+## 5. Visual and interaction standards
+
+### Visual system
+
+Use quiet, low-chroma surfaces with precise separations. The artwork should be the most saturated object in the window. Use one restrained blue accent for focus, active targets and direct manipulation. A different line style and shape identify a mask, an effect or locked content. Avoid placing bright accent fills behind image thumbnails. Compute the neutral surround separately from the panel theme.
+
+| Token | Dark default | Light alternative | Use |
+|---|---|---|---|
+| Window | `#18191B` | `#ECEEF1` | Underlying desktop surface |
+| Panel | `#242629` | `#FAFAFB` | Tool and inspector surfaces |
+| Raised | `#303338` | `#FFFFFF` | Popovers, menus and controls |
+| Primary ink | `#F1F3F5` | `#15181C` | Labels and values |
+| Secondary ink | `#B9BEC6` | `#4C5562` | Hints and metadata |
+| Focus and action | `#91BFFF` | `#134EB5` | Outlines, links and indicators |
+| Selected surface | `#243F60` | `#DCEAFF` | Selected rows with primary ink |
+| Warning ink | `#FFD086` | `#804200` | Unresolved compatibility and resource issues |
+| Error ink | `#FFACA6` | `#A72124` | Failed writes and invalid values |
+
+Use the system sans-serif font with 13 px control text, 12 px secondary labels, 14 px section headings and 16 px dialog titles. Numeric fields use tabular figures and visible units. The spacing scale is 4, 8, 12, 16 and 24 px. Use 16–20 px icons, 4 px control radii, 8 px panel popover radii and 2 px focus outlines. Standard layer rows are 36 px with 28 px thumbnails. Compact rows retain at least 24 px interactive targets. Use a visible border when control boundaries convey meaning. Validate high-contrast and native forced-color modes separately.
+
+Controls have default, hover, pressed, keyboard focus, selected, mixed, unavailable, pending and error states where applicable. Keep active state after pointer departure. Use 100–150 ms transitions only for interface surfaces. Honor reduced motion. Changes to paint, transforms, guides, scrubbing and selection feedback track input directly.
+
+### Keyboard, pointer and accessibility
+
+**Primary** means Command on macOS and Control on Windows and Linux. Use native labels in the UI. Respect keyboard layouts, system shortcuts, assistive technology, composition events and user overrides.
+
+| Context | Default input | Result |
+|---|---|---|
+| Document | Primary+N, O, S, Shift+S, Shift+E | New, Open, Save, Save As, Export |
+| Global | Primary+K, F6 or Shift+F6 | Find commands, move forward or back between active regions |
+| Edit | Primary+Z, Primary+Shift+Z | Undo, redo. Inside an active field, apply to that field first. |
+| Canvas | V, M, L, B, E, T, C, G, I, Z | Move, rectangle select, free select, brush, eraser, type, crop, gradient, sample, zoom |
+| Canvas | Space held, middle drag, pinch | Pan temporarily or zoom about the pointer with anchor preservation |
+| Canvas | Primary+0, Primary+1, arrows, Shift+arrows | Fit, native pixel view, nudge 1 px or 10 px in the current edit scope |
+| Canvas | D, X, bracket keys | Reset swatches, swap colors, change brush size |
+| Selection | Primary+A, Primary+D, Primary+Shift+I | Select all, deselect, invert within document bounds |
+| Layer tree | Up or Down, Left or Right, F2, Space | Navigate, collapse or expand, rename, toggle visibility on the focused row |
+| Layer tree | Primary+J, Primary+G, Primary+Shift+N | Duplicate, group and create layer |
+| Active edit | Enter, Escape | Commit or cancel the current stage. Text uses Primary+Enter to commit. |
+| Canvas focus | Tab | Enter normal focus navigation. Use View → Focus to hide panels. |
+
+Typing in a field or live text suppresses canvas shortcuts. A lost pointer capture terminates a held modifier. Do not commit an incomplete transform or destroy a draft on window blur. Numeric fields support direct typing, arrow adjustments, reset and pointer scrubbing. Escape restores the value at interaction start. In a multi-selection the mixed value is an em dash, never zero. Editing replaces only the specified property.
+
+Target WCAG 2.2 AA for applicable UI behavior [R14]. Aim for 4.5:1 text contrast and 3:1 contrast for essential controls and focus indicators. Provide names and roles for icon buttons, range values, grouped layer tree items, dialogs and application status. Provide move-up, move-down and move-into commands alongside drag and drop. Keep focus anchored to the same layer after a reorder. Use keyboard alternatives to gesture-only actions, numeric geometry and selection bounds. Screen readers announce committed state, errors and task completion without narrating every pointer sample. Test VoiceOver, NVDA and Orca. Localize strings, plural rules, units, numeric input and accelerators. Mirror panel layout for right-to-left locales without reflecting the artwork or changing its coordinates.
+
+## 6. Document, layer and history behavior
+
+### User model
+
+A **document** owns the artwork, profile, canvas, resolution, layers, paths, channels, saved selections and guides supported by the selected project format. A **view** owns zoom, pan, temporary rotation, guides visibility, inspection backdrop and selection display. A **workspace** owns panel layout and tool preferences. **Export recipes** are user resources with optional project bindings, described in section 8. **Recovery data** protects work in progress. Treat these as separate lifetimes.
+
+The following is a logical model for the interface. The native engine remains authoritative. Fields refer to exposed data and capabilities, with no requirement to introduce a second serialized copy of the GIMP object graph.
+
+```text
+Session
+  Document handle + incarnation + committed revision + clean-state marker
+    Canvas extent, units, resolution, precision, profile, color model
+    Layer tree, topmost first
+      Layer identity, kind, parent, bounds, visibility, opacity, mode, locks
+      Source content or external reference, native transforms if supported
+      Optional mask, relationship to content, ordered editable effects
+    Selection coverage, named channels, paths, guides, supporting resources
+    Native undo history, pending interaction, compatibility issues
+  View per open document
+    Viewport, rotation, pixel ratio, target path, selected items, inspection mode
+  Jobs bound to specific source revisions
+  User preferences, shortcuts, export recipes and recovery index
+```
+
+**Identity rules.** Use session-scoped opaque handles. Pair each document ID with a new incarnation on reopen, worker restart or reload. Names, list indices and memory addresses are unsuitable identifiers. For cross-session bindings, verify which native identifiers survive saving, reopening, duplicating, merging and editing in stock GIMP. If no safe persistent key exists, require confirmation when rebinding an export. Never guess from a matching name alone.
+
+### Layer tree
+
+- The highlighted row means selection. The outlined thumbnail and breadcrumb mean the active component. Selecting the name selects layer content. Selecting the mask thumbnail activates the mask and displays its properties. The status reads **Finch / Mask · White reveals**. Show the same target to accessibility APIs.
+- Clicking a visibility icon changes visibility without retargeting paint. Alt or Option-click temporarily isolates a layer and restores the prior set on a second invocation. Temporary inspection does not affect export. Persistent visibility changes do.
+- Shift selects a range. Primary toggles individual items. Show a count and common editable properties. Multi-edit supports visibility, move, reorder, grouping and compatible values. A stroke requires one unambiguous paintable component. A mixed or locked selection offers **Edit eligible items** with a count or Cancel.
+- Dragging shows an insertion line or an outlined group. An expanded group reveals the destination. Disallow cycles. Preserve relative order and visual position during reparenting where supported. Report changed group compositing before committing an operation that cannot preserve appearance.
+- Use separate controls for pixel content, transparency, position and visibility locks when supported. A mask has its own editability state. A locked mask rejects the first stroke and offers **Unlock** where available or **Select pixels**. Choosing either never replays that rejected stroke.
+- A duplicate receives new identity. Deleting a layer chooses its nearest surviving sibling, then parent. Undo restores the layer, identity mapping and relevant target. Keep the correct item selected even when the visible list is virtualized or filtered. Reveal hidden scope through a breadcrumb.
+- Blend names, compositing space, legacy modes and group pass-through reflect native values. Place less common settings behind Advanced. Preserve unsupported values for existing projects if safe. Do not silently map an unknown blend mode to Normal.
+- An effect row exposes bypass, name, edit, reorder and remove. The visual stack shows a labeled input and result or explicit flow direction consistent with native evaluation. Test with a noncommuting pair of operations. A mask and effect slot are different targets.
+
+### History contract
+
+One meaningful action creates one named undo step. Fifty opacity updates during one drag produce **Change Finch opacity**, with the original and final values. A pointer stroke is one step, as are applying a crop, accepting a candidate and moving a group. A no-op, canceled preview, zoom, view rotation, toolbar choice, comparison, tab switch and export create no document entries.
+
+The clean marker identifies the saved content state separately from the monotonic revision used to reject stale work. Undoing back to the saved state clears the dirty indicator. Redo makes it dirty again. A new edit after Undo drops the redo branch according to the engine contract. A content-neutral selection may participate in history without prompting a project save when the native format treats it as transient. Test that distinction against upstream. A successful save marks only its captured state clean. Changes made after that snapshot remain dirty.
+
+Keep history per document. Bound it by native undo policy and a configurable memory or scratch budget. Preserve the current operation and protect the latest recovery checkpoint under pressure. Expose estimated use and warn before purging history. Reopening restores editable parameters recorded in the project. Session history is separate from XCF content [R4].
+
+| Interaction phase | Allowed change | Exit or failure |
+|---|---|---|
+| Ready | Capture document, target, baseline, operation type and input device | Refuse an invalid target with a reason |
+| Active gesture | Apply transient previews or engine-managed reversible stroke updates | Cancel restores exact starting state. A canceled stroke leaves no mark. |
+| Staged edit | Adjust parameters, compare, navigate or reset without committing | Apply validates the target. Escape restores the baseline. |
+| Committing | Serialize one mutation, group its history and publish a consistent result | If any substep fails, restore the checkpoint or use a validated inverse before accepting new edits |
+| Settling | Refine visible pixels and thumbnails for the current revision | A new edit supersedes obsolete previews. A late result cannot overwrite a newer state. |
+
+Switching away from an unresolved staged edit offers Apply, Discard preview or Keep editing. A document switch may suspend an isolated stage only if it can be restored exactly. A save or export never silently includes half-applied changes. The standard **Undo** command first cancels an active gesture when focus is on the canvas, then acts on committed history on the next invocation.
+
+## 7. Editing tools and inspectors
+
+### Common behavior
+
+Each tool defines valid component types, a named default action, live options, keyboard alternatives, snapping, cancellation, undo semantics and cursor states. The cursor reflects blocked, busy, add and subtract modes before pointer-down. Pin tool options per tool. Preserve the last settings across sessions where sensible. Offer Reset current tool. Never restore a stale source point or a pending destructive action on startup.
+
+**Coordinate system.** Document coordinates start at the top-left of the canvas. Layer bounds can extend beyond it and have negative offsets. Pixel centers lie at half-integers. Measure canvas positions in document pixels with explicit display-unit conversion. One hundred percent means one image pixel per physical display pixel on a validated path. Fit respects available area and rotation. Show the current zoom, actual image size and optional cursor readout. Screen-scale handles retain constant apparent size. Snap to guides and edges within six logical pixels, show the source of the snap and allow temporary bypass. Keyboard nudges remain exact.
+
+### Tool contracts
+
+| Tool family | Controls and interaction | Required boundaries and checks |
+|---|---|---|
+| Move and align | Move active layer by default. Temporary canvas pick shows overlapping visible candidates with thumbnails. Align and distribute relative to canvas, selection or a nominated item. | Respect locks. Clearly label move layer, move mask, move selection outline and move pixels. A temporary pick never changes the target mid-stroke. |
+| Transform | Shared box with pivot, handles, X/Y, W/H, rotation, aspect lock, flips and interpolation. Numeric and direct manipulation stay synchronized. | Enter commits, Escape restores. Use a native retained transform where supported. For raster resampling preview loss and offer work on a duplicate. |
+| Crop and resize | Crop with grid, aspect presets and outside dimming. Canvas Size changes extent and anchor. Image Size resamples pixels. Print Size changes physical metadata with resample off. | Default crop preserves off-canvas content where supported. Label permanent trim and identify affected items. Show projected dimensions and memory before resampling. |
+| Rectangle, ellipse and free select | Replace, add, subtract, intersect. Feather, antialias, invert, grow, shrink and clear. Offer live bounds and numeric edits. | Store soft coverage. The outline is a threshold visualization. A mask preview exposes fractional selection edges. Moving the outline leaves pixels in place. |
+| Contiguous and by-color selection | Choose sample source, threshold, connectivity where supported and transparent-region handling. Display overlay during threshold adjustment. | Distinguish connected regions from all matching colors. The active sampling source stays visible. |
+| Mask and refine | Create from selection, opacity, white or black. Invert, disable temporarily, edit in isolation and convert back to selection. Link movement with the layer where supported. | Preview changes against inspection backgrounds. Separate edge movement, feather and color cleanup. Applying or deleting a mask is explicit and undoable. |
+| Brush, pencil and eraser | Size, hardness, opacity, spacing, pressure mapping, dynamics and smoothing. Pencil offers pixel-aligned hard edges. Keep a size outline and center indicator. | Target the active component. Pixel erasure changes alpha when present. Offer Add alpha if needed. In a mask expose reveal and conceal controls. One stroke is one undo step. |
+| Clone and heal | Set source by modifier click or a dedicated control. Show source crosshair, aligned toggle, sample scope and paint destination. Support a new repair layer. | Require a valid source. Never sample future edits into a frozen-source stroke. Clear the reference when its source closes. |
+| Gradient and fill | Editable stops, on-canvas handles, interpolation, opacity, repeat and blend. Fill selection, connected region or entire layer with explicit scope. | Preview the actual affected boundary. Persist editable parameters only where verified. Label an applied raster result. |
+| Eyedropper, color and swatches | Sample layer or merged result, point or averaged region. Display document values with profile and an sRGB hex readout. Save named palettes. | Read authoritative pixels, excluding overlays, checkerboards and display simulation. Identify out-of-gamut conversion. |
+| Levels, curves, exposure and color | Histogram for the active source, channel selector, numeric points, before and after, reset and bypass. Expose adjustment scope. | Use supported live filters. Never quantize the working buffer for a display preview. Offer a duplicate when only an applied result can persist. |
+| Blur, sharpen, noise and distortion | Curated controls for Gaussian blur and unsharp mask. Search exposes additional verified native effects, presets and bounds behavior. | Read parameter ranges from verified operation metadata [R22]. Handle edge sampling and expansion. Compare seams with a full-frame reference. |
+| Type | Click for point text, drag for a text box. Edit inline with family, style, size, color, tracking, leading, alignment, language and direction. Show text overflow. | Preserve runs and source string, support IME composition, bidirectional text and missing-font recovery. Render final glyphs with the native layout path. |
+| Paths and basic shapes | Create and edit Bézier nodes, tangents, closed paths, rectangles and ellipses. Provide fill, stroke, width and path-to-selection. | Keep supported vector objects editable. Explicitly distinguish an editable shape, a path and a rasterized copy. Imported unsupported SVG constructs require an accurate preview or a warning. |
+| Hand, zoom and rotate view | Pointer-anchored zoom, fit, actual pixels, rotate and reset. Optional pixel grid at high zoom. | Navigation leaves project content, history and output unchanged. Nearest-neighbor display for pixel inspection is independent of export sampling. |
+
+### Behavior that needs a dedicated design
+
+**Placed artwork.** Show source file, last resolved state, original dimensions, scale, effective print resolution and actions to replace, locate or embed. Shrinking a retained source to 20%, then restoring 100%, should produce the same image as rendering from the original at 100%. Exercise that test through a save and reopen. If the layer type cannot meet it, change the interaction label to **Resample copy** and retain the source. When a link changes externally, compare old and new when available. Explain upstream auto-refresh behavior if it cannot be suspended. Missing links remain repairable. Loading a file does not grant unrestricted network or external asset access.
+
+**Typography.** Keep the selected text range separate from the active layer. Mixed formatting shows mixed fields. Font browsing previews without committing substitutions. Preserve text when converting a duplicate to a path or bitmap. Keep paragraph layout stable between editing and export. Use a stored render as fallback only when its provenance and fidelity are known. Defer full OpenType feature editing, variable axes and text-on-path controls until the chosen backend and project format demonstrate round trips.
+
+**Selection to live effect.** On commit the effect uses its captured coverage, never an unrelated future selection. In the absence of a persistable per-effect mask, offer a masked duplicate or a whole-layer effect with the scope made clear. Preview bypass, effect visibility and history undo have different labels. Holding Compare temporarily shows the input. Releasing it restores the exact staged output.
+
+**Paste.** Ordinary paste creates a named layer above the selected sibling, centered in the visible canvas area or at a known document origin for an internal copy. Pasting into a mask is a separate command with a coverage preview. Copy Visible uses the committed composite and selected bounds, excluding editor overlays. Internal copies retain precision when possible. Show conversion details for an external clipboard format.
+
+## 8. Projects, file compatibility and production output
+
+### Project storage decision
+
+Prefer the **existing GIMP XCF reader and writer** for editable projects, subject to the local evidence gate in section 18. XCF follows GIMP's internal image structure and changes as the application evolves [R4]. Preserve the upstream representation. Do not add editor-only chunks casually or write a parallel parser for the prototype. XCF interchange, linked files, external filters and new layer types require explicit fixture coverage.
+
+Every feature has a storage decision before it becomes a saved editing feature. Choose native representation, a separate optional user preference, an explicitly rendered copy, a protected open or deferral. Essential editable state must travel with the project or a declared resource. UI layout, thumbnails, recovery journals and export destinations never become hidden requirements for opening a project elsewhere.
+
+If a necessary feature cannot be represented, first simplify that feature or preserve a source asset plus a clearly labeled result. Consider a new project format only after demonstrating a specific loss that the product must solve. That decision requires documented versioning, migration, old-file access, atomic writes, integrity checks, an extraction tool and supported interchange with stock GIMP. Keep existing XCF support even if a future format is introduced.
+
+### Open and save policy
+
+| File or feature | Expected path | Failure policy |
+|---|---|---|
+| XCF from the supported version range | Read through the verified GIMP path. Preserve layers, modes, masks, precision, profiles, native effects, paths and text proven by fixtures. | Unknown essential state or unverified rewrite safety opens protected. Offer repair, compatible editor or converted copy. |
+| Newer XCF or unavailable operation | Run loader checks and surface native warnings. Distinguish missing resources from unsupported structure. | Do not overwrite. Offer a preview only if a trustworthy composite exists. If decoding fails, retain the original and display actionable details. |
+| PNG | Import or export RGB, grayscale and alpha at supported bit depths. Keep indexed data when accurately supported. | Explain expansion to RGB, palette changes or precision conversion. |
+| JPEG | Import with orientation applied once. Export from a composite with quality, matte, size estimate, metadata and profile controls. | Preview lost transparency against the chosen matte. Warn before reducing precision. |
+| TIFF | Verify tagged 8-bit and 16-bit RGB or grayscale with alpha, dimensions and resolution. Show page choice where applicable. | Flag unsupported channels, pages, compression or color models. Never imply full multipage round-trip editing. |
+| WebP | Still images, explicit lossless or quality control and alpha. | Warn on animation or unrepresentable properties before conversion. |
+| PSD | Import only the tested subset as a new project. Record editable, rendered and skipped content separately. | Warn about unsupported type, smart objects, effects, blends and groups. Preserve the PSD. Advanced layered PSD export is outside 1.0. |
+| SVG | Place as a linked source where supported, or import paths or a raster copy at explicit size. | No automatic fetching of remote dependencies. Describe text, filter and layout changes. |
+| Other installed formats | Expose only backend capabilities that have passed import or export tests. | Keep unsupported formats out of the normal chooser or label experimental support. |
+
+**Compatibility report.** Classify each issue by resource and affected layer. Use **Editable**, **Appearance only**, **Needs resource**, **Approximate** or **Cannot open**. Include the proposed action, original path, destination and effect of proceeding. Rows can navigate to affected items. A clean report requires positive evidence. Where a loader cannot detect all losses, state the supported subset and force a copy. A warning never grants blanket permission for subsequent overwrites.
+
+**File verbs.** Save writes the current editable project. Save As selects a new active project path. Save a Copy leaves the active path and clean marker alone. Export writes a derived image from a committed revision. Repeat Export shows the last validated destination and settings before replacement when the destination has changed. Imported file paths are protected from implicit overwrite. During feasibility and public alpha use copy-first saves for existing upstream XCF files, lifting that restriction only for validated cases.
+
+### Save integrity and recovery
+
+1. Capture a consistent committed revision and the expected identity of any destination. If a snapshot is unavailable, queue document mutations during the save and keep navigation and other tabs responsive. Resolve staged edits first.
+2. Confirm destination and available space. Write a distinct temporary file on the destination volume with the correct format and permissions. Flush and close it. Check writer status and inspect the result. For risky conversions or migrations, reopen and compare before replacement.
+3. Recheck for external changes. Use a platform-supported safe replacement with durability checks where available. Warn and use a new destination on a filesystem without adequate guarantees. A read-only destination, disk full, permission loss or concurrent change keeps the prior file and dirty state intact.
+4. Update the path and saved content marker only after success. Expose the full destination and save time. If the document was edited again during the write, leave those edits dirty. Keep the last valid recovery generation until the new state is verifiable.
+
+**Recovery design.** Begin with periodic native project snapshots in application-private storage, written away from originals. Target a checkpoint within 60 seconds of uncheckpointed committed edits when idle, with a visible delayed or failed state under load. Retain two verified generations per dirty document when space allows. Coalesce work on very large files. Record source fingerprint, format version, revision, time and checksum in a small manifest written last. Startup treats incomplete snapshots as candidates for quarantine. If snapshot cost misses targets, evaluate an incremental journal with periodic full checkpoints and replay tests. Do not imply crash recovery of uncheckpointed work.
+
+Preferences expose storage usage, scratch location, retention and deletion. Separate disposable texture caches from recovery and undo. Never evict the only valid recovery copy to free cache space. Honor deliberate discard, shared-computer privacy and custom scratch locations. On startup offer Safe Mode after repeated startup failures, disabling third-party components and using a conservative display path.
+
+### Export workspace
+
+Group export settings into Source, Size, Color, Format and Destination. Keep a live output summary with bounds, pixels, physical size, effective ppi, profile, alpha and collision status beside the preview. A before/after toggle previews format compression without changing the document. For web sharing strip GPS by default and expose other metadata choices. For print respect supplied output requirements. The application cannot infer a printer's required profile or bleed.
+
+A recipe includes a name, schema version, source reference, bounds mode, integer rectangle, scales, interpolation, format settings, color policy, alpha treatment, filename template and destination policy. User recipes are locally managed and can be exported as portable data with paths and private identifiers removed. Sharing a recipe does not grant file access. A destination must be chosen or previously authorized on the current system.
+
+```json
+{
+  "schema": 1,
+  "name": "Marker icons",
+  "source": {"kind": "group", "binding": "marker-art"},
+  "bounds": {"kind": "fixed", "x": 0, "y": 0, "width": 32, "height": 32},
+  "outputs": [
+    {"scale": 1, "filename": "marker.png"},
+    {"scale": 4, "filename": "marker@4x.png"}
+  ],
+  "sampling": "nearest",
+  "format": "png",
+  "color": "convert-to-srgb",
+  "alpha": "preserve",
+  "trim": false,
+  "metadata": "profile-only",
+  "collision": "ask"
+}
+```
+
+Render a single committed revision for the entire batch. Resolve output names before writing, including case-insensitive and Unicode collisions. Group exports render the isolated group over transparency with explicitly included dependencies. If a pass-through blend needs the backdrop, offer visible-composite bounds or cancel. Round scaled dimensions once with a documented nearest-integer rule, then show actual output sizes. Each output writes safely and reports success, error or skipped. Cancel stops pending items. Retry failed outputs without repeating successful ones unless the source revision changed. In that case offer a new consistent batch.
+
+## 9. Imaging fidelity and color
+
+**One authoritative render.** The native document supplies the composited image, color values and export input. Reuse its blend-space, mask, clipping, legacy-mode, opacity and effect semantics. A GPU view may transform cached projection tiles for navigation. Introducing a second implementation of layer compositing requires pixel comparison against the native reference and a justified performance benefit.
+
+| Stage | Contract |
+|---|---|
+| Read | Respect embedded profiles, precision, orientation, alpha and transfer function. Ask or apply the user's recorded policy for untagged data. An assumed profile is visibly identified. |
+| Work | Preserve the engine's actual precision. Distinguish linear and perceptual encodings. Keep coverage masks separate from color transforms. Avoid repeated conversion when a parameter changes. |
+| Inspect | Sample document values before presentation conversion. Histograms state layer, composite or selection scope and warn when computed from a proxy. |
+| Display | First test an explicitly tagged sRGB presentation surface. Transform the source to that encoding once, then validate the system compositor's output on each platform. Recompute display state on monitor or profile changes. |
+| Simulate | A proof simulation has a visible destination profile and rendering intent. Make unsupported proof paths unavailable. Avoid applying a proof or monitor transform to ordinary exports. |
+| Output | Evaluate full-quality native pixels, convert to the chosen output profile and precision once, encode alpha according to the target and embed the correct profile. Verify by independent decode. |
+
+**Assign Profile** changes interpretation of existing values. **Convert Profile** changes encoded values to maintain appearance within gamut. Each command previews the difference and records one undoable edit. Follow verified native conversion behavior for rendering intent, black-point compensation, quantization and dithering [R20]. In a fallback surface with unknown color treatment, display **Color preview unverified** and offer an accurate reference export. Do not claim accurate wide-gamut or HDR preview from platform availability alone.
+
+For alpha edges, specify straight versus premultiplied pixels at every boundary. Respect transparent color data where the format and engine allow it. Test matte-free export over both black and white. Apply display dithering only to presentation. A high-precision input may use an 8-bit display proxy while the project, sampled values and high-bit-depth exports retain their source precision. Deliver an RGB production workflow first. Full CMYK authoring, spot separations and press certification need separate reference fixtures and print validation.
+
+## 10. Upstream evidence and architectural choice
+
+### What is known
+
+A targeted source review used the public **GIMP_3_2_0** tag as a reproducible reference [S1–S17]. The local release and its build options remain unverified. The supplied checkout takes precedence for build options, symbols, behavior and license notices. The published 3.2 notes document editable link and vector layers alongside text and non-destructive filter work [R1]. Verify exact behavior for each local patch release. Roadmap items are future context [R2].
+
+| Verified reference | What the code shows | Local question that determines the design |
+|---|---|---|
+| `app/meson.build` [S1] | `console_libapps` includes core, file, GEGL, paint, path, PDB, plugin, text and XCF components. `gui_libapps` adds actions, display, tools and widgets. The console executable uses different compilation flags. | Can a durable editing session start with the console dependency set and preserve native image semantics without unexpected UI dependencies? |
+| `app/app.c` [S2] | `app_run` selects a console path. `app_activate_callback` participates in initialization, conditional GUI setup and resource restoration. | Which startup, resource discovery, main loop, plugin and shutdown responsibilities are essential in a long-lived worker? |
+| `app/core/gimpimage.h` and `gimpprojection.h` [S3–S4] | `gimp_image_get_projection` and projection flush functions exist. | What marks regions dirty, when is a scaled read valid and can it run within a bounded interaction interval? |
+| `app/core/gimplayer.h` and undo headers [S5–S7] | `gimp_layer_set_opacity` takes a `push_undo` flag. The engine exposes undo groups and layer opacity history helpers. | How can a scrub restore the exact baseline on cancellation and create one useful native undo entry on commit? |
+| `app/core/gimpdrawablefilter.h` [S8] | Filter API includes create, apply, apply with mask, commit with a non-destructive flag and abort. | Which operations, masks, regions and parameters survive the project round trip? |
+| `app/paint/gimppaintcore.h` and `app/tools/gimppainttool.c` [S9–S10] | Paint core exposes start, paint, finish and cancel. The GUI tool also handles display, motion and selection feedback. | What interpolation, device dynamics, coordinate handling, temporary state and error behavior must an alternative controller preserve? |
+| `app/display/gimpdisplayshell-render.c` [S11] | `gimp_display_shell_render` handles regional Cairo caching, render scale, image reads and profile-dependent processing. | What displayed result must a replacement preserve beyond a raw buffer read? |
+| `app/file/file-open.h`, `file-save.h` and `app/xcf/` [S12–S15] | `file_open_image`, `file_save`, `xcf_load_image` and `xcf_save_image` span high-level file operations and format-specific internals. | Which high-level paths correctly update metadata, resource references, file identity, warnings and dirty state? |
+| `app/pdb/gimppdb.h` [S16] | Internal execution by procedure name exists. The public PDB also exposes lookup and discovery [R5]. | Which actions have parity with internal calls for validation, feedback, invalidation, errors, undo and cancellation? |
+| `app/tests/meson.build` [S17] | The tag registers core, ID table and XCF tests plus a save-and-export test when host execution permits it. Some UI tests are commented out. | Which tests actually run in this checkout and which interaction paths need new coverage? |
+
+**Interpretation.** The build separation makes a native worker worth testing. The documented console mode [R21] and plugin API [R5] leave the lifecycle of an interactive editor service to be proven. GEGL supplies image operations and rectangular reads [R6–R8]. It does not by itself supply GIMP's full layer semantics, tool behavior, project compatibility or history. The hardest work is preserving those semantics while removing assumptions about a GUI display.
+
+### Options and reversal criteria
+
+| Direction | Main benefit | Cost or risk | Decision rule |
+|---|---|---|---|
+| A. Redesign in the existing GTK application | Highest retention of tools, plugins, color behavior and lifecycle | Broad UI changes can conflict with upstream and require GTK expertise | Keep a working baseline and build one comparable native interaction. Use this as the main path if the new boundary fails. |
+| B. Embed internal GIMP code in the Tauri process | Fewer process crossings and potential reuse of native buffers | Main-loop integration, global lifecycle, ABI drift, crash coupling and unsafe FFI surface | Test a narrow in-process bridge only when measurements show process transport dominates and lifecycle integration is demonstrably safe. |
+| C. Tauri shell with GIMP-derived worker | Isolates UI lifecycle, keeps native editing and permits recovery after a worker crash | Additional copies, packaging, startup and control protocol | Preferred experiment. Continue if the real editing, fidelity and latency gates pass across platforms. |
+| D. New Rust document engine over GEGL and babl | Maximum freedom for a new document model | Would need to rebuild significant parts of layers, history, tools, plugin hosting and format compatibility | Defer unless a quantified requirement cannot be met and the cost of replacing these systems is explicitly accepted. |
+| E. Incremental extraction through a narrow adapter | Shares tests and commands across native and alternative shells. Limits upstream divergence. | Maintaining two clients during transition can slow iteration | Use as migration strategy for A, B or C. Retire experimental clients after the decision. |
+
+A wholesale Rust translation is outside the plan. Introduce Rust for ownership of transport, validation, jobs and platform integration where it simplifies the work. Preserve the GIMP core in C. Use the existing build system for native code. Keep adapter source small and internal interfaces version-pinned.
+
+## 11. Runtime architecture and boundaries
+
+### Preferred prototype topology
+
+```text
+Desktop window
+  React + TypeScript
+    menus, panels, tree, fields, status, accessible controls
+    view store with native snapshots, local focus and layout
+  Imperative canvas controller
+    pointer capture, viewport matrix, overlay, texture cache
+          | typed requests                 ^ state deltas + tile batches
+          v                                |
+Tauri 2 host in Rust
+  request validation, file grants, process lifecycle, job and byte budgets
+          | versioned private channel      ^ replies, invalidation, snapshots
+          v                                |
+GIMP-derived native worker
+  GLib owner context, session and resource lifecycle, document registry
+  small C adapter to verified internal commands or PDB procedures
+    GIMP images, undo, paint, filters, projection, loaders, XCF
+    GEGL operations, babl formats, existing color pipeline and plugins
+          |
+          +-- independent export snapshots and cache work when proven safe
+
+Optional provider path
+  Host job broker -> approved local provider -> candidate store
+  Only an explicit acceptance command inserts a result into the document.
+```
+
+A worker is a proposed custom executable built from the inspected native source. Spawning the stock console per brush event would sacrifice session state and latency. Start one worker per application session for the first trial. Use isolated temporary profiles and no inherited third-party plugins in the prototype. Measure memory and fault impact before changing to a worker per document. A process split can contain a crash. A process boundary alone does not restrict file or network permissions.
+
+### Responsibilities
+
+| Boundary | Owns | Excludes |
+|---|---|---|
+| React shell | Focus, navigation, shortcuts, accessible UI, disclosure, workspace preferences and pending field edits | Pixel buffers in component state, per-sample tree updates and independent document history |
+| Canvas controller | Physical pixel scaling, view transform, input batching, texture residency, cursors and transient overlays | Durable paint, layer compositing semantics and authoritative export |
+| Rust host | Requests and responses, native dialogs, file access grants, safe framing, bounded queues, scratch quotas, provider policy and worker supervision | Independent edits to a mirrored GIMP object graph |
+| C adapter and engine | Native document, layer and effect ownership, validation, transactions, undo, pixel computation, notices, import, save and export | WebView concepts, React state and arbitrary code from a document |
+| Optional processes | Explicitly requested model work, selected plugin jobs and external renderers | Implicit access to unrelated open projects, user directories or automation privileges |
+
+**Frontend components.** Use TypeScript types generated from a checked schema. Start with React and a small external store with selectors for visible tree rows. Evaluate Zustand, Radix primitives, Tailwind and a docking library against keyboard navigation, localization, update isolation and bundle cost. Prefer simple split panes for the prototype. Keep palette and menu definitions together. A framework choice cannot override a required interaction.
+
+**Ownership and threading.** Until proven otherwise, serialize GIMP object access on the worker's owning GLib context. Dispatch heavy work through documented engine facilities, bounded chunks or immutable snapshots with known thread safety. A Rust async function offers no guarantee that the work it calls yields. Time expensive native calls and detect owner-loop starvation. Never pass a borrowed GObject or GEGL pointer across the process boundary. For in-process experiments define allocation, reference counting, cancellation, error conversion, callback lifetime, thread affinity and destruction for every FFI function. Contain panics before crossing C boundaries.
+
+**Transport.** Start with inherited private pipes or equivalent local handles, framed messages with maximum sizes, explicit versions, a session nonce and a separate lane or priority mechanism for cancellation and control. Drain diagnostics separately from protocol data. Reject mismatched schema versions before document writes. Attach a capability manifest describing codecs, profiles, tools, filters, retained transforms, tablet support and renderer paths. Disable unsupported controls with explanations.
+
+**Startup and shutdown.** Show an interactive window with the current startup stage. Initialize required resources and caches safely, defer optional discovery where possible and surface first-run errors with a retry path. Restore recovery state before reopening recent work. Quit cancels previews, resolves dirty documents, drains safe saves, closes plugin connections and releases owned resources. A worker crash invalidates session IDs, blocks writes, keeps remaining UI responsive and offers a fresh worker with the latest verified recovery copy. Never replay unacknowledged destructive actions automatically.
+
+## 12. Commands, state synchronization and jobs
+
+A command describes intent in document units. The native adapter decides whether to use an internal call, a tested procedure or a sequence with compensation. The UI, palette, keyboard, script runner and future agents all go through the same authorization and validation path. The following names describe the proposed product protocol. They are independent of upstream API names.
+
+### Public interaction vocabulary
+
+| Family | Example IDs | Preconditions and effect |
+|---|---|---|
+| Lifecycle | `document.open`, `document.new`, `document.saveCopy`, `document.close` | A valid granted resource or new-document settings. Returns an authoritative snapshot, save receipt or close status. |
+| Query | `document.snapshot`, `command.describe`, `projection.request` | Requires current session. Reads do not create history. Restrict returned fields to the caller's scope. |
+| Tree | `layer.setOpacity`, `item.reorder`, `layer.duplicate`, `layer.setVisibility` | Explicit item IDs, correct document and base revision, compatible types, unlocked targets, valid destination. |
+| Gesture | `interaction.begin`, `interaction.update`, `interaction.commit`, `interaction.cancel` | One exclusive writer for a mutable target. Updates carry a gesture ID and ordered sequence. A commit returns one revision or an explicit no-op. |
+| Content | `mask.fromSelection`, `paint.stroke`, `transform.apply`, `effect.configure`, `text.replaceRange` | Validate target component, coordinate system, precision, bounds, resources and effect capability. |
+| History | `history.undo`, `history.redo` | Resolve active preview first. Update the monotonic revision and native clean marker independently. |
+| Jobs | `export.run`, `provider.submit`, `job.cancel`, `candidate.insert` | Require a revision snapshot, output or provider grants and explicit target for any insertion. |
+
+**Example request and response.** A single numeric entry changes the layer's opacity. The command carries a normalized fraction while the inspector shows 75%. A drag wraps this same edit in a gesture.
+
+```json
+{
+  "protocol": 1,
+  "requestId": "req-721",
+  "session": "session-5",
+  "document": "doc-8",
+  "incarnation": 2,
+  "baseRevision": 41,
+  "command": "layer.setOpacity",
+  "target": {"id": "layer-12", "component": "layer"},
+  "arguments": {"opacity": 0.75}
+}
+```
+
+```json
+{
+  "requestId": "req-721",
+  "result": "committed",
+  "session": "session-5",
+  "document": "doc-8",
+  "incarnation": 2,
+  "previousRevision": 41,
+  "revision": 42,
+  "changes": [{"id": "layer-12", "property": "opacity", "value": 0.75}],
+  "dirtyRegions": [{"x": 0, "y": 0, "width": 1024, "height": 768}],
+  "history": {"canUndo": true, "undoLabel": "Change Finch opacity"},
+  "projectDirty": true
+}
+```
+
+**Ordering and conflicts.** Assign a unique request ID within the session. Deduplicate retries within a bounded receipt cache. A timeout with uncertain commit status triggers a state query before retry. A receiver applies a delta only when its previous revision matches. A gap requests a new snapshot. Never automatically replay an edit on another item that happens to have the same name. View changes carry a separate generation. Background jobs capture immutable inputs or block conflicting writes for a clearly labeled short interval. Keep conflicting operations queued where safe and reject destructive conflicts.
+
+**Opacity drag contract.** Begin against the verified target and record its original value. A preview may update a scratch graph or use a proven native preview mechanism. Only the latest unrendered slider value needs evaluation. Apply restores any temporary state before performing the final native mutation with correct undo bookkeeping. Cancel restores data, dirty state, selection and redo branch. Check that the no-undo setter does not emit permanent dirty or plugin side effects. If it does, isolate preview state. Undo grouping alone offers no guarantee of rollback.
+
+**Error model.** Each failure has a stable code, human-readable action, target, retryability, safe diagnostic detail and a recovery action. For example, `STALE_REVISION` refreshes and offers review, `TARGET_LOCKED` offers the correct unlock control, `MISSING_RESOURCE` opens repair, `UNSUPPORTED_ROUNDTRIP` offers protected open or a copy, `NO_SPACE` offers another destination, `DEVICE_LOST` rebuilds view caches and `ENGINE_EXITED` starts recovery. A failure never reports success solely because a request was accepted.
+
+**Jobs.** Use queued, running, cancel requested, canceled, failed, ready for review and completed. A cancellation acknowledgement is distinct from a cancellation request. Retire temporary data after the last reader releases it. Prioritize input and control, then the visible composite, refinement, thumbnails and background work. Bound concurrency and memory. Expose the affected document, completed count, safe retry and reveal-output actions. Late replies after cancellation are ignored and cleaned up.
+
+## 13. Canvas, input and performance architecture
+
+### Separate navigation from editing
+
+The first renderer uses an imperative canvas controller with WebGL2 where the packaged WebView supports it. React owns its container. Use cached tiles of the native composite, with a separate overlay for guides, handles, selections and tentative cursor feedback. Navigation repositions existing textures immediately and requests missing detail asynchronously. A warm pan should stay smooth even if more detailed tiles are still rendering. That measurement says little about the speed of recomputing a global edit. Measure both.
+
+| Path | Experiment | Choose when |
+|---|---|---|
+| WebGL2 with native tiles | Initial path. Profile native projection, worker-to-host copy, binary reply, texture upload and presentation. | All fidelity and interaction gates pass in packaged applications. |
+| WebGPU | Feature-detect a device, measure uploads and compare the same test traces. Maintain fallback for unsupported configurations. | There is a measured gain and the path passes the same color, loss and input tests. |
+| Native wgpu surface | Place a native surface next to WebView controls. Test clipping, scrolling, resizing, menu overlap, accessibility, capture and mixed DPI. | A proven WebView transport or presentation bottleneck justifies the extra platform integration. |
+| Direct native editor path | Reuse GTK display and input machinery and redesign the controls around it. | Alternative shells fail to preserve trusted behavior or require reimplementing too many interactive tools. |
+
+### Tile protocol and invalidation
+
+1. Convert the viewport through the inverse view matrix, including rotation and device scale. Choose a level near the displayed sampling rate. Request visible tiles first in pointer proximity order, then a bounded one-tile prefetch margin. Compare 256 × 256 and 512 × 512 physical-pixel tiles. View tiles may differ from internal GEGL storage tiles.
+2. Ask for the actual image projection. Test scaled region reads using the selected projection buffer or graph API [R7–R8]. Respect scaled coordinates, signed offsets, row stride, correct format and edge policy. Render with the necessary operation neighborhood, including blur radius and antialiasing. Composite before splitting for display whenever native semantics require it.
+3. Each batch identifies protocol, session, document incarnation, committed revision, preview ID and sequence, view generation, scale level, tile location, valid rectangle, pixel format, alpha convention, profile transform key, byte offset, stride and byte count. Validate integer arithmetic, ranges and lengths before allocation and upload. Reject overlapping or out-of-bounds descriptors.
+4. Start with a binary reply using Tauri's optimized buffer response and small typed control messages [R9–R11]. Benchmark request batches against channel delivery. Ordinary JSON event broadcasts are unsuitable for image transport. Trace copies on each platform. Do not assume zero-copy access or shared GPU textures.
+5. Cache by document incarnation, scale, tile coordinate, rendering settings, profile and content generation. Invalidate the union of old and new extents with effect expansion. Reuse an unchanged tile across revisions only when proven unaffected. Treat unknown damage, global adjustments, changed profile and nonlocal filters conservatively.
+6. Discard late results that conflict with current content or preview state. During navigation reuse valid tiles that still intersect the current view. Keep a coherent lower-resolution frame until replacement regions are available. Do not mix canceled filter pixels with the committed image. On idle converge to the correct resolution.
+7. Bound outstanding requests by bytes and count. Start experiments with 16 MiB of unconsumed display traffic and a 256 MiB texture budget, then tune by device class. Reserve room for the active viewport. Evict inactive thumbnails and offscreen detailed tiles before visible content. Track GPU texture bytes separately from process memory and native tile caches.
+
+**Cost model.** A 256² RGBA8 tile is 256 KiB excluding overhead. A 3840 × 2160 RGBA8 full refresh is about 33.18 MB. Replacing that whole viewport 60 times per second would consume about 1.99 GB/s of raw data per transfer leg. A layer-wide opacity change may invalidate all of it. Use a scaled interactive projection while dragging, refine on release and measure the transition. For tiny edits prove that transfer scales with the affected region. A large buffer in JavaScript must never be a React state value.
+
+**Pen path.** Capture the pointer. Translate actual, coalesced samples to document-space X/Y with monotonic timestamps, pressure, tilt, device and button state where available [R13]. Use real samples exactly once. Send bounded ordered batches independent of React rendering. Preserve down, up, pressure transitions and the last coordinate. If congestion occurs, adapt batch size and reduce preview detail. If ordered real samples cannot be preserved, abort the stroke with an explanation and restore its baseline. Predictions can draw an ephemeral cursor trace. Only the native stroke produces committed paint. Record which input features were actually present and offer a predictable mouse fallback.
+
+**Loss and recovery.** Explicit pointer cancellation aborts a reversible stroke and restores the target. On an ambiguous disconnect, reconcile native state before allowing another stroke. Test the stylus leaving the window, palm rejection, trackpad gestures, lost focus and mixed tablet and mouse use. On graphics context loss release stale textures, pause uploads, rebuild visible data from the current native revision and restore the viewport. Repeated failure switches to a conservative software preview where accurate or offers safe save and reopen in the supported editor. Avoid tying recovery to GPU availability.
+
+## 14. Optional AI, automation and extensions
+
+### Local masked editing
+
+The editor ships a complete manual selection, mask and retouching workflow. AI adds **Repair with model** to that workflow when configured. The first integration targets a separately installed local ComfyUI service using a tested workflow and documented queue and status interfaces [R15]. The application ships without model weights by default. Defer service installation, model downloads and third-party execution environments until there is a maintained distribution plan.
+
+| State | User experience | Engine or provider contract |
+|---|---|---|
+| Disabled | Normal editing without inactive promotions. Settings offers a local integration. | No background probe, download or network request. |
+| Configure | Choose a local endpoint, review what it can receive and test the connection. Show installed and missing requirements. | Restrict the initial adapter to explicit loopback destinations. Reject unexpected redirects. Verify route support, workflow version and required nodes. |
+| Prepare | Choose current layer or visible composite, mask, crop padding, prompt and optional seed. Preview exactly what leaves the editor. | Freeze source revision, bounding rectangle, color conversion, inclusion mask, source IDs and placement transform. Exclude unrelated hidden layers and private metadata. |
+| Run | Show job progress, allow other work and allow cancellation. Keep the model and destination visible. | Validate against a reviewed workflow template, track a job-specific identifier and cap inputs, output count, time and bytes. Avoid global interrupts that could stop unrelated work. |
+| Review | Compare before and after with replaceable candidates, zoom and edge inspection. Rejected results leave no history. | Verify decode, dimensions, alpha, color interpretation, mapping and mask polarity. Transform the result back into document coordinates. |
+| Accept | Insert one named layer with an editable mask at the captured destination. Keep the source accessible. | Revalidate revision and target. One insertion transaction stores ordinary pixels. Redo and project reopening work without the provider. |
+| Stale or failed | Show the reason, captured preview and options to retry, discard or place a reviewed result on a new layer. | Never silently retarget the active selection. A closed document cannot be mutated by an old job. |
+
+A local service can run its own networked nodes. State this trust boundary during setup. Do not imply the editor controls the provider's storage or retention. Avoid recording prompts, input images or paths in diagnostics. Keep optional generation notes private by default and separate from portable exports. If a model expects 8-bit sRGB, disclose that conversion for the generated region. Preserve the high-precision original. Test that pixels outside committed mask coverage are unchanged.
+
+**Future tools.** Selection assistance returns editable coverage. Upscaling offers a placed result with a declared scale. Outpainting previews the canvas change and commits the new area and result as one edit. A natural-language command assistant translates intent into a visible, bounded plan using supported command IDs. It must identify targets, file writes, external processing and any irreversible operations. Prefer native deterministic actions for requests such as “export these icons at 2×.”
+
+### Automation model
+
+Every exposed command publishes its ID, version, label, parameter schema, units, validation, required grants, preview support, history behavior and expected result. Record completed intent, excluding accidental pointer noise, private paths, credentials and transient dialogs. Coalesce a gesture into one semantic action. For a non-repeatable action record a reference to a saved result or mark it unavailable for replay. A replayable paint stroke requires a versioned brush, dynamics and a deterministic sample trace.
+
+**First recipe.** Accept selected input files, create a temporary editing context per input, resize the longest edge to at most 1,600 px without upscaling, convert to sRGB and export a JPEG into a chosen directory. Preview resolved filenames and any alpha matte. A dry run lists conversions and collisions. Process failures independently. Report each input and output. Keep originals unchanged. A cancel leaves completed outputs intact and removes unfinished temporary writes.
+
+Run automation through the same command dispatcher as the UI. Default to a dry run for external file changes and require explicit authority for overwrites, external sends or batch deletion. Provide separate grants for reading the current selection, reading other layers, editing the current project and writing a chosen destination. Remote automation and an unauthenticated background listener are outside the default design. Treat text inside documents, metadata and plugin results as content.
+
+### Extension strategy
+
+1. **Upstream compatibility.** Inventory essential file plugins, brushes, filters and scripts. Test discovery, parameter UI, noninteractive invocation, persistence and failure behavior separately. Distinguish format codecs required for ordinary operation from optional user-installed code.
+2. **Product extensions.** Start with declarative commands, shortcuts, presets and export recipes. A manifest declares API range, publisher, permissions, compatible platforms and contribution points. Validate on install and upgrade. Disable and remove without touching projects. Imported recipes cannot execute shell commands.
+3. **Isolated executables.** Later expose a narrow brokered interface for reviewed plugins. Bound file access, network, memory and execution time using actual platform enforcement where available. Label components that require full trust. Preserve a native trusted-plugin mode only with explicit user understanding of its scope.
+4. **Distribution.** Add a catalog only after signature, update, removal, incident response and compatibility policies work. One failed optional plugin must leave the editor usable. A project depending on a missing filter opens with the same specific compatibility report as a missing native effect.
+
+## 15. Platforms, packaging and operational boundaries
+
+### Support tiers
+
+| Platform | Initial target | Integration checks |
+|---|---|---|
+| macOS | Apple Silicon, including the owner's M3 Max as a high-end comparison machine | WKWebView, native menu and quit behavior, permissions, pressure input, Retina and external displays, color transforms, signed nested binaries and notarized direct distribution |
+| Windows | x86-64 on a supported Windows desktop release, including an ordinary integrated-GPU laptop | WebView2 runtime detection, display scaling, pen input, Unicode and long paths, file locks, codec and DLL discovery, signed installer and uninstall |
+| Linux | x86-64 on a pinned mainstream distribution with Wayland and an X11 comparison | WebKitGTK and graphics stack, desktop portals, fonts, stylus input, key themes, fractional scale, package runtime and plugin discovery |
+| Additional architectures | Intel macOS, Windows ARM64 and Linux ARM64 | Add when upstream dependencies, packaging, device tests and ongoing support exist. Report exact tested versions. |
+
+Tauri uses different system WebViews across these platforms [R9]. Pin build tools and record the installed runtime separately. A Chromium preview alone cannot certify a packaged editor. Verify API support, IME, color and device behavior at runtime. Publish minimum OS and driver requirements after compatibility testing. If GTK remains the primary path, retain the same user workflows, device matrix and native tests and remove the WebView-specific checks.
+
+**Distribution plan.** Develop on macOS while running native CI jobs for all primary targets from the first prototype. Build a macOS app and DMG, a Windows installer and one supported Linux package, initially evaluating Flatpak or AppImage. Bundle or declare every native dependency, GEGL operation, helper, interpreter, color resource, plugin and license. Test a new user account without build tools, a system with stock GIMP already installed and a machine without network access. Keep package identity, file associations, configuration roots, caches and plugin folders distinct from upstream GIMP. Never hijack the default XCF handler.
+
+**Preferences and diagnosis.** Group settings into Interface, Input and shortcuts, Color, Performance and scratch, Files and recovery, Extensions, AI providers, Privacy and Updates. Search settings by term or command. Show effective renderer, WebView, loaded native versions, adapter protocol, operation availability and a copyable sanitized report. Do not include artwork, paths, usernames, prompts or secrets by default. Missing optional components have repair instructions and no startup loop.
+
+**Trust and privacy.** Load packaged interface assets. Restrict Tauri capabilities by window and apply explicit server-side validation to application commands [R12]. Use scoped file handles or grants. Treat file names, embedded links, profiles, previews and extension data as untrusted. Apply resource limits to decompression, thumbnails, imported paths and output expansion. Revalidate resolved paths at write time. Store any future provider secrets in OS credential storage. Keep diagnostic sharing voluntary with a preview. Maintain a clean offline mode, including update checks. Confirm by observing the packaged app's network behavior.
+
+## 16. Measurement plan and release budgets
+
+All values in this section are **proposed engineering targets**. No measurements have been made against the local checkout. Record raw data before accepting or revising a budget. Correctness and absence of data loss take priority over visual speed. An approximate proxy must be explicitly identified and converge predictably.
+
+### Test material
+
+Create reproducible, redistribution-safe fixtures from synthetic geometry, recorded drawing inputs, open fonts and licensed sample images. Keep generation parameters, upstream version, color profiles and hashes with each fixture. Include a small diagnostic crop in failure reports. The suite uses separate workloads to expose different bottlenecks.
+
+| ID | Fixture | Failure it isolates |
+|---|---|---|
+| F0 | 1024 × 768 layered XCF with a rotated asymmetric marker, two raster layers, an offset, a soft mask, text, a group and a supported live filter | Lost structure, inverted mask, wrong target, stale projection, transformed coordinates |
+| F1 | 12,000 × 12,000 RGBA16 gradient and noise with one dense layer and sparse annotations | Loading, orientation, precision, texture limits and memory pressure |
+| F2 | 3840 × 2160 composition with 20 independently populated layers, nested groups, transparency, non-normal blending and masks | Global recomposition, changing opacity, scrolling and repeated edits |
+| F3 | 4,500 × 5,400 artwork at 300 ppi with soft edges, live type, a linked graphic and transparent margins | Print dimensions, link recovery, font substitution, alpha fringes |
+| F4 | 32 × 32 icon plus a pixel grid, saturated colors and transparent border | Pixel snapping, 1× and 4× export, bounds, sampling and filename collisions |
+| F5 | Tagged color patches, neutral ramps, out-of-gamut samples, translucent edges, 16-bit step wedges and an untagged control | Profile assignment, double transformation, accidental 8-bit round trips |
+| F6 | Replayable 10-second strokes crossing tile boundaries with varying pressure, a sharp turn, rapid dots and cancellation | Dropped input, delayed tail, incorrect pressure, double application and undo |
+| F7 | Unsupported or missing filter, unavailable font and link, truncated copy, read-only folder and simulated full disk | Loss reporting, protected open, recovery, safe failure and write integrity |
+| F8 | A thousand small named items with 10 nested groups and similar names | Tree virtualization, lookup, reordering, screen-reader focus and identity |
+| F9 | Local deterministic fake provider returning a known masked patch, failure, timeout, wrong dimensions or a late response | Job lifecycle, consent, clipping, stale results and undo without a model |
+
+A fully populated 12,000² RGBA16 layer contains 1.152 GB of raw samples. Twenty independent layers at that size contain 23.04 GB before history, projection, scratch storage and GPU caches. Run the combined case as an additional stress test. Do not use it as the sole indicator of everyday performance.
+
+### Measurement protocol
+
+Use a release build with debugging overlays off. Record build hash, package, OS, WebView, CPU, RAM, GPU and driver, storage, input device, screen resolution, device scale, refresh rate, power mode, profile, cache and scratch settings. The primary comparison environment is a 16 GB integrated-graphics machine per available platform at a 1920 × 1080 physical viewport and 60 Hz. Record a separate 4K or Retina run and a high-memory Mac run. Equivalent hardware is acceptable with differences disclosed.
+
+Profile native stock GIMP, the native adapter control and the new shell against identical inputs. For interactive runs warm up once and replay five 30-second traces per fixture, capturing frame intervals and samples. Separate cold storage and warm cache runs. For discrete operations use at least 30 repetitions for percentile reporting, or publish the raw values and range when a task is too costly. Record p50, p95, worst case, frame misses and final convergence time. Keep local timestamps on a monotonic clock and calibrate across processes. A submitted frame is a proxy for display. Use external high-frame-rate capture for credible end-to-end pen claims.
+
+| Behavior | Proposed practical gate | Measurement |
+|---|---|---|
+| Launch | Warm empty window accepts commands within 2 s, cold within 5 s | Process start to first successful command, distinct from splash or first paint |
+| Large load | F1 first useful fit preview within 5 s on reference SSD, progress and cancel remain usable | Separate first display from full availability, record peak memory |
+| Navigation | Target 60 Hz. At least 95% of refresh intervals deliver a new frame during warm motion, p95 interval ≤20 ms and no pause over 100 ms | F1 and F2 fixed zoom and pan trace. Report cold tile misses separately. 120 Hz is a stretch goal. |
+| Pen | p95 actual event to presented preview ≤50 ms, no missing endpoints, final mark within 150 ms after release for the reference brush | F6 at 32 px soft brush and 1 px pencil. Report provisional overlay and native paint separately. |
+| Opacity | p95 change to useful preview ≤100 ms. Final F2 result within 500 ms after release. | Scrub a full-area layer from 100% to 25%, then cancel or commit. Require one undo step on commit. |
+| Filter | First updated scaled preview within 250 ms, cancel acknowledged within 100 ms | F2 Gaussian blur with explicit native parameters and extent. Record full-quality completion independently. |
+| Partial damage | A local 32 px mark without dependent global effects never sends a full document buffer | Record outgoing bytes and rectangles, projection time, IPC copies, upload time and queue depth |
+| Memory | No extra full-resolution document copy merely for UI state. Identical repeated open/edit/close cycles stabilize. | Observe worker, host, WebView, GPU and scratch separately. Investigate over 10% growth from cycle 5 to 20 after quiescence. |
+| Fidelity | Exact integer samples for unchanged lossless data and exact dimensions, alpha and IDs where stability is promised | Independent decode, semantic tree comparison and stock-GIMP reopen. Record permitted encoding differences per operation. |
+| Durability | Prior project never corrupted in the fault suite. No stale result reaches a document. | Inject failures around write, flush, replace, recovery generation, job cancellation and worker exit |
+
+**Interpreting a miss.** Frame lateness during cached navigation indicates presentation or input trouble. A slow native control implicates projection, operation choice or memory pressure. A fast native read followed by queue growth implicates transport or texture upload. A mismatch only on one monitor suggests profile handling. Optimize the measured stage, rerun the same traces and retain counterexamples. A missed target needs a recorded disposition before broadening implementation. A lower frame rate on an explicitly tested fallback may be accepted with clear support notes. A failed fidelity or durability gate requires repair or a narrower declared capability.
+
+## 17. Verification and product evaluation
+
+### Test architecture
+
+- **Engine and adapter.** Run locally discovered upstream tests first. Add focused tests around IDs, native undo, resource restoration, paint lifecycle, projection damage and file warnings. Exercise both supported and missing plugin paths. Preserve upstream test environments and ordering requirements.
+- **Protocol.** Round-trip schemas across C, Rust and TypeScript. Exercise invalid dimensions and strides, duplicate messages, cancellation, lost replies, mismatched versions, sequence gaps, disposal and worker restarts. Property-test transforms, coordinate inversion and names with Unicode.
+- **UI.** Use component tests for focused keyboard states and a deterministic fake adapter for mixed values, delayed updates, errors, reduced motion, scale and localization. Run end-to-end tests against a real packaged editor. Browser tests do not cover native dialogs, GPU composition, tablet capture or installation. Choose available platform-specific automation after verifying the pinned driver [R16].
+- **Image comparison.** Store expected dimensions, component hashes, profile values, tree structure and editability actions separately from rendered comparison images. For approximate transforms define the comparator up front. Start with a one-code-value tolerance in an 8-bit display reference where rounding is expected. Use exact values for F4. For profile test patches compare against a trusted reference path with identical profile and intent, targeting median ΔE00 ≤1 and maximum ≤3 for in-gamut patches. Separately test actual display behavior on calibrated hardware.
+- **Integration and resilience.** Launch without network, provider, user plugins or prior settings. Exercise install over the previous product build, safe mode, crash recovery, profile moves, codec absence, file association and uninstall without removing user artwork.
+- **Manual hardware testing.** Test a real pressure tablet on each supported platform, high-DPI and standard monitors, disconnect during drag, keyboard-only editing, assistive technology and an IME. Save visual evidence of clipping, reordered controls and before/after image mismatches using only test assets.
+
+### Minimum acceptance suite
+
+| ID | Action | Passing observation |
+|---|---|---|
+| A01 | Open F0, select mask, lock it and paint | No changed pixels or history. The tree, inspector, status and error all name that mask. |
+| A02 | On F0 change opacity through 50 values and cancel. Repeat and commit. | Cancel restores the exact baseline and redo state. Commit creates one step. Undo and redo reproduce both composites. |
+| A03 | Apply a supported live blur, save a copy, reopen in both editors and adjust it | The source raster is intact and the effect remains editable at the intended scope. |
+| A04 | Place a retained asset, reduce to 20%, restore 100% and reopen | Final source fidelity matches a fresh render, or loss was explicitly identified before a separate resampled copy. |
+| A05 | Compare F3 over black and white, edit the title and export transparent PNG | Alpha contains no inspection color. The title remains editable. Print size matches the declared resolution. |
+| A06 | Reorder unrelated groups, repeat F4, remove its target and repeat again | Both successful outputs keep dimensions and exact colors. Missing binding blocks affected outputs without redirecting. |
+| A07 | Run F5 through project save, monitor switch, 16-bit export and sRGB JPEG export | Source remains high precision and the correct conversion happens once on each presentation or output path. |
+| A08 | Delay the first filter result, change its target, close and reopen the document | Old tiles, commands and replies cannot modify the new incarnation. |
+| A09 | Simulate F7 during each save stage and restart | Previous good file is intact or a verified new file exists. The user can open a recoverable copy without replacing either. |
+| A10 | Run F6 with lost capture, Escape, rapid dots and a view change | Strokes end predictably, no stuck drawing, exactly one undo for each completed stroke and none for canceled strokes. |
+| A11 | Navigate F8 by keyboard, rename, reorder and undo at 200% UI scale | Focus remains on the right item. Target, position and result are announced. No clipped commit controls. |
+| A12 | Run F9 while switching tabs, deleting the source and disabling the provider | No automatic write. Review stays bound to captured data. A valid accepted result undoes and redoes offline. |
+| A13 | Open F7 with missing dependencies, then attempt ordinary Save | No silent flatten, font substitution or unexpected external access. Limitations and a safe exit are visible. |
+| A14 | Save revision 41 while revision 42 becomes current | The saved file contains one coherent state. Revision 42 remains dirty. A second save and reopen preserves it. |
+| A15 | Install on a clean machine beside stock GIMP and run W1 and W3 offline | No developer setup, login, remote fetch or changes to the stock profile. All required outputs are usable. |
+
+### Usability evaluation
+
+Recruit regular GIMP users, designers accustomed to other professional editors and less frequent asset creators. Aim for five participants per cohort for the first round. Include pen, keyboard and assistive technology users. Counterbalance the order of reference and prototype sessions. Ask participants to complete W1, revise a saved effect, repair one missing resource and rerun W3 without naming the controls. After a mask click ask what a stroke will affect. After Export ask what has been saved. Observe the first mistaken action, hesitation, target recognition, completion time, recovery and confidence.
+
+Treat a confident but incorrect answer about what will be overwritten as a design defect even when the participant eventually completes the task. Prioritize fixes by loss severity and frequency, retest those tasks and record design changes alongside the relevant requirements. Do not infer population-level improvement from small samples.
+
+## 18. Implementation sequence and decision gates
+
+Build in increments that can be demonstrated against real files. The milestone numbers define dependencies. Calendar estimates should follow measured build, integration and review effort during the first two milestones. Avoid promising a release date based on a shell mockup.
+
+### M0 · Establish the local baseline
+
+Read the actual checkout without modifying source. Identify Git tag, commit and dirty paths if available. For a release tarball record declared version, archive identity when available, build metadata and evidence of local modifications. Read local project instructions and build documentation. Compare the source landmarks in section 10 with the local version. Trace four paths end to end.
+
+1. **Open → inspect → save copy.** Follow startup, loaders, resource paths, high-level file handling, XCF serialization, errors, profile restoration and dirty flags.
+2. **Layer opacity → undo → projection.** Compare the GUI callback, PDB procedure and native setter, including invalidation and any explicit history compression.
+3. **Pressure stroke → commit or cancel.** Follow device normalization, coordinates, dynamics, interpolation, display-specific calls and paint history.
+4. **Live filter → reopen → revise.** Follow preview creation, region and mask, application, persistence, missing-operation behavior and the next edit.
+
+For each path record local file and symbol, thread or loop owner, object lifetimes, dependence on a display, errors, required resources, available tests, reuse choice and remaining uncertainty. Map the platform-specific build switches and native runtime dependencies. If authorized to build, perform an isolated reference build and run the discoverable tests. Record skipped and failing tests separately. A source-only review must say which assumptions still depend on execution.
+
+**Exit evidence.** A reproducible local identity, a source-backed flow map, the smallest viable adapter boundary, baseline test status and a ranked risk list. Record findings in this specification or the agent's handoff. There is no need to maintain eleven parallel planning documents.
+
+### M1 · Prove the hard parts
+
+| Order | Work and output | Pass condition | If it fails |
+|---|---|---|---|
+| 1 | Run F0 in stock GIMP and save its expected structure and composite. Add an isolated native harness built from the same source. | The harness opens F0, renames or changes a real layer, undoes, redoes, writes a new XCF and reopens it. | Trace missing resource, initialization or GUI coupling. Keep the native editor operational. |
+| 2 | Add region reads and an opacity gesture to the harness. Test a live filter and a pressure trace. | The engine-level portions of A01–A03 pass for the tested operations, including an exact canceled baseline and editable round trip. | Narrow the boundary. Use the existing GTK interaction as the reference. Distinguish engine limitations from adapter defects. |
+| 3 | Build a minimal Tauri window with one canvas, layer list, opacity control, blur inspector, Undo, Redo, Save Copy and instrumentation. | A real XCF edit passes through the proposed protocol. State and tiles stay synchronized. No second document engine. | Compare host transport with the native-only trace and inspect lifecycle errors before adding more tools. |
+| 4 | Replay F1, F2, F5 and F6 in native control and shell. Package early builds on all three targets. | Document large-image loading, color, pen response, full-view scrubbing and transfer costs for each target. | Test batching, reduced previews or a native surface only where the trace justifies it. |
+| 5 | Run fault probes for a late reply, interrupted save and worker restart. Review measured results against section 16. | No stale writes or damaged originals. Select a primary UI and rendering path with a documented fallback. | If safe interactive reuse cannot be demonstrated, deliver the redesign through the existing native editor and preserve the tests. |
+
+A GEGL-only image viewer is useful for isolating transport speed. It cannot pass this milestone by itself. The decisive demonstration includes the real GIMP document, one paint operation, one editable filter, a successful save and independent reopen in stock GIMP.
+
+### M2–M9 · Whole-project delivery
+
+| Stage | Depends on | Deliverable and review |
+|---|---|---|
+| M2 · Product system | M0 for design, M1 for integration | Implement accessible controls, workbench resizing, command search, theme, keyboard scopes, tree targeting and the main state transitions. Validate with representative users. |
+| M3 · First usable editor | M1–M2 | Ship an internal build that completes W1 including type, masking, inspection, safe project copy, reopen and transparent export. Run A01–A05 and a recovery rehearsal. |
+| M4 · Daily editing and public alpha | M3 | Complete the alpha tool set, basic color checks, error reporting, installer smoke tests and W5–W6. Run A07–A10 and A13–A14 on the declared alpha subset, plus the W1 portion of A15 and publish limitations per platform. |
+| M5 · Professional artwork | M4 | Complete W2–W3, retained transforms where proven, typography, paths, pixel tools, clone and heal, export recipes, linked-resource repair and supported interchange. Run A04–A07, A11 and all of A15 against real projects. |
+| M6 · Optional local assistance | Stable selection, layer and job contracts in M4 | Complete W4, tested offline behavior, provider configuration, A12 and independent candidate insertion history. Release behind a capability flag until verified. |
+| M7 · Automation and compatibility | Stable command schema and output policy in M5 | Ship scoped recipes, dry-run previews, command discovery, compatibility inventory and diagnostics. Verify a canceled batch and a plugin failure leave projects usable. |
+| M8 · Beta and release candidate | M5 and M7, disposition for M6 | Freeze persisted schemas, run the entire suite on supported platforms, address accessibility findings, finish localization, recovery and upgrade tests, audit packaging and publish precise feature support. |
+| M9 · Stable release and maintenance | M8 release evidence | Publish verifiable binaries with source, notices, documentation and recovery guidance. Retain known-good builds. Monitor compatibility issues through opt-in reports and integrate upstream fixes. |
+
+**Beyond 1.0.** Prioritize additional typed effects, advanced type features, improved proofing, broader PSD and OpenRaster interchange, validated GPU optimizations, additional providers, richer extension panels and a managed catalog according to observed unmet tasks. Every added persistent feature needs the same round-trip contract. Every new platform needs a package owner, reference machine and release evidence.
+
+### Proposed repository layout
+
+Keep upstream files in place. Adapt names to repository conventions. The following paths describe proposed additions after implementation is authorized.
+
+```text
+GIMP-Application-Design.md        one maintained product and engineering specification
+modernization/
+  adapter/                        C entry points, lifecycle and native test harness
+  protocol/                       schema, generated bindings and compatibility tests
+  desktop/                        React shell and Tauri host if selected
+  fixtures/                       generators, sample licenses and expected output manifests
+  tests/                          workflow, fault, round-trip and packaging tests
+  benchmarks/                     trace runner and comparison scripts
+  packaging/                      platform recipes and dependency inventories
+```
+
+Wire experimental native targets into Meson behind an explicit option. Keep regular upstream builds working without Rust or web dependencies until a selected integration requires them. Avoid generated code churn, vendoring build trees or mixing upstream merges with feature work. If the native path wins, retire the experimental shell and apply the interaction contracts in the existing application.
+
+## 19. Release, distribution and maintenance
+
+### Build and support operations
+
+Each change runs schema, unit and affected native tests. Pull requests touching file formats, undo or rendering also run project round trips and small image comparisons. Scheduled or manually triggered full runs cover expensive fixtures, memory trends and installation. Reserve performance certification for controlled hardware. Use CI for reproducibility, correctness and coarse regression detection. Pin dependency versions and record the upstream commit, toolchain, package contents and test evidence for every release.
+
+Before beta, establish feature freeze, supported OS and WebView ranges, supported XCF producer versions, tested codec and plugin lists, local settings migration and downgrade behavior. A release candidate includes packaging instructions, user-facing migration notes, troubleshooting for safe mode and recovery, accessible keyboard help and known limitations. Use separate development, beta and stable identities or clearly isolated settings and recovery directories.
+
+Offer signed update checks with consent, release notes and a manual offline installer. Verify signatures before installation and reject invalid packages. Use supported distribution mechanisms for store or repository installs. Defer restart until users can save their work. Preserve a known-good installer and settings backup. A binary downgrade must not overwrite newer projects it cannot represent. Rehearse one failed update and rollback per platform [R17–R18].
+
+**Incident response.** For a suspected save corruption issue, stop affected distribution, identify impacted versions and formats, switch risky writes to protected-copy mode, publish recovery instructions and retain the failing fixture. Address wrong-target or privacy defects with the same urgency. Reopen distribution after reproducing the issue, fixing it and verifying a regression test on each affected platform.
+
+### Licensing and upstream stewardship
+
+The working distribution plan assumes a GIMP derivative and follows a GPL-compatible open-source strategy [R19]. Check the actual source notices, dependency licenses and release method before distributing. Preserve attribution and required notices, clearly identify modifications and dates and provide the required license information, corresponding source and build material for distributed binaries using a compliant method. Review the web bundle, Rust crates, runtime libraries, bundled plugin code, codecs, fonts, brushes, icons, example files and any model weights independently. Keep a bill of materials tied to each artifact. An IPC boundary does not settle license analysis.
+
+Use a distinct product name, icon, application ID and support channel before public release. Credit GIMP and upstream libraries without suggesting endorsement. Review unresolved license combinations, trademarks, third-party plugin distribution, app-store terms and model redistribution with qualified counsel. Prefer user-configured models until redistribution rights and support costs are established.
+
+Maintain a small downstream patch series against a pinned stable upstream revision. Track upstream changes affecting lifetime, file compatibility, brush behavior, color, plugins and security. Rebase or merge in an isolated integration branch. Regenerate source evidence, rerun fixtures and compare before promotion. Contribute separable fixes upstream when appropriate. Maintain original documents and buildable reference versions for compatibility testing.
+
+### Decision and risk register
+
+| Decision or risk | Starting position | Evidence that changes the decision |
+|---|---|---|
+| D1 · Engine reuse | GIMP native session owns editing, GEGL and babl retained | A specific required operation demonstrably cannot be represented or isolated at reasonable cost |
+| D2 · Shell | Tauri and React with a Rust host and C worker | Native comparisons show persistent lifecycle, portability, color or latency failures. Prefer the existing GTK shell in that case. |
+| D3 · Presentation | Cached, color-verified native projection tiles | Full-frame edits, upload or composition miss budgets. Benchmark a native presentation route and compare complexity. |
+| D4 · Project | Existing XCF implementation with protected copies | A release-critical editable feature fails cross-open tests. Narrow its contract or open a separate format decision. |
+| D5 · Undo | One native history with transaction-aware adapter | Cancellation damages dirty state or redo. Move previews to isolated state before shipping. |
+| D6 · Compatibility | Publish explicit support by feature and version | New dependencies, resource failures or unknown data trigger a protected open and a new fixture. |
+| D7 · Local AI | Optional, one approved service and one masked editing flow | No reliable isolation of user-scoped jobs or incorrect masks. Disable the integration independently. |
+| D8 · Project sustainability | Small upstream differences, shared command tests and limited dependencies | Repeated merge failures or absent platform maintenance trigger a scope and ownership review. |
+
+When changing a decision record the date, decision owner, local revision, alternatives, evidence, downstream impact, migration and fallback in this section. Retain superseded decisions as history. Product design owns interaction and scope. Engine maintainers own document correctness. Platform maintainers own device and packaging evidence. The release owner coordinates compatibility notices, signed delivery and recovery rehearsals. One contributor can cover multiple roles.
+
+## 20. Starting the coding agent
+
+This specification replaces the earlier multi-document assignment. The first session establishes the local facts needed to decide where implementation belongs. Later sessions work through the milestones once implementation is requested. Keep the same application behavior across technology choices.
+
+### First assignment
+
+> Read this design from the root of the GIMP source directory. Start with M0 in section 18. Inspect the actual source and build definitions, identify the version and local changes, then trace the four specified workflows. Use the references in section 10 as leads and verify every path against this checkout. Explain which components run without a display, which require a GUI controller and which remain unknown. Establish the smallest experiment that could disprove the preferred architecture. Check the existing build and test evidence. Stay within the authorized workspace and preserve local work. Report findings in the session, or append them to this single document if documentation changes are authorized. Do not generate a separate document set. For this discovery pass, leave implementation, dependency installation, commits and pushes out of scope.
+>
+> Return a concise decision with reproducible evidence, the smallest proposed code change, affected build targets, test fixtures, a fallback and the next measurable outcome. Be explicit about anything you could not run. Use the actual editor and native data in the first implementation. A screenshot, dummy layer list or synthetic timing value cannot establish feasibility.
+
+### Working conventions for implementation sessions
+
+- Read repository instructions and check for existing modifications before editing. Keep user work intact. A release archive may have no Git metadata. Record what identifies it without inventing a commit.
+- Follow the current milestone and its predecessors. Keep source diffs narrow, preserve an upstream build and make each change independently testable. Apply established source style and repository build conventions [R3].
+- Define a behavior and failing test first where practical. For UI work include the empty, loading, success, unavailable, canceled and failure states that apply. Show the result at normal and enlarged scale. Avoid adding controls for unimplemented actions.
+- Use real native output and explicit IDs. Capture benchmark environment, traces, timings, fidelity differences and resource peaks. Mark evidence as observed, inferred, proposed or untested. Keep generated test outputs separate from the specification.
+- At session end report changed files, commands run, tests passed, failed or skipped, remaining risks and the next milestone decision. No automatic commits, publication or pushes without the user's direction.
+
+**First implementation review.** Show the same layered file in the reference editor and the experimental client. Select a real mask, paint a pressure-sensitive stroke and undo it. Scrub an opacity value, cancel and confirm no change. Commit a different value, adjust a live blur, save a copy and open it in stock GIMP. Change the blur again. Present the document tree comparison, raw timing trace and any platform differences. This is the point at which the project can make an informed shell decision.
+
+## 21. Source notes and references
+
+The source review covers selected upstream files on a fixed public tag. It establishes concrete investigation points. Build results, local source identity, production readiness and performance remain unverified. Product behavior, protocol examples, UI tokens, milestones and budgets are design proposals. The external technical references below support the underlying capabilities and constraints.
+
+### Tagged GIMP source
+
+- **S1** [app/meson.build](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/meson.build)
+- **S2** [app/app.c](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/app.c)
+- **S3** [app/core/gimpimage.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimpimage.h)
+- **S4** [app/core/gimpprojection.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimpprojection.h)
+- **S5** [app/core/gimplayer.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimplayer.h)
+- **S6** [app/core/gimpimage-undo.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimpimage-undo.h)
+- **S7** [app/core/gimpimage-undo-push.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimpimage-undo-push.h)
+- **S8** [app/core/gimpdrawablefilter.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/core/gimpdrawablefilter.h)
+- **S9** [app/paint/gimppaintcore.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/paint/gimppaintcore.h)
+- **S10** [app/tools/gimppainttool.c](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/tools/gimppainttool.c)
+- **S11** [app/display/gimpdisplayshell-render.c](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/display/gimpdisplayshell-render.c)
+- **S12** [app/file/file-open.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/file/file-open.h)
+- **S13** [app/file/file-save.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/file/file-save.h)
+- **S14** [app/xcf/xcf-load.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/xcf/xcf-load.h)
+- **S15** [app/xcf/xcf-save.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/xcf/xcf-save.h)
+- **S16** [app/pdb/gimppdb.h](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/pdb/gimppdb.h)
+- **S17** [app/tests/meson.build](https://github.com/GNOME/gimp/blob/GIMP_3_2_0/app/tests/meson.build)
+
+### Official specifications and documentation
+
+- **R1** [GIMP 3.2 release notes, including editable layer types](https://www.gimp.org/release-notes/gimp-3.2.html)
+- **R2** [GIMP development roadmaps](https://developer.gimp.org/core/roadmap/)
+- **R3** [GIMP developer setup](https://developer.gimp.org/core/setup/)
+- **R4** [GIMP XCF specification and compatibility cautions](https://developer.gimp.org/core/standards/xcf/)
+- **R5** [GIMP procedural database API](https://developer.gimp.org/api/3.0/libgimp/class.PDB.html)
+- **R6** [GEGL processing model](https://gegl.org/)
+- **R7** [GEGL node rendering API](https://developer.gimp.org/api/gegl/method.Node.blit.html)
+- **R8** [GEGL buffer region reads](https://developer.gimp.org/api/gegl/method.Buffer.get.html)
+- **R9** [Tauri system WebViews](https://v2.tauri.app/reference/webview-versions/)
+- **R10** [Tauri commands and binary responses](https://v2.tauri.app/develop/calling-rust/)
+- **R11** [Tauri frontend communication and channels](https://v2.tauri.app/develop/calling-frontend/)
+- **R12** [Tauri capability scopes](https://v2.tauri.app/security/capabilities/)
+- **R13** [W3C Pointer Events, capture and coalesced input](https://www.w3.org/TR/pointerevents3/)
+- **R14** [W3C Web Content Accessibility Guidelines 2.2](https://www.w3.org/TR/WCAG22/)
+- **R15** [ComfyUI server routes](https://docs.comfy.org/development/comfyui-server/comms_routes)
+- **R16** [Tauri WebDriver testing](https://v2.tauri.app/develop/tests/webdriver/)
+- **R17** [Tauri platform distribution](https://v2.tauri.app/distribute/)
+- **R18** [Tauri updater signatures and release artifacts](https://v2.tauri.app/plugin/updater/)
+- **R19** [GNU GPL version 3 as published by GIMP](https://www.gimp.org/about/COPYING)
+- **R20** [GIMP color transform API and profile semantics](https://developer.gimp.org/api/3.0/libgimp/ctor.ColorTransform.new.html)
+- **R21** [GIMP command-line interface and console behavior](https://www.gimp.org/man/gimp.html)
+- **R22** [GEGL operation metadata and examples](https://gegl.org/operations/index.html)
+
+---
+
+## 22. M0 local discovery and evidence
+
+**Recorded:** 16 December 2026 · **Status:** Source discovery complete; native build and upstream test execution blocked on missing local native dependencies (none installed during M0).
+
+### Local checkout identity [observed]
+
+- **Origin:** Extracted release tarball `gimp-3.2.8` (originally no `.git` metadata), initialized as public GitHub repository `https://github.com/TheMarco/GIMP-next` with untouched upstream baseline commit `fa88351` tagged `upstream/gimp-3.2.8`.
+- **Declared version:** `3.2.8` (`meson.build:3`), `GIMP_GIT_VERSION "GIMP_3_2_8"`, `GIMP_GIT_VERSION_ABBREV "7addd2b"`, `GIMP_GIT_LAST_COMMIT_YEAR "2026"` (`git-version.h:3-5`).
+- **Local modifications prior to commit:** None.
+
+### Decision [proposed from verified source]
+
+**Proceed to M1 with Option C (Tauri 2 + Rust host + GIMP-derived console-linked C worker) and keep Option A (existing GTK app) as the documented fallback.**
+
+All four M0 editing flows exist inside `console_libapps` (`app/meson.build:79-110, 132, 187-205`) without linking GTK: headless `GApplication` lifecycle (`GimpConsoleApp`), XCF load/save (v0–v26), layer opacity with no-undo preview capability, full brush interpolation and pressure dynamics (`GimpPaintCore` / `GimpBrushCore` / `GimpPaintbrush`), live non-destructive GEGL filters with per-filter masks (`GimpDrawableFilter`), and lazy/chunked projection reads (`GimpProjection`). What remains unproven until M1 execution is console-only initialization parity, incremental tile/color parity, and interactive latency across platforms.
+
+### Source-backed flow map [verified]
+
+| Flow | Headless (`console_libapps`) path | GUI-only coupling (`gui_libapps`) | Key hazards & adapter contract |
+|---|---|---|---|
+| **1. Open → inspect → save copy** | `GimpConsoleApp` (`app/gimpconsoleapp.c:58-84`, `G_APPLICATION_NON_UNIQUE`), `app_run` / `app_activate_callback` (`app/app.c:178-580`, `g_application_hold` at `:578`); `file_open_image` (`app/file/file-open.c:102-249`, waits on data factories at `:1086-1088`), `file_import_image` (`app/file/file-import.c:46-111`), `gimp_image_import_color_profile` (`app/core/gimpimage-color-profile.c:712-770`, defaults to `KEEP` when `interactive=FALSE`); `file_save` (`app/file/file-save.c:55-299`); `xcf_load_stream` / `xcf_save_stream` (`app/xcf/xcf.c:240-373, 423-465`, XCF v0–v26). | Recovery dialog (`app/app.c:434-489`), welcome dialog (`app/gimp-update.c:537-558`), interactive profile-policy prompt (`gimp_query_profile_policy`). | `file_save(..., change_saved_state=FALSE, export_backward=FALSE, export_forward=FALSE)` implements native Save-a-Copy without altering file identity or clean state (`file-save.c:225-268`). `xcf_save_invoker` uses GIO `g_file_replace` + `GCancellable` abort-on-error (`xcf.c:345-363, 442-444`). Build with `-Dcheck-update=no` (`meson_options.txt:19-21`, `app/gimp-update.c:562-572`) and custom `-Dgimpdir=...` (`meson_options.txt:24`) to guarantee offline launch and profile isolation. |
+| **2. Layer opacity → undo → projection** | `gimp_layer_set_opacity(layer, 0..1, push_undo)` (`app/core/gimplayer.c:2614-2641`) updates `layer->opacity`, updates the live GEGL mode node (`gimp_layer_update_mode_node`), and invalidates via `gimp_drawable_update`. With `push_undo=FALSE` it creates no undo, does not call `gimp_image_dirty()`, and preserves the redo stack. `gimp_image_flush` (`app/core/gimpimage.c:4276-4282`) triggers projection flush. | GUI slider (`app/widgets/gimplayertreeview.c:1121-1175`) pushes undo on the *first* tick (nuking redo and dirtying image), compresses single-layer updates via `gimp_image_undo_can_compress`, and does not compress multi-layer drags. PDB `gimp-layer-set-opacity` (`app/pdb/layer-cmds.c:961-982`) takes `0..100`, always passes `push_undo=TRUE`, and omits `gimp_image_flush`. | **Cleaner than stock GUI:** record baseline on `interaction.begin`, scrub with `push_undo=FALSE` + `gimp_image_flush`, restore baseline with `push_undo=FALSE` on cancel (zero history/dirty/redo impact), and on commit restore baseline (`FALSE`) then apply final (`TRUE`) for one native `GimpLayerPropUndo` entry (or undo group for multi-layer). |
+| **3. Pressure stroke → commit or cancel** | `GimpPaintCore` (`app/paint/gimppaintcore.h`, `.c:311-851, 1265-1719`), `GimpBrushCore` (`app/paint/gimpbrushcore.c:146-154, 364-880, 1238-1278`), `GimpPaintbrush` (`app/paint/gimppaintbrush.c:75-98, 239-380`), `GimpDynamics` / `GimpDynamicsOutput` (`app/core/gimpdynamics*.c`), `gimp_paint_core_stroke` headless reference (`app/paint/gimppaintcore-stroke.c:49-102`). Core owns smoothing (`gimp_paint_core_smooth_coords`), brush spacing/sub-stepping (`gimp_brush_core_interpolate`), drawable expansion, pixel snapshots, `GIMP_UNDO_GROUP_PAINT` on `finish(..., TRUE)`, and snapshot restore on `cancel`. | Device axis calibration (`app/widgets/gimpdeviceinfo*.c`), view inversion (`app/display/gimpdisplayshell-transform.c`), `GimpMotionBuffer` synthetic velocity/direction & Catmull-Rom event filling (`app/display/gimpmotionbuffer.c`), background paint thread & 10 ms display flush timer (`app/tools/gimppainttool-paint.c:45, 81-207`), cursor/lock feedback (`app/tools/gimppainttool.c`). PDB paint helper drops per-sample pressure (`app/pdb/paint-tools-cmds.c:69-95`). | **Zero-damage cancel bug:** `gimp_paint_core_cancel()` returns early at `app/paint/gimppaintcore.c:707-708` when `x2==x1 \|\| y2==y1` *before* thawing the preview freeze at `:834-837`. Adapter must guard preview thaw and call `gimp_paint_core_cleanup`. External shell must supply complete timestamped `GimpCoords` (or replicate `GimpMotionBuffer` synthetic velocity/direction). |
+| **4. Live filter → reopen → revise** | `GimpDrawableFilter` (`app/core/gimpdrawablefilter.h`, `.c:245-466, 1188-1332, 1394-1985`), `GimpDrawableFilterMask` (`app/core/gimpdrawablefiltermask.c`), `gimp_drawable_get_filters` / `gimp_drawable_merge_filter` (`app/core/gimpdrawable-filters.c`), `gimp_image_undo_push_filter_{add,remove,reorder,modified}` (`app/core/gimpimage-undo-push.c`), `GimpOperationConfig` sync (`app/operations/gimp-operation-config.c`), XCF v22+ layer effects & v26+ channel effects (`app/xcf/xcf-save.c:868-973, 2091-2357`, `app/xcf/xcf-load.c:1701-1787, 3418-3602, 4290-4371`). | `GimpFilterTool` (`app/tools/gimpfiltertool.c:571-618, 1125-1419, 2065-2253`) manages temporary preview swap during revision, split preview UI, and tool-level eligibility checks. | **Four concrete upstream traps:** (1) `xcf_save_layer` silently skips filters with `mask == NULL` (`xcf-save.c:2142-2144`), and `gimp_drawable_filter_commit(..., TRUE, ...)` (`:1246-1305`) does **not** freeze the mask or push undo—adapter must execute `undo_push_filter_add` + `apply` + `commit(TRUE)` + `layer_mask_freeze` as one transaction. (2) Missing/disallowed/version-mismatched GEGL ops are discarded on XCF load with `gimp_message(..., GIMP_MESSAGE_WARNING)` (`xcf-load.c:4297-4340`), not a fatal `GError`—adapter must capture messages to force protected-open. (3) `gimp_drawable_filter_update()` resets unspecified props and returns `(*error != NULL)` (inverted boolean! `gimpdrawablefilter.c:1129`), and its PDB caller swaps composite mode/space args (`drawable-filter-cmds.c:348-366`)—do not use blindly. (4) `GimpDrawableFilterUndo` omits `clip` (`gimpdrawablefilterundo.c:122-150`); XCF serializes double GEGL params as 32-bit `gfloat` (`xcf-save.c:928-930`). |
+| **Display & projection parity** | `GimpProjection` (`app/core/gimpprojection.c:309-374, 503-655, 686-908`) lazily allocates its `GeglBuffer`, aligns damage to 32×32 chunks, validates via `GimpTileHandlerValidate` on the owning GLib main thread, and emits `update(now, x, y, w, h)`. | `GimpDisplayShell` (`app/display/gimpdisplayshell-render.c:48-532`, `gimpdisplayshell-profile.c:104-235`, `libgimpwidgets/gimpwidgetsutils.c:783-1056`) adds device/view scaling, `GEGL_ABYSS_CLAMP` vs `NONE`, monitor ICC profile & soft-proofing transforms, gamut warning, display filters, Cairo ARGB32 cache, and checkerboard backdrop. | `gegl_buffer_get` on the projection can trigger lazy tile validation and mutate handler dirty regions (`app/gegl/gimptilehandlervalidate.c:227-324`). Serialize all document mutations and projection reads on the owning GLib main thread, copy bytes into transport-owned buffers, and treat `update(now=FALSE)` as damage notice only. |
+
+### Build environment & upstream test evidence [observed]
+
+- **Host:** macOS 27.0.1 (`aarch64 darwin`), Meson `1.12.1`, Ninja, Apple Clang `21.0.0`, `pkg-config 3.0.10`, `rustc`/`cargo`, `node`/`npm`/`pnpm`. No stock `/Applications/GIMP*.app` installed.
+- **Isolated Meson probe (`meson setup` into scratch dir):** Configured toolchain and Apple frameworks cleanly; stopped at `babl-0.1 >= 0.1.118` (missing).
+- **Satisfied mandatory deps:** `atk` (2.62.0.1), `cairo` (1.18.6), `freetype2`, `gdk-pixbuf-2.0` (2.44.8), `glib`/`gio`/`gobject` (2.90.1), `gtk+-3.0` (3.24.52), `harfbuzz` (15.0.0 — verified compiled with `graphite2` shaper required by `meson.build:512-532`), `lcms2` (2.19), `fribidi`, `pango`/`pangocairo`/`pangoft2` (1.58.2), `librsvg-2.0` (2.63.3), `libtiff-4`, `libpng`, `zlib`, `bzip2`, `liblzma`, `shared-mime-info`, plus keg-only `libarchive` (3.8.10).
+- **Missing mandatory deps (not installed in M0):** `babl` (`>=0.1.118`; Homebrew has `0.1.128`), `gegl` (`>=0.4.66`; Homebrew `0.4.72`), `exiv2` (`>=0.27.4`; Homebrew `0.28.9`), `gexiv2` (see landmine below), `gobject-introspection`, `json-glib`, `libmypaint`, `mypaint-brushes`, `appstream`, and `glib-networking` (currently `GDummyTlsBackend`, `supports_tls=0`; required by `meson.build:700-702`).
+- **macOS `gexiv2` version landmine [verified]:** `meson.build:471-473` enforces `gexiv2 >= 0.14.0, < 0.15.0`, whereas Homebrew ships `gexiv2 0.16.2`. Upstream already provides the exact compatibility patch in-tree at `build/macos/patches/0001-build-macos-Do-not-require-gexiv2-0.14-on-homebrew.patch`.
+- **Discoverable test suites [verified, not yet executed]:**
+  - `app/tests/meson.build`: `core`, `gimpidtable`, `xcf` (note: all three link `libapp_dep` + `apptests_links` including GTK/GUI libraries, so they do **not** verify console-only linkage), plus Python `save-and-export` via `gimp_exe`.
+  - `app/config/meson.build`: `app-config`.
+  - `libgimp/tests/meson.build`: 7 Python + 7 C tests (`color-parser`, `constants`, `export-options`, `image`, `palette`, `selection-float`, `unit`).
+  - `app/tests/uitests/meson.build`: 13 Linux-only mutter/AT-SPI/dogtail UI tests (unavailable on macOS).
+
+### Ranked risk list (M1 falsification targets)
+
+1. **P0 · Console-only initialization & linkage:** Whether a custom executable linking only `console_libapps` + `gimpconsole_deps` cleanly initializes resources, paint cores, GEGL operations, and XCF load/save without hidden GUI assumptions.
+2. **P0 · Live-filter XCF fidelity & missing-op capture:** Freezing filter masks atomically on commit, capturing `gimp_message` load warnings to trigger protected-open on missing/mismatched ops, and avoiding `gimp_drawable_filter_update()`'s inverted return bug.
+3. **P0 · Stroke cancellation & zero-damage thaw:** Guaranteeing exact pixel/bounds/history restoration and balanced preview thaws on cancel (including zero-opacity/out-of-bounds strokes).
+4. **P0 · Projection synchronization & spatial filter damage:** Ensuring main-thread-serialized `gegl_buffer_get` reads and incremental damage tracking match a full-frame refresh (especially when painting underneath a committed blur across tile boundaries).
+5. **P1 · Input & display-color parity:** Replicating `GimpMotionBuffer` synthetic velocity/direction and `GimpDisplayShell` ICC/proofing transforms outside GTK.
+6. **P1 · Full-viewport scrub latency & macOS/Windows/Linux WebView transport:** Meeting Section 16 budgets on F1/F2/F6 in packaged builds.
+
+### Smallest M1 step (next measurable outcome)
+
+- **Prerequisite:** Authorize installing the missing macOS Homebrew dependencies (`babl`, `gegl`, `exiv2`, `gexiv2`, `gobject-introspection`, `json-glib`, `libmypaint`, `mypaint-brushes`, `appstream`, `glib-networking`) and applying GIMP's own `build/macos/patches/0001-build-macos-Do-not-require-gexiv2-0.14-on-homebrew.patch` (or building `gexiv2 0.14.x` into a local prefix) so the untouched reference GIMP 3.2.8 builds and runs upstream tests cleanly.
+- **Smallest code change (M1.1–M1.2):** Add one Meson option (e.g. `-Dmodernization-harness=true`) building one console-linked C executable (`modernization/adapter/`, linking only `console_libapps` + `app_libgimps` + `gimpconsole_deps`) that exercises on synthetic fixture **F0**:
+  1. Headless bootstrap + XCF open, opacity scrub-cancel (zero dirty/history/redo drift) + opacity commit (1 undo step) + undo/redo.
+  2. Deterministic pressure-mapped paintbrush stroke: cancel (including zero-opacity cancel) vs. commit + undo/redo.
+  3. Live `gegl:gaussian-blur`: preview → abort → apply + freeze mask + live commit + undo → save copy via `file_save` / XCF → reopen → revise `std-dev-x`/`std-dev-y` + undo/redo → reopen in reference GIMP binary.
+  4. Main-thread projection read verification: full-frame vs. tiled reads vs. damage-driven updates (including painting beneath a committed blur across a tile seam).
+- **Fallback:** If console-linked session initialization, paint/filter transactions, or projection reads cannot stay faithful without pulling in `libappdisplay`/`libapptools`, pivot to **Option A** (redesign inside the native GTK application) while retaining the fixture and verification harness.

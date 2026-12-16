@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Meson / Ninja build trees
+_build*/
+build*/
+builddir/
+_install/
+
+# Modernization desktop/Rust/JS artifacts
+modernization/desktop/node_modules/
+modernization/desktop/dist/
+modernization/desktop/src-tauri/target/
+target/
+
+# Test & benchmark scratch outputs
+modernization/tests/out/
+modernization/benchmarks/out/
+*.log
