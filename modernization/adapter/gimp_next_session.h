@@ -51,6 +51,17 @@ GimpImage * gimp_next_create_image       (GimpNextSession  *session,
 GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
+GimpImage * gimp_next_import_image       (GimpNextSession  *session,
+                                          const gchar      *path,
+                                          GError          **error);
+gboolean    gimp_next_export_image       (GimpImage        *image,
+                                          const gchar      *dest_path,
+                                          const gchar      *format,
+                                          gint              quality,
+                                          const gchar      *matte_hex,
+                                          gint              bit_depth,
+                                          goffset          *bytes,
+                                          GError          **error);
 gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GimpImage        *image,
                                           const gchar      *dest_path,

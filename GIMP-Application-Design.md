@@ -1116,5 +1116,45 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - `pnpm tauri build --debug --no-bundle`: **PASS** (`tsc --noEmit` + Vite `485 ms`, standalone macOS Tauri 2 binary compiled with zero warnings).
 - **Untested / next (M3):** Manual interactive usability validation (Section 17 cohorts), plus M3 deliverables: inline editable Type (`GimpTextLayer` creation & editing), selection tools, inspection backdrops (black/white/checkerboard), PNG/JPEG/WebP export workspace, and periodic crash-recovery checkpoints.
 
+---
+
+## 27. M3 first usable editor evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Stock GIMP + Rust + TypeScript + Tauri 2 build/launch gate)** on macOS Apple Silicon (`aarch64 darwin`). Completes end-to-end **W1** (white-backed illustration → print asset), **A01–A03**, **A05**, and an automated **crash-recovery rehearsal** (`A09` path). **A04** (retained smart-object asset transform) remains scheduled for M5 per Section 18.
+
+### Engine & protocol expansion (51 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`, `modernization/protocol/protocol-v1.md`):** Added 13 native GIMP 3.2.8 commands (38 retained + 13 new = **51 commands**, zero upstream GIMP source modifications, strict C89 `-Werror`):
+  - **Live editable Type:** `text.create` (`GimpText` + `GimpTextLayer`, single native undo group) and `text.update` (updates `content`, `font`, `fontSize`, `colorHex` via `gimp_text_layer_set()` while preserving live `GimpTextLayer` editability and rich markup when text is unchanged).
+  - **Selections & W1 Mask Background:** `select.rect` (`replace`/`add`/`subtract`/`intersect`, optional feather `0–500`), `select.contiguous` (`gimp_channel_select_fuzzy` with layer-local or `sampleMerged` projection sampling and `0–255` threshold), `select.all`, `select.clear`, `select.invert`, and atomic `select.maskBackground` (inverts detached selection mask + attaches to layer + clears selection in **1 native undo step**).
+  - **Canvas, Print Resolution & Alignment:** `image.resizeCanvas` (centers existing layers by default), `image.setResolution` (`1–2400 ppi`, leaving pixel dimensions and projection bytes untouched), and `layer.alignCenter` (respecting position locks).
+  - **In-process GEGL Raster Import & Production Export:** `document.importImage` (`.png`, `.jpg`/`.jpeg`, `.webp` via `gegl:png-load`/`jpg-load`/`webp-load` → `gegl:buffer-sink`, auto-detecting 16-bit PNG precision, setting `snapshot.imported = true` and `snapshot.path = ""` so Save Copy can never overwrite the source raster) and `document.exportImage` (`png` 8/16-bit with `GeglMetadataHash` `pHYs` DPI chunk in pixels-per-meter, `jpeg` matted onto `matteHex`, `webp` with alpha; staged via private sibling temp file + `fsync` + atomic replace; temporarily suppresses view-only `showMask` overlays during export without pushing undo or dirtying the project).
+  - **Snapshot extensions:** Top-level `imported` and `selection` (`{ empty, x, y, width, height }`), plus per-text-layer `text` (`{ content, font, fontSize, colorHex }`).
+  - **Dynamic linkage audit (`otool -L`):** **zero `libgtk-3` / `libgdk-3` linkage** (`libgdk_pixbuf-2.0` and `libgegl-0.4` only).
+
+### Recovery checkpoints & M3 desktop workbench (`modernization/desktop/`) [observed]
+
+- **Crash-recovery store (`src-tauri/src/recovery.rs`, `src-tauri/src/lib.rs`):** Self-contained SHA-256 verification and atomic manifest writes (`<app_config_dir>/recovery/manifest.json` written last after verified `.xcf` checkpoint). Retains up to 2 generations per dirty document, quarantines incomplete or corrupted checkpoints on startup, and never touches or overwrites user project files.
+- **Desktop UI (`src/App.tsx`, `src/canvas/TileCanvasController.ts`, `src/components/{TextInspector,ExportDialog,CanvasSizeDialog}.tsx`):**
+  - **WebGL2 view-only inspection backdrops:** Checkerboard, White, Black, and Dark Garment backdrops rendered purely in WebGL2 with an explicit top-bar view-only pill; excluded from authoritative export and save paths.
+  - **Tools & workflows:** Rectangular Marquee (`M`), Magic Wand / Contiguous Select (`W`) with tolerance & sample-merged toggles, live marching-ants selection bounds overlay, one-click **Mask Background** action, Live Type placement (`T`) + `TextInspector` (content, size, color, `⌘Enter` commit), **Align Center**, **Canvas & Print Size** dialog (`15×18 in @ 300 ppi` & `150 ppi` print-only presets, automatic WebGL2 tile reset on dimension changes), **Export…** (`⇧⌘E`) dialog showing resolved pixels/print inches/color/alpha without affecting project save state, `Imported` tab badge, and **Recoverable Work** card on startup + 15 s idle auto-checkpointing.
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` | **10 / 10 PASS** (`G_DEBUG=fatal-warnings`) | `m1-harness-f0` (`1.25 s`), `m1-stock-gimp-roundtrip` (`5.21 s`), `m1-worker-protocol` (`1.53–2.16 s`), `m1-fault-probes` (`2.75–3.26 s`), and new **`m3-workflows`** (`1.57–2.19 s`, full W1 + A05: PNG import → contiguous select → atomic `maskBackground` 1-step undo/redo → `showMask` export isolation → live UTF-8 `text.create` + `text.update` → `alignCenter` → `resizeCanvas` → `300→150 ppi` zero-pixel-change check → 8-bit & 16-bit PNG with CRC-checked `pHYs` 150 ppi chunk + transparent alpha + JPEG matte + WebP alpha → XCF reopen verifying editable text & mask). |
+| Stock GIMP 3.2.8 cross-editor M3 check | **PASS** | Opened M3-authored `450×540` `150 ppi` W1 XCF inside reference `_build-ref/app/gimp-console-3.2` (`run_in_build_gimp.py`); confirmed `is_text_layer() == True`, exact text `"GIMP-next W1"`, editable layer mask attached, and exact `150.0 ppi`. |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.49 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **10 / 10 PASS** (`1.60 s`) | Covers SHA-256 vectors, corrupted checkpoint quarantine, **full `SIGKILL` crash-recovery rehearsal** on `f0.xcf` (confirming original `f0.xcf` remains byte-identical while edited layer recovers from private checkpoint), and full M3 W1 host E2E (`document.create` → `select.rect` → `select.maskBackground` → `text.create`/`update` → `resizeCanvas` → `setResolution` → PNG/JPEG export → PNG re-import). |
+| `pnpm tauri build --debug --no-bundle` + smoke test | **PASS** | `tsc --noEmit` + Vite (`493 ms`, `347.19 kB` JS / `19.69 kB` CSS) + Tauri 2 binary (`15.10 s`); standalone binary stayed alive 2.5 s with `stderr=b''`. |
+
+### Remaining untested items & next milestone (M4) [untested]
+
+- **Manual QA / non-macOS:** Interactive click-through of W1 on real macOS Retina display, pen/trackpad masking, and Windows/Linux builds remain untested in this headless session.
+- **A04 (Retained smart-object asset transform):** Not part of M3; scheduled for M5 (Section 18).
+- **Next milestone (M4 · Daily editing and public alpha):** Complete the alpha tool set (Eraser, Pencil, authoritative Eyedropper excluding inspection backdrops, Crop with non-destructive/trim choice, Levels / Exposure / Unsharp Mask live filters), W5 crash-recovery side-by-side comparison vs. newer saves, W6 layer-grouped Compatibility Report with protected inspection, automated A07–A10 and A13–A14 acceptance coverage, and cross-platform packaging/CI definitions (`modernization/packaging/`, `.github/workflows/`).
+
+
 
 

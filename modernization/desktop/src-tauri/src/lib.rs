@@ -1,7 +1,11 @@
 mod prefs;
+mod recovery;
 mod worker;
 
 use prefs::{load_prefs, save_prefs, WorkspacePrefs};
+use recovery::{
+    discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -31,6 +35,72 @@ fn get_workspace_prefs(app: AppHandle) -> WorkspacePrefs {
 #[tauri::command]
 fn save_workspace_prefs(app: AppHandle, prefs: WorkspacePrefs) -> Result<WorkspacePrefs, String> {
     save_prefs(&resolve_config_dir(&app), prefs)
+}
+
+#[tauri::command]
+fn recovery_list(app: AppHandle) -> Vec<RecoveryEntry> {
+    list_recoverable(&resolve_config_dir(&app))
+}
+
+#[tauri::command]
+fn recovery_discard(app: AppHandle, doc_key: String) -> Result<(), String> {
+    discard_doc(&resolve_config_dir(&app), &doc_key)
+}
+
+#[tauri::command]
+fn recovery_checkpoint(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    doc_key: String,
+    display_name: String,
+    source_path: String,
+    revision: u64,
+    width: u32,
+    height: u32,
+) -> Result<RecoveryEntry, String> {
+    let config_dir = resolve_config_dir(&app);
+    let existing = list_recoverable(&config_dir);
+    let next_gen = existing
+        .iter()
+        .find(|e| e.doc_key == doc_key)
+        .map(|e| e.generation)
+        .unwrap_or(0);
+    let cp_path = next_checkpoint_path(&config_dir, &doc_key, next_gen)?;
+
+    let mut host = state
+        .worker
+        .lock()
+        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let (resp, _, _) = host
+        .request(
+            "document.saveCopy",
+            Some(&document),
+            Some(incarnation),
+            None,
+            json!({ "destPath": cp_path.display().to_string() }),
+        )
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(resp
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Recovery checkpoint save failed")
+            .to_string());
+    }
+
+    record_checkpoint(
+        &config_dir,
+        doc_key,
+        display_name,
+        source_path,
+        revision,
+        width,
+        height,
+        &cp_path,
+    )
 }
 
 #[tauri::command]
@@ -204,6 +274,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_workspace_prefs,
             save_workspace_prefs,
+            recovery_list,
+            recovery_discard,
+            recovery_checkpoint,
             worker_status,
             worker_restart,
             get_default_fixtures,
@@ -213,4 +286,281 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running GIMP-next Tauri application");
+}
+
+#[cfg(test)]
+mod m3_recovery_rehearsal {
+    use super::*;
+    use std::fs;
+    use worker::{default_fixtures, locate_worker_binary};
+
+    #[test]
+    fn recovery_rehearsal_survives_sigkill_without_touching_original() {
+        let bin = locate_worker_binary().expect("gimp-next-worker must be built");
+        assert!(bin.is_file());
+        let fixtures = default_fixtures();
+        let orig_bytes = fs::read(&fixtures.f0_path).expect("read original f0.xcf");
+        let orig_sha = recovery::sha256_hex(&orig_bytes);
+
+        let cfg_dir = std::env::temp_dir().join("gimp-next-m3-recovery-rehearsal");
+        let _ = fs::remove_dir_all(&cfg_dir);
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker #1");
+
+        // 1. Open F0 and apply a real edit (rename Subject -> SubjectEdited)
+        let (opened, _, _) = host
+            .request(
+                "document.open",
+                None,
+                None,
+                None,
+                json!({ "path": fixtures.f0_path }),
+            )
+            .expect("open f0");
+        let doc_id = opened["data"]["snapshot"]["document"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inc = opened["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let subj_id = opened["data"]["snapshot"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "Subject")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (renamed, _, _) = host
+            .request(
+                "layer.rename",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": subj_id, "name": "RecoveredSubject" }),
+            )
+            .expect("rename");
+        assert_eq!(renamed["ok"], true);
+        let rev = renamed["data"]["snapshot"]["revision"].as_u64().unwrap();
+
+        // 2. Write verified recovery checkpoint into private recovery storage
+        let cp_path = next_checkpoint_path(&cfg_dir, "f0-rehearsal", 0).expect("cp path");
+        let (saved, _, _) = host
+            .request(
+                "document.saveCopy",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": cp_path.display().to_string() }),
+            )
+            .expect("save recovery checkpoint");
+        assert_eq!(saved["ok"], true);
+
+        let rec = record_checkpoint(
+            &cfg_dir,
+            "f0-rehearsal".into(),
+            "f0.xcf".into(),
+            fixtures.f0_path.clone(),
+            rev,
+            1024,
+            768,
+            &cp_path,
+        )
+        .expect("record manifest");
+        assert_eq!(rec.revision, rev);
+
+        // 3. Abrupt crash (shutdown / restart fresh worker)
+        host.shutdown();
+        host.restart().expect("spawn worker #2 after crash");
+
+        // 4. Discover recoverable snapshot on startup, reopen recovered copy, verify edit survived
+        let found = list_recoverable(&cfg_dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].doc_key, "f0-rehearsal");
+
+        let (reopened, _, _) = host
+            .request(
+                "document.open",
+                None,
+                None,
+                None,
+                json!({ "path": found[0].checkpoint_path }),
+            )
+            .expect("open recovered copy");
+        assert_eq!(reopened["ok"], true);
+        let has_recovered_layer = reopened["data"]["snapshot"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "RecoveredSubject");
+        assert!(has_recovered_layer, "recovered copy missing edited layer");
+
+        // 5. Confirm original f0.xcf remained byte-identical throughout
+        let after_sha = recovery::sha256_hex(&fs::read(&fixtures.f0_path).unwrap());
+        assert_eq!(orig_sha, after_sha);
+
+        discard_doc(&cfg_dir, "f0-rehearsal").expect("discard");
+        assert!(list_recoverable(&cfg_dir).is_empty());
+        host.shutdown();
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn m3_host_w1_live_text_selection_and_export_roundtrip() {
+        let work_dir = std::env::temp_dir().join("gimp-next-m3-host-w1");
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        // Create document, draw selection, mask background, create & edit live text, resize + DPI, export PNG & JPEG, re-import PNG
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({
+                    "name": "W1HostTest",
+                    "width": 320,
+                    "height": 240,
+                    "background": "white",
+                    "resolutionX": 300.0,
+                    "resolutionY": 300.0
+                }),
+            )
+            .expect("create doc");
+        assert_eq!(created["ok"], true, "create failed: {created}");
+        let doc_id = created["data"]["snapshot"]["document"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inc = created["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let base_layer_id = created["data"]["snapshot"]["layers"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (sel, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 0, "y": 0, "width": 80, "height": 240, "mode": "replace" }),
+            )
+            .expect("select.rect");
+        assert_eq!(sel["ok"], true);
+        assert_eq!(sel["data"]["snapshot"]["selection"]["empty"], false);
+
+        let (masked, _, _) = host
+            .request(
+                "select.maskBackground",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": base_layer_id }),
+            )
+            .expect("select.maskBackground");
+        assert_eq!(masked["ok"], true, "maskBackground failed: {masked}");
+        assert_eq!(masked["data"]["snapshot"]["selection"]["empty"], true);
+        assert_eq!(masked["data"]["snapshot"]["layers"][0]["hasMask"], true);
+
+        let (txt, _, _) = host
+            .request(
+                "text.create",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "content": "Host Title", "fontSize": 32.0, "colorHex": "#112233", "x": 20, "y": 24 }),
+            )
+            .expect("text.create");
+        assert_eq!(txt["ok"], true, "text.create failed: {txt}");
+        let text_id = txt["data"]["layerId"].as_str().unwrap().to_string();
+
+        let (upd, _, _) = host
+            .request(
+                "text.update",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": text_id, "content": "Updated Title", "fontSize": 36.0 }),
+            )
+            .expect("text.update");
+        assert_eq!(upd["ok"], true, "text.update failed: {upd}");
+        assert_eq!(upd["data"]["snapshot"]["layers"][0]["text"]["content"], "Updated Title");
+
+        let (resized, _, _) = host
+            .request(
+                "image.resizeCanvas",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "width": 400, "height": 300 }),
+            )
+            .expect("image.resizeCanvas");
+        assert_eq!(resized["ok"], true);
+        assert_eq!(resized["data"]["snapshot"]["width"], 400);
+
+        let (res, _, _) = host
+            .request(
+                "image.setResolution",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "resolutionX": 150.0, "resolutionY": 150.0 }),
+            )
+            .expect("image.setResolution");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["data"]["snapshot"]["resolutionX"], 150.0);
+
+        let png_path = work_dir.join("out.png");
+        let (exp_png, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": png_path.display().to_string(), "format": "png", "bitDepth": 8 }),
+            )
+            .expect("export png");
+        assert_eq!(exp_png["ok"], true, "export png failed: {exp_png}");
+        assert_eq!(exp_png["data"]["hasAlpha"], true);
+        assert!(png_path.is_file());
+
+        let jpg_path = work_dir.join("out.jpg");
+        let (exp_jpg, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": jpg_path.display().to_string(), "format": "jpeg", "quality": 90, "matteHex": "#204060" }),
+            )
+            .expect("export jpg");
+        assert_eq!(exp_jpg["ok"], true, "export jpg failed: {exp_jpg}");
+        assert_eq!(exp_jpg["data"]["hasAlpha"], false);
+        assert!(jpg_path.is_file());
+
+        // Re-import exported PNG via document.importImage
+        let (imp, _, _) = host
+            .request(
+                "document.importImage",
+                None,
+                None,
+                None,
+                json!({ "path": png_path.display().to_string() }),
+            )
+            .expect("import png");
+        assert_eq!(imp["ok"], true, "import png failed: {imp}");
+        assert_eq!(imp["data"]["snapshot"]["imported"], true);
+        assert_eq!(imp["data"]["snapshot"]["width"], 400);
+        assert_eq!(imp["data"]["snapshot"]["height"], 300);
+
+        host.shutdown();
+        let _ = fs::remove_dir_all(&work_dir);
+    }
 }

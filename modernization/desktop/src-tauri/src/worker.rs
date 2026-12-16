@@ -18,9 +18,13 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "session.ping",
     "document.create",
     "document.open",
+    "document.importImage",
+    "document.exportImage",
     "document.snapshot",
     "document.saveCopy",
     "document.close",
+    "image.setResolution",
+    "image.resizeCanvas",
     "layer.create",
     "layer.duplicate",
     "layer.delete",
@@ -28,8 +32,17 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.reorder",
     "layer.setMode",
     "layer.translate",
+    "layer.alignCenter",
     "layer.setVisibility",
     "layer.setLockContent",
+    "text.create",
+    "text.update",
+    "select.rect",
+    "select.contiguous",
+    "select.all",
+    "select.clear",
+    "select.invert",
+    "select.maskBackground",
     "mask.add",
     "mask.delete",
     "mask.setShow",
@@ -118,8 +131,10 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
     }
 
     match command {
-        "document.open" => validate_abs_path(arguments.get("path"), "path"),
-        "document.saveCopy" => validate_abs_path(arguments.get("destPath"), "destPath"),
+        "document.open" | "document.importImage" => validate_abs_path(arguments.get("path"), "path"),
+        "document.saveCopy" | "document.exportImage" => {
+            validate_abs_path(arguments.get("destPath"), "destPath")
+        }
         _ => Ok(()),
     }
 }

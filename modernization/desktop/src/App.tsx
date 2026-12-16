@@ -12,9 +12,11 @@ import {
   FilterNode,
   LayerNode,
   PaintCoord,
+  RecoveryEntry,
   TelemetryStats,
   WorkerStatus,
   WorkspacePrefs,
+  discardRecovery,
   docCommand,
   findLayerById,
   findLayerLocation,
@@ -22,17 +24,23 @@ import {
   getDefaultFixtures,
   getWorkerStatus,
   getWorkspacePrefs,
+  listRecoverable,
   pickDefaultLayer,
   restartWorker,
+  saveRecoveryCheckpoint,
   saveWorkspacePrefs,
 } from "./protocol";
 import {
   ActiveTool,
+  InspectionBackdrop,
   TileCanvasController,
   ViewportState,
 } from "./canvas/TileCanvasController";
 import { LayerTree } from "./components/LayerTree";
 import { BlurInspector } from "./components/BlurInspector";
+import { TextInspector } from "./components/TextInspector";
+import { ExportDialog, ExportRequest } from "./components/ExportDialog";
+import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
@@ -91,6 +99,10 @@ export const App: React.FC = () => {
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
 
   const [tool, setTool] = useState<ActiveTool>("brush");
+  const [backdrop, setBackdrop] = useState<InspectionBackdrop>("checker");
+  const [garmentHex, setGarmentHex] = useState("#2d4a3e");
+  const [wandThreshold, setWandThreshold] = useState(18);
+  const [wandSampleMerged, setWandSampleMerged] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
   const [pressureToOpacity, setPressureToOpacity] = useState(true);
@@ -108,6 +120,10 @@ export const App: React.FC = () => {
   const [focusMode, setFocusMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newDocOpen, setNewDocOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [canvasSizeOpen, setCanvasSizeOpen] = useState(false);
+  const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([]);
+  const [lastCheckpointNote, setLastCheckpointNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
   const [busyCmd, setBusyCmd] = useState(false);
@@ -340,6 +356,98 @@ export const App: React.FC = () => {
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
 
+  // Selection & Type canvas interactions (M3)
+  const handleRectSelect = useCallback(
+    async (x: number, y: number, width: number, height: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.rect", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: { x, y, width, height, mode: "replace", feather: 0 },
+      });
+      recordCommandTiming("select.rect", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Selected ${width} by ${height} pixels`);
+      } else {
+        handleProtocolFailure("select.rect", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleWandSelect = useCallback(
+    async (x: number, y: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const wandArgs: Record<string, unknown> = {
+        x,
+        y,
+        threshold: st.wandThreshold,
+        sampleMerged: st.wandSampleMerged,
+        antialias: true,
+        mode: "replace",
+      };
+      if (!st.wandSampleMerged && st.activeTarget?.layerId) {
+        wandArgs.layerId = st.activeTarget.layerId;
+      }
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.contiguous", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: wandArgs,
+      });
+      recordCommandTiming("select.contiguous", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Contiguous region selected");
+      } else {
+        handleProtocolFailure("select.contiguous", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handlePlaceText = useCallback(
+    async (x: number, y: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const env = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("text.create", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: {
+          content: "New Title",
+          fontSize: 48,
+          colorHex: st.brushColor,
+          x,
+          y,
+          name: "Title",
+        },
+      });
+      recordCommandTiming("text.create", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce("Created live text layer");
+      } else {
+        handleProtocolFailure("text.create", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
   const stateRef = useRef({
     doc,
     activeTarget,
@@ -348,7 +456,12 @@ export const App: React.FC = () => {
     brushHardness,
     pressureToOpacity,
     brushColor,
+    wandThreshold,
+    wandSampleMerged,
     translateActiveLayer,
+    handleRectSelect,
+    handleWandSelect,
+    handlePlaceText,
   });
   stateRef.current = {
     doc,
@@ -358,7 +471,12 @@ export const App: React.FC = () => {
     brushHardness,
     pressureToOpacity,
     brushColor,
+    wandThreshold,
+    wandSampleMerged,
     translateActiveLayer,
+    handleRectSelect,
+    handleWandSelect,
+    handlePlaceText,
   };
 
   // Mount imperative WebGL2 canvas controller once
@@ -391,6 +509,15 @@ export const App: React.FC = () => {
         })),
       onMoveCommit: async (dx, dy) => {
         await stateRef.current.translateActiveLayer(dx, dy);
+      },
+      onRectSelect: async (x, y, w, h) => {
+        await stateRef.current.handleRectSelect(x, y, w, h);
+      },
+      onWandSelect: async (x, y) => {
+        await stateRef.current.handleWandSelect(x, y);
+      },
+      onPlaceText: async (x, y) => {
+        await stateRef.current.handlePlaceText(x, y);
       },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
@@ -511,6 +638,29 @@ export const App: React.FC = () => {
   }, [tool]);
 
   useEffect(() => {
+    controllerRef.current?.setBackdrop(backdrop, garmentHex);
+  }, [backdrop, garmentHex]);
+
+  useEffect(() => {
+    if (doc?.selection && !doc.selection.empty) {
+      controllerRef.current?.setSelectionRect({
+        x: doc.selection.x,
+        y: doc.selection.y,
+        width: doc.selection.width,
+        height: doc.selection.height,
+      });
+    } else {
+      controllerRef.current?.setSelectionRect(null);
+    }
+  }, [
+    doc?.selection?.empty,
+    doc?.selection?.x,
+    doc?.selection?.y,
+    doc?.selection?.width,
+    doc?.selection?.height,
+  ]);
+
+  useEffect(() => {
     controllerRef.current?.setBrushSize(brushSize);
   }, [brushSize]);
 
@@ -537,7 +687,7 @@ export const App: React.FC = () => {
     activeLayer?.height,
   ]);
 
-  // Initial host + workspace prefs discovery
+  // Initial host + workspace prefs + crash recovery discovery
   useEffect(() => {
     void refreshWorkerStatus();
     void getDefaultFixtures()
@@ -546,7 +696,34 @@ export const App: React.FC = () => {
     void getWorkspacePrefs()
       .then((loaded) => setPrefs(loaded))
       .catch(() => {});
+    void listRecoverable()
+      .then((entries) => setRecoverable(entries))
+      .catch(() => {});
   }, [refreshWorkerStatus]);
+
+  // Periodic idle crash-recovery checkpoint for dirty documents (Section 8)
+  useEffect(() => {
+    if (!doc || !doc.dirty) return;
+    const docKey = doc.path || doc.document;
+    const timer = window.setTimeout(() => {
+      void saveRecoveryCheckpoint({
+        document: doc.document,
+        incarnation: doc.incarnation,
+        docKey,
+        displayName: doc.name,
+        sourcePath: doc.path,
+        revision: doc.revision,
+        width: doc.width,
+        height: doc.height,
+      })
+        .then((entry) => {
+          setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+          void listRecoverable().then(setRecoverable).catch(() => {});
+        })
+        .catch(() => {});
+    }, 15000);
+    return () => window.clearTimeout(timer);
+  }, [doc?.document, doc?.incarnation, doc?.revision, doc?.dirty, doc?.name, doc?.path, doc?.width, doc?.height]);
 
   // Document lifecycle
   const addRecentFile = useCallback(
@@ -567,19 +744,26 @@ export const App: React.FC = () => {
     [updatePrefs]
   );
 
-  const openXcfPath = useCallback(
+  const openAnyPath = useCallback(
     async (path: string) => {
+      const lower = path.toLowerCase();
+      const isRaster =
+        lower.endsWith(".png") ||
+        lower.endsWith(".jpg") ||
+        lower.endsWith(".jpeg") ||
+        lower.endsWith(".webp");
+      const cmd = isRaster ? "document.importImage" : "document.open";
+
       setBusyCmd(true);
       setBanner(null);
       try {
-        const env = await docCommand<{ snapshot: DocumentSnapshot }>(
-          "document.open",
-          { arguments: { path } }
-        );
-        recordCommandTiming("document.open", env);
+        const env = await docCommand<{ snapshot: DocumentSnapshot }>(cmd, {
+          arguments: { path },
+        });
+        recordCommandTiming(cmd, env);
         await refreshWorkerStatus();
         if (!env.ok || !env.data?.snapshot) {
-          handleProtocolFailure("document.open", env);
+          handleProtocolFailure(cmd, env);
           return;
         }
         const snap = env.data.snapshot;
@@ -598,11 +782,13 @@ export const App: React.FC = () => {
           },
         ]);
         setActiveDocId(snap.document);
-        addRecentFile(snap.path, snap.name);
+        if (!isRaster && snap.path) {
+          addRecentFile(snap.path, snap.name);
+        }
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
         }
-        announce(`Opened ${snap.name}`);
+        announce(`${isRaster ? "Imported" : "Opened"} ${snap.name}`);
       } finally {
         setBusyCmd(false);
       }
@@ -615,6 +801,8 @@ export const App: React.FC = () => {
       refreshWorkerStatus,
     ]
   );
+
+  const openXcfPath = openAnyPath;
 
   const handleCreateDocument = useCallback(
     async (req: CreateDocumentRequest) => {
@@ -682,13 +870,225 @@ export const App: React.FC = () => {
   const handleBrowseOpen = useCallback(async () => {
     const selected = await openDialog({
       multiple: false,
-      title: "Open GIMP XCF Project",
-      filters: [{ name: "GIMP XCF", extensions: ["xcf"] }],
+      title: "Open GIMP XCF or Import Image",
+      filters: [
+        { name: "GIMP & Images", extensions: ["xcf", "png", "jpg", "jpeg", "webp"] },
+        { name: "GIMP XCF", extensions: ["xcf"] },
+        { name: "Raster Images", extensions: ["png", "jpg", "jpeg", "webp"] },
+      ],
     });
     if (typeof selected === "string" && selected.length > 0) {
-      await openXcfPath(selected);
+      await openAnyPath(selected);
     }
-  }, [openXcfPath]);
+  }, [openAnyPath]);
+
+  const handleExportImage = useCallback(
+    async (req: ExportRequest) => {
+      if (!doc) return;
+      const stem = doc.name.replace(/\.(xcf|png|jpe?g|webp)$/i, "");
+      const ext = req.format === "jpeg" ? "jpg" : req.format;
+      const suggested = fixtures
+        ? `${fixtures.defaultSaveDir}/${stem}.${ext}`
+        : `${stem}.${ext}`;
+
+      const dest = await saveDialog({
+        title: `Export ${req.format.toUpperCase()} — ${doc.name}`,
+        defaultPath: suggested,
+        filters: [{ name: req.format.toUpperCase(), extensions: [ext] }],
+      });
+      if (!dest) return;
+
+      setBusyCmd(true);
+      try {
+        const exportArgs: Record<string, unknown> = {
+          destPath: dest,
+          format: req.format,
+          quality: req.quality,
+          matteHex: req.matteHex,
+        };
+        if (req.format === "png") {
+          exportArgs.bitDepth = req.bitDepth;
+        }
+        const env = await docCommand<{
+          destPath: string;
+          format: string;
+          width: number;
+          height: number;
+          bytes: number;
+        }>("document.exportImage", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: exportArgs,
+        });
+        recordCommandTiming("document.exportImage", env);
+        if (!env.ok || !env.data) {
+          handleProtocolFailure("document.exportImage", env);
+          return;
+        }
+        setBanner({
+          severity: "info",
+          message: `Exported ${env.data.format.toUpperCase()} (${env.data.width}×${env.data.height}, ${(
+            env.data.bytes / 1024
+          ).toFixed(1)} KiB) to ${env.data.destPath}. Project save state unchanged.`,
+        });
+        announce(`Exported ${env.data.format.toUpperCase()}`);
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, doc, fixtures, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // M3 Type, Selection, Canvas Size & Align handlers
+  const handleUpdateText = useCallback(
+    async (params: {
+      layerId: string;
+      content: string;
+      fontSize: number;
+      colorHex: string;
+    }) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("text.update", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: params,
+      });
+      recordCommandTiming("text.update", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Updated live text layer");
+      } else {
+        handleProtocolFailure("text.update", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleSelectAction = useCallback(
+    async (cmd: "select.all" | "select.clear" | "select.invert") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>(cmd, {
+        document: doc.document,
+        incarnation: doc.incarnation,
+      });
+      recordCommandTiming(cmd, env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(
+          cmd === "select.all"
+            ? "Selected all"
+            : cmd === "select.clear"
+            ? "Selection cleared"
+            : "Selection inverted"
+        );
+      } else {
+        handleProtocolFailure(cmd, env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleMaskBackground = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    const env = await docCommand<{
+      maskId: string;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("select.maskBackground", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { layerId: activeLayer.id },
+    });
+    recordCommandTiming("select.maskBackground", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+        layerId: activeLayer.id,
+        component: "mask",
+      });
+      setBrushColor("#ffffff");
+      announce(`Masked background on ${activeLayer.name}`);
+    } else {
+      handleProtocolFailure("select.maskBackground", env);
+    }
+  }, [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleAlignCenter = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    const env = await docCommand<{
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("layer.alignCenter", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { layerId: activeLayer.id },
+    });
+    recordCommandTiming("layer.alignCenter", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      announce(`Centered ${activeLayer.name}`);
+    } else {
+      handleProtocolFailure("layer.alignCenter", env);
+    }
+  }, [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleApplyCanvasAndResolution = useCallback(
+    async (opts: {
+      canvas?: { width: number; height: number };
+      ppi?: number;
+    }) => {
+      if (!doc) return;
+      let currentDoc = doc;
+      if (opts.canvas) {
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.resizeCanvas", {
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
+          baseRevision: currentDoc.revision,
+          arguments: { width: opts.canvas.width, height: opts.canvas.height },
+        });
+        recordCommandTiming("image.resizeCanvas", env);
+        if (env.ok && env.data?.snapshot) {
+          currentDoc = env.data.snapshot;
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(
+            `Resized canvas to ${opts.canvas.width} by ${opts.canvas.height} pixels`
+          );
+        } else {
+          handleProtocolFailure("image.resizeCanvas", env);
+          return;
+        }
+      }
+      if (opts.ppi !== undefined) {
+        const env = await docCommand<{ snapshot: DocumentSnapshot }>(
+          "image.setResolution",
+          {
+            document: currentDoc.document,
+            incarnation: currentDoc.incarnation,
+            arguments: { resolutionX: opts.ppi, resolutionY: opts.ppi },
+          }
+        );
+        recordCommandTiming("image.setResolution", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot);
+          announce(`Print resolution set to ${opts.ppi} ppi`);
+        } else {
+          handleProtocolFailure("image.setResolution", env);
+        }
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
 
   const handleSaveCopy = useCallback(async () => {
     if (!doc) return;
@@ -1641,6 +2041,123 @@ export const App: React.FC = () => {
         run: () => void handleSaveCopy(),
       },
       {
+        id: "file.export",
+        label: "Export Image (PNG / JPEG / WebP)…",
+        category: "File",
+        synonyms: ["png", "jpeg", "jpg", "webp", "render", "transparent"],
+        shortcut: "⇧⌘E",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => setExportOpen(true),
+      },
+      {
+        id: "image.canvasSize",
+        label: "Canvas & Print Size…",
+        category: "Image",
+        synonyms: ["resize canvas", "dpi", "ppi", "print size", "resolution"],
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => setCanvasSizeOpen(true),
+      },
+      {
+        id: "select.maskBackground",
+        label: "Mask Background from Selection",
+        category: "Select",
+        synonyms: ["cutout", "remove background", "invert selection to mask", "w1"],
+        enabled:
+          !!doc &&
+          !!activeLayer &&
+          !activeLayer.hasMask &&
+          !!doc.selection &&
+          !doc.selection.empty,
+        disabledReason: "Make a selection on an unmasked layer first",
+        run: () => void handleMaskBackground(),
+      },
+      {
+        id: "select.all",
+        label: "Select All",
+        category: "Select",
+        synonyms: ["all"],
+        shortcut: "⌘A",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => void handleSelectAction("select.all"),
+      },
+      {
+        id: "select.clear",
+        label: "Deselect (Select None)",
+        category: "Select",
+        synonyms: ["clear selection", "select none"],
+        shortcut: "⌘D",
+        enabled: !!doc && !!doc.selection && !doc.selection.empty,
+        disabledReason: "No active selection",
+        run: () => void handleSelectAction("select.clear"),
+      },
+      {
+        id: "select.invert",
+        label: "Invert Selection",
+        category: "Select",
+        synonyms: ["flip selection"],
+        shortcut: "⇧⌘I",
+        enabled: !!doc && !!doc.selection && !doc.selection.empty,
+        disabledReason: "No active selection",
+        run: () => void handleSelectAction("select.invert"),
+      },
+      {
+        id: "layer.alignCenter",
+        label: "Align Active Layer to Canvas Center",
+        category: "Layer",
+        synonyms: ["center", "align"],
+        enabled: !!activeLayer,
+        disabledReason: "Select a layer first",
+        run: () => void handleAlignCenter(),
+      },
+      {
+        id: "tool.rectSelect",
+        label: "Rectangle Select Tool",
+        category: "Tools",
+        synonyms: ["marquee", "selection"],
+        shortcut: "M",
+        enabled: true,
+        run: () => setTool("rect-select"),
+      },
+      {
+        id: "tool.wand",
+        label: "Contiguous Select (Fuzzy / Magic Wand)",
+        category: "Tools",
+        synonyms: ["fuzzy select", "magic wand", "contiguous"],
+        shortcut: "W",
+        enabled: true,
+        run: () => setTool("wand"),
+      },
+      {
+        id: "tool.text",
+        label: "Type (Live Text) Tool",
+        category: "Tools",
+        synonyms: ["text", "title", "typography", "font"],
+        shortcut: "T",
+        enabled: true,
+        run: () => setTool("text"),
+      },
+      {
+        id: "view.inspectCycle",
+        label: "Cycle Inspect Edges Backdrop (Checker / White / Black / Garment)",
+        category: "View",
+        synonyms: ["inspect edges", "backdrop", "transparency", "white", "black"],
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () =>
+          setBackdrop((b) =>
+            b === "checker"
+              ? "white"
+              : b === "white"
+              ? "black"
+              : b === "black"
+              ? "garment"
+              : "checker"
+          ),
+      },
+      {
         id: "edit.undo",
         label: doc?.history.undoLabel ? `Undo ${doc.history.undoLabel}` : "Undo",
         category: "Edit",
@@ -1870,13 +2387,16 @@ export const App: React.FC = () => {
       doc,
       focusMode,
       handleAddMask,
+      handleAlignCenter,
       handleBrowseOpen,
       handleCreateLayer,
       handleDeleteLayer,
       handleDuplicateLayer,
+      handleMaskBackground,
       handleRedo,
       handleRestartWorker,
       handleSaveCopy,
+      handleSelectAction,
       handleStartBlurPreview,
       handleToggleShowMask,
       handleUndo,
@@ -1908,7 +2428,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (paletteOpen || newDocOpen || compatOpen) return;
+      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen) return;
 
       if (e.key === "F6") {
         e.preventDefault();
@@ -1960,6 +2480,26 @@ export const App: React.FC = () => {
       if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void handleSaveCopy();
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        if (doc) setExportOpen(true);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        void handleSelectAction("select.all");
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        void handleSelectAction("select.clear");
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        void handleSelectAction("select.invert");
         return;
       }
       if (mod && e.key.toLowerCase() === "j") {
@@ -2018,7 +2558,10 @@ export const App: React.FC = () => {
       if (!mod && !e.altKey && !inTree) {
         const k = e.key.toLowerCase();
         if (k === "v") setTool("move");
+        else if (k === "m") setTool("rect-select");
+        else if (k === "w") setTool("wand");
         else if (k === "b") setTool("brush");
+        else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
         else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
@@ -2047,13 +2590,17 @@ export const App: React.FC = () => {
   }, [
     activeLayer,
     cancelOpacityGesture,
+    canvasSizeOpen,
     compatOpen,
+    doc,
+    exportOpen,
     handleAbortBlurPreview,
     handleBrowseOpen,
     handleCreateLayer,
     handleDuplicateLayer,
     handleRedo,
     handleSaveCopy,
+    handleSelectAction,
     handleUndo,
     newDocOpen,
     paletteOpen,
@@ -2127,6 +2674,24 @@ export const App: React.FC = () => {
             title="Save a copy without altering the original (⇧⌘S)"
           >
             Save Copy…
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={!doc || busyCmd}
+            onClick={() => setExportOpen(true)}
+            title="Export PNG, JPEG, or WebP (⇧⌘E)"
+          >
+            Export…
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!doc || busyCmd}
+            onClick={() => setCanvasSizeOpen(true)}
+            title="Canvas size & print resolution"
+          >
+            Size
           </button>
 
           <span className="divider" aria-hidden="true" />
@@ -2224,8 +2789,96 @@ export const App: React.FC = () => {
 
           {tool === "move" && (
             <span className="inline-label">
-              Move layer · Drag canvas or press Arrow / Shift+Arrow (1 / 10 px)
+              Move layer · Drag canvas or Arrows (1 / 10 px)
             </span>
+          )}
+
+          {tool === "wand" && (
+            <>
+              <label htmlFor="opt-wand-thresh" className="inline-label">
+                Thresh
+              </label>
+              <input
+                id="opt-wand-thresh"
+                type="range"
+                className="compact-range"
+                min={0}
+                max={120}
+                step={1}
+                value={wandThreshold}
+                onChange={(e) => setWandThreshold(parseInt(e.target.value, 10))}
+              />
+              <span className="inline-val tabular">{wandThreshold}</span>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={wandSampleMerged}
+                  onChange={(e) => setWandSampleMerged(e.target.checked)}
+                />
+                Merged
+              </label>
+            </>
+          )}
+
+          {tool === "text" && (
+            <span className="inline-label">
+              Click canvas to place live editable Type layer
+            </span>
+          )}
+
+          {doc && doc.selection && !doc.selection.empty && (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!activeLayer || activeLayer.hasMask || busyCmd}
+                onClick={() => void handleMaskBackground()}
+                title="Invert selection into layer mask and clear selection (1 undo step)"
+              >
+                Mask Background
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={busyCmd}
+                onClick={() => void handleSelectAction("select.clear")}
+                title="Clear selection (⌘D)"
+              >
+                Deselect
+              </button>
+            </>
+          )}
+
+          {doc && (
+            <div className="backdrop-group" role="group" aria-label="Inspect edges backdrop">
+              <button
+                type="button"
+                className={`btn btn-ghost ${backdrop !== "checker" ? "is-active" : ""}`}
+                onClick={() =>
+                  setBackdrop((b) =>
+                    b === "checker"
+                      ? "white"
+                      : b === "white"
+                      ? "black"
+                      : b === "black"
+                      ? "garment"
+                      : "checker"
+                  )
+                }
+                title="Cycle view-only edge inspection backdrop (never exported)"
+              >
+                Inspect: {backdrop}
+              </button>
+              {backdrop === "garment" && (
+                <input
+                  type="color"
+                  className="color-well"
+                  aria-label="Garment inspection color"
+                  value={garmentHex}
+                  onChange={(e) => setGarmentHex(e.target.value)}
+                />
+              )}
+            </div>
           )}
 
           <span className="divider" aria-hidden="true" />
@@ -2306,6 +2959,26 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
+              className={`tool-btn ${tool === "rect-select" ? "is-active" : ""}`}
+              aria-label="Rectangle Select tool (M)"
+              aria-pressed={tool === "rect-select"}
+              title="Rectangle Select (M)"
+              onClick={() => setTool("rect-select")}
+            >
+              M
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "wand" ? "is-active" : ""}`}
+              aria-label="Contiguous Select tool (W)"
+              aria-pressed={tool === "wand"}
+              title="Contiguous Select / Magic Wand (W)"
+              onClick={() => setTool("wand")}
+            >
+              W
+            </button>
+            <button
+              type="button"
               className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
               aria-label="Paintbrush tool (B)"
               aria-pressed={tool === "brush"}
@@ -2313,6 +2986,16 @@ export const App: React.FC = () => {
               onClick={() => setTool("brush")}
             >
               B
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
+              aria-label="Live Type tool (T)"
+              aria-pressed={tool === "text"}
+              title="Live Type (T)"
+              onClick={() => setTool("text")}
+            >
+              T
             </button>
             <button
               type="button"
@@ -2392,6 +3075,11 @@ export const App: React.FC = () => {
                     onClick={() => setActiveDocId(t.snapshot.document)}
                   >
                     <span className="tab-name">{t.snapshot.name}</span>
+                    {t.snapshot.imported && (
+                      <span className="imported-pill" title="Imported raster — Save Copy creates an XCF without altering the source image">
+                        Imported
+                      </span>
+                    )}
                     {t.snapshot.dirty && (
                       <span
                         className="dirty-dot"
@@ -2545,6 +3233,49 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
+                {recoverable.length > 0 && (
+                  <div className="recovery-block">
+                    <div className="section-header">
+                      <h2 className="section-title">Recoverable work</h2>
+                      <span className="meta-dim">
+                        Verified XCF checkpoints (originals untouched)
+                      </span>
+                    </div>
+                    <ul className="recent-list">
+                      {recoverable.map((rec) => (
+                        <li key={rec.docKey} className="recent-item">
+                          <button
+                            type="button"
+                            className="recent-open-btn"
+                            onClick={() => void openAnyPath(rec.checkpointPath)}
+                          >
+                            <span className="recent-name">
+                              Open recovered copy: {rec.displayName} (rev {rec.revision})
+                            </span>
+                            <span className="recent-path tabular">
+                              {rec.width}×{rec.height} ·{" "}
+                              {new Date(rec.savedAtMs).toLocaleTimeString()}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={() =>
+                              void discardRecovery(rec.docKey).then(() =>
+                                setRecoverable((r) =>
+                                  r.filter((x) => x.docKey !== rec.docKey)
+                                )
+                              )
+                            }
+                          >
+                            Discard
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {prefs.recentFiles.length > 0 && (
                   <div className="recent-block">
                     <div className="section-header">
@@ -2596,9 +3327,19 @@ export const App: React.FC = () => {
             {doc &&
               (blurPreview ||
                 activeLayer?.showMask ||
+                backdrop !== "checker" ||
                 doc.warnings.length > 0 ||
                 focusMode) && (
                 <div className="viewport-badge-stack">
+                  {backdrop !== "checker" && (
+                    <button
+                      type="button"
+                      className="view-pill"
+                      onClick={() => setBackdrop("checker")}
+                    >
+                      Inspect edges ({backdrop}) — view-only, not exported · Reset
+                    </button>
+                  )}
                   {focusMode && (
                     <button
                       type="button"
@@ -2805,10 +3546,19 @@ export const App: React.FC = () => {
                         />
                         Lock {isTargetMask ? "mask" : "layer"} content
                       </label>
-                      <span className="meta-dim tabular">
-                        {activeLayer.width}×{activeLayer.height} @{" "}
-                        {activeLayer.offsetX},{activeLayer.offsetY}
-                      </span>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        disabled={busyCmd}
+                        onClick={() => void handleAlignCenter()}
+                        title="Center layer on canvas"
+                      >
+                        Align Center
+                      </button>
+                    </div>
+                    <div className="meta-dim tabular" style={{ marginTop: 4 }}>
+                      Bounds: {activeLayer.width}×{activeLayer.height} @{" "}
+                      {activeLayer.offsetX},{activeLayer.offsetY}
                     </div>
 
                     {/* Mask Controls when layer has a mask */}
@@ -2858,6 +3608,14 @@ export const App: React.FC = () => {
                   </>
                 )}
               </section>
+
+              {activeLayer?.kind === "text" && (
+                <TextInspector
+                  layer={activeLayer}
+                  busy={busyCmd}
+                  onUpdateText={(params) => void handleUpdateText(params)}
+                />
+              )}
 
               <BlurInspector
                 layer={activeLayer}
@@ -3043,8 +3801,15 @@ export const App: React.FC = () => {
             </span>
           )}
           <span className="status-hint">
+            {lastCheckpointNote ? `${lastCheckpointNote} · ` : ""}
             {tool === "move"
               ? "Drag layer or press Arrows (Shift = 10 px)"
+              : tool === "rect-select"
+              ? "Drag to select rectangle · ⌘D deselects"
+              : tool === "wand"
+              ? "Click background to select contiguous color, then Mask Background"
+              : tool === "text"
+              ? "Click canvas to add live editable Type layer"
               : tool === "brush"
               ? isActiveLocked
                 ? "Target locked"
@@ -3070,6 +3835,24 @@ export const App: React.FC = () => {
         onClose={() => setNewDocOpen(false)}
         onCreate={(req) => void handleCreateDocument(req)}
       />
+
+      {doc && (
+        <ExportDialog
+          open={exportOpen}
+          doc={doc}
+          onClose={() => setExportOpen(false)}
+          onExport={(req) => void handleExportImage(req)}
+        />
+      )}
+
+      {doc && (
+        <CanvasSizeDialog
+          open={canvasSizeOpen}
+          doc={doc}
+          onClose={() => setCanvasSizeOpen(false)}
+          onApply={(opts) => void handleApplyCanvasAndResolution(opts)}
+        />
+      )}
 
       {doc && (
         <CompatibilityDialog

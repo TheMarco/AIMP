@@ -1312,3 +1312,48 @@ input[type="range"]::-moz-range-thumb {
   color: var(--ink-error);
   background: var(--surface-error);
 }
+
+/* M3 Type, Export, Inspection Backdrop & Recovery styles */
+.text-area-input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.color-well {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  cursor: pointer;
+}
+
+.backdrop-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.imported-pill {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.recovery-block {
+  margin-top: 16px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-selected);
+  border: 1px solid var(--accent-focus);
+}

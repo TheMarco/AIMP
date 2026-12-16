@@ -14,19 +14,29 @@
 #include "gimp_next_session.h"
 
 #include "libgimpcolor/gimpcolor.h"
+#include "libgimpmath/gimpmath.h"
+#include "core/gimp.h"
 #include "core/gimp-utils.h"
+#include "core/gimpchannel.h"
+#include "core/gimpchannel-select.h"
 #include "core/gimpcontainer.h"
+#include "core/gimpcontext.h"
+#include "core/gimpdatafactory.h"
 #include "core/gimpdrawable-filters.h"
 #include "core/gimpdrawablefilter.h"
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-private.h"
+#include "core/gimpimage-resize.h"
 #include "core/gimpimage-undo.h"
 #include "core/gimplayer.h"
 #include "core/gimppickable.h"
+#include "core/gimprasterizable.h"
 #include "core/gimpundostack.h"
 #include "operations/layer-modes/gimp-layer-modes.h"
+#include "text/gimpfont.h"
+#include "text/gimptext.h"
 #include "text/gimptextlayer.h"
 
 #ifdef G_OS_WIN32
@@ -55,6 +65,7 @@ typedef struct
   gchar              *id;
   gchar              *name;
   gchar              *path;
+  gboolean            imported;
   guint64             incarnation;
   guint64             revision;
   GPtrArray          *open_warnings;
@@ -147,6 +158,13 @@ valid_name (const gchar *name)
 }
 
 static gboolean
+valid_hex (const gchar *color)
+{
+  return color && color[0] == '#' && strlen (color) == 7 &&
+         strspn (color + 1, "0123456789abcdefABCDEF") == 6;
+}
+
+static gboolean
 valid_fill (const gchar *fill)
 {
   return fill && (g_str_equal (fill, "transparent") ||
@@ -206,6 +224,22 @@ get_number (JsonObject  *object,
     return FALSE;
   *value = json_node_get_double (node);
   return isfinite (*value);
+}
+
+static gboolean
+optional_offset (JsonObject  *args,
+                 const gchar *key,
+                 gint        *value)
+{
+  gint64 offset;
+
+  if (! json_object_has_member (args, key))
+    return TRUE;
+  if (! get_int (args, key, &offset) ||
+      offset < -GIMP_MAX_IMAGE_SIZE || offset > GIMP_MAX_IMAGE_SIZE)
+    return FALSE;
+  *value = offset;
+  return TRUE;
 }
 
 static void
@@ -325,6 +359,29 @@ snapshot_filters (GimpDrawable *drawable)
   return result;
 }
 
+static JsonObject *
+snapshot_text (GimpTextLayer *layer)
+{
+  GimpText         *text = gimp_text_layer_get_text (layer);
+  JsonObject       *result = json_object_new ();
+  g_autofree gchar *plain = NULL;
+  guchar            rgba[4] = { 0 };
+  gchar             hex[8];
+
+  if (text && ! text->text && text->markup)
+    plain = gimp_markup_extract_text (text->markup);
+  if (text && text->color)
+    gegl_color_get_pixel (text->color, babl_format ("R'G'B'A u8"), rgba);
+  g_snprintf (hex, sizeof (hex), "#%02x%02x%02x", rgba[0], rgba[1], rgba[2]);
+  json_object_set_string_member (result, "content", text && text->text ? text->text :
+                                  (plain ? plain : ""));
+  json_object_set_string_member (result, "font", text && text->font ?
+                                  gimp_object_get_name (text->font) : "");
+  json_object_set_double_member (result, "fontSize", text ? text->font_size : 0.0);
+  json_object_set_string_member (result, "colorHex", hex);
+  return result;
+}
+
 static JsonArray *
 snapshot_layers (GimpContainer *layers)
 {
@@ -348,6 +405,8 @@ snapshot_layers (GimpContainer *layers)
       set_id (entry, "id", "layer", gimp_item_get_id (item));
       json_object_set_string_member (entry, "name", gimp_object_get_name (layer));
       json_object_set_string_member (entry, "kind", kind);
+      if (GIMP_IS_TEXT_LAYER (layer))
+        json_object_set_object_member (entry, "text", snapshot_text (GIMP_TEXT_LAYER (layer)));
       json_object_set_string_member (entry, "mode", mode);
       json_object_set_int_member (entry, "offsetX", x);
       json_object_set_int_member (entry, "offsetY", y);
@@ -408,12 +467,29 @@ snapshot_color_profile (GimpImage *image)
 }
 
 static void
+set_rect (JsonObject *object,
+          gint        x,
+          gint        y,
+          gint        width,
+          gint        height)
+{
+  json_object_set_int_member (object, "x", x);
+  json_object_set_int_member (object, "y", y);
+  json_object_set_int_member (object, "width", width);
+  json_object_set_int_member (object, "height", height);
+}
+
+static void
 snapshot (Request *r)
 {
   Document         *doc = r->doc;
   GimpImage        *image = doc->image;
   JsonObject       *state = json_object_new ();
   JsonObject       *history = json_object_new ();
+  JsonObject       *selection = json_object_new ();
+  GimpChannel      *mask = gimp_image_get_mask (image);
+  gboolean          empty = gimp_channel_is_empty (mask);
+  gint              x = 0, y = 0, w = 0, h = 0;
   JsonArray        *warnings = json_array_new ();
   const gchar      *precision = NULL;
   gdouble           resolution_x, resolution_y;
@@ -426,6 +502,12 @@ snapshot (Request *r)
   json_object_set_int_member (state, "incarnation", doc->incarnation);
   json_object_set_int_member (state, "revision", doc->revision);
   json_object_set_string_member (state, "path", doc->path);
+  json_object_set_boolean_member (state, "imported", doc->imported);
+  if (! empty)
+    gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h);
+  json_object_set_boolean_member (selection, "empty", empty);
+  set_rect (selection, x, y, w, h);
+  json_object_set_object_member (state, "selection", selection);
   json_object_set_string_member (state, "name", doc->name);
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
   json_object_set_int_member (state, "height", gimp_image_get_height (image));
@@ -450,19 +532,6 @@ flush_projection (GimpImage *image)
 {
   gimp_image_flush (image);
   gimp_pickable_flush (GIMP_PICKABLE (gimp_image_get_projection (image)));
-}
-
-static void
-set_rect (JsonObject *object,
-          gint        x,
-          gint        y,
-          gint        width,
-          gint        height)
-{
-  json_object_set_int_member (object, "x", x);
-  json_object_set_int_member (object, "y", y);
-  json_object_set_int_member (object, "width", width);
-  json_object_set_int_member (object, "height", height);
 }
 
 static void
@@ -645,6 +714,7 @@ register_document (Request     *r,
 
   doc = g_new0 (Document, 1);
   doc->image = image;
+  doc->imported = gimp_image_get_imported_file (image) != NULL;
   doc->incarnation = ++worker->next_document;
   doc->id = g_strdup_printf ("doc-%" G_GUINT64_FORMAT, doc->incarnation);
   doc->name = g_path_get_basename (name);
@@ -677,10 +747,13 @@ open_document (Request *r)
     return invalid (r, "path");
 
   gimp_next_session_clear_warnings (session);
-  image = gimp_next_open_xcf (session, path, &error);
+  if (g_str_equal (r->command, "document.importImage"))
+    image = gimp_next_import_image (session, path, &error);
+  else
+    image = gimp_next_open_xcf (session, path, &error);
   if (! image)
     return native_error (r, error, "path");
-  return register_document (r, image, path, TRUE);
+  return register_document (r, image, path, g_str_equal (r->command, "document.open"));
 }
 
 static gboolean
@@ -713,9 +786,7 @@ create_document (Request *r)
        precision != GIMP_PRECISION_U16_LINEAR && precision != GIMP_PRECISION_HALF_LINEAR &&
        precision != GIMP_PRECISION_FLOAT_LINEAR))
     return invalid (r, "precision");
-  if (! valid_fill (background) &&
-      (! background || background[0] != '#' || strlen (background) != 7 ||
-       strspn (background + 1, "0123456789abcdefABCDEF") != 6))
+  if (! valid_fill (background) && ! valid_hex (background))
     return invalid (r, "background");
 
   gimp_next_session_clear_warnings (session);
@@ -740,6 +811,48 @@ save_copy (Request *r)
 
   json_object_set_string_member (r->data, "destPath", path);
   snapshot (r);
+  return TRUE;
+}
+
+static gboolean
+export_image (Request *r)
+{
+  JsonObject  *args = r->args;
+  GimpImage   *image = r->doc->image;
+  const gchar *path = get_string (args, "destPath");
+  const gchar *format = get_string (args, "format");
+  const gchar *matte = optional_string (args, "matteHex", "#ffffff");
+  gint64       quality = 90, depth = 8;
+  gdouble      x, y;
+  goffset      bytes;
+  GError      *error = NULL;
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "destPath");
+  if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
+                   ! g_str_equal (format, "webp")))
+    return invalid (r, "format");
+  if (json_object_has_member (args, "quality") &&
+      (! get_int (args, "quality", &quality) || quality < 1 || quality > 100))
+    return invalid (r, "quality");
+  if (! valid_hex (matte))
+    return invalid (r, "matteHex");
+  if (json_object_has_member (args, "bitDepth") &&
+      (! get_int (args, "bitDepth", &depth) ||
+       (depth != 8 && (depth != 16 || ! g_str_equal (format, "png")))))
+    return invalid (r, "bitDepth");
+  if (! gimp_next_export_image (image, path, format, quality, matte, depth, &bytes, &error))
+    return native_error (r, error, "destPath");
+
+  gimp_image_get_resolution (image, &x, &y);
+  json_object_set_string_member (r->data, "destPath", path);
+  json_object_set_string_member (r->data, "format", format);
+  json_object_set_int_member (r->data, "width", gimp_image_get_width (image));
+  json_object_set_int_member (r->data, "height", gimp_image_get_height (image));
+  json_object_set_double_member (r->data, "resolutionX", x);
+  json_object_set_double_member (r->data, "resolutionY", y);
+  json_object_set_boolean_member (r->data, "hasAlpha", ! g_str_equal (format, "jpeg"));
+  json_object_set_int_member (r->data, "bytes", bytes);
   return TRUE;
 }
 
@@ -876,6 +989,19 @@ change_layer (Request   *r,
       if (gimp_layer_get_mode (layer) == mode)
         return TRUE;
       gimp_layer_set_mode (layer, mode, TRUE);
+    }
+  else if (g_str_equal (r->command, "layer.alignCenter"))
+    {
+      GimpImage *image = r->doc->image;
+      gint       x, y, dx, dy;
+
+      if (gimp_item_is_position_locked (target, NULL))
+        return fail (r, "TARGET_LOCKED", "Layer position is locked", "layerId");
+      gimp_item_get_offset (target, &x, &y);
+      dx = (gimp_image_get_width (image) - gimp_item_get_width (target)) / 2 - x;
+      dy = (gimp_image_get_height (image) - gimp_item_get_height (target)) / 2 - y;
+      if (dx || dy)
+        gimp_item_translate (target, dx, dy, TRUE);
     }
   else if (g_str_equal (r->command, "layer.translate"))
     {
@@ -1303,12 +1429,303 @@ change_filter (Request      *r,
 }
 
 static gboolean
+change_text (Request   *r,
+             GimpLayer *layer)
+{
+  JsonObject  *args = r->args;
+  GimpImage   *image = r->doc->image;
+  Gimp        *gimp = image->gimp;
+  const gchar *content = get_string (args, "content");
+  const gchar *name = get_string (args, "name");
+  const gchar *family = get_string (args, "font");
+  const gchar *hex = get_string (args, "colorHex");
+  GimpText    *text = NULL;
+  GimpFont    *font = NULL;
+  GeglColor   *color;
+  gdouble      size = 48.0;
+  gint         x = 40, y = 40;
+
+  if (layer)
+    {
+      if (! gimp_item_is_text_layer (GIMP_ITEM (layer)) ||
+          ! (text = gimp_text_layer_get_text (GIMP_TEXT_LAYER (layer))))
+        return fail (r, "INVALID_TARGET", "Expected an editable text layer", "layerId");
+      if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+        return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+      size = text->font_size;
+    }
+  else
+    {
+      if (json_object_has_member (args, "name") && ! valid_name (name))
+        return invalid (r, "name");
+      if (! optional_offset (args, "x", &x))
+        return invalid (r, "x");
+      if (! optional_offset (args, "y", &y))
+        return invalid (r, "y");
+    }
+  if ((! layer || json_object_has_member (args, "content")) &&
+      (! content || ! *content || strlen (content) > 8192 || ! g_utf8_validate (content, -1, NULL)))
+    return invalid (r, "content");
+  if (json_object_has_member (args, "fontSize") &&
+      (! get_number (args, "fontSize", &size) || size < 4.0 || size > 1000.0))
+    return invalid (r, "fontSize");
+  if (json_object_has_member (args, "font") && ! valid_name (family))
+    return invalid (r, "font");
+  if (json_object_has_member (args, "colorHex") && ! valid_hex (hex))
+    return invalid (r, "colorHex");
+  if (layer && ! content && ! family && ! hex && ! json_object_has_member (args, "fontSize"))
+    return invalid (r, "arguments");
+
+  if (family)
+    {
+      GimpContainer *fonts = gimp_data_factory_get_container (gimp->font_factory);
+
+      font = GIMP_FONT (gimp_container_get_child_by_name (fonts, family));
+    }
+  else if (text)
+    font = text->font;
+  if (! font)
+    font = gimp_context_get_font (gimp_get_user_context (gimp));
+  if (! font)
+    return fail (r, "FAILED", "No default font available", "font");
+
+  color = text && ! hex ? g_object_ref (text->color) : gegl_color_new (hex ? hex : "#ffffff");
+  if (layer)
+    {
+      /* The setter groups all properties into one native text undo. Leave
+       * rich text markup intact unless replacement content was supplied.
+       */
+      gimp_text_layer_set (GIMP_TEXT_LAYER (layer), "Edit text",
+                           "font", font, "font-size", size, "color", color,
+                           "text", content ? content : text->text, NULL);
+    }
+  else
+    {
+      text = g_object_new (GIMP_TYPE_TEXT, "gimp", gimp, "text", content,
+                           "font", font, "font-size", size, "font-size-unit", gimp_unit_pixel (),
+                           "color", color, NULL);
+      layer = gimp_text_layer_new (image, text);
+      g_object_unref (text);
+      if (layer)
+        {
+          GimpItem *item = GIMP_ITEM (layer);
+          gint      ox, oy;
+
+          if (name)
+            {
+              gimp_rasterizable_set_auto_rename (GIMP_RASTERIZABLE (layer), FALSE);
+              gimp_object_set_name (GIMP_OBJECT (layer), name);
+            }
+          gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Add text");
+          if (gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+            {
+              gimp_item_get_offset (item, &ox, &oy);
+              if (x != ox || y != oy)
+                gimp_item_translate (item, x - ox, y - oy, TRUE);
+              set_id (r->data, "layerId", "layer", gimp_item_get_id (item));
+            }
+          else
+            g_clear_object (&layer);
+          gimp_image_undo_group_end (image);
+        }
+    }
+  g_object_unref (color);
+  if (! layer)
+    return fail (r, "FAILED", "Cannot create text layer", "content");
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+mask_background (Request   *r,
+                 GimpLayer *layer)
+{
+  GimpImage     *image = r->doc->image;
+  GimpChannel   *selection = gimp_image_get_mask (image);
+  GimpLayerMask *mask;
+  GError        *error = NULL;
+
+  if (gimp_layer_get_mask (layer))
+    return invalid (r, "layerId");
+  if (gimp_channel_is_empty (selection))
+    return invalid (r, "selection");
+
+  /* Only invert the detached mask. The selection undo must capture the
+   * original background, and redo must attach the already inverted mask.
+   */
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, "Mask background");
+  mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_SELECTION, NULL);
+  if (mask)
+    {
+      gimp_channel_invert (GIMP_CHANNEL (mask), FALSE);
+      if (gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
+        gimp_channel_clear (selection, NULL, TRUE);
+      else
+        g_clear_object (&mask);
+    }
+  gimp_image_undo_group_end (image);
+  if (! mask)
+    return native_error (r, error, "layerId");
+
+  set_id (r->data, "maskId", "mask", gimp_item_get_id (GIMP_ITEM (mask)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+select_contiguous (Request        *r,
+                   GimpChannelOps  op)
+{
+  GimpImage    *image = r->doc->image;
+  GimpChannel  *selection = gimp_image_get_mask (image);
+  JsonObject   *args = r->args;
+  GimpDrawable *drawable = GIMP_DRAWABLE (selection);
+  gboolean      merged = FALSE, antialias = TRUE;
+  gdouble       x, y, threshold = 15.0;
+  gint          ox = 0, oy = 0;
+
+  if (! get_number (args, "x", &x) || x < 0 || x >= gimp_image_get_width (image))
+    return invalid (r, "x");
+  if (! get_number (args, "y", &y) || y < 0 || y >= gimp_image_get_height (image))
+    return invalid (r, "y");
+  if (json_object_has_member (args, "threshold") &&
+      (! get_number (args, "threshold", &threshold) || threshold < 0 || threshold > 255))
+    return invalid (r, "threshold");
+  if (json_object_has_member (args, "sampleMerged") && ! get_bool (args, "sampleMerged", &merged))
+    return invalid (r, "sampleMerged");
+  if (json_object_has_member (args, "antialias") && ! get_bool (args, "antialias", &antialias))
+    return invalid (r, "antialias");
+
+  /* With sample_merged, fuzzy select gets the image projection from the
+   * drawable's image. Otherwise its seed is in drawable-local coordinates.
+   */
+  if (! merged)
+    {
+      GimpLayer *layer = NULL;
+
+      if (json_object_has_member (args, "layerId"))
+        {
+          layer = lookup_layer (r, "layerId");
+          if (! layer)
+            return FALSE;
+        }
+      else
+        {
+          GList *layers = gimp_image_get_layer_list (image);
+          GList *iter;
+
+          for (iter = layers; iter; iter = iter->next)
+            if (gimp_item_is_visible (iter->data))
+              {
+                layer = iter->data;
+                break;
+              }
+          g_list_free (layers);
+          if (! layer)
+            return fail (r, "INVALID_TARGET", "No visible layer", "layerId");
+        }
+      drawable = GIMP_DRAWABLE (layer);
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+    }
+
+  gimp_channel_select_fuzzy (selection, drawable, merged, (gint) x - ox, (gint) y - oy,
+                             threshold / 255.0, TRUE, GIMP_SELECT_CRITERION_COMPOSITE,
+                             FALSE, op, antialias, FALSE, 0.0, 0.0);
+  return TRUE;
+}
+
+static gboolean
+change_selection (Request *r)
+{
+  JsonObject  *args = r->args;
+  GimpChannel *selection = gimp_image_get_mask (r->doc->image);
+  const gchar *cmd = r->command;
+  gint         op;
+
+  if (g_str_equal (cmd, "select.all"))
+    gimp_channel_all (selection, TRUE);
+  else if (g_str_equal (cmd, "select.clear"))
+    gimp_channel_clear (selection, NULL, TRUE);
+  else if (g_str_equal (cmd, "select.invert"))
+    gimp_channel_invert (selection, TRUE);
+  else if (! enum_by_nick (GIMP_TYPE_CHANNEL_OPS, optional_string (args, "mode", "replace"), &op))
+    return invalid (r, "mode");
+  else if (g_str_equal (cmd, "select.rect"))
+    {
+      gint64  x, y, w, h;
+      gdouble feather = 0.0;
+
+      if (! get_int (args, "x", &x) || x < G_MININT || x >= G_MAXINT)
+        return invalid (r, "x");
+      if (! get_int (args, "y", &y) || y < G_MININT || y >= G_MAXINT)
+        return invalid (r, "y");
+      if (! get_int (args, "width", &w) || w < 1 || w > G_MAXINT || x + w > G_MAXINT)
+        return invalid (r, "width");
+      if (! get_int (args, "height", &h) || h < 1 || h > G_MAXINT || y + h > G_MAXINT)
+        return invalid (r, "height");
+      if (json_object_has_member (args, "feather") &&
+          (! get_number (args, "feather", &feather) || feather < 0 || feather > 500))
+        return invalid (r, "feather");
+      gimp_channel_select_rectangle (selection, x, y, w, h, op, feather > 0, feather, feather, TRUE);
+    }
+  else if (g_str_equal (cmd, "select.contiguous"))
+    {
+      if (! select_contiguous (r, op))
+        return FALSE;
+    }
+  else
+    return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
+
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+resize_canvas (Request *r)
+{
+  JsonObject *args = r->args;
+  GimpImage  *image = r->doc->image;
+  gint64      w, h;
+  gint        x, y;
+
+  if (! get_int (args, "width", &w) || w < 1 || w > 32768)
+    return invalid (r, "width");
+  if (! get_int (args, "height", &h) || h < 1 || h > 32768)
+    return invalid (r, "height");
+  x = (w - gimp_image_get_width (image)) / 2;
+  y = (h - gimp_image_get_height (image)) / 2;
+  if (! optional_offset (args, "offsetX", &x))
+    return invalid (r, "offsetX");
+  if (! optional_offset (args, "offsetY", &y))
+    return invalid (r, "offsetY");
+  gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, x, y, NULL);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+set_resolution (Request *r)
+{
+  gdouble x, y;
+
+  if (! get_number (r->args, "resolutionX", &x) || x < 1.0 || x > 2400.0)
+    return invalid (r, "resolutionX");
+  if (! get_number (r->args, "resolutionY", &y) || y < 1.0 || y > 2400.0)
+    return invalid (r, "resolutionY");
+  gimp_image_set_resolution (r->doc->image, x, y);
+  r->doc->revision++;
+  snapshot (r);
+  return TRUE;
+}
+
+static gboolean
 mutate (Request *r)
 {
   static const gchar * const layer_commands[] =
   {
     "layer.setVisibility", "layer.setLockContent", "layer.duplicate", "layer.delete",
     "layer.rename", "layer.reorder", "layer.setMode", "layer.translate",
+    "layer.alignCenter", "text.update", "select.maskBackground",
     "mask.add", "mask.delete", "mask.setShow", "mask.setDisabled",
     "opacity.begin", "paint.begin", "filter.previewBegin", "filter.revise",
     "filter.setVisible", "filter.remove", NULL
@@ -1340,6 +1757,12 @@ mutate (Request *r)
 
   if (g_str_equal (cmd, "layer.create"))
     return add_layer (r, NULL);
+  if (g_str_equal (cmd, "text.create"))
+    return change_text (r, NULL);
+  if (g_str_equal (cmd, "image.resizeCanvas"))
+    return resize_canvas (r);
+  if (g_str_has_prefix (cmd, "select.") && ! g_str_equal (cmd, "select.maskBackground"))
+    return change_selection (r);
 
   if (! g_strv_contains (layer_commands, cmd))
     return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
@@ -1347,6 +1770,10 @@ mutate (Request *r)
   layer = lookup_layer (r, "layerId");
   if (! layer)
     return FALSE;
+  if (g_str_equal (cmd, "text.update"))
+    return change_text (r, layer);
+  if (g_str_equal (cmd, "select.maskBackground"))
+    return mask_background (r, layer);
   if (g_str_equal (cmd, "opacity.begin"))
     {
       doc->opacity_layer = layer;
@@ -1403,7 +1830,7 @@ dispatch (Request    *r,
       json_object_set_string_member (r->data, "gimpVersion", GIMP_VERSION);
       return TRUE;
     }
-  if (g_str_equal (r->command, "document.open"))
+  if (g_str_equal (r->command, "document.open") || g_str_equal (r->command, "document.importImage"))
     return open_document (r);
   if (g_str_equal (r->command, "document.create"))
     return create_document (r);
@@ -1427,10 +1854,16 @@ dispatch (Request    *r,
     return read_rect (r);
   if (g_str_equal (r->command, "layer.thumbnail"))
     return read_thumbnail (r);
-  if (g_str_equal (r->command, "document.saveCopy"))
+  if (g_str_equal (r->command, "document.saveCopy") ||
+      g_str_equal (r->command, "document.exportImage") ||
+      g_str_equal (r->command, "image.setResolution"))
     {
       if (r->doc->interaction)
         return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
+      if (g_str_equal (r->command, "document.exportImage"))
+        return export_image (r);
+      if (g_str_equal (r->command, "image.setResolution"))
+        return set_resolution (r);
       return save_copy (r);
     }
 

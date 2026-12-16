@@ -21,6 +21,13 @@ export interface FilterNode {
   properties: FilterProperties;
 }
 
+export interface LayerTextInfo {
+  content: string;
+  font: string;
+  fontSize: number;
+  colorHex: string;
+}
+
 export interface LayerNode {
   id: string;
   name: string;
@@ -38,8 +45,17 @@ export interface LayerNode {
   maskLockContent: boolean;
   maskApplied?: boolean;
   showMask?: boolean;
+  text?: LayerTextInfo;
   filters: FilterNode[];
   children: LayerNode[];
+}
+
+export interface SelectionSummary {
+  empty: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface HistorySummary {
@@ -64,17 +80,32 @@ export interface DocumentSnapshot {
   revision: number;
   path: string;
   name: string;
+  imported?: boolean;
   width: number;
   height: number;
   resolutionX?: number;
   resolutionY?: number;
   precision: string;
   colorProfile?: ColorProfileSummary;
+  selection?: SelectionSummary;
   dirty: boolean;
   dirtyCount: number;
   warnings: string[];
   history: HistorySummary;
   layers: LayerNode[];
+}
+
+export interface RecoveryEntry {
+  docKey: string;
+  displayName: string;
+  sourcePath: string;
+  revision: number;
+  width: number;
+  height: number;
+  savedAtMs: number;
+  generation: number;
+  checkpointPath: string;
+  sha256: string;
 }
 
 export interface ProtocolError {
@@ -269,6 +300,27 @@ export async function saveWorkspacePrefs(
   prefs: WorkspacePrefs
 ): Promise<WorkspacePrefs> {
   return invoke<WorkspacePrefs>("save_workspace_prefs", { prefs });
+}
+
+export async function listRecoverable(): Promise<RecoveryEntry[]> {
+  return invoke<RecoveryEntry[]>("recovery_list");
+}
+
+export async function discardRecovery(docKey: string): Promise<void> {
+  return invoke<void>("recovery_discard", { docKey });
+}
+
+export async function saveRecoveryCheckpoint(params: {
+  document: string;
+  incarnation: number;
+  docKey: string;
+  displayName: string;
+  sourcePath: string;
+  revision: number;
+  width: number;
+  height: number;
+}): Promise<RecoveryEntry> {
+  return invoke<RecoveryEntry>("recovery_checkpoint", params);
 }
 
 export async function getWorkerStatus(): Promise<WorkerStatus> {

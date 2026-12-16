@@ -5,7 +5,16 @@ import {
   readProjectionTile,
 } from "../protocol";
 
-export type ActiveTool = "move" | "brush" | "hand" | "zoom";
+export type ActiveTool =
+  | "move"
+  | "rect-select"
+  | "wand"
+  | "brush"
+  | "text"
+  | "hand"
+  | "zoom";
+
+export type InspectionBackdrop = "checker" | "white" | "black" | "garment";
 
 export interface ViewportState {
   zoom: number;
@@ -35,6 +44,9 @@ export interface CanvasCallbacks {
   onStrokeCommit: () => Promise<void>;
   onStrokeCancel: () => Promise<void>;
   onMoveCommit: (dx: number, dy: number) => Promise<void>;
+  onRectSelect: (x: number, y: number, w: number, h: number) => Promise<void>;
+  onWandSelect: (x: number, y: number) => Promise<void>;
+  onPlaceText: (x: number, y: number) => Promise<void>;
 }
 
 interface CachedTile {
@@ -75,8 +87,14 @@ precision highp float;
 in vec2 v_uv;
 uniform vec2 u_docSize;
 uniform float u_zoom;
+uniform int u_backdropMode;
+uniform vec3 u_backdropColor;
 out vec4 outColor;
 void main() {
+  if (u_backdropMode == 1) {
+    outColor = vec4(u_backdropColor, 1.0);
+    return;
+  }
   vec2 screenPx = v_uv * u_docSize * u_zoom;
   vec2 cell = floor(screenPx / 10.0);
   float odd = mod(cell.x + cell.y, 2.0);
@@ -165,8 +183,17 @@ export class TileCanvasController {
   } | null = null;
 
   private tool: ActiveTool = "brush";
+  private backdrop: InspectionBackdrop = "checker";
+  private garmentHex = "#2d4a3e";
   private brushSize = 24;
   private spaceHeld = false;
+  private selectionRect: { x: number; y: number; width: number; height: number } | null = null;
+  private isRectSelecting = false;
+  private rectSelectPointerId: number | null = null;
+  private rectStartDocX = 0;
+  private rectStartDocY = 0;
+  private rectCurDocX = 0;
+  private rectCurDocY = 0;
 
   private zoom = 1.0;
   private panX = 0;
@@ -315,6 +342,19 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public setBackdrop(mode: InspectionBackdrop, garmentHex?: string): void {
+    this.backdrop = mode;
+    if (garmentHex) this.garmentHex = garmentHex;
+    this.scheduleDraw();
+  }
+
+  public setSelectionRect(
+    rect: { x: number; y: number; width: number; height: number } | null
+  ): void {
+    this.selectionRect = rect;
+    this.scheduleDraw();
+  }
+
   public setBrushSize(size: number): void {
     this.brushSize = size;
     this.scheduleDraw();
@@ -340,18 +380,24 @@ export class TileCanvasController {
   public setDocument(doc: DocumentSnapshot | null, fitToView: boolean): void {
     const prevInc = this.doc?.incarnation ?? null;
     const prevDoc = this.doc?.document ?? null;
+    const prevW = this.doc?.width ?? null;
+    const prevH = this.doc?.height ?? null;
     const changedDoc =
       !doc || doc.document !== prevDoc || doc.incarnation !== prevInc;
+    const changedSize =
+      !changedDoc && !!doc && (doc.width !== prevW || doc.height !== prevH);
 
     this.doc = doc;
-    if (changedDoc) {
+    if (changedDoc || changedSize) {
       this.clearAllTiles();
       this.docGeneration += 1;
-      this.provisionalStroke = [];
-      if (doc && fitToView) {
-        this.fitToViewport();
-      } else {
-        this.emitViewport();
+      if (changedDoc) {
+        this.provisionalStroke = [];
+        if (doc && fitToView) {
+          this.fitToViewport();
+        } else {
+          this.emitViewport();
+        }
       }
       this.requestVisibleTiles();
       this.scheduleDraw();
@@ -499,6 +545,8 @@ export class TileCanvasController {
       this.glCanvas.style.cursor = "grab";
     } else if (this.tool === "move") {
       this.glCanvas.style.cursor = "move";
+    } else if (this.tool === "text") {
+      this.glCanvas.style.cursor = "text";
     } else if (this.tool === "zoom") {
       this.glCanvas.style.cursor = "zoom-in";
     } else {
@@ -561,6 +609,38 @@ export class TileCanvasController {
         // ignore
       }
       this.scheduleDraw();
+      return;
+    }
+
+    if (this.tool === "rect-select" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.isRectSelecting = true;
+      this.rectSelectPointerId = ev.pointerId;
+      this.rectStartDocX = pt.x;
+      this.rectStartDocY = pt.y;
+      this.rectCurDocX = pt.x;
+      this.rectCurDocY = pt.y;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.tool === "wand" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y));
+      return;
+    }
+
+    if (this.tool === "text" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      void this.callbacks.onPlaceText(Math.round(pt.x), Math.round(pt.y));
       return;
     }
 
@@ -641,6 +721,14 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
+      this.rectCurDocX = pt.x;
+      this.rectCurDocY = pt.y;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
     if (
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
@@ -714,6 +802,25 @@ export class TileCanvasController {
       this.scheduleDraw();
       if (dx !== 0 || dy !== 0) {
         void this.callbacks.onMoveCommit(dx, dy);
+      }
+      return;
+    }
+
+    if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
+      this.isRectSelecting = false;
+      this.rectSelectPointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      const x = Math.round(Math.min(this.rectStartDocX, this.rectCurDocX));
+      const y = Math.round(Math.min(this.rectStartDocY, this.rectCurDocY));
+      const w = Math.round(Math.abs(this.rectCurDocX - this.rectStartDocX));
+      const h = Math.round(Math.abs(this.rectCurDocY - this.rectStartDocY));
+      this.scheduleDraw();
+      if (w >= 2 && h >= 2) {
+        void this.callbacks.onRectSelect(x, y, w, h);
       }
       return;
     }
@@ -1123,7 +1230,7 @@ export class TileCanvasController {
 
     gl.bindVertexArray(this.quadVao);
 
-    // 1. Transparency checkerboard within document bounds
+    // 1. Transparency checkerboard or view-only inspection backdrop within document bounds
     gl.disable(gl.BLEND);
     gl.useProgram(this.checkerProg);
     gl.uniform4f(
@@ -1147,6 +1254,23 @@ export class TileCanvasController {
       gl.getUniformLocation(this.checkerProg, "u_zoom"),
       this.zoom * this.dpr
     );
+    if (this.backdrop === "checker") {
+      gl.uniform1i(gl.getUniformLocation(this.checkerProg, "u_backdropMode"), 0);
+      gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), 0, 0, 0);
+    } else {
+      gl.uniform1i(gl.getUniformLocation(this.checkerProg, "u_backdropMode"), 1);
+      if (this.backdrop === "white") {
+        gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), 1, 1, 1);
+      } else if (this.backdrop === "black") {
+        gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), 0, 0, 0);
+      } else {
+        const hex = this.garmentHex.replace(/^#/, "");
+        const r = parseInt(hex.slice(0, 2), 16) / 255 || 0.18;
+        const g = parseInt(hex.slice(2, 4), 16) / 255 || 0.29;
+        const b = parseInt(hex.slice(4, 6), 16) / 255 || 0.24;
+        gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), r, g, b);
+      }
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 2. Real GIMP projection tiles blended over checkerboard
@@ -1261,6 +1385,41 @@ export class TileCanvasController {
       }
       ctx.stroke();
       ctx.restore();
+    }
+
+    // Active selection bounds outline (high-contrast double dash)
+    const drawMarquee = (rx: number, ry: number, rw: number, rh: number) => {
+      const sx = this.panX + rx * this.zoom;
+      const sy = this.panY + ry * this.zoom;
+      const sw = rw * this.zoom;
+      const sh = rh * this.zoom;
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 5]);
+      ctx.lineDashOffset = 0;
+      ctx.strokeRect(sx + 0.5, sy + 0.5, sw, sh);
+      ctx.strokeStyle = "#F1F3F5";
+      ctx.lineDashOffset = 5;
+      ctx.strokeRect(sx + 0.5, sy + 0.5, sw, sh);
+      ctx.restore();
+    };
+
+    if (this.selectionRect && this.selectionRect.width > 0 && this.selectionRect.height > 0) {
+      drawMarquee(
+        this.selectionRect.x,
+        this.selectionRect.y,
+        this.selectionRect.width,
+        this.selectionRect.height
+      );
+    }
+    if (this.isRectSelecting) {
+      drawMarquee(
+        Math.min(this.rectStartDocX, this.rectCurDocX),
+        Math.min(this.rectStartDocY, this.rectCurDocY),
+        Math.abs(this.rectCurDocX - this.rectStartDocX),
+        Math.abs(this.rectCurDocY - this.rectStartDocY)
+      );
     }
 
     // Brush size outline + center indicator

@@ -72,14 +72,24 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
   "revision": 0,
   "path": "/abs/path/f0.xcf",
   "name": "f0.xcf",
+  "imported": false,
   "width": 1024,
   "height": 768,
+  "resolutionX": 300.0,
+  "resolutionY": 300.0,
   "precision": "u8-non-linear",
   "colorProfile": {
     "name": "GIMP built-in sRGB",
     "isRgb": true,
     "isLinear": false,
     "isBuiltin": true
+  },
+  "selection": {
+    "empty": true,
+    "x": 0,
+    "y": 0,
+    "width": 0,
+    "height": 0
   },
   "dirty": false,
   "dirtyCount": 0,
@@ -97,6 +107,7 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
       "id": "layer-4",
       "name": "Subject",
       "kind": "layer",
+      "mode": "normal",
       "offsetX": 180,
       "offsetY": 120,
       "width": 512,
@@ -107,6 +118,8 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
       "hasMask": true,
       "maskId": "mask-5",
       "maskLockContent": false,
+      "maskApplied": true,
+      "showMask": false,
       "filters": [
         {
           "id": "filter-1",
@@ -127,17 +140,22 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 
 - Item IDs derive from native GIMP IDs (`"layer-<gimp_item_id>"`, `"mask-<gimp_item_id>"`, `"filter-<gimp_drawable_filter_id>"`) so handles stay stable across reorders, snapshots, and undo/redo within a document incarnation.
 - `dirtyRegions` is an array of `{"x": int, "y": int, "width": int, "height": int}` in image coordinates captured from `GimpProjection::update` during the command.
+- Editable text layers (`kind: "text"`) include `"text": { "content": string, "font": string, "fontSize": number, "colorHex": "#rrggbb" }`.
 
-## Supported Commands (M1.3 + M2: 38 Commands)
+## Supported Commands (M1.3 + M2 + M3: 51 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
 | `session.ping` | `{}` | `{ pong: true, protocol: 1, gimpVersion }` |
 | `document.create` | `{ name?, width, height, precision?, background?, resolutionX?, resolutionY? }` | `{ document, incarnation, revision, snapshot }` |
 | `document.open` | `{ path }` | `{ document, incarnation, revision, snapshot }` |
+| `document.importImage` | `{ path }` (`.png`, `.jpg`/`.jpeg`, `.webp` via in-process GEGL) | `{ document, incarnation, revision, snapshot }` (`snapshot.imported: true`, `snapshot.path: ""`) |
+| `document.exportImage` | `{ destPath, format: "png"\|"jpeg"\|"webp", quality?, matteHex?, bitDepth? }` | `{ destPath, format, width, height, resolutionX, resolutionY, hasAlpha, bytes }` (atomic sibling temp + `fsync`, PNG `pHYs` DPI chunk, view overlays excluded, dirty/undo unchanged) |
 | `document.snapshot` | `{}` | `{ snapshot }` |
 | `document.saveCopy` | `{ destPath }` | `{ destPath, snapshot }` |
 | `document.close` | `{}` | `{ closed: true }` |
+| `image.setResolution` | `{ resolutionX, resolutionY }` (`1..=2400`) | `{ snapshot }` (pixels untouched) |
+| `image.resizeCanvas` | `{ width, height, offsetX?, offsetY? }` (centers existing content if offsets omitted) | `{ snapshot, dirtyRegions }` |
 | `layer.create` | `{ name?, kind?: "layer"\|"group", fill?: "transparent"\|"white"\|"black", parentId?, position? }` | `{ layerId, snapshot, dirtyRegions }` |
 | `layer.duplicate` | `{ layerId }` | `{ layerId, snapshot, dirtyRegions }` |
 | `layer.delete` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
@@ -145,9 +163,18 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 | `layer.reorder` | `{ layerId, parentId?, position }` | `{ snapshot, dirtyRegions }` |
 | `layer.setMode` | `{ layerId, mode }` | `{ snapshot, dirtyRegions }` |
 | `layer.translate` | `{ layerId, dx, dy }` | `{ snapshot, dirtyRegions }` |
+| `layer.alignCenter` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
 | `layer.setVisibility` | `{ layerId, visible }` | `{ snapshot, dirtyRegions }` |
 | `layer.setLockContent` | `{ layerId, component: "layer"\|"mask", locked }` | `{ snapshot, dirtyRegions }` |
 | `layer.thumbnail` | `{ layerId, component: "layer"\|"mask", maxSize? }` | `{ layerId, component, width, height, stride, format: "RGBA8", revision }` + **raw RGBA8 binary payload** |
+| `text.create` | `{ content, font?, fontSize?, colorHex?, x?, y?, name? }` | `{ layerId, snapshot, dirtyRegions }` (single undo step, native `GimpTextLayer`) |
+| `text.update` | `{ layerId, content?, font?, fontSize?, colorHex? }` | `{ snapshot, dirtyRegions }` (keeps `GimpTextLayer` live & editable) |
+| `select.rect` | `{ x, y, width, height, mode?: "replace"\|"add"\|"subtract"\|"intersect", feather? }` | `{ snapshot, dirtyRegions }` |
+| `select.contiguous` | `{ layerId?, x, y, threshold?, sampleMerged?, antialias?, mode? }` | `{ snapshot, dirtyRegions }` |
+| `select.all` | `{}` | `{ snapshot, dirtyRegions }` |
+| `select.clear` | `{}` | `{ snapshot, dirtyRegions }` |
+| `select.invert` | `{}` | `{ snapshot, dirtyRegions }` |
+| `select.maskBackground` | `{ layerId }` | `{ maskId, snapshot, dirtyRegions }` (1 undo step: inverted selection → mask + clears selection) |
 | `mask.add` | `{ layerId, init?: "white"\|"black"\|"alpha" }` | `{ maskId, snapshot, dirtyRegions }` |
 | `mask.delete` | `{ layerId, apply?: bool }` | `{ snapshot, dirtyRegions }` |
 | `mask.setShow` | `{ layerId, show: bool }` | `{ snapshot, dirtyRegions }` |
