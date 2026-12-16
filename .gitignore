@@ -17,3 +17,6 @@ target/
 modernization/tests/out/
 modernization/benchmarks/out/
 *.log
+__pycache__/
+*.pyc
+app/tests/gimpdir/pluginrc

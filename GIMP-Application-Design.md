@@ -905,7 +905,7 @@ The source review covers selected upstream files on a fixed public tag. It estab
 
 ## 22. M0 local discovery and evidence
 
-**Recorded:** 16 December 2026 · **Status:** Source discovery complete; native build and upstream test execution blocked on missing local native dependencies (none installed during M0).
+**Recorded:** 16 December 2026 · **Status:** M0 source discovery, macOS reference build, and upstream test baseline complete (19/19 passing). Ready for M1.1–M1.2 console-linked harness.
 
 ### Local checkout identity [observed]
 
@@ -929,18 +929,17 @@ All four M0 editing flows exist inside `console_libapps` (`app/meson.build:79-11
 | **4. Live filter → reopen → revise** | `GimpDrawableFilter` (`app/core/gimpdrawablefilter.h`, `.c:245-466, 1188-1332, 1394-1985`), `GimpDrawableFilterMask` (`app/core/gimpdrawablefiltermask.c`), `gimp_drawable_get_filters` / `gimp_drawable_merge_filter` (`app/core/gimpdrawable-filters.c`), `gimp_image_undo_push_filter_{add,remove,reorder,modified}` (`app/core/gimpimage-undo-push.c`), `GimpOperationConfig` sync (`app/operations/gimp-operation-config.c`), XCF v22+ layer effects & v26+ channel effects (`app/xcf/xcf-save.c:868-973, 2091-2357`, `app/xcf/xcf-load.c:1701-1787, 3418-3602, 4290-4371`). | `GimpFilterTool` (`app/tools/gimpfiltertool.c:571-618, 1125-1419, 2065-2253`) manages temporary preview swap during revision, split preview UI, and tool-level eligibility checks. | **Four concrete upstream traps:** (1) `xcf_save_layer` silently skips filters with `mask == NULL` (`xcf-save.c:2142-2144`), and `gimp_drawable_filter_commit(..., TRUE, ...)` (`:1246-1305`) does **not** freeze the mask or push undo—adapter must execute `undo_push_filter_add` + `apply` + `commit(TRUE)` + `layer_mask_freeze` as one transaction. (2) Missing/disallowed/version-mismatched GEGL ops are discarded on XCF load with `gimp_message(..., GIMP_MESSAGE_WARNING)` (`xcf-load.c:4297-4340`), not a fatal `GError`—adapter must capture messages to force protected-open. (3) `gimp_drawable_filter_update()` resets unspecified props and returns `(*error != NULL)` (inverted boolean! `gimpdrawablefilter.c:1129`), and its PDB caller swaps composite mode/space args (`drawable-filter-cmds.c:348-366`)—do not use blindly. (4) `GimpDrawableFilterUndo` omits `clip` (`gimpdrawablefilterundo.c:122-150`); XCF serializes double GEGL params as 32-bit `gfloat` (`xcf-save.c:928-930`). |
 | **Display & projection parity** | `GimpProjection` (`app/core/gimpprojection.c:309-374, 503-655, 686-908`) lazily allocates its `GeglBuffer`, aligns damage to 32×32 chunks, validates via `GimpTileHandlerValidate` on the owning GLib main thread, and emits `update(now, x, y, w, h)`. | `GimpDisplayShell` (`app/display/gimpdisplayshell-render.c:48-532`, `gimpdisplayshell-profile.c:104-235`, `libgimpwidgets/gimpwidgetsutils.c:783-1056`) adds device/view scaling, `GEGL_ABYSS_CLAMP` vs `NONE`, monitor ICC profile & soft-proofing transforms, gamut warning, display filters, Cairo ARGB32 cache, and checkerboard backdrop. | `gegl_buffer_get` on the projection can trigger lazy tile validation and mutate handler dirty regions (`app/gegl/gimptilehandlervalidate.c:227-324`). Serialize all document mutations and projection reads on the owning GLib main thread, copy bytes into transport-owned buffers, and treat `update(now=FALSE)` as damage notice only. |
 
-### Build environment & upstream test evidence [observed]
+### Build & test evidence [observed]
 
-- **Host:** macOS 27.0.1 (`aarch64 darwin`), Meson `1.12.1`, Ninja, Apple Clang `21.0.0`, `pkg-config 3.0.10`, `rustc`/`cargo`, `node`/`npm`/`pnpm`. No stock `/Applications/GIMP*.app` installed.
-- **Isolated Meson probe (`meson setup` into scratch dir):** Configured toolchain and Apple frameworks cleanly; stopped at `babl-0.1 >= 0.1.118` (missing).
-- **Satisfied mandatory deps:** `atk` (2.62.0.1), `cairo` (1.18.6), `freetype2`, `gdk-pixbuf-2.0` (2.44.8), `glib`/`gio`/`gobject` (2.90.1), `gtk+-3.0` (3.24.52), `harfbuzz` (15.0.0 — verified compiled with `graphite2` shaper required by `meson.build:512-532`), `lcms2` (2.19), `fribidi`, `pango`/`pangocairo`/`pangoft2` (1.58.2), `librsvg-2.0` (2.63.3), `libtiff-4`, `libpng`, `zlib`, `bzip2`, `liblzma`, `shared-mime-info`, plus keg-only `libarchive` (3.8.10).
-- **Missing mandatory deps (not installed in M0):** `babl` (`>=0.1.118`; Homebrew has `0.1.128`), `gegl` (`>=0.4.66`; Homebrew `0.4.72`), `exiv2` (`>=0.27.4`; Homebrew `0.28.9`), `gexiv2` (see landmine below), `gobject-introspection`, `json-glib`, `libmypaint`, `mypaint-brushes`, `appstream`, and `glib-networking` (currently `GDummyTlsBackend`, `supports_tls=0`; required by `meson.build:700-702`).
-- **macOS `gexiv2` version landmine [verified]:** `meson.build:471-473` enforces `gexiv2 >= 0.14.0, < 0.15.0`, whereas Homebrew ships `gexiv2 0.16.2`. Upstream already provides the exact compatibility patch in-tree at `build/macos/patches/0001-build-macos-Do-not-require-gexiv2-0.14-on-homebrew.patch`.
-- **Discoverable test suites [verified, not yet executed]:**
-  - `app/tests/meson.build`: `core`, `gimpidtable`, `xcf` (note: all three link `libapp_dep` + `apptests_links` including GTK/GUI libraries, so they do **not** verify console-only linkage), plus Python `save-and-export` via `gimp_exe`.
-  - `app/config/meson.build`: `app-config`.
-  - `libgimp/tests/meson.build`: 7 Python + 7 C tests (`color-parser`, `constants`, `export-options`, `image`, `palette`, `selection-float`, `unit`).
-  - `app/tests/uitests/meson.build`: 13 Linux-only mutter/AT-SPI/dogtail UI tests (unavailable on macOS).
+- **Host:** macOS 27.0.1 (`aarch64 darwin`), Meson `1.12.1`, Ninja `1.13.2`, Apple Clang `21.0.0`, `pkg-config 3.0.11`, `rustc`/`cargo`, `node`/`npm`/`pnpm`.
+- **Dependencies installed via Homebrew (authorized after M0):** `babl` (`0.1.128`), `gegl` (`0.4.72`), `exiv2` (`0.28.9`), `gexiv2` (`0.16.2`), `gobject-introspection` (`1.86.0`), `json-glib` (`1.10.8`), `libmypaint` (`1.6.1`), `mypaint-brushes` (`2.0.2`), `appstream` (`1.2.3`), `glib-networking` (`2.90.1`), `poppler` (`26.12.0` + `poppler-data 0.4.12`), `iso-codes` (`4.20.1`), `pygobject3` (`3.58.2`, Python 3.15). Plus keg-only `libarchive` (`3.8.10`) and `gettext`.
+- **Minimal build-portability patch applied:** Upstream's `build/macos/patches/0001-build-macos-Do-not-require-gexiv2-0.14-on-homebrew.patch` adapted to accept either `gexiv2 >=0.14.0, <0.15.0` or `gexiv2-0.16 >=0.16.0` (preserving Linux/Windows compatibility), plus guarding `INSTALL.in` generation with `fs.exists('INSTALL.in')` for tarball-derived Git checkouts.
+- **Reference build (`_build-ref`):** Configured with `-Dcheck-update=no -Denable-console-bin=true -Dgimpdir=GIMP-next-ref -Drelocatable-bundle=no`; compiled all **2,671 Ninja targets** cleanly in **1m 59s** (including `app/gimp-3.2` and `app/gimp-console-3.2`).
+- **Upstream test results (`meson test -C _build-ref`):** **19 / 19 passed, 0 failed, 0 skipped** in **1m 55s**:
+  - `app`: `core` (23.86s), `gimpidtable` (0.31s), `xcf` (1.21s), `app-config` (0.39s), `save-and-export` (6.27s)
+  - `libgimp` (C + Python 3 pairs): `color-parser`, `constants`, `export-options`, `image`, `palette`, `selection-float`, `unit` (all OK)
+  - Not run on macOS: `app/tests/uitests` (13 Linux-only mutter/AT-SPI/dogtail tests).
+  - Note: `app/tests` (`core`, `gimpidtable`, `xcf`) link `libapp_dep` + `apptests_links` (including GTK/GUI libraries), so console-only linkage still awaits verification in M1.1–M1.2.
 
 ### Ranked risk list (M1 falsification targets)
 

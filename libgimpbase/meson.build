@@ -132,6 +132,7 @@ libgimpbase = library('gimpbase-' + gimp_api_version,
   c_args: [
     '-DG_LOG_DOMAIN="LibGimpBase"',
     '-DGIMP_BASE_COMPILATION',
+    '-Wno-deprecated-declarations',
   ],
   vs_module_defs: libgimpbase_def,
   install: true,
