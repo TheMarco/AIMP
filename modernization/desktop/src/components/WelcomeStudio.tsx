@@ -1,0 +1,352 @@
+import React from "react";
+import {
+  ArrowCounterClockwise,
+  ClockCounterClockwise,
+  FileImage,
+  FolderOpen,
+  Images,
+  Plus,
+  Sparkle,
+  Stack,
+} from "@phosphor-icons/react";
+import appIconUrl from "../assets/app-icon.png";
+import { SupportedLocale, formatDateTime, formatDimensions } from "../i18n";
+import { DefaultFixtures, RecentDocument, RecoveryEntry } from "../protocol";
+import { CreateDocumentRequest } from "./NewDocumentDialog";
+
+interface WelcomeStudioProps {
+  locale: SupportedLocale;
+  busy: boolean;
+  fixtures: DefaultFixtures | null;
+  recentFiles: RecentDocument[];
+  recoverable: RecoveryEntry[];
+  onQuickCreate: (req: CreateDocumentRequest) => void;
+  onOpenNewDialog: () => void;
+  onBrowseOpen: () => void;
+  onOpenPath: (path: string) => void;
+  onOpenRecovery: (entry: RecoveryEntry, alsoOpenSource: boolean) => void;
+  onDiscardRecovery: (docKey: string) => void;
+  onOpenBatch: () => void;
+  onOpenShortcuts: () => void;
+}
+
+interface QuickPreset {
+  id: string;
+  title: string;
+  subtitle: string;
+  aspect: string;
+  req: CreateDocumentRequest;
+}
+
+const QUICK_PRESETS: QuickPreset[] = [
+  {
+    id: "4k",
+    title: "4K Studio",
+    subtitle: "3840 × 2160 · 8-bit",
+    aspect: "16 / 9",
+    req: {
+      name: "Untitled 4K",
+      width: 3840,
+      height: 2160,
+      resolutionX: 144,
+      resolutionY: 144,
+      precision: "u8-non-linear",
+      background: "transparent",
+      unit: "px",
+    },
+  },
+  {
+    id: "photo16",
+    title: "16-bit Photo",
+    subtitle: "3000 × 2000 · 300 DPI",
+    aspect: "3 / 2",
+    req: {
+      name: "Untitled Photo",
+      width: 3000,
+      height: 2000,
+      resolutionX: 300,
+      resolutionY: 300,
+      precision: "u16-non-linear",
+      background: "white",
+      unit: "px",
+    },
+  },
+  {
+    id: "square",
+    title: "Square Asset",
+    subtitle: "1080 × 1080 · Transparent",
+    aspect: "1 / 1",
+    req: {
+      name: "Untitled Asset",
+      width: 1080,
+      height: 1080,
+      resolutionX: 144,
+      resolutionY: 144,
+      precision: "u8-non-linear",
+      background: "transparent",
+      unit: "px",
+    },
+  },
+  {
+    id: "poster",
+    title: "Print A4",
+    subtitle: "2480 × 3508 · 300 DPI",
+    aspect: "210 / 297",
+    req: {
+      name: "Untitled Poster",
+      width: 2480,
+      height: 3508,
+      resolutionX: 300,
+      resolutionY: 300,
+      precision: "u16-non-linear",
+      background: "white",
+      unit: "px",
+    },
+  },
+];
+
+export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
+  locale,
+  busy,
+  fixtures,
+  recentFiles,
+  recoverable,
+  onQuickCreate,
+  onOpenNewDialog,
+  onBrowseOpen,
+  onOpenPath,
+  onOpenRecovery,
+  onDiscardRecovery,
+  onOpenBatch,
+  onOpenShortcuts,
+}) => {
+  return (
+    <div className="welcome-studio">
+      <div className="welcome-shell">
+        {/* Left column: Identity + Instant Start Presets */}
+        <div className="welcome-primary">
+          <div className="welcome-brand-row">
+            <img
+              src={appIconUrl}
+              alt="GIMP-next icon"
+              className="welcome-app-icon"
+              width={56}
+              height={56}
+            />
+            <div>
+              <h1 className="welcome-title">GIMP-next</h1>
+              <p className="welcome-subtitle">
+                Non-destructive XCF studio powered by GIMP 3.2.8
+              </p>
+            </div>
+          </div>
+
+          <div className="welcome-cta-row">
+            <button
+              type="button"
+              className="studio-cta-primary"
+              disabled={busy}
+              onClick={onOpenNewDialog}
+            >
+              <Plus size={15} weight="bold" />
+              <span>New Document</span>
+              <kbd>⌘N</kbd>
+            </button>
+            <button
+              type="button"
+              className="studio-cta-secondary"
+              disabled={busy}
+              onClick={onBrowseOpen}
+            >
+              <FolderOpen size={15} weight="regular" />
+              <span>Open or Import</span>
+              <kbd>⌘O</kbd>
+            </button>
+            <button
+              type="button"
+              className="studio-cta-ghost"
+              disabled={busy}
+              onClick={onOpenBatch}
+            >
+              <Images size={15} weight="regular" />
+              <span>Batch Export</span>
+            </button>
+          </div>
+
+          <div className="welcome-section">
+            <div className="welcome-section-head">
+              <h2>Quick Canvas</h2>
+              <span className="welcome-hint">One-click creation</span>
+            </div>
+            <div className="preset-grid">
+              {QUICK_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="preset-card"
+                  disabled={busy}
+                  onClick={() => onQuickCreate(p.req)}
+                >
+                  <div className="preset-preview-stage">
+                    <div
+                      className={`preset-canvas-frame ${
+                        p.req.background === "transparent" ? "is-checker" : "is-paper"
+                      }`}
+                      style={{ aspectRatio: p.aspect }}
+                    />
+                  </div>
+                  <div className="preset-meta">
+                    <span className="preset-name">{p.title}</span>
+                    <span className="preset-dims tabular">{p.subtitle}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="welcome-drop-hint">
+            <FileImage size={15} weight="regular" />
+            <span>
+              Drop <strong>.xcf</strong>, <strong>.png</strong>, <strong>.tiff</strong>,{" "}
+              <strong>.jpg</strong>, or <strong>.webp</strong> anywhere to open ·{" "}
+              <kbd>⌘K</kbd> commands ·{" "}
+              <button type="button" className="inline-link-btn" onClick={onOpenShortcuts}>
+                <kbd>?</kbd> shortcuts
+              </button>
+            </span>
+          </div>
+        </div>
+
+        {/* Right column: Recovery & Recent Projects */}
+        <aside className="welcome-sidebar" aria-label="Recent and recoverable projects">
+          {recoverable.length > 0 && (
+            <div className="welcome-card welcome-recovery-card">
+              <div className="welcome-section-head">
+                <h2>
+                  <ArrowCounterClockwise size={14} weight="bold" /> Recover Unsaved Work
+                </h2>
+                <span className="pill-badge pill-warn">{recoverable.length}</span>
+              </div>
+              <div className="welcome-list">
+                {recoverable.map((rec) => (
+                  <div key={rec.docKey} className="welcome-recovery-row">
+                    <div className="welcome-row-info">
+                      <strong>{rec.displayName}</strong>
+                      <span className="tabular">
+                        {formatDimensions(locale, rec.width, rec.height)} · rev {rec.revision} ·{" "}
+                        {formatDateTime(locale, rec.savedAtMs)}
+                      </span>
+                      {rec.sourceChangedExternally && (
+                        <span className="welcome-ext-note">
+                          Original changed on disk — open both to compare
+                        </span>
+                      )}
+                    </div>
+                    <div className="welcome-row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={busy}
+                        onClick={() => onOpenRecovery(rec, false)}
+                      >
+                        Recover
+                      </button>
+                      {rec.sourceChangedExternally && rec.sourceExists && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={busy}
+                          onClick={() => onOpenRecovery(rec, true)}
+                        >
+                          Open Both
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => onDiscardRecovery(rec.docKey)}
+                      >
+                        Discard
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="welcome-card">
+            <div className="welcome-section-head">
+              <h2>
+                <ClockCounterClockwise size={14} weight="regular" /> Recent Projects
+              </h2>
+            </div>
+            {recentFiles.length > 0 ? (
+              <div className="welcome-list">
+                {recentFiles.slice(0, 6).map((rf) => (
+                  <button
+                    key={rf.path}
+                    type="button"
+                    className="welcome-recent-row"
+                    disabled={busy}
+                    onClick={() => onOpenPath(rf.path)}
+                    title={rf.path}
+                  >
+                    <Stack size={15} weight="regular" className="welcome-row-icon" />
+                    <div className="welcome-row-info">
+                      <strong>{rf.name}</strong>
+                      <span className="truncate">{rf.path}</span>
+                    </div>
+                    <span className="welcome-row-time tabular">
+                      {formatDateTime(locale, rf.lastOpenedMs)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="welcome-empty-note">
+                No recent documents yet. Create a quick canvas or open an existing XCF project.
+              </p>
+            )}
+          </div>
+
+          {fixtures && (
+            <div className="welcome-card welcome-samples-card">
+              <div className="welcome-section-head">
+                <h2>
+                  <Sparkle size={14} weight="regular" /> Reference Workspaces
+                </h2>
+              </div>
+              <div className="welcome-sample-actions">
+                <button
+                  type="button"
+                  className="welcome-sample-btn"
+                  disabled={busy}
+                  onClick={() => onOpenPath(fixtures.f0Path)}
+                >
+                  <Stack size={15} weight="regular" />
+                  <div>
+                    <strong>Open F0 Layered Sample</strong>
+                    <span>Masked subject + live blur filter</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="welcome-sample-btn"
+                  disabled={busy}
+                  onClick={() => onOpenPath(fixtures.f0MissingOpPath)}
+                >
+                  <Stack size={15} weight="regular" />
+                  <div>
+                    <strong>Protected-Open Sample</strong>
+                    <span>Inspect missing GEGL op safety flow</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+};

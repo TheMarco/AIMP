@@ -79,6 +79,9 @@ done < <(otool -l "${APP_DIR}/Contents/MacOS/gimp-next-worker" | awk '/cmd LC_RP
 
 # Copy resources, icon, licenses, and recovery guidance
 cp "${DESKTOP_DIR}/src-tauri/icons/icon.png" "${APP_DIR}/Contents/Resources/icon.png"
+if [[ -f "${DESKTOP_DIR}/src-tauri/icons/AppIcon.icns" ]]; then
+  cp "${DESKTOP_DIR}/src-tauri/icons/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+fi
 cp "${REPO_ROOT}/COPYING" "${APP_DIR}/Contents/Resources/COPYING"
 cp "${REPO_ROOT}/LICENSE" "${APP_DIR}/Contents/Resources/LICENSE"
 cp "${REPO_ROOT}/modernization/packaging/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
@@ -96,6 +99,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>GIMP-next</string>
   <key>CFBundleExecutable</key>
   <string>gimp-next-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>org.gimpnext.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>

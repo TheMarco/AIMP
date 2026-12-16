@@ -217,7 +217,12 @@ export class TileCanvasController {
   private cropPointerId: number | null = null;
   private cropStartDocX = 0;
   private cropStartDocY = 0;
+  private cropMode: "create" | "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" = "create";
+  private cropOriginRect: CropRect | null = null;
+  private cropAspect: number | null = null;
   private cropRect: CropRect | null = null;
+  private snapGuideX: number | null = null;
+  private snapGuideY: number | null = null;
   private cloneSource: { x: number; y: number } | null = null;
   private draftPathPoints: Array<{ x: number; y: number }> = [];
 
@@ -413,6 +418,43 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public setCropAspect(ratio: number | null): void {
+    this.cropAspect = ratio;
+  }
+
+  private hitTestCropHandle(
+    clientX: number,
+    clientY: number
+  ): "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null {
+    if (!this.cropRect) return null;
+    const rect = this.glCanvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cx = this.panX + this.cropRect.x * this.zoom;
+    const cy = this.panY + this.cropRect.y * this.zoom;
+    const cw = this.cropRect.width * this.zoom;
+    const ch = this.cropRect.height * this.zoom;
+    const tol = 12;
+
+    const nearL = Math.abs(sx - cx) <= tol;
+    const nearR = Math.abs(sx - (cx + cw)) <= tol;
+    const nearT = Math.abs(sy - cy) <= tol;
+    const nearB = Math.abs(sy - (cy + ch)) <= tol;
+    const inX = sx >= cx - tol && sx <= cx + cw + tol;
+    const inY = sy >= cy - tol && sy <= cy + ch + tol;
+
+    if (nearL && nearT) return "nw";
+    if (nearR && nearT) return "ne";
+    if (nearL && nearB) return "sw";
+    if (nearR && nearB) return "se";
+    if (nearT && inX) return "n";
+    if (nearB && inX) return "s";
+    if (nearL && inY) return "w";
+    if (nearR && inY) return "e";
+    if (sx > cx && sx < cx + cw && sy > cy && sy < cy + ch) return "move";
+    return null;
+  }
+
   public setDraftPathPoints(pts: Array<{ x: number; y: number }>): void {
     this.draftPathPoints = pts;
     this.scheduleDraw();
@@ -500,7 +542,7 @@ export class TileCanvasController {
 
   public fitToViewport(): void {
     if (!this.doc) return;
-    const pad = 40;
+    const pad = 56;
     const availW = Math.max(120, this.cssWidth - pad * 2);
     const availH = Math.max(120, this.cssHeight - pad * 2);
     const scale = Math.min(availW / this.doc.width, availH / this.doc.height, 1.0);
@@ -644,6 +686,8 @@ export class TileCanvasController {
       this.moveStartDocY = pt.y;
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
+      this.snapGuideX = null;
+      this.snapGuideY = null;
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -683,11 +727,19 @@ export class TileCanvasController {
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
       const sx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
       const sy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
+      const hit = this.hitTestCropHandle(ev.clientX, ev.clientY);
       this.isCropping = true;
       this.cropPointerId = ev.pointerId;
       this.cropStartDocX = sx;
       this.cropStartDocY = sy;
-      this.cropRect = { x: sx, y: sy, width: 1, height: 1 };
+      if (hit && this.cropRect) {
+        this.cropMode = hit;
+        this.cropOriginRect = { ...this.cropRect };
+      } else {
+        this.cropMode = "create";
+        this.cropOriginRect = null;
+        this.cropRect = { x: sx, y: sy, width: 1, height: 1 };
+      }
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -811,8 +863,40 @@ export class TileCanvasController {
     }
 
     if (this.isMoving && ev.pointerId === this.movePointerId) {
-      this.moveDeltaX = Math.round(pt.x - this.moveStartDocX);
-      this.moveDeltaY = Math.round(pt.y - this.moveStartDocY);
+      let dx = Math.round(pt.x - this.moveStartDocX);
+      let dy = Math.round(pt.y - this.moveStartDocY);
+      this.snapGuideX = null;
+      this.snapGuideY = null;
+      if (!ev.altKey && this.doc && this.activeLayerBounds) {
+        const snapDoc = Math.max(3, 6 / Math.max(this.zoom, 0.25));
+        const b = this.activeLayerBounds;
+        const nextCx = b.x + dx + b.width * 0.5;
+        const nextCy = b.y + dy + b.height * 0.5;
+        const docCx = this.doc.width * 0.5;
+        const docCy = this.doc.height * 0.5;
+        if (Math.abs(nextCx - docCx) <= snapDoc) {
+          dx = Math.round(docCx - b.width * 0.5 - b.x);
+          this.snapGuideX = docCx;
+        } else if (Math.abs(b.x + dx) <= snapDoc) {
+          dx = -b.x;
+          this.snapGuideX = 0;
+        } else if (Math.abs(b.x + dx + b.width - this.doc.width) <= snapDoc) {
+          dx = this.doc.width - b.width - b.x;
+          this.snapGuideX = this.doc.width;
+        }
+        if (Math.abs(nextCy - docCy) <= snapDoc) {
+          dy = Math.round(docCy - b.height * 0.5 - b.y);
+          this.snapGuideY = docCy;
+        } else if (Math.abs(b.y + dy) <= snapDoc) {
+          dy = -b.y;
+          this.snapGuideY = 0;
+        } else if (Math.abs(b.y + dy + b.height - this.doc.height) <= snapDoc) {
+          dy = this.doc.height - b.height - b.y;
+          this.snapGuideY = this.doc.height;
+        }
+      }
+      this.moveDeltaX = dx;
+      this.moveDeltaY = dy;
       this.emitViewport();
       this.scheduleDraw();
       return;
@@ -829,15 +913,66 @@ export class TileCanvasController {
     if (this.isCropping && ev.pointerId === this.cropPointerId && this.doc) {
       const cx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
       const cy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
-      const x = Math.min(this.cropStartDocX, cx);
-      const y = Math.min(this.cropStartDocY, cy);
-      const width = Math.max(1, Math.abs(cx - this.cropStartDocX));
-      const height = Math.max(1, Math.abs(cy - this.cropStartDocY));
-      this.cropRect = { x, y, width, height };
+      if (this.cropMode === "create" || !this.cropOriginRect) {
+        let x = Math.min(this.cropStartDocX, cx);
+        let y = Math.min(this.cropStartDocY, cy);
+        let width = Math.max(1, Math.abs(cx - this.cropStartDocX));
+        let height = Math.max(1, Math.abs(cy - this.cropStartDocY));
+        if (this.cropAspect && width > 2 && height > 2) {
+          height = Math.max(1, Math.round(width / this.cropAspect));
+          if (cy < this.cropStartDocY) y = Math.max(0, this.cropStartDocY - height);
+          if (y + height > this.doc.height) height = Math.max(1, this.doc.height - y);
+        }
+        this.cropRect = { x, y, width, height };
+      } else {
+        const o = this.cropOriginRect;
+        const ddx = Math.round(pt.x) - this.cropStartDocX;
+        const ddy = Math.round(pt.y) - this.cropStartDocY;
+        let x1 = o.x;
+        let y1 = o.y;
+        let x2 = o.x + o.width;
+        let y2 = o.y + o.height;
+        if (this.cropMode === "move") {
+          const mx = Math.max(-o.x, Math.min(this.doc.width - (o.x + o.width), ddx));
+          const my = Math.max(-o.y, Math.min(this.doc.height - (o.y + o.height), ddy));
+          x1 = o.x + mx;
+          y1 = o.y + my;
+          x2 = x1 + o.width;
+          y2 = y1 + o.height;
+        } else {
+          if (this.cropMode.includes("w")) x1 = Math.max(0, Math.min(x2 - 4, o.x + ddx));
+          if (this.cropMode.includes("e")) x2 = Math.min(this.doc.width, Math.max(x1 + 4, o.x + o.width + ddx));
+          if (this.cropMode.includes("n")) y1 = Math.max(0, Math.min(y2 - 4, o.y + ddy));
+          if (this.cropMode.includes("s")) y2 = Math.min(this.doc.height, Math.max(y1 + 4, o.y + o.height + ddy));
+          if (this.cropAspect && (this.cropMode.length === 2)) {
+            const w = Math.max(4, x2 - x1);
+            const h = Math.max(4, Math.round(w / this.cropAspect));
+            if (this.cropMode.includes("n")) y1 = Math.max(0, y2 - h);
+            else y2 = Math.min(this.doc.height, y1 + h);
+          }
+        }
+        this.cropRect = { x: x1, y: y1, width: Math.max(4, x2 - x1), height: Math.max(4, y2 - y1) };
+      }
       this.callbacks.onCropRectChange(this.cropRect);
       this.emitViewport();
       this.scheduleDraw();
       return;
+    }
+
+    if (this.tool === "crop" && this.cropRect && !this.spaceHeld && !this.isPanning) {
+      const hoverHit = this.hitTestCropHandle(ev.clientX, ev.clientY);
+      this.glCanvas.style.cursor =
+        hoverHit === "nw" || hoverHit === "se"
+          ? "nwse-resize"
+          : hoverHit === "ne" || hoverHit === "sw"
+          ? "nesw-resize"
+          : hoverHit === "n" || hoverHit === "s"
+          ? "ns-resize"
+          : hoverHit === "e" || hoverHit === "w"
+          ? "ew-resize"
+          : hoverHit === "move"
+          ? "move"
+          : "crosshair";
     }
 
     if (
@@ -905,6 +1040,8 @@ export class TileCanvasController {
       const dy = this.moveDeltaY;
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
+      this.snapGuideX = null;
+      this.snapGuideY = null;
       try {
         this.glCanvas.releasePointerCapture(ev.pointerId);
       } catch {
@@ -1001,6 +1138,8 @@ export class TileCanvasController {
       this.movePointerId = null;
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
+      this.snapGuideX = null;
+      this.snapGuideY = null;
       this.scheduleDraw();
       return;
     }
@@ -1020,6 +1159,8 @@ export class TileCanvasController {
       this.movePointerId = null;
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
+      this.snapGuideX = null;
+      this.snapGuideY = null;
       this.scheduleDraw();
     }
 
@@ -1341,9 +1482,9 @@ export class TileCanvasController {
         window.matchMedia &&
         window.matchMedia("(prefers-color-scheme: light)").matches);
     if (isLight) {
-      gl.clearColor(0.88, 0.89, 0.91, 1.0);
+      gl.clearColor(0.894, 0.902, 0.918, 1.0);
     } else {
-      gl.clearColor(0.094, 0.098, 0.106, 1.0);
+      gl.clearColor(0.078, 0.082, 0.09, 1.0);
     }
     gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -1457,14 +1598,46 @@ export class TileCanvasController {
 
     if (!this.doc) return;
 
-    // Subtle document frame border
+    // Subtle document elevation halo + crisp hairline frame
     const dx = Math.round(this.panX) + 0.5;
     const dy = Math.round(this.panY) + 0.5;
     const dw = Math.round(this.doc.width * this.zoom);
     const dh = Math.round(this.doc.height * this.zoom);
-    ctx.strokeStyle = "rgba(241, 243, 245, 0.22)";
+    ctx.save();
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.42)";
+    ctx.lineWidth = 1;
+    ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetY = 6;
+    ctx.strokeRect(dx - 0.5, dy - 0.5, dw + 1, dh + 1);
+    ctx.restore();
+
+    ctx.strokeStyle = "rgba(241, 243, 245, 0.18)";
     ctx.lineWidth = 1;
     ctx.strokeRect(dx, dy, dw, dh);
+
+    // Smart Move snap alignment guides
+    if (this.isMoving && (this.snapGuideX !== null || this.snapGuideY !== null)) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(94, 163, 255, 0.92)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      if (this.snapGuideX !== null) {
+        const gx = Math.round(this.panX + this.snapGuideX * this.zoom) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(gx, Math.max(0, dy - 24));
+        ctx.lineTo(gx, Math.min(this.cssHeight, dy + dh + 24));
+        ctx.stroke();
+      }
+      if (this.snapGuideY !== null) {
+        const gy = Math.round(this.panY + this.snapGuideY * this.zoom) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(Math.max(0, dx - 24), gy);
+        ctx.lineTo(Math.min(this.cssWidth, dx + dw + 24), gy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
     // Active layer bounds dashed guide (shifts live during Move drag)
     if (this.activeLayerBounds) {
@@ -1567,7 +1740,7 @@ export class TileCanvasController {
       ctx.strokeRect(cx + 0.5, cy + 0.5, cw, ch);
 
       // Rule of thirds
-      ctx.strokeStyle = "rgba(241, 243, 245, 0.35)";
+      ctx.strokeStyle = "rgba(241, 243, 245, 0.32)";
       ctx.lineWidth = 1;
       for (let i = 1; i <= 2; i++) {
         ctx.beginPath();
@@ -1577,13 +1750,46 @@ export class TileCanvasController {
         ctx.lineTo(cx + cw, cy + (ch * i) / 3);
         ctx.stroke();
       }
+
+      // Machined L-bracket corner handles + mid-edge bars
+      const arm = Math.min(16, Math.max(8, Math.min(cw, ch) * 0.2));
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "square";
+      ctx.beginPath();
+      // NW
+      ctx.moveTo(cx, cy + arm); ctx.lineTo(cx, cy); ctx.lineTo(cx + arm, cy);
+      // NE
+      ctx.moveTo(cx + cw - arm, cy); ctx.lineTo(cx + cw, cy); ctx.lineTo(cx + cw, cy + arm);
+      // SW
+      ctx.moveTo(cx, cy + ch - arm); ctx.lineTo(cx, cy + ch); ctx.lineTo(cx + arm, cy + ch);
+      // SE
+      ctx.moveTo(cx + cw - arm, cy + ch); ctx.lineTo(cx + cw, cy + ch); ctx.lineTo(cx + cw, cy + ch - arm);
+      // Mid-edge grips
+      if (cw > 48) {
+        ctx.moveTo(cx + cw * 0.5 - 8, cy); ctx.lineTo(cx + cw * 0.5 + 8, cy);
+        ctx.moveTo(cx + cw * 0.5 - 8, cy + ch); ctx.lineTo(cx + cw * 0.5 + 8, cy + ch);
+      }
+      if (ch > 48) {
+        ctx.moveTo(cx, cy + ch * 0.5 - 8); ctx.lineTo(cx, cy + ch * 0.5 + 8);
+        ctx.moveTo(cx + cw, cy + ch * 0.5 - 8); ctx.lineTo(cx + cw, cy + ch * 0.5 + 8);
+      }
+      ctx.stroke();
+
       const badge = `${this.cropRect.width} × ${this.cropRect.height} px`;
-      ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
-      const tw = ctx.measureText(badge).width + 12;
-      ctx.fillStyle = "rgba(24, 25, 27, 0.9)";
-      ctx.fillRect(cx, Math.max(4, cy - 24), tw, 20);
+      ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(badge).width + 16;
+      const bx = cx;
+      const by = Math.max(6, cy - 28);
+      ctx.fillStyle = "rgba(20, 21, 23, 0.92)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, 22, 6);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(241, 243, 245, 0.16)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
       ctx.fillStyle = "#F1F3F5";
-      ctx.fillText(badge, cx + 6, Math.max(18, cy - 10));
+      ctx.fillText(badge, bx + 8, by + 15);
       ctx.restore();
     }
 

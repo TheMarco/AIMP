@@ -1,5 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  CaretDown,
+  CaretRight,
+  Copy,
+  Eye,
+  EyeSlash,
+  LockSimple,
+  Sparkle,
+  Trash,
+  X,
+} from "@phosphor-icons/react";
+import {
   ActiveTarget,
   FilterNode,
   LayerNode,
@@ -203,7 +216,11 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               onToggleVisibility(node.id, !node.visible);
             }}
           >
-            {node.visible ? "●" : "○"}
+            {node.visible ? (
+              <Eye size={14} weight="regular" aria-hidden="true" />
+            ) : (
+              <EyeSlash size={14} weight="regular" aria-hidden="true" />
+            )}
           </button>
 
           {isGroup ? (
@@ -216,7 +233,11 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 toggleGroup(node.id);
               }}
             >
-              {isCollapsed ? "▸" : "▾"}
+              {isCollapsed ? (
+                <CaretRight size={12} weight="bold" aria-hidden="true" />
+              ) : (
+                <CaretDown size={12} weight="bold" aria-hidden="true" />
+              )}
             </button>
           ) : (
             <span className="disclose-spacer" aria-hidden="true" />
@@ -247,7 +268,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             )}
             {node.lockContent && (
               <span className="thumb-lock" title="Layer content locked">
-                L
+                <LockSimple size={9} weight="bold" aria-hidden="true" />
               </span>
             )}
           </button>
@@ -286,7 +307,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               )}
               {node.maskLockContent && (
                 <span className="thumb-lock" title="Mask content locked">
-                  L
+                  <LockSimple size={9} weight="bold" aria-hidden="true" />
                 </span>
               )}
             </button>
@@ -325,9 +346,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             )}
           </div>
 
-          {isPrimary && !isRenaming && (
+          {!isRenaming && (
             <div
-              className="row-actions"
+              className={`row-actions ${isPrimary ? "is-visible" : ""}`}
               onClick={(ev) => ev.stopPropagation()}
             >
               <button
@@ -338,7 +359,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 disabled={disabled}
                 onClick={() => onReorderLayer(node.id, "up")}
               >
-                ↑
+                <ArrowUp size={12} weight="bold" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -348,7 +369,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 disabled={disabled}
                 onClick={() => onReorderLayer(node.id, "down")}
               >
-                ↓
+                <ArrowDown size={12} weight="bold" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -358,7 +379,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 disabled={disabled}
                 onClick={() => onDuplicateLayer(node.id)}
               >
-                +
+                <Copy size={12} weight="regular" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -368,7 +389,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 disabled={disabled}
                 onClick={() => onDeleteLayer(node.id)}
               >
-                ×
+                <Trash size={12} weight="regular" aria-hidden="true" />
               </button>
             </div>
           )}
@@ -420,7 +441,11 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                       onToggleFilterVisible(node.id, fx.id, !fx.visible)
                     }
                   >
-                    {fx.visible ? "◆" : "◇"}
+                    <Sparkle
+                      size={12}
+                      weight={fx.visible ? "fill" : "regular"}
+                      aria-hidden="true"
+                    />
                   </button>
                   <button
                     type="button"
@@ -446,7 +471,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                     disabled={disabled}
                     onClick={() => onRemoveFilter(node.id, fx.id)}
                   >
-                    ×
+                    <X size={11} weight="bold" aria-hidden="true" />
                   </button>
                 </div>
               );

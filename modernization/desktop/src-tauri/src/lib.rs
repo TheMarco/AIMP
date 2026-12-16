@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, State};
 use worker::{
     default_fixtures, is_allowed_json_command, pack_tile_response, validate_command_arguments,
     validate_thumbnail_request, validate_tile_rect, DefaultFixtures, HostError, WorkerHost,
@@ -752,10 +753,134 @@ fn layer_thumbnail(
     Ok(Response::new(packed))
 }
 
+fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let item = |id: &str, title: &str, accel: Option<&str>| -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+        let mut b = MenuItemBuilder::with_id(id, title);
+        if let Some(a) = accel {
+            b = b.accelerator(a);
+        }
+        b.build(app)
+    };
+
+    let app_menu = SubmenuBuilder::new(app, "GIMP-next")
+        .item(&item("help.diagnostics", "About & Diagnostics…", None)?)
+        .separator()
+        .item(&PredefinedMenuItem::services(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, None)?)
+        .item(&PredefinedMenuItem::hide_others(app, None)?)
+        .item(&PredefinedMenuItem::show_all(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::quit(app, None)?)
+        .build()?;
+
+    let file_menu = SubmenuBuilder::new(app, "File")
+        .item(&item("file.new", "New Document…", Some("CmdOrCtrl+N"))?)
+        .item(&item("file.open", "Open Project or Image…", Some("CmdOrCtrl+O"))?)
+        .item(&item("file.placeLinked", "Place Linked Asset…", None)?)
+        .separator()
+        .item(&item("file.save", "Save Project", Some("CmdOrCtrl+S"))?)
+        .item(&item("file.saveCopy", "Save Copy…", Some("CmdOrCtrl+Shift+S"))?)
+        .item(&item("file.export", "Export Image…", Some("CmdOrCtrl+Shift+E"))?)
+        .separator()
+        .item(&item("file.recipes", "Export Recipes…", None)?)
+        .item(&item("file.batch", "Batch Automation…", None)?)
+        .separator()
+        .item(&item("file.close", "Close Document", Some("CmdOrCtrl+W"))?)
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "Edit")
+        .item(&item("edit.undo", "Undo", None)?)
+        .item(&item("edit.redo", "Redo", None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .separator()
+        .item(&item("edit.palette", "Command Palette…", Some("CmdOrCtrl+K"))?)
+        .build()?;
+
+    let image_menu = SubmenuBuilder::new(app, "Image")
+        .item(&item("image.canvasSize", "Canvas Size & Print Resolution…", None)?)
+        .item(&item("image.cropTool", "Crop Canvas", None)?)
+        .separator()
+        .item(&item("image.alignCenter", "Center Active Layer", None)?)
+        .build()?;
+
+    let layer_menu = SubmenuBuilder::new(app, "Layer")
+        .item(&item("layer.new", "New Layer", None)?)
+        .item(&item("layer.group", "New Group", None)?)
+        .item(&item("layer.duplicate", "Duplicate Layer", None)?)
+        .separator()
+        .item(&item("layer.addMask", "Add Layer Mask", None)?)
+        .item(&item("layer.addAlpha", "Add Alpha Channel", None)?)
+        .separator()
+        .item(&item("layer.delete", "Delete Layer", None)?)
+        .build()?;
+
+    let select_menu = SubmenuBuilder::new(app, "Select")
+        .item(&item("select.all", "Select All", None)?)
+        .item(&item("select.clear", "Deselect", None)?)
+        .item(&item("select.invert", "Invert Selection", None)?)
+        .separator()
+        .item(&item("select.maskBackground", "Mask Background", None)?)
+        .build()?;
+
+    let effects_menu = SubmenuBuilder::new(app, "Effects")
+        .item(&item("effect.blur", "Gaussian Blur…", None)?)
+        .item(&item("effect.exposure", "Exposure…", None)?)
+        .item(&item("effect.levels", "Levels…", None)?)
+        .item(&item("effect.unsharp", "Unsharp Mask…", None)?)
+        .item(&item("effect.curves", "Curves & Histogram…", None)?)
+        .separator()
+        .item(&item("effect.assist", "Local AI Repair (W4)…", None)?)
+        .build()?;
+
+    let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&item("view.fit", "Zoom to Fit", Some("CmdOrCtrl+0"))?)
+        .item(&item("view.actual", "Actual Size (100%)", Some("CmdOrCtrl+1"))?)
+        .separator()
+        .item(&item("view.focus", "Toggle Focus Mode", None)?)
+        .item(&item("view.backdrop", "Cycle Inspection Backdrop", None)?)
+        .item(&item("view.theme", "Cycle Appearance Theme", None)?)
+        .item(&item("view.locale", "Cycle Language", None)?)
+        .item(&item("view.metrics", "Toggle Live Telemetry", None)?)
+        .build()?;
+
+    let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
+        .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)
+        .build()?;
+
+    MenuBuilder::new(app)
+        .items(&[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &image_menu,
+            &layer_menu,
+            &select_menu,
+            &effects_menu,
+            &view_menu,
+            &help_menu,
+        ])
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if let Ok(menu) = build_studio_menu(app.handle()) {
+                let _ = app.set_menu(menu);
+            }
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            let _ = app.emit("menu-action", event.id().as_ref());
+        })
         .manage(AppState {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),

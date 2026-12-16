@@ -1,5 +1,41 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AlignCenterHorizontalSimple,
+  ArrowUUpLeft,
+  ArrowUUpRight,
+  Bandaids,
+  Checkerboard,
+  CornersIn,
+  CornersOut,
+  Crop,
+  Cursor,
+  Desktop,
+  Eraser,
+  Export,
+  Eyedropper,
+  FloppyDisk,
+  Hand,
+  Info,
+  MagicWand,
+  MagnifyingGlass,
+  Minus,
+  Moon,
+  PaintBrush,
+  PenNib,
+  PencilSimple,
+  Plus,
+  Question,
+  Selection,
+  Sliders,
+  Stamp,
+  Sun,
+  TextT,
+  X,
+} from "@phosphor-icons/react";
+import appIconUrl from "./assets/app-icon.png";
 import {
   ActiveTarget,
   AssistConfig,
@@ -66,6 +102,9 @@ import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
+import { StudioSlider } from "./components/StudioSlider";
+import { ColorPickerPopover } from "./components/ColorPickerPopover";
+import { WelcomeStudio } from "./components/WelcomeStudio";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
@@ -109,14 +148,6 @@ interface EffectPreviewState {
   pending: FilterProperties | null;
   inFlight: boolean;
 }
-
-const BRUSH_SWATCHES = [
-  { hex: "#ffffff", label: "White (Mask Reveal)" },
-  { hex: "#000000", label: "Black (Mask Conceal)" },
-  { hex: "#ff3b6b", label: "Magenta" },
-  { hex: "#91bfff", label: "Accent Blue" },
-  { hex: "#ffd086", label: "Warm Gold" },
-];
 
 export const App: React.FC = () => {
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
@@ -162,6 +193,34 @@ export const App: React.FC = () => {
   const [brushHardness, setBrushHardness] = useState(0.6);
   const [pressureToOpacity, setPressureToOpacity] = useState(true);
   const [brushColor, setBrushColor] = useState("#ffffff");
+  const [secondaryColor, setSecondaryColor] = useState("#000000");
+  const [recentColors, setRecentColors] = useState<string[]>([
+    "#5ea3ff",
+    "#f06449",
+    "#38c172",
+    "#f5c249",
+  ]);
+  const [colorPickerOpen, setColorPickerOpen] = useState(false);
+  const [cropAspect, setCropAspect] = useState<"free" | "1:1" | "4:3" | "16:9">("free");
+  const [dragHover, setDragHover] = useState(false);
+
+  const selectBrushColor = useCallback((hex: string) => {
+    const clean = hex.toLowerCase();
+    setBrushColor(clean);
+    setRecentColors((prev) => [clean, ...prev.filter((c) => c !== clean)].slice(0, 8));
+  }, []);
+
+  const swapColors = useCallback(() => {
+    setBrushColor((fg) => {
+      setSecondaryColor(fg);
+      return secondaryColor;
+    });
+  }, [secondaryColor]);
+
+  const resetColorsBW = useCallback(() => {
+    setBrushColor("#ffffff");
+    setSecondaryColor("#000000");
+  }, []);
 
   const [viewport, setViewport] = useState<ViewportState>({
     zoom: 1,
@@ -998,7 +1057,7 @@ export const App: React.FC = () => {
     ]
   );
 
-  const openXcfPath = openAnyPath;
+  // Note: openAnyPath handles both XCF projects and raster imports cleanly.
 
   const handleCreateDocument = useCallback(
     async (req: CreateDocumentRequest) => {
@@ -3514,6 +3573,8 @@ export const App: React.FC = () => {
         else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
+        else if (k === "x") swapColors();
+        else if (k === "d") resetColorsBW();
         else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
         else if (e.key === "]") setBrushSize((s) => Math.min(200, s + 4));
       }
@@ -3561,8 +3622,146 @@ export const App: React.FC = () => {
     keyboardHelpOpen,
     newDocOpen,
     paletteOpen,
+    resetColorsBW,
+    swapColors,
     tool,
     translateActiveLayer,
+  ]);
+
+  // Keep canvas controller crop aspect synchronized
+  useEffect(() => {
+    const ratio =
+      cropAspect === "1:1"
+        ? 1
+        : cropAspect === "4:3"
+        ? 4 / 3
+        : cropAspect === "16:9"
+        ? 16 / 9
+        : null;
+    controllerRef.current?.setCropAspect(ratio);
+  }, [cropAspect]);
+
+  // Native macOS Menu Bar bridge & Finder Drag-and-Drop opener
+  useEffect(() => {
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
+
+    let unlistenMenu: (() => void) | null = null;
+    let unlistenDrop: (() => void) | null = null;
+
+    void listen<string>("menu-action", (event) => {
+      const id = event.payload;
+      if (id === "file.new") setNewDocOpen(true);
+      else if (id === "file.open") void handleBrowseOpen();
+      else if (id === "file.placeLinked") void handlePlaceLinked();
+      else if (id === "file.save") void handleSaveProject();
+      else if (id === "file.saveCopy") void handleSaveCopy();
+      else if (id === "file.export") {
+        if (doc) setExportOpen(true);
+      } else if (id === "file.recipes") {
+        if (doc) setRecipesOpen(true);
+      } else if (id === "file.batch") setAutomationOpen(true);
+      else if (id === "file.close") {
+        if (doc) void handleCloseDoc(doc.document);
+      } else if (id === "edit.undo") void handleUndo();
+      else if (id === "edit.redo") void handleRedo();
+      else if (id === "edit.palette") setPaletteOpen(true);
+      else if (id === "image.canvasSize") {
+        if (doc) setCanvasSizeOpen(true);
+      } else if (id === "image.cropTool") setTool("crop");
+      else if (id === "image.alignCenter") void handleAlignCenter();
+      else if (id === "layer.new") void handleCreateLayer("layer");
+      else if (id === "layer.group") void handleCreateLayer("group");
+      else if (id === "layer.duplicate" && activeLayer) void handleDuplicateLayer(activeLayer.id);
+      else if (id === "layer.addMask") void handleAddMask("white");
+      else if (id === "layer.addAlpha" && activeLayer) void handleAddAlphaChannel(activeLayer.id);
+      else if (id === "layer.delete" && activeLayer) void handleDeleteLayer(activeLayer.id);
+      else if (id === "select.all") void handleSelectAction("select.all");
+      else if (id === "select.clear") void handleSelectAction("select.clear");
+      else if (id === "select.invert") void handleSelectAction("select.invert");
+      else if (id === "select.maskBackground") void handleMaskBackground();
+      else if (id === "effect.blur" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:gaussian-blur", "Gaussian Blur", { stdDevX: 4.5, stdDevY: 4.5 });
+      } else if (id === "effect.exposure" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:exposure", "Exposure", { exposure: 0.4, blackLevel: 0 });
+      } else if (id === "effect.levels" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:levels", "Levels", { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 });
+      } else if (id === "effect.unsharp" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:unsharp-mask", "Unsharp Mask", { stdDev: 3.0, scale: 0.8, threshold: 0 });
+      } else if (id === "effect.curves" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });
+      } else if (id === "effect.assist") setAssistOpen(true);
+      else if (id === "view.fit") controllerRef.current?.fitToViewport();
+      else if (id === "view.actual") controllerRef.current?.setActualPixels();
+      else if (id === "view.focus") setFocusMode((v) => !v);
+      else if (id === "view.backdrop") {
+        setBackdrop((b) =>
+          b === "checker" ? "white" : b === "white" ? "black" : b === "black" ? "garment" : "checker"
+        );
+      } else if (id === "view.theme") {
+        updatePrefs((p) => ({
+          ...p,
+          theme: p.theme === "dark" ? "light" : p.theme === "light" ? "system" : "dark",
+        }));
+      } else if (id === "view.locale") {
+        updatePrefs((p) => {
+          const order: Array<"system" | "en" | "es" | "de"> = ["system", "en", "es", "de"];
+          const idx = order.indexOf(p.locale ?? "system");
+          return { ...p, locale: order[(idx + 1) % order.length] };
+        });
+      } else if (id === "view.metrics") setShowTelemetry((v) => !v);
+      else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
+      else if (id === "help.diagnostics") setDiagnosticsOpen(true);
+    }).then((fn) => {
+      unlistenMenu = fn;
+    });
+
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "over" || event.payload.type === "enter") {
+          setDragHover(true);
+        } else if (event.payload.type === "leave") {
+          setDragHover(false);
+        } else if (event.payload.type === "drop") {
+          setDragHover(false);
+          for (const path of event.payload.paths) {
+            if (/\.(xcf|png|jpe?g|webp|tiff?)$/i.test(path)) {
+              void openAnyPath(path);
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        unlistenDrop = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlistenMenu?.();
+      unlistenDrop?.();
+    };
+  }, [
+    activeLayer,
+    doc,
+    handleAddAlphaChannel,
+    handleAddMask,
+    handleAlignCenter,
+    handleBrowseOpen,
+    handleCloseDoc,
+    handleCreateLayer,
+    handleDeleteLayer,
+    handleDuplicateLayer,
+    handleMaskBackground,
+    handlePlaceLinked,
+    handleRedo,
+    handleSaveCopy,
+    handleSaveProject,
+    handleSelectAction,
+    handleStartEffectPreview,
+    handleUndo,
+    openAnyPath,
+    updatePrefs,
   ]);
 
   const displayedOpacity =
@@ -3592,7 +3791,7 @@ export const App: React.FC = () => {
         {politeAnnouncement}
       </div>
 
-      {/* 40px Contextual Tool Options Bar */}
+      {/* 44px Decluttered 3-Zone Contextual Studio Header */}
       <header
         ref={(el) => {
           regionRefs.current[0] = el;
@@ -3601,256 +3800,226 @@ export const App: React.FC = () => {
         className="options-bar"
         aria-label="Tool options and document actions"
       >
-        <div className="options-group">
-          <span className="brand-mark">GIMP-next</span>
-          <span className="divider" aria-hidden="true" />
+        <div className="options-group options-left">
+          <div className="brand-lockup" title="GIMP-next 1.0.0">
+            <img src={appIconUrl} alt="" className="brand-icon" width={22} height={22} />
+            <span className="brand-mark">GIMP-next</span>
+          </div>
 
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busyCmd}
-            onClick={() => setNewDocOpen(true)}
-            title="New document (⌘N)"
-          >
-            {t(activeLocale, "app.new")}…
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busyCmd}
-            onClick={() => void handleBrowseOpen()}
-            title="Open XCF project (⌘O)"
-          >
-            {t(activeLocale, "app.open")}…
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!doc || busyCmd}
-            onClick={() => void handleSaveProject()}
-            title={
-              doc?.compatibility?.protectedOpen
-                ? "Protected document — Save Copy instead"
-                : "Save project (⌘S)"
-            }
-          >
-            {t(activeLocale, "app.save")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!doc || busyCmd}
-            onClick={() => void handleSaveCopy()}
-            title="Save a copy without altering the original (⇧⌘S)"
-          >
-            {t(activeLocale, "app.saveCopy")}…
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!doc || busyCmd}
-            onClick={() => setExportOpen(true)}
-            title="Export PNG, TIFF, JPEG, or WebP (⇧⌘E)"
-          >
-            {t(activeLocale, "app.export")}…
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!doc || busyCmd}
-            onClick={() => setRecipesOpen(true)}
-            title="Multi-scale Export Recipes (W3 / A06)"
-          >
-            {t(activeLocale, "app.recipes")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!doc || busyCmd}
-            onClick={() => void handlePlaceLinked()}
-            title="Place retained linked asset (A04)"
-          >
-            Place…
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!doc || busyCmd}
-            onClick={() => setCanvasSizeOpen(true)}
-            title="Canvas size & print resolution"
-          >
-            Size
-          </button>
+          {doc && (
+            <>
+              <span className="divider" aria-hidden="true" />
+              <div className="icon-btn-group" role="group" aria-label="History">
+                <button
+                  type="button"
+                  className="icon-btn header-icon-btn"
+                  disabled={!doc.history.canUndo}
+                  aria-label={
+                    doc.history.undoLabel ? `Undo ${doc.history.undoLabel}` : "Undo"
+                  }
+                  title={
+                    doc.history.undoLabel
+                      ? `Undo ${doc.history.undoLabel} (⌘Z)`
+                      : "Nothing to undo"
+                  }
+                  onClick={() => void handleUndo()}
+                >
+                  <ArrowUUpLeft size={16} weight="regular" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn header-icon-btn"
+                  disabled={!doc.history.canRedo}
+                  aria-label={
+                    doc.history.redoLabel ? `Redo ${doc.history.redoLabel}` : "Redo"
+                  }
+                  title={
+                    doc.history.redoLabel
+                      ? `Redo ${doc.history.redoLabel} (⇧⌘Z)`
+                      : "Nothing to redo"
+                  }
+                  onClick={() => void handleRedo()}
+                >
+                  <ArrowUUpRight size={16} weight="regular" aria-hidden="true" />
+                </button>
+              </div>
 
-          <span className="divider" aria-hidden="true" />
+              <span className="divider" aria-hidden="true" />
 
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!doc?.history.canUndo}
-            title={
-              doc?.history.undoLabel
-                ? `Undo ${doc.history.undoLabel} (⌘Z)`
-                : "Nothing to undo"
-            }
-            onClick={() => void handleUndo()}
-          >
-            Undo{doc?.history.undoLabel ? `: ${doc.history.undoLabel}` : ""}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!doc?.history.canRedo}
-            title={
-              doc?.history.redoLabel
-                ? `Redo ${doc.history.redoLabel} (⇧⌘Z)`
-                : "Nothing to redo"
-            }
-            onClick={() => void handleRedo()}
-          >
-            Redo{doc?.history.redoLabel ? `: ${doc.history.redoLabel}` : ""}
-          </button>
+              <button
+                type="button"
+                className="studio-pill-btn"
+                disabled={busyCmd}
+                onClick={() => void handleSaveProject()}
+                title={
+                  doc.compatibility?.protectedOpen
+                    ? "Protected document — Save Copy instead"
+                    : "Save project (⌘S)"
+                }
+              >
+                <FloppyDisk size={14} weight="regular" aria-hidden="true" />
+                <span>{t(activeLocale, "app.save")}</span>
+              </button>
+              <button
+                type="button"
+                className="studio-pill-btn is-accent"
+                disabled={busyCmd}
+                onClick={() => setExportOpen(true)}
+                title="Export PNG, TIFF, JPEG, or WebP (⇧⌘E)"
+              >
+                <Export size={14} weight="regular" aria-hidden="true" />
+                <span>{t(activeLocale, "app.export")}</span>
+              </button>
+            </>
+          )}
         </div>
 
-        <div className="options-group">
-          {(tool === "brush" ||
-            tool === "eraser" ||
-            tool === "pencil" ||
-            tool === "clone" ||
-            tool === "heal") && (
-            <>
-              <span className="inline-label">
-                {tool === "eraser"
-                  ? "Eraser"
-                  : tool === "pencil"
-                  ? "Pencil"
-                  : tool === "clone"
-                  ? cloneSource
-                    ? `Clone (${cloneSource.x},${cloneSource.y})`
-                    : "Clone (Alt+click source)"
-                  : tool === "heal"
-                  ? cloneSource
-                    ? `Heal (${cloneSource.x},${cloneSource.y})`
-                    : "Heal (Alt+click source)"
-                  : "Brush"}
-              </span>
-              <label htmlFor="opt-brush-size" className="inline-label">
-                Size
-              </label>
-              <input
-                id="opt-brush-size"
-                type="range"
-                className="compact-range"
-                min={2}
-                max={140}
-                step={1}
-                value={brushSize}
-                onChange={(e) => setBrushSize(parseInt(e.target.value, 10))}
-              />
-              <span className="inline-val tabular">{brushSize} px</span>
-
-              <label htmlFor="opt-hardness" className="inline-label">
-                Hard
-              </label>
-              <input
-                id="opt-hardness"
-                type="range"
-                className="compact-range"
-                min={0.05}
-                max={1}
-                step={0.05}
-                value={brushHardness}
-                onChange={(e) => setBrushHardness(parseFloat(e.target.value))}
-              />
-              <span className="inline-val tabular">
-                {Math.round(brushHardness * 100)}%
-              </span>
-
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={pressureToOpacity}
-                  onChange={(e) => setPressureToOpacity(e.target.checked)}
-                />
-                Pressure
-              </label>
-
-              <div className="swatch-row" role="group" aria-label="Brush color">
-                {BRUSH_SWATCHES.map((sw) => (
-                  <button
-                    key={sw.hex}
-                    type="button"
-                    className={`swatch-btn ${
-                      brushColor.toLowerCase() === sw.hex ? "is-active" : ""
-                    }`}
-                    style={{ backgroundColor: sw.hex }}
-                    title={sw.label}
-                    aria-label={sw.label}
-                    aria-pressed={brushColor.toLowerCase() === sw.hex}
-                    onClick={() => setBrushColor(sw.hex)}
+        {/* Center Contextual Active Tool Options Pill */}
+        <div className="options-group options-center">
+          {doc &&
+            (tool === "brush" ||
+              tool === "eraser" ||
+              tool === "pencil" ||
+              tool === "clone" ||
+              tool === "heal") && (
+              <div className="context-pill">
+                <span className="context-tool-name">
+                  {tool === "eraser"
+                    ? "Eraser"
+                    : tool === "pencil"
+                    ? "Pencil"
+                    : tool === "clone"
+                    ? cloneSource
+                      ? `Clone (${cloneSource.x}, ${cloneSource.y})`
+                      : "Clone · ⌥Click source"
+                    : tool === "heal"
+                    ? cloneSource
+                      ? `Heal (${cloneSource.x}, ${cloneSource.y})`
+                      : "Heal · ⌥Click source"
+                    : "Brush"}
+                </span>
+                <div className="context-slider-slot">
+                  <StudioSlider
+                    id="opt-brush-size"
+                    label="Size"
+                    min={2}
+                    max={140}
+                    step={1}
+                    defaultValue={28}
+                    unit=" px"
+                    compact
+                    value={brushSize}
+                    onChange={(v) => setBrushSize(Math.round(v))}
                   />
-                ))}
+                </div>
+                <div className="context-slider-slot">
+                  <StudioSlider
+                    id="opt-hardness"
+                    label="Hardness"
+                    min={0.05}
+                    max={1}
+                    step={0.05}
+                    defaultValue={0.6}
+                    compact
+                    value={brushHardness}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={setBrushHardness}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className={`pill-toggle ${pressureToOpacity ? "is-active" : ""}`}
+                  aria-pressed={pressureToOpacity}
+                  onClick={() => setPressureToOpacity((v) => !v)}
+                  title="Map pen pressure to stroke opacity"
+                >
+                  Pressure
+                </button>
+                <button
+                  type="button"
+                  className="color-pill-trigger"
+                  onClick={() => setColorPickerOpen((v) => !v)}
+                  aria-label={`Open color studio (current ${brushColor})`}
+                  title={`Foreground color ${brushColor} (click for Color Studio)`}
+                >
+                  <span
+                    className="color-pill-dot"
+                    style={{ backgroundColor: brushColor }}
+                  />
+                  <span className="tabular">{brushColor.toUpperCase()}</span>
+                </button>
               </div>
-            </>
+            )}
+
+          {doc && tool === "move" && (
+            <div className="context-pill">
+              <span className="context-tool-name">Move</span>
+              <button
+                type="button"
+                className="pill-toggle"
+                disabled={!activeLayer || busyCmd}
+                onClick={() => void handleAlignCenter()}
+                title="Center active layer on canvas"
+              >
+                <AlignCenterHorizontalSimple size={14} weight="regular" aria-hidden="true" />
+                <span>Center</span>
+              </button>
+              <span className="inline-label">Drag or Arrows · ⌥ disables snap</span>
+            </div>
           )}
 
-          {tool === "move" && (
-            <span className="inline-label">
-              Move layer · Drag canvas or Arrows (1 / 10 px)
-            </span>
-          )}
-
-          {tool === "wand" && (
-            <>
-              <label htmlFor="opt-wand-thresh" className="inline-label">
-                Thresh
-              </label>
-              <input
-                id="opt-wand-thresh"
-                type="range"
-                className="compact-range"
-                min={0}
-                max={120}
-                step={1}
-                value={wandThreshold}
-                onChange={(e) => setWandThreshold(parseInt(e.target.value, 10))}
-              />
-              <span className="inline-val tabular">{wandThreshold}</span>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={wandSampleMerged}
-                  onChange={(e) => setWandSampleMerged(e.target.checked)}
+          {doc && tool === "wand" && (
+            <div className="context-pill">
+              <span className="context-tool-name">Magic Wand</span>
+              <div className="context-slider-slot">
+                <StudioSlider
+                  id="opt-wand-thresh"
+                  label="Tolerance"
+                  min={0}
+                  max={120}
+                  step={1}
+                  defaultValue={24}
+                  compact
+                  value={wandThreshold}
+                  onChange={(v) => setWandThreshold(Math.round(v))}
                 />
-                Merged
-              </label>
-            </>
+              </div>
+              <button
+                type="button"
+                className={`pill-toggle ${wandSampleMerged ? "is-active" : ""}`}
+                aria-pressed={wandSampleMerged}
+                onClick={() => setWandSampleMerged((v) => !v)}
+              >
+                Sample Merged
+              </button>
+            </div>
           )}
 
-          {tool === "text" && (
-            <span className="inline-label">
-              Click canvas to place live editable Type layer
-            </span>
+          {doc && tool === "text" && (
+            <div className="context-pill">
+              <span className="context-tool-name">Live Type</span>
+              <span className="inline-label">Click canvas to place editable vector text</span>
+            </div>
           )}
 
-          {tool === "pen" && (
-            <>
-              <span className="inline-label tabular">
-                Pen ({draftPathPoints.length} pts)
+          {doc && tool === "pen" && (
+            <div className="context-pill">
+              <span className="context-tool-name tabular">
+                Pen · {draftPathPoints.length} pts
               </span>
               {draftPathPoints.length >= 2 && (
                 <>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="studio-pill-btn is-accent"
                     disabled={busyCmd}
                     onClick={() => void handleCommitPath(true)}
                   >
-                    Create Closed Path
+                    Closed Path
                   </button>
                   <button
                     type="button"
-                    className="btn btn-secondary"
+                    className="studio-pill-btn"
                     disabled={busyCmd}
                     onClick={() => void handleCommitPath(false)}
                   >
@@ -3861,7 +4030,7 @@ export const App: React.FC = () => {
               {draftPathPoints.length > 0 && (
                 <button
                   type="button"
-                  className="btn btn-ghost"
+                  className="pill-toggle"
                   onClick={() => {
                     setDraftPathPoints([]);
                     controllerRef.current?.setDraftPathPoints([]);
@@ -3870,94 +4039,99 @@ export const App: React.FC = () => {
                   Clear
                 </button>
               )}
-            </>
+            </div>
           )}
 
-          {tool === "eyedropper" && (
-            <>
-              <label htmlFor="opt-sample-scope" className="inline-label">
-                Sample
-              </label>
-              <select
-                id="opt-sample-scope"
-                className="select-input"
-                style={{ width: 92 }}
-                value={sampleScope}
-                onChange={(e) =>
-                  setSampleScope(e.target.value as "merged" | "layer")
-                }
-              >
-                <option value="merged">Merged</option>
-                <option value="layer">Layer</option>
-              </select>
+          {doc && tool === "eyedropper" && (
+            <div className="context-pill">
+              <span className="context-tool-name">Eyedropper</span>
+              <div className="segmented-mini" role="group" aria-label="Sample scope">
+                <button
+                  type="button"
+                  className={sampleScope === "merged" ? "is-active" : ""}
+                  onClick={() => setSampleScope("merged")}
+                >
+                  Merged
+                </button>
+                <button
+                  type="button"
+                  className={sampleScope === "layer" ? "is-active" : ""}
+                  onClick={() => setSampleScope("layer")}
+                >
+                  Layer
+                </button>
+              </div>
               {sampledColor ? (
-                <div className="sample-chip tabular" title={`Profile: ${sampledColor.profile.name} (${sampledColor.precision})`}>
+                <div
+                  className="sample-chip tabular"
+                  title={`Profile: ${sampledColor.profile.name} (${sampledColor.precision})`}
+                >
                   <span
                     className="sample-swatch"
                     style={{ backgroundColor: sampledColor.srgbHex }}
                   />
                   <span>{sampledColor.srgbHex.toUpperCase()}</span>
-                  <span className="meta-dim">
-                    doc({sampledColor.documentRgba[0].toFixed(2)},
-                    {sampledColor.documentRgba[1].toFixed(2)},
-                    {sampledColor.documentRgba[2].toFixed(2)})
-                  </span>
                   {sampledColor.outOfGamut && (
-                    <span className="gamut-warn">Out of sRGB gamut</span>
+                    <span className="gamut-warn">Out of sRGB</span>
                   )}
                 </div>
               ) : (
-                <span className="inline-label">
-                  Click canvas to sample authoritative pixels (excludes backdrops)
-                </span>
+                <span className="inline-label">Click artwork to sample</span>
               )}
-            </>
+            </div>
           )}
 
-          {tool === "crop" && (
-            <>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={cropDeletePixels}
-                  onChange={(e) => setCropDeletePixels(e.target.checked)}
-                />
-                Trim pixels permanently
-              </label>
-              {cropRect ? (
+          {doc && tool === "crop" && (
+            <div className="context-pill">
+              <span className="context-tool-name">Crop</span>
+              <div className="segmented-mini" role="group" aria-label="Crop aspect ratio">
+                {(["free", "1:1", "4:3", "16:9"] as const).map((ar) => (
+                  <button
+                    key={ar}
+                    type="button"
+                    className={cropAspect === ar ? "is-active" : ""}
+                    onClick={() => setCropAspect(ar)}
+                  >
+                    {ar === "free" ? "Free" : ar}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className={`pill-toggle ${cropDeletePixels ? "is-warn-active" : ""}`}
+                aria-pressed={cropDeletePixels}
+                onClick={() => setCropDeletePixels((v) => !v)}
+                title="When enabled, permanently trims cropped pixels"
+              >
+                {cropDeletePixels ? "Permanent Trim" : "Non-Destructive"}
+              </button>
+              {cropRect && (
                 <>
-                  <span className="inline-val tabular">
-                    {cropRect.width}×{cropRect.height}
-                  </span>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="studio-pill-btn is-accent"
                     disabled={busyCmd}
                     onClick={() => void handleCommitCrop()}
                   >
-                    Apply Crop
+                    Apply
                   </button>
                   <button
                     type="button"
-                    className="btn btn-ghost"
+                    className="pill-toggle"
                     onClick={handleCancelCrop}
                   >
                     Cancel
                   </button>
                 </>
-              ) : (
-                <span className="inline-label">
-                  Drag canvas to define crop ({cropDeletePixels ? "permanent trim" : "non-destructive"})
-                </span>
               )}
-            </>
+            </div>
           )}
 
           {doc && doc.selection && !doc.selection.empty && (
-            <>
+            <div className="context-pill is-selection-pill">
               <button
                 type="button"
-                className="btn btn-primary"
+                className="studio-pill-btn is-accent"
                 disabled={!activeLayer || activeLayer.hasMask || busyCmd}
                 onClick={() => void handleMaskBackground()}
                 title="Invert selection into layer mask and clear selection (1 undo step)"
@@ -3967,34 +4141,36 @@ export const App: React.FC = () => {
               {assistConfig.enabled && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="studio-pill-btn"
                   disabled={busyCmd}
                   onClick={() => {
                     void listAssistJobs().then(setAssistJobs).catch(() => {});
                     setAssistOpen(true);
                   }}
-                  title="Repair selected area with configured local model (W4)"
                 >
-                  Repair with Model…
+                  Repair…
                 </button>
               )}
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="pill-toggle"
                 disabled={busyCmd}
                 onClick={() => void handleSelectAction("select.clear")}
                 title="Clear selection (⌘D)"
               >
                 Deselect
               </button>
-            </>
+            </div>
           )}
+        </div>
 
+        {/* Right Utility Cluster */}
+        <div className="options-group options-right">
           {doc && (
             <div className="backdrop-group" role="group" aria-label="Inspect edges backdrop">
               <button
                 type="button"
-                className={`btn btn-ghost ${backdrop !== "checker" ? "is-active" : ""}`}
+                className={`studio-pill-btn ${backdrop !== "checker" ? "is-accent" : ""}`}
                 onClick={() =>
                   setBackdrop((b) =>
                     b === "checker"
@@ -4008,7 +4184,8 @@ export const App: React.FC = () => {
                 }
                 title="Cycle view-only edge inspection backdrop (never exported)"
               >
-                Inspect: {backdrop}
+                <Checkerboard size={14} weight="regular" aria-hidden="true" />
+                <span>{backdrop === "checker" ? "Backdrop" : backdrop}</span>
               </button>
               {backdrop === "garment" && (
                 <input
@@ -4022,76 +4199,86 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <span className="divider" aria-hidden="true" />
-
           <button
             type="button"
-            className="btn btn-secondary"
+            className="search-pill-btn"
             onClick={() => setPaletteOpen(true)}
-            title="Find a GIMP command (⌘K)"
+            title="Find any command, tool, or effect (⌘K)"
           >
-            Search ⌘K
+            <MagnifyingGlass size={13} weight="regular" aria-hidden="true" />
+            <span>Search</span>
+            <kbd>⌘K</kbd>
           </button>
 
-          <button
-            type="button"
-            className={`btn btn-ghost ${focusMode ? "is-active" : ""}`}
-            aria-pressed={focusMode}
-            onClick={() => setFocusMode((v) => !v)}
-            title="Toggle Focus Mode (hide/show docks)"
-          >
-            Focus
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() =>
-              updatePrefs((p) => ({
-                ...p,
-                theme:
-                  p.theme === "dark"
-                    ? "light"
-                    : p.theme === "light"
-                    ? "system"
-                    : "dark",
-              }))
-            }
-            title={`Theme: ${prefs.theme} (click to cycle Dark / Light / System)`}
-          >
-            {prefs.theme === "dark"
-              ? "Dark"
-              : prefs.theme === "light"
-              ? "Light"
-              : "Auto"}
-          </button>
-
-          <button
-            type="button"
-            className={`btn btn-ghost ${showTelemetry ? "is-active" : ""}`}
-            aria-pressed={showTelemetry}
-            onClick={() => setShowTelemetry((v) => !v)}
-          >
-            Metrics
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setKeyboardHelpOpen(true)}
-            title={`${t(activeLocale, "app.shortcuts")} (?)`}
-          >
-            ?
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setDiagnosticsOpen(true)}
-            title="Diagnostics & Platform Support Report"
-          >
-            Info
-          </button>
+          <div className="icon-btn-group" role="group" aria-label="Workspace controls">
+            <button
+              type="button"
+              className={`icon-btn header-icon-btn ${focusMode ? "is-active" : ""}`}
+              aria-label="Toggle Focus Mode"
+              aria-pressed={focusMode}
+              onClick={() => setFocusMode((v) => !v)}
+              title="Toggle Focus Mode (hide/show docks)"
+            >
+              {focusMode ? (
+                <CornersIn size={16} weight="regular" aria-hidden="true" />
+              ) : (
+                <CornersOut size={16} weight="regular" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-btn header-icon-btn"
+              aria-label={`Appearance theme: ${prefs.theme}`}
+              onClick={() =>
+                updatePrefs((p) => ({
+                  ...p,
+                  theme:
+                    p.theme === "dark"
+                      ? "light"
+                      : p.theme === "light"
+                      ? "system"
+                      : "dark",
+                }))
+              }
+              title={`Theme: ${prefs.theme} (click to cycle)`}
+            >
+              {prefs.theme === "dark" ? (
+                <Moon size={16} weight="regular" aria-hidden="true" />
+              ) : prefs.theme === "light" ? (
+                <Sun size={16} weight="regular" aria-hidden="true" />
+              ) : (
+                <Desktop size={16} weight="regular" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`icon-btn header-icon-btn ${showTelemetry ? "is-active" : ""}`}
+              aria-label="Toggle performance telemetry"
+              aria-pressed={showTelemetry}
+              onClick={() => setShowTelemetry((v) => !v)}
+              title="Live WebGL & Worker Telemetry"
+            >
+              <Sliders size={16} weight="regular" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-btn header-icon-btn"
+              aria-label={t(activeLocale, "app.shortcuts")}
+              onClick={() => setKeyboardHelpOpen(true)}
+              title={`${t(activeLocale, "app.shortcuts")} (?)`}
+            >
+              <Question size={16} weight="regular" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-btn header-icon-btn"
+              aria-label="Diagnostics and Engine Inventory"
+              onClick={() => setDiagnosticsOpen(true)}
+              title="Diagnostics, Inventory & 69 Commands"
+            >
+              <Info size={16} weight="regular" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -4121,186 +4308,214 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Workbench Body */}
-      <div className="workbench-body">
-        {!focusMode && (
+      <div className={`workbench-body ${dragHover ? "is-drag-hover" : ""}`}>
+        {!focusMode && doc && (
           <nav
             ref={(el) => {
               regionRefs.current[1] = el;
             }}
             tabIndex={-1}
+            role="toolbar"
+            aria-orientation="vertical"
             className="tool-rail"
             aria-label="Editing tools"
           >
-            <button
-              type="button"
-              className={`tool-btn ${tool === "move" ? "is-active" : ""}`}
-              aria-label="Move tool (V)"
-              aria-pressed={tool === "move"}
-              title="Move Layer (V)"
-              onClick={() => setTool("move")}
-            >
-              V
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "rect-select" ? "is-active" : ""}`}
-              aria-label="Rectangle Select tool (M)"
-              aria-pressed={tool === "rect-select"}
-              title="Rectangle Select (M)"
-              onClick={() => setTool("rect-select")}
-            >
-              M
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "wand" ? "is-active" : ""}`}
-              aria-label="Contiguous Select tool (W)"
-              aria-pressed={tool === "wand"}
-              title="Contiguous Select / Magic Wand (W)"
-              onClick={() => setTool("wand")}
-            >
-              W
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
-              aria-label="Crop tool (C)"
-              aria-pressed={tool === "crop"}
-              title="Crop (C)"
-              onClick={() => setTool("crop")}
-            >
-              C
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
-              aria-label="Paintbrush tool (B)"
-              aria-pressed={tool === "brush"}
-              title="Paintbrush (B)"
-              onClick={() => setTool("brush")}
-            >
-              B
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "eraser" ? "is-active" : ""}`}
-              aria-label="Eraser tool (E)"
-              aria-pressed={tool === "eraser"}
-              title="Eraser (E)"
-              onClick={() => setTool("eraser")}
-            >
-              E
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "pencil" ? "is-active" : ""}`}
-              aria-label="Pencil tool (P)"
-              aria-pressed={tool === "pencil"}
-              title="Pencil — hard pixel edge (P)"
-              onClick={() => setTool("pencil")}
-            >
-              P
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "clone" ? "is-active" : ""}`}
-              aria-label="Clone tool (S)"
-              aria-pressed={tool === "clone"}
-              title="Clone Stamp (S · Alt+click sets source)"
-              onClick={() => setTool("clone")}
-            >
-              S
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "heal" ? "is-active" : ""}`}
-              aria-label="Heal tool (J)"
-              aria-pressed={tool === "heal"}
-              title="Healing Brush (J · Alt+click sets source)"
-              onClick={() => setTool("heal")}
-            >
-              J
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "pen" ? "is-active" : ""}`}
-              aria-label="Pen Vector Path tool (N)"
-              aria-pressed={tool === "pen"}
-              title="Pen / Vector Paths (N)"
-              onClick={() => setTool("pen")}
-            >
-              N
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "eyedropper" ? "is-active" : ""}`}
-              aria-label="Eyedropper tool (I)"
-              aria-pressed={tool === "eyedropper"}
-              title="Eyedropper — sample authoritative pixels (I)"
-              onClick={() => setTool("eyedropper")}
-            >
-              I
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
-              aria-label="Live Type tool (T)"
-              aria-pressed={tool === "text"}
-              title="Live Type (T)"
-              onClick={() => setTool("text")}
-            >
-              T
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
-              aria-label="Hand pan tool (H)"
-              aria-pressed={tool === "hand"}
-              title="Hand / Pan (H or Space)"
-              onClick={() => setTool("hand")}
-            >
-              H
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
-              aria-label="Zoom tool (Z)"
-              aria-pressed={tool === "zoom"}
-              title="Zoom (Z; Alt+click zooms out)"
-              onClick={() => setTool("zoom")}
-            >
-              Z
-            </button>
+            <div className="tool-cluster" role="group" aria-label="Arrange and frame">
+              <button
+                type="button"
+                className={`tool-btn ${tool === "move" ? "is-active" : ""}`}
+                aria-label="Move tool (V)"
+                aria-pressed={tool === "move"}
+                title="Move Layer (V)"
+                onClick={() => setTool("move")}
+              >
+                <Cursor size={18} weight={tool === "move" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
+                aria-label="Crop tool (C)"
+                aria-pressed={tool === "crop"}
+                title="Crop Canvas (C)"
+                onClick={() => setTool("crop")}
+              >
+                <Crop size={18} weight={tool === "crop" ? "bold" : "regular"} aria-hidden="true" />
+              </button>
+            </div>
 
-            <span className="rail-divider" aria-hidden="true" />
+            <span className="rail-divider" role="separator" aria-orientation="horizontal" />
 
-            <button
-              type="button"
-              className="tool-btn"
-              aria-label="Fit document to view"
-              title="Fit to view (⌘0)"
-              disabled={!doc}
-              onClick={() => controllerRef.current?.fitToViewport()}
-            >
-              Fit
-            </button>
-            <button
-              type="button"
-              className="tool-btn tabular"
-              aria-label="Zoom to 100%"
-              title="Actual pixels 100% (⌘1)"
-              disabled={!doc}
-              onClick={() => controllerRef.current?.setActualPixels()}
-            >
-              1:1
-            </button>
+            <div className="tool-cluster" role="group" aria-label="Selections">
+              <button
+                type="button"
+                className={`tool-btn ${tool === "rect-select" ? "is-active" : ""}`}
+                aria-label="Rectangle Select tool (M)"
+                aria-pressed={tool === "rect-select"}
+                title="Rectangle Select (M)"
+                onClick={() => setTool("rect-select")}
+              >
+                <Selection size={18} weight={tool === "rect-select" ? "bold" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "wand" ? "is-active" : ""}`}
+                aria-label="Magic Wand selection tool (W)"
+                aria-pressed={tool === "wand"}
+                title="Magic Wand / Contiguous Select (W)"
+                onClick={() => setTool("wand")}
+              >
+                <MagicWand size={18} weight={tool === "wand" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+            </div>
+
+            <span className="rail-divider" role="separator" aria-orientation="horizontal" />
+
+            <div className="tool-cluster" role="group" aria-label="Paint and retouch">
+              <button
+                type="button"
+                className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
+                aria-label="Paintbrush tool (B)"
+                aria-pressed={tool === "brush"}
+                title="Paintbrush (B)"
+                onClick={() => setTool("brush")}
+              >
+                <PaintBrush size={18} weight={tool === "brush" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "eraser" ? "is-active" : ""}`}
+                aria-label="Eraser tool (E)"
+                aria-pressed={tool === "eraser"}
+                title="Eraser (E)"
+                onClick={() => setTool("eraser")}
+              >
+                <Eraser size={18} weight={tool === "eraser" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "pencil" ? "is-active" : ""}`}
+                aria-label="Pencil tool (P)"
+                aria-pressed={tool === "pencil"}
+                title="Pencil — crisp pixel edge (P)"
+                onClick={() => setTool("pencil")}
+              >
+                <PencilSimple size={18} weight={tool === "pencil" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "clone" ? "is-active" : ""}`}
+                aria-label="Clone Stamp tool (S)"
+                aria-pressed={tool === "clone"}
+                title="Clone Stamp (S · ⌥Click sets source)"
+                onClick={() => setTool("clone")}
+              >
+                <Stamp size={18} weight={tool === "clone" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "heal" ? "is-active" : ""}`}
+                aria-label="Healing Brush tool (J)"
+                aria-pressed={tool === "heal"}
+                title="Healing Brush (J · ⌥Click sets source)"
+                onClick={() => setTool("heal")}
+              >
+                <Bandaids size={18} weight={tool === "heal" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+            </div>
+
+            <span className="rail-divider" role="separator" aria-orientation="horizontal" />
+
+            <div className="tool-cluster" role="group" aria-label="Vector, type, and color">
+              <button
+                type="button"
+                className={`tool-btn ${tool === "pen" ? "is-active" : ""}`}
+                aria-label="Pen Vector Path tool (N)"
+                aria-pressed={tool === "pen"}
+                title="Pen / Vector Paths (N)"
+                onClick={() => setTool("pen")}
+              >
+                <PenNib size={18} weight={tool === "pen" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
+                aria-label="Live Type tool (T)"
+                aria-pressed={tool === "text"}
+                title="Live Type (T)"
+                onClick={() => setTool("text")}
+              >
+                <TextT size={18} weight={tool === "text" ? "bold" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "eyedropper" ? "is-active" : ""}`}
+                aria-label="Eyedropper tool (I)"
+                aria-pressed={tool === "eyedropper"}
+                title="Eyedropper — sample pixels (I)"
+                onClick={() => setTool("eyedropper")}
+              >
+                <Eyedropper size={18} weight={tool === "eyedropper" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+            </div>
+
+            <span className="rail-divider" role="separator" aria-orientation="horizontal" />
+
+            <div className="tool-cluster" role="group" aria-label="Viewport navigation">
+              <button
+                type="button"
+                className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
+                aria-label="Hand pan tool (H)"
+                aria-pressed={tool === "hand"}
+                title="Hand / Pan (H or Space)"
+                onClick={() => setTool("hand")}
+              >
+                <Hand size={18} weight={tool === "hand" ? "fill" : "regular"} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
+                aria-label="Zoom tool (Z)"
+                aria-pressed={tool === "zoom"}
+                title="Zoom (Z · ⌥Click zooms out)"
+                onClick={() => setTool("zoom")}
+              >
+                <MagnifyingGlass size={18} weight={tool === "zoom" ? "bold" : "regular"} aria-hidden="true" />
+              </button>
+            </div>
 
             <div className="rail-spacer" />
-            <div
-              className="fg-indicator"
-              style={{ backgroundColor: brushColor }}
-              title={`Foreground brush color ${brushColor}`}
-              aria-label={`Foreground color ${brushColor}`}
+
+            {/* Overlapping Foreground / Background Swatch Well */}
+            <div className="rail-swatch-well">
+              <button
+                type="button"
+                className="rail-bg-swatch"
+                style={{ backgroundColor: secondaryColor }}
+                aria-label={`Swap with background color ${secondaryColor} (X)`}
+                title="Swap Foreground / Background (X)"
+                onClick={swapColors}
+              />
+              <button
+                type="button"
+                className="rail-fg-swatch"
+                style={{ backgroundColor: brushColor }}
+                aria-label={`Open Color Studio (foreground ${brushColor})`}
+                title={`Foreground ${brushColor} · Click for Color Studio`}
+                onClick={() => setColorPickerOpen((v) => !v)}
+              />
+            </div>
+
+            <ColorPickerPopover
+              open={colorPickerOpen}
+              color={brushColor}
+              secondaryColor={secondaryColor}
+              isMaskTarget={isTargetMask}
+              recentColors={recentColors}
+              onChange={selectBrushColor}
+              onSwap={swapColors}
+              onResetBW={resetColorsBW}
+              onActivateEyedropper={() => setTool("eyedropper")}
+              onClose={() => setColorPickerOpen(false)}
             />
           </nav>
         )}
@@ -4313,72 +4528,81 @@ export const App: React.FC = () => {
           className="canvas-column"
           aria-label="Document workspace"
         >
-          {/* 32px Document Tab Strip */}
-          <div className="tab-strip" role="tablist" aria-label="Open documents">
-            {tabs.length === 0 ? (
-              <span className="tab-empty-label">No documents open</span>
-            ) : (
-              tabs.map((t) => {
-                const isSelected = t.snapshot.document === activeDocId;
-                return (
-                  <div
-                    key={t.snapshot.document}
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={`doc-tab ${isSelected ? "is-active" : ""}`}
-                    onClick={() => setActiveDocId(t.snapshot.document)}
-                  >
-                    <span className="tab-name">{t.snapshot.name}</span>
-                    {t.snapshot.imported && (
-                      <span className="imported-pill" title="Imported raster — Save Copy creates an XCF without altering the source image">
-                        Imported
-                      </span>
-                    )}
-                    {t.snapshot.compatibility?.protectedOpen && (
-                      <span
-                        className="protected-pill"
-                        title="Protected open — ordinary Save disabled to preserve original"
-                      >
-                        Protected
-                      </span>
-                    )}
-                    {t.snapshot.dirty && (
-                      <span
-                        className="dirty-dot"
-                        title="Unsaved changes"
-                        aria-label="unsaved changes"
-                      >
-                        •
-                      </span>
-                    )}
-                    {t.snapshot.warnings.length > 0 && (
-                      <button
-                        type="button"
-                        className="warn-pill"
-                        title="View compatibility warnings"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          setActiveDocId(t.snapshot.document);
-                          setCompatOpen(true);
-                        }}
-                      >
-                        {t.snapshot.warnings.length} warn
-                      </button>
-                    )}
+          {/* 32px Document Tab Strip (shown when documents are open; keeps tablist accessible) */}
+          <div
+            className={`tab-strip ${tabs.length === 0 ? "is-empty-strip" : ""}`}
+            role="tablist"
+            aria-label="Open documents"
+          >
+            {tabs.map((tab) => {
+              const isSelected = tab.snapshot.document === activeDocId;
+              return (
+                <div
+                  key={tab.snapshot.document}
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`doc-tab ${isSelected ? "is-active" : ""}`}
+                  onClick={() => setActiveDocId(tab.snapshot.document)}
+                >
+                  <span className="tab-name">{tab.snapshot.name}</span>
+                  {tab.snapshot.imported && (
+                    <span className="imported-pill" title="Imported raster — Save Copy creates an XCF without altering the source image">
+                      Imported
+                    </span>
+                  )}
+                  {tab.snapshot.compatibility?.protectedOpen && (
+                    <span
+                      className="protected-pill"
+                      title="Protected open — ordinary Save disabled to preserve original"
+                    >
+                      Protected
+                    </span>
+                  )}
+                  {tab.snapshot.dirty && (
+                    <span
+                      className="dirty-dot"
+                      title="Unsaved changes"
+                      aria-label="unsaved changes"
+                    />
+                  )}
+                  {tab.snapshot.warnings.length > 0 && (
                     <button
                       type="button"
-                      className="tab-close-btn"
-                      aria-label={`Close ${t.snapshot.name}`}
+                      className="warn-pill"
+                      title="View compatibility warnings"
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        void handleCloseDoc(t.snapshot.document);
+                        setActiveDocId(tab.snapshot.document);
+                        setCompatOpen(true);
                       }}
                     >
-                      ×
+                      {tab.snapshot.warnings.length} warn
                     </button>
-                  </div>
-                );
-              })
+                  )}
+                  <button
+                    type="button"
+                    className="tab-close-btn"
+                    aria-label={`Close ${tab.snapshot.name}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void handleCloseDoc(tab.snapshot.document);
+                    }}
+                  >
+                    <X size={11} weight="bold" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+            {tabs.length > 0 && (
+              <button
+                type="button"
+                className="icon-btn tab-add-btn"
+                aria-label="Create new document tab"
+                title="New Document (⌘N)"
+                onClick={() => setNewDocOpen(true)}
+              >
+                <Plus size={13} weight="bold" aria-hidden="true" />
+              </button>
             )}
           </div>
 
@@ -4458,176 +4682,98 @@ export const App: React.FC = () => {
             />
 
             {!doc && (
-              <div className="empty-stage-card">
-                <h1 className="empty-title">GIMP-next</h1>
-                <p className="empty-copy">
-                  Native GIMP 3.2.8 engine with WebGL2 tile presentation and
-                  copy-safe XCF editing.
-                </p>
-                <div className="empty-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busyCmd}
-                    onClick={() => setNewDocOpen(true)}
-                  >
-                    New Document…
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    disabled={busyCmd}
-                    onClick={() => void handleBrowseOpen()}
-                  >
-                    Open XCF…
-                  </button>
-                  {fixtures && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={busyCmd}
-                        onClick={() => void openXcfPath(fixtures.f0Path)}
-                      >
-                        Open Fixture F0
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        disabled={busyCmd}
-                        onClick={() =>
-                          void openXcfPath(fixtures.f0MissingOpPath)
-                        }
-                      >
-                        Test Missing-Op
-                      </button>
-                    </>
-                  )}
+              <WelcomeStudio
+                locale={activeLocale}
+                busy={busyCmd}
+                fixtures={fixtures}
+                recentFiles={prefs.recentFiles}
+                recoverable={recoverable}
+                onQuickCreate={(req) => void handleCreateDocument(req)}
+                onOpenNewDialog={() => setNewDocOpen(true)}
+                onBrowseOpen={() => void handleBrowseOpen()}
+                onOpenPath={(p) => void openAnyPath(p)}
+                onOpenRecovery={(rec, alsoSource) => {
+                  if (alsoSource && rec.sourcePath) {
+                    void openAnyPath(rec.sourcePath).then(() =>
+                      openAnyPath(rec.checkpointPath)
+                    );
+                  } else {
+                    void openAnyPath(rec.checkpointPath);
+                  }
+                }}
+                onDiscardRecovery={(docKey) =>
+                  void discardRecovery(docKey).then(() =>
+                    setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
+                  )
+                }
+                onOpenBatch={() => setAutomationOpen(true)}
+                onOpenShortcuts={() => setKeyboardHelpOpen(true)}
+              />
+            )}
+
+            {dragHover && (
+              <div className="drop-overlay" aria-hidden="true">
+                <div className="drop-overlay-pill">
+                  Drop XCF or image to open in GIMP-next
                 </div>
+              </div>
+            )}
 
-                <div className="empty-footer-link">
-                  <button
-                    type="button"
-                    className="text-btn"
-                    onClick={() => setPaletteOpen(true)}
-                  >
-                    Find a GIMP command (⌘K)
-                  </button>
-                </div>
+            {doc && isTargetMask && activeLayer && (
+              <div className="mask-mode-hud" role="status">
+                <span className="mask-hud-dot" aria-hidden="true" />
+                <span>
+                  Editing Mask on <strong>{activeLayer.name}</strong> · White reveals, Black conceals
+                </span>
+                <button
+                  type="button"
+                  className="mask-hud-switch"
+                  onClick={() =>
+                    handleSelectTarget({ layerId: activeLayer.id, component: "layer" })
+                  }
+                >
+                  Switch to Pixels
+                </button>
+              </div>
+            )}
 
-                {recoverable.length > 0 && (
-                  <div className="recovery-block">
-                    <div className="section-header">
-                      <h2 className="section-title">Recoverable work</h2>
-                      <span className="meta-dim">
-                        Verified XCF checkpoints (originals untouched)
-                      </span>
-                    </div>
-                    <ul className="recent-list">
-                      {recoverable.map((rec) => (
-                        <li key={rec.docKey} className="recent-item">
-                          <button
-                            type="button"
-                            className="recent-open-btn"
-                            onClick={() => void openAnyPath(rec.checkpointPath)}
-                          >
-                            <span className="recent-name">
-                              Open recovered copy: {rec.displayName} (rev {rec.revision})
-                            </span>
-                            <span className="recent-path tabular">
-                              {rec.width}×{rec.height} · Recovered{" "}
-                              {new Date(rec.savedAtMs).toLocaleTimeString()}
-                              {rec.sourceCurrentMtimeMs
-                                ? ` · Original saved ${new Date(
-                                    rec.sourceCurrentMtimeMs
-                                  ).toLocaleTimeString()}`
-                                : ""}
-                              {rec.sourcePath ? ` · ${rec.sourcePath}` : ""}
-                            </span>
-                            {rec.sourceChangedExternally && (
-                              <span className="recovery-ext-warn">
-                                Original file changed independently on disk — open both to compare before saving.
-                              </span>
-                            )}
-                          </button>
-                          {rec.sourceExists && rec.sourcePath && (
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => {
-                                void openAnyPath(rec.sourcePath).then(() =>
-                                  openAnyPath(rec.checkpointPath)
-                                );
-                              }}
-                              title="Open original file and recovered copy in side-by-side tabs"
-                            >
-                              Open Both
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            onClick={() =>
-                              void discardRecovery(rec.docKey).then(() =>
-                                setRecoverable((r) =>
-                                  r.filter((x) => x.docKey !== rec.docKey)
-                                )
-                              )
-                            }
-                          >
-                            Discard
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {prefs.recentFiles.length > 0 && (
-                  <div className="recent-block">
-                    <div className="section-header">
-                      <h2 className="section-title">Recent documents</h2>
-                      <button
-                        type="button"
-                        className="text-btn"
-                        onClick={() =>
-                          updatePrefs((p) => ({ ...p, recentFiles: [] }))
-                        }
-                      >
-                        Clear
-                      </button>
-                    </div>
-                    <ul className="recent-list">
-                      {prefs.recentFiles.map((item) => (
-                        <li key={item.path} className="recent-item">
-                          <button
-                            type="button"
-                            className="recent-open-btn"
-                            onClick={() => void openXcfPath(item.path)}
-                          >
-                            <span className="recent-name">{item.name}</span>
-                            <span className="recent-path">{item.path}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn mini-btn"
-                            aria-label={`Remove ${item.name} from recent`}
-                            onClick={() =>
-                              updatePrefs((p) => ({
-                                ...p,
-                                recentFiles: p.recentFiles.filter(
-                                  (r) => r.path !== item.path
-                                ),
-                              }))
-                            }
-                          >
-                            ×
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+            {doc && (
+              <div className="canvas-zoom-hud" role="group" aria-label="Canvas zoom controls">
+                <button
+                  type="button"
+                  className="icon-btn zoom-hud-btn"
+                  aria-label="Zoom out"
+                  title="Zoom out"
+                  onClick={() => controllerRef.current?.zoomByFactor(0.8)}
+                >
+                  <Minus size={13} weight="bold" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="zoom-hud-pct tabular"
+                  title="Reset to 100% actual pixels (⌘1)"
+                  onClick={() => controllerRef.current?.setActualPixels()}
+                >
+                  {Math.round(viewport.zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn zoom-hud-btn"
+                  aria-label="Zoom in"
+                  title="Zoom in"
+                  onClick={() => controllerRef.current?.zoomByFactor(1.25)}
+                >
+                  <Plus size={13} weight="bold" aria-hidden="true" />
+                </button>
+                <span className="zoom-hud-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zoom-hud-fit"
+                  title="Fit document to window (⌘0)"
+                  onClick={() => controllerRef.current?.fitToViewport()}
+                >
+                  Fit
+                </button>
               </div>
             )}
 
@@ -4702,7 +4848,7 @@ export const App: React.FC = () => {
         </main>
 
         {/* Accessible Vertical Dock Resizer (260..480px) */}
-        {!focusMode && (
+        {!focusMode && doc && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -4732,7 +4878,7 @@ export const App: React.FC = () => {
         )}
 
         {/* Right Inspector Dock (Properties above, Layers below, resizable split) */}
-        {!focusMode && (
+        {!focusMode && doc && (
           <aside
             ref={inspectorDockRef}
             className="inspector-dock"
@@ -4798,37 +4944,27 @@ export const App: React.FC = () => {
                       </span>
                     </div>
 
-                    <div className="control-row">
-                      <label htmlFor="prop-opacity" className="field-label">
-                        Opacity
-                      </label>
-                      <input
-                        id="prop-opacity"
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={displayedOpacity}
-                        disabled={busyCmd}
-                        onPointerDown={() => {
-                          if (activeLayer) void beginOpacityGesture(activeLayer);
-                        }}
-                        onChange={(e) =>
-                          void handleOpacityChange(parseFloat(e.target.value))
-                        }
-                        onPointerUp={() => void commitOpacityGesture()}
-                        onBlur={() => {
-                          if (opacityGestureRef.current) {
-                            void commitOpacityGesture();
-                          }
-                        }}
-                      />
-                      <span className="value-readout tabular">
-                        {mixedOpacity && opacityDraft === null
+                    <StudioSlider
+                      id="prop-opacity"
+                      label="Opacity"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      defaultValue={1}
+                      value={displayedOpacity}
+                      formatValue={(v) =>
+                        mixedOpacity && opacityDraft === null
                           ? "—"
-                          : `${Math.round(displayedOpacity * 100)}%`}
-                      </span>
-                    </div>
+                          : `${Math.round(v * 100)}%`
+                      }
+                      disabled={busyCmd}
+                      onStart={() => {
+                        if (activeLayer) void beginOpacityGesture(activeLayer);
+                      }}
+                      onChange={(v) => void handleOpacityChange(v)}
+                      onEnd={() => void commitOpacityGesture()}
+                      onCancel={() => void cancelOpacityGesture()}
+                    />
 
                     {opacityDraft !== null && (
                       <div className="scrub-hint">
@@ -5206,7 +5342,9 @@ export const App: React.FC = () => {
                 ? "Target locked"
                 : isTargetMask
                 ? "Painting mask (white reveals, black conceals)"
-                : "Drag to paint · Space+drag pans · Wheel zooms"
+                : !doc
+              ? "⌘N New · ⌘O Open · ⌘K Commands · ? Shortcuts"
+              : "Drag to paint · Space+drag pans · Wheel zooms"
               : tool === "hand"
               ? "Drag to pan canvas"
               : "Click zooms in · Alt+click zooms out"}

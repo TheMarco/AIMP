@@ -6,6 +6,7 @@ import {
   LayerNode,
   SupportedFilterOp,
 } from "../protocol";
+import { StudioSlider } from "./StudioSlider";
 
 interface EffectsInspectorProps {
   layer: LayerNode | null;
@@ -186,77 +187,68 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         </p>
       ) : (
         <>
-          <div className="control-row" style={{ marginBottom: 6 }}>
-            <label htmlFor="effect-op-select" className="field-label">
-              Effect
-            </label>
-            <select
-              id="effect-op-select"
-              className="select-input"
-              value={op}
-              disabled={busy || isPreviewing}
-              onChange={(e) => handleOpSelect(e.target.value as SupportedFilterOp)}
-            >
-              <option value="gegl:gaussian-blur">Gaussian Blur</option>
-              <option value="gimp:curves">Curves (16-bit Spline + Histogram)</option>
-              <option value="gegl:exposure">Exposure</option>
-              <option value="gegl:levels">Levels</option>
-              <option value="gegl:unsharp-mask">Sharpen (Unsharp Mask)</option>
-            </select>
+          <div className="effect-chip-bar" role="group" aria-label="Choose live effect">
+            {(
+              [
+                ["gegl:gaussian-blur", "Blur"],
+                ["gimp:curves", "Curves"],
+                ["gegl:exposure", "Exposure"],
+                ["gegl:levels", "Levels"],
+                ["gegl:unsharp-mask", "Sharpen"],
+              ] as Array<[SupportedFilterOp, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`effect-chip ${op === id ? "is-active" : ""}`}
+                aria-pressed={op === id}
+                disabled={busy || isPreviewing}
+                onClick={() => handleOpSelect(id)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           <p className="field-hint">
             {isPreviewing
-              ? `Live preview on ${layer.name} (${comparing ? "Comparing original" : "Escape cancels"})`
+              ? `Live preview on ${layer.name} · ${comparing ? "Original" : "Esc cancels"}`
               : selectedFilter
               ? `Revising ${selectedFilter.name} on ${layer.name}`
-              : `Target: ${layer.name} (${op})`}
+              : `Non-destructive on ${layer.name}`}
           </p>
 
           {op === "gegl:gaussian-blur" && (
-            <>
-              <div className="control-row">
-                <label htmlFor="blur-std-x" className="field-label">
-                  {linkedBlur ? "Radius" : "Radius X"}
-                </label>
-                <input
-                  id="blur-std-x"
-                  type="range"
+            <div className="slider-stack">
+              <StudioSlider
+                id="blur-std-x"
+                label={linkedBlur ? "Radius" : "Radius X"}
+                min={0}
+                max={40}
+                step={0.5}
+                defaultValue={4.5}
+                unit=" px"
+                value={Number(props.stdDevX ?? 4.5)}
+                disabled={busy}
+                onChange={(v) =>
+                  updateProp(linkedBlur ? { stdDevX: v, stdDevY: v } : { stdDevX: v })
+                }
+              />
+              {!linkedBlur && (
+                <StudioSlider
+                  id="blur-std-y"
+                  label="Radius Y"
                   min={0}
                   max={40}
                   step={0.5}
-                  value={Number(props.stdDevX ?? 4.5)}
+                  defaultValue={4.5}
+                  unit=" px"
+                  value={Number(props.stdDevY ?? 4.5)}
                   disabled={busy}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    updateProp(linkedBlur ? { stdDevX: v, stdDevY: v } : { stdDevX: v });
-                  }}
+                  onChange={(v) => updateProp({ stdDevY: v })}
                 />
-                <span className="value-readout tabular">
-                  {Number(props.stdDevX ?? 4.5).toFixed(1)} px
-                </span>
-              </div>
-              {!linkedBlur && (
-                <div className="control-row">
-                  <label htmlFor="blur-std-y" className="field-label">
-                    Radius Y
-                  </label>
-                  <input
-                    id="blur-std-y"
-                    type="range"
-                    min={0}
-                    max={40}
-                    step={0.5}
-                    value={Number(props.stdDevY ?? 4.5)}
-                    disabled={busy}
-                    onChange={(e) => updateProp({ stdDevY: parseFloat(e.target.value) })}
-                  />
-                  <span className="value-readout tabular">
-                    {Number(props.stdDevY ?? 4.5).toFixed(1)} px
-                  </span>
-                </div>
               )}
-              <label className="checkbox-label" style={{ marginTop: 4 }}>
+              <label className="checkbox-label">
                 <input
                   type="checkbox"
                   checked={linkedBlur}
@@ -266,187 +258,126 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                     if (next) updateProp({ stdDevY: Number(props.stdDevX ?? 4.5) });
                   }}
                 />
-                Link X/Y
+                Link X / Y radius
               </label>
-            </>
+            </div>
           )}
 
           {op === "gegl:exposure" && (
-            <>
-              <div className="control-row">
-                <label htmlFor="exp-stops" className="field-label">
-                  Exposure
-                </label>
-                <input
-                  id="exp-stops"
-                  type="range"
-                  min={-3.0}
-                  max={3.0}
-                  step={0.05}
-                  value={Number(props.exposure ?? 0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ exposure: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.exposure ?? 0) >= 0 ? "+" : ""}
-                  {Number(props.exposure ?? 0).toFixed(2)} EV
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="exp-black" className="field-label">
-                  Black
-                </label>
-                <input
-                  id="exp-black"
-                  type="range"
-                  min={-0.1}
-                  max={0.1}
-                  step={0.005}
-                  value={Number(props.blackLevel ?? 0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ blackLevel: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.blackLevel ?? 0).toFixed(3)}
-                </span>
-              </div>
-            </>
+            <div className="slider-stack">
+              <StudioSlider
+                id="exp-stops"
+                label="Exposure"
+                min={-3.0}
+                max={3.0}
+                step={0.05}
+                defaultValue={0}
+                value={Number(props.exposure ?? 0)}
+                formatValue={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} EV`}
+                disabled={busy}
+                onChange={(v) => updateProp({ exposure: v })}
+              />
+              <StudioSlider
+                id="exp-black"
+                label="Black Level"
+                min={-0.1}
+                max={0.1}
+                step={0.005}
+                defaultValue={0}
+                value={Number(props.blackLevel ?? 0)}
+                formatValue={(v) => v.toFixed(3)}
+                disabled={busy}
+                onChange={(v) => updateProp({ blackLevel: v })}
+              />
+            </div>
           )}
 
           {op === "gegl:levels" && (
-            <>
-              <div className="control-row">
-                <label htmlFor="lvl-in-low" className="field-label">
-                  In Black
-                </label>
-                <input
-                  id="lvl-in-low"
-                  type="range"
-                  min={0}
-                  max={0.95}
-                  step={0.01}
-                  value={Number(props.inLow ?? 0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ inLow: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.inLow ?? 0).toFixed(2)}
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="lvl-in-high" className="field-label">
-                  In White
-                </label>
-                <input
-                  id="lvl-in-high"
-                  type="range"
-                  min={0.05}
-                  max={1.0}
-                  step={0.01}
-                  value={Number(props.inHigh ?? 1)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ inHigh: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.inHigh ?? 1).toFixed(2)}
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="lvl-out-low" className="field-label">
-                  Out Black
-                </label>
-                <input
-                  id="lvl-out-low"
-                  type="range"
-                  min={0}
-                  max={1.0}
-                  step={0.01}
-                  value={Number(props.outLow ?? 0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ outLow: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.outLow ?? 0).toFixed(2)}
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="lvl-out-high" className="field-label">
-                  Out White
-                </label>
-                <input
-                  id="lvl-out-high"
-                  type="range"
-                  min={0}
-                  max={1.0}
-                  step={0.01}
-                  value={Number(props.outHigh ?? 1)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ outHigh: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.outHigh ?? 1).toFixed(2)}
-                </span>
-              </div>
-            </>
+            <div className="slider-stack">
+              <StudioSlider
+                id="lvl-in-low"
+                label="In Black"
+                min={0}
+                max={0.95}
+                step={0.01}
+                defaultValue={0}
+                value={Number(props.inLow ?? 0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ inLow: v })}
+              />
+              <StudioSlider
+                id="lvl-in-high"
+                label="In White"
+                min={0.05}
+                max={1.0}
+                step={0.01}
+                defaultValue={1}
+                value={Number(props.inHigh ?? 1)}
+                disabled={busy}
+                onChange={(v) => updateProp({ inHigh: v })}
+              />
+              <StudioSlider
+                id="lvl-out-low"
+                label="Out Black"
+                min={0}
+                max={1.0}
+                step={0.01}
+                defaultValue={0}
+                value={Number(props.outLow ?? 0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ outLow: v })}
+              />
+              <StudioSlider
+                id="lvl-out-high"
+                label="Out White"
+                min={0}
+                max={1.0}
+                step={0.01}
+                defaultValue={1}
+                value={Number(props.outHigh ?? 1)}
+                disabled={busy}
+                onChange={(v) => updateProp({ outHigh: v })}
+              />
+            </div>
           )}
 
           {op === "gegl:unsharp-mask" && (
-            <>
-              <div className="control-row">
-                <label htmlFor="usm-dev" className="field-label">
-                  Radius
-                </label>
-                <input
-                  id="usm-dev"
-                  type="range"
-                  min={0.1}
-                  max={25}
-                  step={0.1}
-                  value={Number(props.stdDev ?? 3.0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ stdDev: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.stdDev ?? 3.0).toFixed(1)} px
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="usm-scale" className="field-label">
-                  Amount
-                </label>
-                <input
-                  id="usm-scale"
-                  type="range"
-                  min={0}
-                  max={5}
-                  step={0.05}
-                  value={Number(props.scale ?? 0.8)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ scale: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.scale ?? 0.8).toFixed(2)}
-                </span>
-              </div>
-              <div className="control-row">
-                <label htmlFor="usm-thresh" className="field-label">
-                  Threshold
-                </label>
-                <input
-                  id="usm-thresh"
-                  type="range"
-                  min={0}
-                  max={0.5}
-                  step={0.01}
-                  value={Number(props.threshold ?? 0)}
-                  disabled={busy}
-                  onChange={(e) => updateProp({ threshold: parseFloat(e.target.value) })}
-                />
-                <span className="value-readout tabular">
-                  {Number(props.threshold ?? 0).toFixed(2)}
-                </span>
-              </div>
-            </>
+            <div className="slider-stack">
+              <StudioSlider
+                id="usm-dev"
+                label="Radius"
+                min={0.1}
+                max={25}
+                step={0.1}
+                defaultValue={3.0}
+                unit=" px"
+                value={Number(props.stdDev ?? 3.0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ stdDev: v })}
+              />
+              <StudioSlider
+                id="usm-scale"
+                label="Amount"
+                min={0}
+                max={5}
+                step={0.05}
+                defaultValue={0.8}
+                value={Number(props.scale ?? 0.8)}
+                disabled={busy}
+                onChange={(v) => updateProp({ scale: v })}
+              />
+              <StudioSlider
+                id="usm-thresh"
+                label="Threshold"
+                min={0}
+                max={0.5}
+                step={0.01}
+                defaultValue={0}
+                value={Number(props.threshold ?? 0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ threshold: v })}
+              />
+            </div>
           )}
 
           {op === "gimp:curves" && (() => {
