@@ -5,7 +5,7 @@ import {
   readProjectionTile,
 } from "../protocol";
 
-export type ActiveTool = "brush" | "hand" | "zoom";
+export type ActiveTool = "move" | "brush" | "hand" | "zoom";
 
 export interface ViewportState {
   zoom: number;
@@ -34,6 +34,7 @@ export interface CanvasCallbacks {
   onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
   onStrokeCommit: () => Promise<void>;
   onStrokeCancel: () => Promise<void>;
+  onMoveCommit: (dx: number, dy: number) => Promise<void>;
 }
 
 interface CachedTile {
@@ -198,6 +199,13 @@ export class TileCanvasController {
   private panOriginX = 0;
   private panOriginY = 0;
 
+  private isMoving = false;
+  private movePointerId: number | null = null;
+  private moveStartDocX = 0;
+  private moveStartDocY = 0;
+  private moveDeltaX = 0;
+  private moveDeltaY = 0;
+
   private isPainting = false;
   private paintStarting = false;
   private paintPointerId: number | null = null;
@@ -316,6 +324,10 @@ export class TileCanvasController {
     if (this.spaceHeld === held) return;
     this.spaceHeld = held;
     this.updateCursorStyle();
+  }
+
+  public requestRedraw(): void {
+    this.scheduleDraw();
   }
 
   public setActiveLayerBounds(
@@ -485,6 +497,8 @@ export class TileCanvasController {
       this.glCanvas.style.cursor = "grabbing";
     } else if (this.spaceHeld || this.tool === "hand") {
       this.glCanvas.style.cursor = "grab";
+    } else if (this.tool === "move") {
+      this.glCanvas.style.cursor = "move";
     } else if (this.tool === "zoom") {
       this.glCanvas.style.cursor = "zoom-in";
     } else {
@@ -529,6 +543,24 @@ export class TileCanvasController {
       const rect = this.glCanvas.getBoundingClientRect();
       const factor = ev.altKey ? 1 / 1.35 : 1.35;
       this.zoomByFactor(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+      return;
+    }
+
+    if (this.tool === "move" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.isMoving = true;
+      this.movePointerId = ev.pointerId;
+      this.moveStartDocX = pt.x;
+      this.moveStartDocY = pt.y;
+      this.moveDeltaX = 0;
+      this.moveDeltaY = 0;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
       return;
     }
 
@@ -601,6 +633,14 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isMoving && ev.pointerId === this.movePointerId) {
+      this.moveDeltaX = Math.round(pt.x - this.moveStartDocX);
+      this.moveDeltaY = Math.round(pt.y - this.moveStartDocY);
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
     if (
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
@@ -659,6 +699,25 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isMoving && ev.pointerId === this.movePointerId) {
+      this.isMoving = false;
+      this.movePointerId = null;
+      const dx = this.moveDeltaX;
+      const dy = this.moveDeltaY;
+      this.moveDeltaX = 0;
+      this.moveDeltaY = 0;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      if (dx !== 0 || dy !== 0) {
+        void this.callbacks.onMoveCommit(dx, dy);
+      }
+      return;
+    }
+
     if (
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
@@ -703,6 +762,14 @@ export class TileCanvasController {
       this.updateCursorStyle();
       return;
     }
+    if (this.isMoving && ev.pointerId === this.movePointerId) {
+      this.isMoving = false;
+      this.movePointerId = null;
+      this.moveDeltaX = 0;
+      this.moveDeltaY = 0;
+      this.scheduleDraw();
+      return;
+    }
     if (ev.pointerId === this.paintPointerId) {
       void this.cancelActiveStroke();
     }
@@ -714,6 +781,14 @@ export class TileCanvasController {
       this.panPointerId = null;
       this.updateCursorStyle();
     }
+    if (this.isMoving && ev.pointerId === this.movePointerId) {
+      this.isMoving = false;
+      this.movePointerId = null;
+      this.moveDeltaX = 0;
+      this.moveDeltaY = 0;
+      this.scheduleDraw();
+    }
+
     if (
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
@@ -1025,10 +1100,12 @@ export class TileCanvasController {
 
     gl.viewport(0, 0, physW, physH);
     // Neutral surround distinct from transparency checkerboard (#18191B dark / #E1E4E8 light)
+    const themeAttr = document.documentElement.dataset.theme;
     const isLight =
-      window.matchMedia &&
-      window.matchMedia("(prefers-color-scheme: light)").matches &&
-      document.documentElement.dataset.theme !== "dark";
+      themeAttr === "light" ||
+      (themeAttr !== "dark" &&
+        window.matchMedia &&
+        window.matchMedia("(prefers-color-scheme: light)").matches);
     if (isLight) {
       gl.clearColor(0.88, 0.89, 0.91, 1.0);
     } else {
@@ -1138,17 +1215,32 @@ export class TileCanvasController {
     ctx.lineWidth = 1;
     ctx.strokeRect(dx, dy, dw, dh);
 
-    // Active layer bounds dashed guide
+    // Active layer bounds dashed guide (shifts live during Move drag)
     if (this.activeLayerBounds) {
-      const lx = this.panX + this.activeLayerBounds.x * this.zoom;
-      const ly = this.panY + this.activeLayerBounds.y * this.zoom;
+      const lx =
+        this.panX + (this.activeLayerBounds.x + this.moveDeltaX) * this.zoom;
+      const ly =
+        this.panY + (this.activeLayerBounds.y + this.moveDeltaY) * this.zoom;
       const lw = this.activeLayerBounds.width * this.zoom;
       const lh = this.activeLayerBounds.height * this.zoom;
       ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = "rgba(145, 191, 255, 0.55)";
-      ctx.lineWidth = 1;
+      ctx.setLineDash(this.isMoving ? [6, 3] : [4, 4]);
+      ctx.strokeStyle = this.isMoving
+        ? "rgba(145, 191, 255, 0.95)"
+        : "rgba(145, 191, 255, 0.55)";
+      ctx.lineWidth = this.isMoving ? 1.5 : 1;
       ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
+      if (this.isMoving && (this.moveDeltaX !== 0 || this.moveDeltaY !== 0)) {
+        const badge = `${this.moveDeltaX >= 0 ? "+" : ""}${this.moveDeltaX}, ${
+          this.moveDeltaY >= 0 ? "+" : ""
+        }${this.moveDeltaY} px`;
+        ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(badge).width + 12;
+        ctx.fillStyle = "rgba(24, 25, 27, 0.88)";
+        ctx.fillRect(lx, Math.max(4, ly - 24), tw, 20);
+        ctx.fillStyle = "#F1F3F5";
+        ctx.fillText(badge, lx + 6, Math.max(18, ly - 10));
+      }
       ctx.restore();
     }
 

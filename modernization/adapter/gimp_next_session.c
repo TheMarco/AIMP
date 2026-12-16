@@ -31,6 +31,7 @@
 #include "core/gimpimage-undo.h"
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
+#include "core/gimplayer-new.h"
 #include "core/gimppaintinfo.h"
 #include "core/gimppickable.h"
 #include "core/gimpprojectable.h"
@@ -210,6 +211,106 @@ xcf_procedure (Gimp         *gimp,
       return NULL;
     }
   return GIMP_PLUG_IN_PROCEDURE (proc);
+}
+
+GimpLayer *
+gimp_next_new_layer (GimpImage   *image,
+                     const gchar *name,
+                     const gchar *fill)
+{
+  GimpLayer *layer;
+
+  layer = gimp_layer_new (image, gimp_image_get_width (image), gimp_image_get_height (image),
+                          gimp_image_get_layer_format (image, TRUE), name, 1.0,
+                          gimp_image_get_default_new_layer_mode (image));
+  /* Fill before insertion so the add undo owns the complete layer. */
+  if (layer && ! g_str_equal (fill, "transparent"))
+    {
+      GeglColor *color = gegl_color_new (fill);
+
+      gegl_buffer_set_color (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)), NULL, color);
+      g_object_unref (color);
+    }
+  return layer;
+}
+
+/* Detaching a layer during undo drops its live filters. Record their
+ * additions after the layer so redo reattaches them in stack order.
+ */
+static void
+push_duplicated_filters (GimpImage *image,
+                         GimpLayer *layer)
+{
+  GimpDrawable  *drawable = GIMP_DRAWABLE (layer);
+  GimpContainer *filters = gimp_drawable_get_filters (drawable);
+  GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (layer));
+  gint           i;
+
+  for (i = 0; i < gimp_container_get_n_children (filters); i++)
+    {
+      GimpObject *object = gimp_container_get_child_by_index (filters, i);
+
+      if (GIMP_IS_DRAWABLE_FILTER (object) &&
+          ! gimp_drawable_filter_get_temporary (GIMP_DRAWABLE_FILTER (object)))
+        gimp_image_undo_push_filter_add (image, NULL, drawable, GIMP_DRAWABLE_FILTER (object));
+    }
+  for (i = 0; children && i < gimp_container_get_n_children (children); i++)
+    push_duplicated_filters (image, GIMP_LAYER (gimp_container_get_child_by_index (children, i)));
+}
+
+GimpLayer *
+gimp_next_duplicate_layer (GimpLayer *original)
+{
+  GimpItem  *item = GIMP_ITEM (original);
+  GimpImage *image = gimp_item_get_image (item);
+  GimpLayer *copy;
+
+  copy = GIMP_LAYER (gimp_item_duplicate (item, G_TYPE_FROM_INSTANCE (original)));
+  if (! copy)
+    return NULL;
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Duplicate layer");
+  if (gimp_image_add_layer (image, copy, gimp_layer_get_parent (original),
+                            gimp_item_get_index (item), TRUE))
+    {
+      gimp_drawable_enable_resize_undo (GIMP_DRAWABLE (copy));
+      push_duplicated_filters (image, copy);
+    }
+  else
+    g_clear_object (&copy);
+  gimp_image_undo_group_end (image);
+  return copy;
+}
+
+GimpImage *
+gimp_next_create_image (GimpNextSession *session,
+                        gint             width,
+                        gint             height,
+                        GimpPrecision    precision,
+                        gdouble          resolution_x,
+                        gdouble          resolution_y,
+                        const gchar     *background)
+{
+  GimpImage *image;
+  GimpLayer *layer;
+
+  image = gimp_create_image (session->gimp, width, height, GIMP_RGB, precision, FALSE);
+  if (! image)
+    return NULL;
+
+  /* Setting resolution pushes undo even on a brand new image. */
+  gimp_image_undo_disable (image);
+  gimp_image_set_resolution (image, resolution_x, resolution_y);
+  layer = gimp_next_new_layer (image, "Background", background);
+  if (! layer || ! gimp_image_add_layer (image, layer, NULL, 0, FALSE))
+    {
+      g_clear_object (&layer);
+      g_object_unref (image);
+      return NULL;
+    }
+  gimp_image_undo_enable (image);
+  gimp_image_clean_all (image);
+  return image;
 }
 
 GimpImage *
@@ -758,6 +859,23 @@ gimp_next_filter_commit_live (GimpDrawableFilter *filter)
     return FALSE;
   gimp_drawable_filter_layer_mask_freeze (filter);
   gimp_image_flush (image);
+  return TRUE;
+}
+
+gboolean
+gimp_next_filter_remove (GimpDrawableFilter *filter)
+{
+  GimpDrawable *drawable = gimp_drawable_filter_get_drawable (filter);
+  GimpImage    *image = gimp_item_get_image (GIMP_ITEM (drawable));
+
+  /* Match the filter editor. Undo needs the filter's original stack index,
+   * and abort disconnects the filter and invalidates the drawable.
+   */
+  if (! gimp_image_undo_is_enabled (image) ||
+      ! gimp_image_undo_push_filter_remove (image, "Remove filter", drawable, filter))
+    return FALSE;
+
+  gimp_drawable_filter_abort (filter);
   return TRUE;
 }
 

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   ActiveTarget,
+  BLEND_MODES,
+  DEFAULT_PREFS,
   DefaultFixtures,
   DirtyRect,
   DocumentSnapshot,
@@ -12,12 +14,17 @@ import {
   PaintCoord,
   TelemetryStats,
   WorkerStatus,
+  WorkspacePrefs,
   docCommand,
   findLayerById,
+  findLayerLocation,
+  flattenLayers,
   getDefaultFixtures,
   getWorkerStatus,
+  getWorkspacePrefs,
   pickDefaultLayer,
   restartWorker,
+  saveWorkspacePrefs,
 } from "./protocol";
 import {
   ActiveTool,
@@ -28,10 +35,16 @@ import { LayerTree } from "./components/LayerTree";
 import { BlurInspector } from "./components/BlurInspector";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
+import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
+import {
+  CreateDocumentRequest,
+  NewDocumentDialog,
+} from "./components/NewDocumentDialog";
 
 interface OpenTab {
   snapshot: DocumentSnapshot;
   target: ActiveTarget | null;
+  selectedIds: string[];
   selectedFilterId: string | null;
 }
 
@@ -71,6 +84,7 @@ const BRUSH_SWATCHES = [
 ];
 
 export const App: React.FC = () => {
+  const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
   const [worker, setWorker] = useState<WorkerStatus | null>(null);
   const [fixtures, setFixtures] = useState<DefaultFixtures | null>(null);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
@@ -90,7 +104,10 @@ export const App: React.FC = () => {
     cursorDocY: null,
   });
   const [telemetry, setTelemetry] = useState<TelemetryStats>(EMPTY_TELEMETRY);
-  const [showTelemetry, setShowTelemetry] = useState(true);
+  const [showTelemetry, setShowTelemetry] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [newDocOpen, setNewDocOpen] = useState(false);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
   const [busyCmd, setBusyCmd] = useState(false);
@@ -105,6 +122,10 @@ export const App: React.FC = () => {
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<TileCanvasController | null>(null);
+  const inspectorDockRef = useRef<HTMLElement | null>(null);
+
+  // Landmarks for F6 / Shift+F6 region cycling (Section 5)
+  const regionRefs = useRef<Array<HTMLElement | null>>([null, null, null, null, null]);
 
   const activeStrokeIdRef = useRef<string | null>(null);
   const opacityGestureRef = useRef<OpacityGestureState | null>(null);
@@ -116,10 +137,32 @@ export const App: React.FC = () => {
   );
   const doc = activeTab?.snapshot ?? null;
   const activeTarget = activeTab?.target ?? null;
+  const selectedIds = activeTab?.selectedIds ?? [];
   const activeLayer: LayerNode | null = useMemo(
     () => (doc && activeTarget ? findLayerById(doc.layers, activeTarget.layerId) : null),
     [doc, activeTarget]
   );
+  const selectedLayers: LayerNode[] = useMemo(() => {
+    if (!doc) return [];
+    const list = selectedIds
+      .map((id) => findLayerById(doc.layers, id))
+      .filter((x): x is LayerNode => x !== null);
+    if (list.length === 0 && activeLayer) return [activeLayer];
+    return list;
+  }, [activeLayer, doc, selectedIds]);
+
+  const isMultiSelect = selectedLayers.length > 1;
+  const mixedOpacity = useMemo(() => {
+    if (selectedLayers.length <= 1) return false;
+    const first = Math.round(selectedLayers[0].opacity * 100);
+    return selectedLayers.some((l) => Math.round(l.opacity * 100) !== first);
+  }, [selectedLayers]);
+  const mixedMode = useMemo(() => {
+    if (selectedLayers.length <= 1) return false;
+    const first = selectedLayers[0].mode ?? "normal";
+    return selectedLayers.some((l) => (l.mode ?? "normal") !== first);
+  }, [selectedLayers]);
+
   const selectedFilter: FilterNode | null = useMemo(() => {
     if (!activeLayer || !activeTab?.selectedFilterId) return null;
     return (
@@ -128,25 +171,26 @@ export const App: React.FC = () => {
     );
   }, [activeLayer, activeTab?.selectedFilterId]);
 
-  // Keep latest values accessible to imperative WebGL canvas callbacks
-  const stateRef = useRef({
-    doc,
-    activeTarget,
-    activeLayer,
-    brushSize,
-    brushHardness,
-    pressureToOpacity,
-    brushColor,
-  });
-  stateRef.current = {
-    doc,
-    activeTarget,
-    activeLayer,
-    brushSize,
-    brushHardness,
-    pressureToOpacity,
-    brushColor,
-  };
+  const updatePrefs = useCallback((updater: (prev: WorkspacePrefs) => WorkspacePrefs) => {
+    setPrefs((prev) => {
+      const next = updater(prev);
+      void saveWorkspacePrefs(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  // Apply theme to root element and notify WebGL surround
+  useEffect(() => {
+    const root = document.documentElement;
+    if (prefs.theme === "system") {
+      delete root.dataset.theme;
+      root.style.colorScheme = "dark light";
+    } else {
+      root.dataset.theme = prefs.theme;
+      root.style.colorScheme = prefs.theme;
+    }
+    controllerRef.current?.requestRedraw();
+  }, [prefs.theme]);
 
   const announce = useCallback((text: string) => {
     setPoliteAnnouncement("");
@@ -178,11 +222,16 @@ export const App: React.FC = () => {
   }, []);
 
   const applySnapshot = useCallback(
-    (snap: DocumentSnapshot, dirtyRegions?: DirtyRect[]) => {
+    (
+      snap: DocumentSnapshot,
+      dirtyRegions?: DirtyRect[],
+      explicitTarget?: ActiveTarget | null
+    ) => {
       setTabs((prev) =>
         prev.map((tab) => {
           if (tab.snapshot.document !== snap.document) return tab;
-          let nextTarget = tab.target;
+          let nextTarget =
+            explicitTarget !== undefined ? explicitTarget : tab.target;
           if (!nextTarget || !findLayerById(snap.layers, nextTarget.layerId)) {
             const def = pickDefaultLayer(snap.layers);
             nextTarget = def ? { layerId: def.id, component: "layer" } : null;
@@ -192,10 +241,23 @@ export const App: React.FC = () => {
               nextTarget = { layerId: matched.id, component: "layer" };
             }
           }
+          const validSelected = tab.selectedIds.filter(
+            (id) => findLayerById(snap.layers, id) !== null
+          );
+          const nextSelected =
+            explicitTarget && explicitTarget.layerId
+              ? [explicitTarget.layerId]
+              : validSelected.length > 0
+              ? validSelected
+              : nextTarget
+              ? [nextTarget.layerId]
+              : [];
+
           return {
             ...tab,
             snapshot: snap,
             target: nextTarget,
+            selectedIds: nextSelected,
           };
         })
       );
@@ -231,7 +293,7 @@ export const App: React.FC = () => {
         setBanner({
           severity: "warning",
           code,
-          message: `${label} is content-locked. ${message}`,
+          message: `${label} is locked. ${message}`,
           unlockTarget: st.activeTarget
             ? {
                 layerId: st.activeTarget.layerId,
@@ -240,7 +302,7 @@ export const App: React.FC = () => {
               }
             : undefined,
         });
-        announce(`${label} is locked. Stroke rejected.`);
+        announce(`${label} is locked.`);
         return;
       }
 
@@ -252,6 +314,52 @@ export const App: React.FC = () => {
     },
     [announce, refreshWorkerStatus]
   );
+
+  // Move / translate layer (used by Move tool drag & Arrow key nudges)
+  const translateActiveLayer = useCallback(
+    async (dx: number, dy: number) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeTarget || (dx === 0 && dy === 0)) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.translate", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: { layerId: st.activeTarget.layerId, dx, dy },
+      });
+      recordCommandTiming("layer.translate", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Moved layer by ${dx}, ${dy} pixels`);
+      } else {
+        handleProtocolFailure("layer.translate", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const stateRef = useRef({
+    doc,
+    activeTarget,
+    activeLayer,
+    brushSize,
+    brushHardness,
+    pressureToOpacity,
+    brushColor,
+    translateActiveLayer,
+  });
+  stateRef.current = {
+    doc,
+    activeTarget,
+    activeLayer,
+    brushSize,
+    brushHardness,
+    pressureToOpacity,
+    brushColor,
+    translateActiveLayer,
+  };
 
   // Mount imperative WebGL2 canvas controller once
   useEffect(() => {
@@ -281,6 +389,9 @@ export const App: React.FC = () => {
           lastDirtyRects: rects,
           lastInvalidatedTiles: tiles,
         })),
+      onMoveCommit: async (dx, dy) => {
+        await stateRef.current.translateActiveLayer(dx, dy);
+      },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
         if (!st.doc || !st.activeTarget) return false;
@@ -395,7 +506,6 @@ export const App: React.FC = () => {
     };
   }, [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]);
 
-  // Keep canvas synced with tool, brush size, document, and active layer bounds
   useEffect(() => {
     controllerRef.current?.setTool(tool);
   }, [tool]);
@@ -427,15 +537,36 @@ export const App: React.FC = () => {
     activeLayer?.height,
   ]);
 
-  // Initial host discovery
+  // Initial host + workspace prefs discovery
   useEffect(() => {
     void refreshWorkerStatus();
     void getDefaultFixtures()
       .then((fx) => setFixtures(fx))
       .catch(() => {});
+    void getWorkspacePrefs()
+      .then((loaded) => setPrefs(loaded))
+      .catch(() => {});
   }, [refreshWorkerStatus]);
 
   // Document lifecycle
+  const addRecentFile = useCallback(
+    (path: string, name: string) => {
+      if (!path) return;
+      updatePrefs((prev) => {
+        if (!prev.recentEnabled) return prev;
+        const filtered = prev.recentFiles.filter((r) => r.path !== path);
+        return {
+          ...prev,
+          recentFiles: [
+            { path, name, lastOpenedMs: Date.now() },
+            ...filtered,
+          ].slice(0, 12),
+        };
+      });
+    },
+    [updatePrefs]
+  );
+
   const openXcfPath = useCallback(
     async (path: string) => {
       setBusyCmd(true);
@@ -462,10 +593,12 @@ export const App: React.FC = () => {
           {
             snapshot: snap,
             target: initialTarget,
+            selectedIds: initialTarget ? [initialTarget.layerId] : [],
             selectedFilterId: null,
           },
         ]);
         setActiveDocId(snap.document);
+        addRecentFile(snap.path, snap.name);
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
         }
@@ -474,7 +607,76 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, handleProtocolFailure, recordCommandTiming, refreshWorkerStatus]
+    [
+      addRecentFile,
+      announce,
+      handleProtocolFailure,
+      recordCommandTiming,
+      refreshWorkerStatus,
+    ]
+  );
+
+  const handleCreateDocument = useCallback(
+    async (req: CreateDocumentRequest) => {
+      setBusyCmd(true);
+      setBanner(null);
+      try {
+        const env = await docCommand<{ snapshot: DocumentSnapshot }>(
+          "document.create",
+          {
+            arguments: {
+              name: req.name,
+              width: req.width,
+              height: req.height,
+              resolutionX: req.resolutionX,
+              resolutionY: req.resolutionY,
+              precision: req.precision,
+              background: req.background,
+            },
+          }
+        );
+        recordCommandTiming("document.create", env);
+        await refreshWorkerStatus();
+        if (!env.ok || !env.data?.snapshot) {
+          handleProtocolFailure("document.create", env);
+          return;
+        }
+        updatePrefs((prev) => ({
+          ...prev,
+          lastNewDoc: {
+            width: req.width,
+            height: req.height,
+            unit: req.unit,
+            resolution: req.resolutionX,
+            precision: req.precision,
+            background: req.background,
+          },
+        }));
+        const snap = env.data.snapshot;
+        const def = pickDefaultLayer(snap.layers);
+        const target = def ? { layerId: def.id, component: "layer" as const } : null;
+        setTabs((prev) => [
+          ...prev,
+          {
+            snapshot: snap,
+            target,
+            selectedIds: target ? [target.layerId] : [],
+            selectedFilterId: null,
+          },
+        ]);
+        setActiveDocId(snap.document);
+        announce(`Created ${snap.name} (${snap.width} by ${snap.height})`);
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [
+      announce,
+      handleProtocolFailure,
+      recordCommandTiming,
+      refreshWorkerStatus,
+      updatePrefs,
+    ]
   );
 
   const handleBrowseOpen = useCallback(async () => {
@@ -528,7 +730,7 @@ export const App: React.FC = () => {
     } finally {
       setBusyCmd(false);
     }
-  }, [announce, doc, fixtures, handleProtocolFailure, recordCommandTiming]);
+  }, [announce, applySnapshot, doc, fixtures, handleProtocolFailure, recordCommandTiming]);
 
   const handleCloseDoc = useCallback(
     async (targetDocId: string) => {
@@ -570,7 +772,7 @@ export const App: React.FC = () => {
       setOpacityDraft(null);
       setBanner({
         severity: "info",
-        message: `Engine worker restarted cleanly (PID ${status.pid}, session ${status.session}). Reopen a project to continue.`,
+        message: `Engine worker restarted cleanly (PID ${status.pid}). Reopen a project to continue.`,
       });
       announce("Engine worker restarted");
     } catch (err) {
@@ -583,16 +785,35 @@ export const App: React.FC = () => {
     }
   }, [announce]);
 
-  // Layer selection, visibility, and content lock
+  // Layer selection (with Shift range & Cmd/Ctrl multi-toggle per Section 6)
   const handleSelectTarget = useCallback(
-    (nextTarget: ActiveTarget) => {
+    (
+      nextTarget: ActiveTarget,
+      modifiers?: { shift?: boolean; toggle?: boolean }
+    ) => {
       if (!doc) return;
       setTabs((prev) =>
-        prev.map((tab) =>
-          tab.snapshot.document === doc.document
-            ? { ...tab, target: nextTarget }
-            : tab
-        )
+        prev.map((tab) => {
+          if (tab.snapshot.document !== doc.document) return tab;
+          let nextSelected = [nextTarget.layerId];
+          if (modifiers?.toggle) {
+            const exists = tab.selectedIds.includes(nextTarget.layerId);
+            nextSelected = exists
+              ? tab.selectedIds.filter((id) => id !== nextTarget.layerId)
+              : [...tab.selectedIds, nextTarget.layerId];
+            if (nextSelected.length === 0) nextSelected = [nextTarget.layerId];
+          } else if (modifiers?.shift && tab.target) {
+            const flat = flattenLayers(tab.snapshot.layers).map((e) => e.layer.id);
+            const a = flat.indexOf(tab.target.layerId);
+            const b = flat.indexOf(nextTarget.layerId);
+            if (a >= 0 && b >= 0) {
+              const lo = Math.min(a, b);
+              const hi = Math.max(a, b);
+              nextSelected = flat.slice(lo, hi + 1);
+            }
+          }
+          return { ...tab, target: nextTarget, selectedIds: nextSelected };
+        })
       );
       if (nextTarget.component === "mask") {
         setBrushColor("#ffffff");
@@ -600,6 +821,197 @@ export const App: React.FC = () => {
       setBanner((prev) => (prev?.code === "TARGET_LOCKED" ? null : prev));
     },
     [doc]
+  );
+
+  // Layer CRUD & properties
+  const handleCreateLayer = useCallback(
+    async (kind: "layer" | "group") => {
+      if (!doc) return;
+      const loc = activeTarget
+        ? findLayerLocation(doc.layers, activeTarget.layerId)
+        : null;
+      const parentId =
+        activeLayer?.kind === "group"
+          ? activeLayer.id
+          : loc?.parentId ?? null;
+      const position = activeLayer?.kind === "group" ? 0 : loc?.index ?? 0;
+
+      const env = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.create", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: {
+          kind,
+          name: kind === "group" ? "Group" : "New Layer",
+          fill: "transparent",
+          parentId,
+          position,
+        },
+      });
+      recordCommandTiming("layer.create", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce(kind === "group" ? "Created layer group" : "Created layer");
+      } else {
+        handleProtocolFailure("layer.create", env);
+      }
+    },
+    [activeLayer, activeTarget, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleDuplicateLayer = useCallback(
+    async (layerId: string) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.duplicate", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId },
+      });
+      recordCommandTiming("layer.duplicate", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce("Duplicated layer");
+      } else {
+        handleProtocolFailure("layer.duplicate", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleDeleteLayer = useCallback(
+    async (layerId: string) => {
+      if (!doc) return;
+      // Section 6: choose nearest surviving sibling, then parent
+      const loc = findLayerLocation(doc.layers, layerId);
+      let fallbackId: string | null = null;
+      if (loc) {
+        if (loc.index + 1 < loc.siblings.length) {
+          fallbackId = loc.siblings[loc.index + 1].id;
+        } else if (loc.index - 1 >= 0) {
+          fallbackId = loc.siblings[loc.index - 1].id;
+        } else if (loc.parentId) {
+          fallbackId = loc.parentId;
+        }
+      }
+
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.delete", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId },
+      });
+      recordCommandTiming("layer.delete", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          fallbackId ? { layerId: fallbackId, component: "layer" } : null
+        );
+        announce("Deleted layer");
+      } else {
+        handleProtocolFailure("layer.delete", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRenameLayer = useCallback(
+    async (layerId: string, name: string) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.rename", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, name },
+      });
+      recordCommandTiming("layer.rename", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Renamed layer to ${name}`);
+      } else {
+        handleProtocolFailure("layer.rename", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleReorderLayer = useCallback(
+    async (layerId: string, direction: "up" | "down") => {
+      if (!doc) return;
+      const loc = findLayerLocation(doc.layers, layerId);
+      if (!loc) return;
+      const nextPos = direction === "up" ? loc.index - 1 : loc.index + 1;
+      if (nextPos < 0 || nextPos >= loc.siblings.length) return;
+
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.reorder", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: {
+          layerId,
+          parentId: loc.parentId,
+          position: nextPos,
+        },
+      });
+      recordCommandTiming("layer.reorder", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId,
+          component: activeTarget?.component ?? "layer",
+        });
+        announce(`Moved ${loc.layer.name} ${direction}`);
+      } else {
+        handleProtocolFailure("layer.reorder", env);
+      }
+    },
+    [activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleSetBlendMode = useCallback(
+    async (mode: string) => {
+      if (!doc || !activeLayer) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.setMode", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: activeLayer.id, mode },
+      });
+      recordCommandTiming("layer.setMode", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Set blend mode to ${mode}`);
+      } else {
+        handleProtocolFailure("layer.setMode", env);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
   const handleToggleVisibility = useCallback(
@@ -651,7 +1063,106 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
-  // A02 Opacity scrub gesture (begin -> coalesced updates -> cancel or commit)
+  // Mask lifecycle
+  const handleAddMask = useCallback(
+    async (init: "white" | "black" | "alpha" = "white") => {
+      if (!doc || !activeLayer || activeLayer.hasMask) return;
+      const env = await docCommand<{
+        maskId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.add", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: activeLayer.id, init },
+      });
+      recordCommandTiming("mask.add", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: activeLayer.id,
+          component: "mask",
+        });
+        setBrushColor("#ffffff");
+        announce(`Added ${init} mask to ${activeLayer.name}`);
+      } else {
+        handleProtocolFailure("mask.add", env);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleToggleShowMask = useCallback(
+    async (layerId: string, show: boolean) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.setShow", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { layerId, show },
+      });
+      recordCommandTiming("mask.setShow", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(show ? "Inspecting mask only" : "Exited mask isolation");
+      } else {
+        handleProtocolFailure("mask.setShow", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleToggleDisableMask = useCallback(
+    async (layerId: string, disabled: boolean) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.setDisabled", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { layerId, disabled },
+      });
+      recordCommandTiming("mask.setDisabled", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(disabled ? "Mask disabled" : "Mask enabled");
+      } else {
+        handleProtocolFailure("mask.setDisabled", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleDeleteMask = useCallback(
+    async (layerId: string, apply: boolean) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.delete", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, apply },
+      });
+      recordCommandTiming("mask.delete", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId,
+          component: "layer",
+        });
+        announce(apply ? "Applied mask to layer" : "Deleted layer mask");
+      } else {
+        handleProtocolFailure("mask.delete", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Opacity scrub gesture (A02)
   const flushOpacityUpdate = useCallback(async () => {
     const g = opacityGestureRef.current;
     const currentDoc = stateRef.current.doc;
@@ -667,13 +1178,14 @@ export const App: React.FC = () => {
       ) {
         const nextVal = g.pendingValue;
         g.pendingValue = null;
-        const env = await docCommand<{
-          dirtyRegions?: DirtyRect[];
-        }>("opacity.update", {
-          document: currentDoc.document,
-          incarnation: currentDoc.incarnation,
-          arguments: { gestureId: g.gestureId, opacity: nextVal },
-        });
+        const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
+          "opacity.update",
+          {
+            document: currentDoc.document,
+            incarnation: currentDoc.incarnation,
+            arguments: { gestureId: g.gestureId, opacity: nextVal },
+          }
+        );
         recordCommandTiming("opacity.update", env);
         if (env.ok && env.data?.dirtyRegions) {
           controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
@@ -786,7 +1298,7 @@ export const App: React.FC = () => {
     return true;
   }, [announce, applySnapshot, doc, recordCommandTiming]);
 
-  // A03 Live Gaussian Blur preview / commit / revise / bypass
+  // Live Gaussian Blur (A03 + remove)
   const flushBlurUpdate = useCallback(async () => {
     const bp = blurPreviewRef.current;
     const currentDoc = stateRef.current.doc;
@@ -974,7 +1486,37 @@ export const App: React.FC = () => {
     [applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
-  // History Undo / Redo (cancels active transient gesture first per Section 6)
+  const handleRemoveFilter = useCallback(
+    async (layerId: string, filterId: string) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("filter.remove", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, filterId },
+      });
+      recordCommandTiming("filter.remove", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.snapshot.document === doc.document && tab.selectedFilterId === filterId
+              ? { ...tab, selectedFilterId: null }
+              : tab
+          )
+        );
+        announce("Removed live effect");
+      } else {
+        handleProtocolFailure("filter.remove", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Undo / Redo
   const handleUndo = useCallback(async () => {
     if (!doc) return;
     if (await controllerRef.current?.cancelActiveStroke()) return;
@@ -1024,12 +1566,332 @@ export const App: React.FC = () => {
     }
   }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
-  // Global keyboard shortcuts (suppressed inside text/number inputs)
+  // Accessible Workbench Splitters (Section 4)
+  const startInspectorResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = prefs.inspectorWidth;
+    const onMove = (m: PointerEvent) => {
+      const next = Math.max(260, Math.min(480, Math.round(startW - (m.clientX - startX))));
+      setPrefs((p) => ({ ...p, inspectorWidth: next }));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setPrefs((p) => {
+        void saveWorkspacePrefs(p).catch(() => {});
+        return p;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const startVerticalSplitResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const dock = inspectorDockRef.current;
+    if (!dock) return;
+    const rect = dock.getBoundingClientRect();
+    const onMove = (m: PointerEvent) => {
+      const pct = Math.round(((m.clientY - rect.top) / Math.max(1, rect.height)) * 100);
+      const clamped = Math.max(22, Math.min(72, pct));
+      setPrefs((p) => ({ ...p, propertiesSplitPct: clamped }));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setPrefs((p) => {
+        void saveWorkspacePrefs(p).catch(() => {});
+        return p;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Command Search Palette entries (Section 4)
+  const paletteCommands: PaletteCommand[] = useMemo(
+    () => [
+      {
+        id: "file.new",
+        label: "New Document…",
+        category: "File",
+        synonyms: ["create", "blank", "canvas", "preset"],
+        shortcut: "⌘N",
+        enabled: true,
+        run: () => setNewDocOpen(true),
+      },
+      {
+        id: "file.open",
+        label: "Open XCF Project…",
+        category: "File",
+        synonyms: ["load", "import", "file"],
+        shortcut: "⌘O",
+        enabled: true,
+        run: () => void handleBrowseOpen(),
+      },
+      {
+        id: "file.saveCopy",
+        label: "Save a Copy…",
+        category: "File",
+        synonyms: ["save", "xcf", "backup"],
+        shortcut: "⇧⌘S",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => void handleSaveCopy(),
+      },
+      {
+        id: "edit.undo",
+        label: doc?.history.undoLabel ? `Undo ${doc.history.undoLabel}` : "Undo",
+        category: "Edit",
+        synonyms: ["revert", "back"],
+        shortcut: "⌘Z",
+        enabled: !!doc?.history.canUndo,
+        disabledReason: "Nothing to undo",
+        run: () => void handleUndo(),
+      },
+      {
+        id: "edit.redo",
+        label: doc?.history.redoLabel ? `Redo ${doc.history.redoLabel}` : "Redo",
+        category: "Edit",
+        synonyms: ["forward"],
+        shortcut: "⇧⌘Z",
+        enabled: !!doc?.history.canRedo,
+        disabledReason: "Nothing to redo",
+        run: () => void handleRedo(),
+      },
+      {
+        id: "tool.move",
+        label: "Move Tool",
+        category: "Tools",
+        synonyms: ["translate", "nudge", "offset"],
+        shortcut: "V",
+        enabled: true,
+        run: () => setTool("move"),
+      },
+      {
+        id: "tool.brush",
+        label: "Paintbrush Tool",
+        category: "Tools",
+        synonyms: ["draw", "paint", "stroke"],
+        shortcut: "B",
+        enabled: true,
+        run: () => setTool("brush"),
+      },
+      {
+        id: "tool.hand",
+        label: "Hand (Pan) Tool",
+        category: "Tools",
+        synonyms: ["scroll", "pan", "navigate"],
+        shortcut: "H",
+        enabled: true,
+        run: () => setTool("hand"),
+      },
+      {
+        id: "tool.zoom",
+        label: "Zoom Tool",
+        category: "Tools",
+        synonyms: ["magnify", "scale"],
+        shortcut: "Z",
+        enabled: true,
+        run: () => setTool("zoom"),
+      },
+      {
+        id: "layer.new",
+        label: "New Layer",
+        category: "Layer",
+        synonyms: ["add layer", "create layer"],
+        shortcut: "⇧⌘N",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => void handleCreateLayer("layer"),
+      },
+      {
+        id: "layer.group",
+        label: "New Layer Group",
+        category: "Layer",
+        synonyms: ["folder", "add group"],
+        shortcut: "⌘G",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => void handleCreateLayer("group"),
+      },
+      {
+        id: "layer.duplicate",
+        label: "Duplicate Active Layer",
+        category: "Layer",
+        synonyms: ["copy layer", "clone"],
+        shortcut: "⌘J",
+        enabled: !!activeLayer,
+        disabledReason: "Select a layer first",
+        run: () => {
+          if (activeLayer) void handleDuplicateLayer(activeLayer.id);
+        },
+      },
+      {
+        id: "layer.delete",
+        label: "Delete Active Layer",
+        category: "Layer",
+        synonyms: ["remove layer"],
+        enabled: !!activeLayer,
+        disabledReason: "Select a layer first",
+        run: () => {
+          if (activeLayer) void handleDeleteLayer(activeLayer.id);
+        },
+      },
+      {
+        id: "mask.addWhite",
+        label: "Add Layer Mask (White · Reveal All)",
+        category: "Mask",
+        synonyms: ["new mask", "alpha", "reveal"],
+        enabled: !!activeLayer && !activeLayer.hasMask,
+        disabledReason: activeLayer?.hasMask
+          ? "Layer already has a mask"
+          : "Select a layer first",
+        run: () => void handleAddMask("white"),
+      },
+      {
+        id: "mask.addBlack",
+        label: "Add Layer Mask (Black · Hide All)",
+        category: "Mask",
+        synonyms: ["conceal", "hide mask"],
+        enabled: !!activeLayer && !activeLayer.hasMask,
+        disabledReason: activeLayer?.hasMask
+          ? "Layer already has a mask"
+          : "Select a layer first",
+        run: () => void handleAddMask("black"),
+      },
+      {
+        id: "mask.show",
+        label: activeLayer?.showMask
+          ? "Exit Mask Isolation"
+          : "Inspect Mask Only",
+        category: "Mask",
+        synonyms: ["show mask", "alt click mask", "view mask"],
+        enabled: !!activeLayer?.hasMask,
+        disabledReason: "Active layer has no mask",
+        run: () => {
+          if (activeLayer?.hasMask) {
+            void handleToggleShowMask(activeLayer.id, !activeLayer.showMask);
+          }
+        },
+      },
+      {
+        id: "fx.blur",
+        label: "Preview Live Gaussian Blur",
+        category: "Effects",
+        synonyms: ["gegl:gaussian-blur", "soften", "unsharp", "filter"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        disabledReason: blurPreview
+          ? "Blur preview already active"
+          : "Select a raster layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind === "layer") {
+            void handleStartBlurPreview(activeLayer.id, 4.5, 4.5);
+          }
+        },
+      },
+      {
+        id: "view.fit",
+        label: "Zoom to Fit Window",
+        category: "View",
+        synonyms: ["fit canvas", "reset zoom"],
+        shortcut: "⌘0",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => controllerRef.current?.fitToViewport(),
+      },
+      {
+        id: "view.actual",
+        label: "Actual Pixels (100%)",
+        category: "View",
+        synonyms: ["1:1", "native scale"],
+        shortcut: "⌘1",
+        enabled: !!doc,
+        disabledReason: "Open a document first",
+        run: () => controllerRef.current?.setActualPixels(),
+      },
+      {
+        id: "view.focus",
+        label: focusMode ? "Exit Focus Mode (Show Docks)" : "Enter Focus Mode (Hide Docks)",
+        category: "View",
+        synonyms: ["zen", "hide panels", "fullscreen"],
+        enabled: true,
+        run: () => setFocusMode((v) => !v),
+      },
+      {
+        id: "theme.dark",
+        label: "Theme: Dark (Default)",
+        category: "Window",
+        synonyms: ["dark mode", "appearance"],
+        enabled: prefs.theme !== "dark",
+        disabledReason: "Already Dark",
+        run: () => updatePrefs((p) => ({ ...p, theme: "dark" })),
+      },
+      {
+        id: "theme.light",
+        label: "Theme: Light",
+        category: "Window",
+        synonyms: ["light mode", "appearance"],
+        enabled: prefs.theme !== "light",
+        disabledReason: "Already Light",
+        run: () => updatePrefs((p) => ({ ...p, theme: "light" })),
+      },
+      {
+        id: "theme.system",
+        label: "Theme: Follow System",
+        category: "Window",
+        synonyms: ["auto theme", "os theme"],
+        enabled: prefs.theme !== "system",
+        disabledReason: "Already System",
+        run: () => updatePrefs((p) => ({ ...p, theme: "system" })),
+      },
+      {
+        id: "view.metrics",
+        label: showTelemetry ? "Hide Engine Telemetry" : "Show Engine Telemetry",
+        category: "Diagnostics",
+        synonyms: ["benchmark", "fps", "ipc", "worker"],
+        enabled: true,
+        run: () => setShowTelemetry((v) => !v),
+      },
+      {
+        id: "engine.restart",
+        label: "Restart Native GIMP Worker",
+        category: "Diagnostics",
+        synonyms: ["recover", "reset worker"],
+        enabled: !busyCmd,
+        run: () => void handleRestartWorker(),
+      },
+    ],
+    [
+      activeLayer,
+      blurPreview,
+      busyCmd,
+      doc,
+      focusMode,
+      handleAddMask,
+      handleBrowseOpen,
+      handleCreateLayer,
+      handleDeleteLayer,
+      handleDuplicateLayer,
+      handleRedo,
+      handleRestartWorker,
+      handleSaveCopy,
+      handleStartBlurPreview,
+      handleToggleShowMask,
+      handleUndo,
+      prefs.theme,
+      showTelemetry,
+      updatePrefs,
+    ]
+  );
+
+  // Global keyboard shortcuts (Section 5 scopes)
   useEffect(() => {
     const isEditableField = (el: EventTarget | null) => {
       if (!(el instanceof HTMLElement)) return false;
       const tag = el.tagName;
-      if (tag === "TEXTAREA" || el.isContentEditable) return true;
+      if (tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) return true;
       if (tag === "INPUT") {
         const type = (el as HTMLInputElement).type;
         return type !== "range" && type !== "checkbox" && type !== "button";
@@ -1039,6 +1901,27 @@ export const App: React.FC = () => {
 
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+
+      if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+
+      if (paletteOpen || newDocOpen || compatOpen) return;
+
+      if (e.key === "F6") {
+        e.preventDefault();
+        const regions = regionRefs.current.filter((r): r is HTMLElement => r !== null);
+        if (regions.length > 0) {
+          const active = document.activeElement;
+          const curIdx = regions.findIndex((r) => r === active || r.contains(active));
+          const step = e.shiftKey ? -1 : 1;
+          const nextIdx = (curIdx + step + regions.length) % regions.length;
+          regions[nextIdx].focus();
+        }
+        return;
+      }
 
       if (e.key === "Escape") {
         if (opacityGestureRef.current) {
@@ -1060,6 +1943,36 @@ export const App: React.FC = () => {
 
       if (isEditableField(e.target)) return;
 
+      if (mod && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          void handleCreateLayer("layer");
+        } else {
+          setNewDocOpen(true);
+        }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void handleBrowseOpen();
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSaveCopy();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        if (activeLayer) void handleDuplicateLayer(activeLayer.id);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        void handleCreateLayer("group");
+        return;
+      }
+
       if (e.code === "Space" && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
         e.preventDefault();
         controllerRef.current?.setSpaceHeld(true);
@@ -1068,14 +1981,10 @@ export const App: React.FC = () => {
 
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) {
-          void handleRedo();
-        } else {
-          void handleUndo();
-        }
+        if (e.shiftKey) void handleRedo();
+        else void handleUndo();
         return;
       }
-
       if (mod && e.key === "0") {
         e.preventDefault();
         controllerRef.current?.fitToViewport();
@@ -1087,9 +1996,29 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (!mod && !e.altKey) {
+      // Canvas keyboard nudging (1px / 10px with Shift) when Move tool active & not inside tree
+      const inTree =
+        e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
+      if (
+        !inTree &&
+        !mod &&
+        !e.altKey &&
+        tool === "move" &&
+        activeLayer &&
+        ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        void translateActiveLayer(dx, dy);
+        return;
+      }
+
+      if (!mod && !e.altKey && !inTree) {
         const k = e.key.toLowerCase();
-        if (k === "b") setTool("brush");
+        if (k === "v") setTool("move");
+        else if (k === "b") setTool("brush");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
         else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
@@ -1115,7 +2044,22 @@ export const App: React.FC = () => {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [cancelOpacityGesture, handleAbortBlurPreview, handleRedo, handleUndo]);
+  }, [
+    activeLayer,
+    cancelOpacityGesture,
+    compatOpen,
+    handleAbortBlurPreview,
+    handleBrowseOpen,
+    handleCreateLayer,
+    handleDuplicateLayer,
+    handleRedo,
+    handleSaveCopy,
+    handleUndo,
+    newDocOpen,
+    paletteOpen,
+    tool,
+    translateActiveLayer,
+  ]);
 
   const displayedOpacity =
     opacityDraft !== null ? opacityDraft : activeLayer?.opacity ?? 1;
@@ -1125,21 +2069,34 @@ export const App: React.FC = () => {
       ? activeLayer.maskLockContent
       : activeLayer.lockContent
     : false;
-  const targetBreadcrumb = activeLayer
+  const targetBreadcrumb = isMultiSelect
+    ? `${selectedLayers.length} layers selected (${activeLayer?.name ?? "—"} primary)`
+    : activeLayer
     ? isTargetMask
       ? `${activeLayer.name} / Mask · White reveals`
       : `${activeLayer.name} / Pixels`
     : "No target";
 
+  const availableBlendModes = useMemo(() => {
+    const isGroup = activeLayer?.kind === "group";
+    return BLEND_MODES.filter((m) => !m.groupOnly || isGroup);
+  }, [activeLayer?.kind]);
+
   return (
     <div className="workbench">
-      {/* Screen-reader live regions (Modern Web Guidance centralized pattern) */}
       <div className="visually-hidden" aria-live="polite" aria-atomic="true">
         {politeAnnouncement}
       </div>
 
       {/* 40px Contextual Tool Options Bar */}
-      <header className="options-bar" aria-label="Tool options and document actions">
+      <header
+        ref={(el) => {
+          regionRefs.current[0] = el;
+        }}
+        tabIndex={-1}
+        className="options-bar"
+        aria-label="Tool options and document actions"
+      >
         <div className="options-group">
           <span className="brand-mark">GIMP-next</span>
           <span className="divider" aria-hidden="true" />
@@ -1148,39 +2105,26 @@ export const App: React.FC = () => {
             type="button"
             className="btn btn-secondary"
             disabled={busyCmd}
-            onClick={() => void handleBrowseOpen()}
+            onClick={() => setNewDocOpen(true)}
+            title="New document (⌘N)"
           >
-            Open XCF…
+            New…
           </button>
-
-          {fixtures && (
-            <>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busyCmd}
-                onClick={() => void openXcfPath(fixtures.f0Path)}
-                title={fixtures.f0Path}
-              >
-                Open F0
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busyCmd}
-                onClick={() => void openXcfPath(fixtures.f0MissingOpPath)}
-                title="Open F0 fixture with missing GEGL operation warning"
-              >
-                Open Missing-Op
-              </button>
-            </>
-          )}
-
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busyCmd}
+            onClick={() => void handleBrowseOpen()}
+            title="Open XCF project (⌘O)"
+          >
+            Open…
+          </button>
           <button
             type="button"
             className="btn btn-secondary"
             disabled={!doc || busyCmd}
             onClick={() => void handleSaveCopy()}
+            title="Save a copy without altering the original (⇧⌘S)"
           >
             Save Copy…
           </button>
@@ -1234,7 +2178,7 @@ export const App: React.FC = () => {
               <span className="inline-val tabular">{brushSize} px</span>
 
               <label htmlFor="opt-hardness" className="inline-label">
-                Hardness
+                Hard
               </label>
               <input
                 id="opt-hardness"
@@ -1278,7 +2222,56 @@ export const App: React.FC = () => {
             </>
           )}
 
+          {tool === "move" && (
+            <span className="inline-label">
+              Move layer · Drag canvas or press Arrow / Shift+Arrow (1 / 10 px)
+            </span>
+          )}
+
           <span className="divider" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setPaletteOpen(true)}
+            title="Find a GIMP command (⌘K)"
+          >
+            Search ⌘K
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-ghost ${focusMode ? "is-active" : ""}`}
+            aria-pressed={focusMode}
+            onClick={() => setFocusMode((v) => !v)}
+            title="Toggle Focus Mode (hide/show docks)"
+          >
+            Focus
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() =>
+              updatePrefs((p) => ({
+                ...p,
+                theme:
+                  p.theme === "dark"
+                    ? "light"
+                    : p.theme === "light"
+                    ? "system"
+                    : "dark",
+              }))
+            }
+            title={`Theme: ${prefs.theme} (click to cycle Dark / Light / System)`}
+          >
+            {prefs.theme === "dark"
+              ? "Dark"
+              : prefs.theme === "light"
+              ? "Light"
+              : "Auto"}
+          </button>
+
           <button
             type="button"
             className={`btn btn-ghost ${showTelemetry ? "is-active" : ""}`}
@@ -1287,85 +2280,102 @@ export const App: React.FC = () => {
           >
             Metrics
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={busyCmd}
-            onClick={() => void handleRestartWorker()}
-            title="Restart the persistent zero-GTK GIMP C worker"
-          >
-            Restart Engine
-          </button>
         </div>
       </header>
 
-      {/* Main 3-Column Area: 48px Tool Rail | Canvas | 320px Inspector */}
+      {/* Main Workbench Body */}
       <div className="workbench-body">
-        <nav className="tool-rail" aria-label="Editing tools">
-          <button
-            type="button"
-            className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
-            aria-label="Paintbrush tool (B)"
-            aria-pressed={tool === "brush"}
-            title="Brush (B)"
-            onClick={() => setTool("brush")}
+        {!focusMode && (
+          <nav
+            ref={(el) => {
+              regionRefs.current[1] = el;
+            }}
+            tabIndex={-1}
+            className="tool-rail"
+            aria-label="Editing tools"
           >
-            B
-          </button>
-          <button
-            type="button"
-            className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
-            aria-label="Hand pan tool (H)"
-            aria-pressed={tool === "hand"}
-            title="Hand / Pan (H or Space)"
-            onClick={() => setTool("hand")}
-          >
-            H
-          </button>
-          <button
-            type="button"
-            className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
-            aria-label="Zoom tool (Z)"
-            aria-pressed={tool === "zoom"}
-            title="Zoom (Z; Alt+click zooms out)"
-            onClick={() => setTool("zoom")}
-          >
-            Z
-          </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "move" ? "is-active" : ""}`}
+              aria-label="Move tool (V)"
+              aria-pressed={tool === "move"}
+              title="Move Layer (V)"
+              onClick={() => setTool("move")}
+            >
+              V
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
+              aria-label="Paintbrush tool (B)"
+              aria-pressed={tool === "brush"}
+              title="Paintbrush (B)"
+              onClick={() => setTool("brush")}
+            >
+              B
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
+              aria-label="Hand pan tool (H)"
+              aria-pressed={tool === "hand"}
+              title="Hand / Pan (H or Space)"
+              onClick={() => setTool("hand")}
+            >
+              H
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
+              aria-label="Zoom tool (Z)"
+              aria-pressed={tool === "zoom"}
+              title="Zoom (Z; Alt+click zooms out)"
+              onClick={() => setTool("zoom")}
+            >
+              Z
+            </button>
 
-          <span className="rail-divider" aria-hidden="true" />
+            <span className="rail-divider" aria-hidden="true" />
 
-          <button
-            type="button"
-            className="tool-btn"
-            aria-label="Fit document to view"
-            title="Fit to view (⌘0)"
-            disabled={!doc}
-            onClick={() => controllerRef.current?.fitToViewport()}
-          >
-            Fit
-          </button>
-          <button
-            type="button"
-            className="tool-btn tabular"
-            aria-label="Zoom to 100%"
-            title="Actual pixels 100% (⌘1)"
-            disabled={!doc}
-            onClick={() => controllerRef.current?.setActualPixels()}
-          >
-            1:1
-          </button>
+            <button
+              type="button"
+              className="tool-btn"
+              aria-label="Fit document to view"
+              title="Fit to view (⌘0)"
+              disabled={!doc}
+              onClick={() => controllerRef.current?.fitToViewport()}
+            >
+              Fit
+            </button>
+            <button
+              type="button"
+              className="tool-btn tabular"
+              aria-label="Zoom to 100%"
+              title="Actual pixels 100% (⌘1)"
+              disabled={!doc}
+              onClick={() => controllerRef.current?.setActualPixels()}
+            >
+              1:1
+            </button>
 
-          <div className="rail-spacer" />
-          <div
-            className="fg-indicator"
-            style={{ backgroundColor: brushColor }}
-            title={`Foreground brush color ${brushColor}`}
-            aria-label={`Foreground color ${brushColor}`}
-          />
-        </nav>
+            <div className="rail-spacer" />
+            <div
+              className="fg-indicator"
+              style={{ backgroundColor: brushColor }}
+              title={`Foreground brush color ${brushColor}`}
+              aria-label={`Foreground color ${brushColor}`}
+            />
+          </nav>
+        )}
 
-        <main className="canvas-column" aria-label="Document workspace">
+        <main
+          ref={(el) => {
+            regionRefs.current[2] = el;
+          }}
+          tabIndex={-1}
+          className="canvas-column"
+          aria-label="Document workspace"
+        >
           {/* 32px Document Tab Strip */}
           <div className="tab-strip" role="tablist" aria-label="Open documents">
             {tabs.length === 0 ? (
@@ -1422,7 +2432,6 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {/* Actionable Alert / Lock / Worker Crash Banner */}
           {banner && (
             <div
               role={banner.severity === "error" ? "alert" : "status"}
@@ -1465,7 +2474,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* WebGL2 Canvas + 2D Overlay Viewport */}
+          {/* WebGL2 Canvas Viewport */}
           <div className="canvas-stage" ref={canvasHostRef}>
             <canvas
               ref={glCanvasRef}
@@ -1480,223 +2489,525 @@ export const App: React.FC = () => {
 
             {!doc && (
               <div className="empty-stage-card">
-                <h1 className="empty-title">GIMP-next M1.3 Workbench</h1>
+                <h1 className="empty-title">GIMP-next</h1>
                 <p className="empty-copy">
-                  Tauri 2 + WebGL2 shell backed by a persistent zero-GTK GIMP
-                  3.2.8 C worker over binary-framed Protocol v1.
+                  Native GIMP 3.2.8 engine with WebGL2 tile presentation and
+                  copy-safe XCF editing.
                 </p>
                 <div className="empty-actions">
-                  {fixtures && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={busyCmd}
-                      onClick={() => void openXcfPath(fixtures.f0Path)}
-                    >
-                      Open Fixture F0 (f0.xcf)
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyCmd}
+                    onClick={() => setNewDocOpen(true)}
+                  >
+                    New Document…
+                  </button>
                   <button
                     type="button"
                     className="btn btn-secondary"
                     disabled={busyCmd}
                     onClick={() => void handleBrowseOpen()}
                   >
-                    Open Local XCF…
+                    Open XCF…
                   </button>
                   {fixtures && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={busyCmd}
+                        onClick={() => void openXcfPath(fixtures.f0Path)}
+                      >
+                        Open Fixture F0
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        disabled={busyCmd}
+                        onClick={() =>
+                          void openXcfPath(fixtures.f0MissingOpPath)
+                        }
+                      >
+                        Test Missing-Op
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <div className="empty-footer-link">
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() => setPaletteOpen(true)}
+                  >
+                    Find a GIMP command (⌘K)
+                  </button>
+                </div>
+
+                {prefs.recentFiles.length > 0 && (
+                  <div className="recent-block">
+                    <div className="section-header">
+                      <h2 className="section-title">Recent documents</h2>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        onClick={() =>
+                          updatePrefs((p) => ({ ...p, recentFiles: [] }))
+                        }
+                      >
+                        Clear
+                      </button>
+                    </div>
+                    <ul className="recent-list">
+                      {prefs.recentFiles.map((item) => (
+                        <li key={item.path} className="recent-item">
+                          <button
+                            type="button"
+                            className="recent-open-btn"
+                            onClick={() => void openXcfPath(item.path)}
+                          >
+                            <span className="recent-name">{item.name}</span>
+                            <span className="recent-path">{item.path}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            aria-label={`Remove ${item.name} from recent`}
+                            onClick={() =>
+                              updatePrefs((p) => ({
+                                ...p,
+                                recentFiles: p.recentFiles.filter(
+                                  (r) => r.path !== item.path
+                                ),
+                              }))
+                            }
+                          >
+                            ×
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {doc &&
+              (blurPreview ||
+                activeLayer?.showMask ||
+                doc.warnings.length > 0 ||
+                focusMode) && (
+                <div className="viewport-badge-stack">
+                  {focusMode && (
                     <button
                       type="button"
-                      className="btn btn-secondary"
-                      disabled={busyCmd}
+                      className="view-pill"
+                      onClick={() => setFocusMode(false)}
+                    >
+                      Focus Mode · {targetBreadcrumb} (Show Docks)
+                    </button>
+                  )}
+                  {blurPreview && (
+                    <div className="view-pill is-accent inline-pill-actions">
+                      <span>Live Blur Preview</span>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void handleCommitBlurPreview()}
+                      >
+                        Apply
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void handleAbortBlurPreview()}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  {activeLayer?.showMask && (
+                    <button
+                      type="button"
+                      className="view-pill is-accent"
                       onClick={() =>
-                        void openXcfPath(fixtures.f0MissingOpPath)
+                        void handleToggleShowMask(activeLayer.id, false)
                       }
                     >
-                      Test Missing-Op Warning
+                      Mask-only view ({activeLayer.name}) · Click to exit
+                    </button>
+                  )}
+                  {doc.warnings.length > 0 && (
+                    <button
+                      type="button"
+                      className="view-pill is-warning"
+                      onClick={() => setCompatOpen(true)}
+                    >
+                      Approximate composite ({doc.warnings.length} warning
+                      {doc.warnings.length === 1 ? "" : "s"})
                     </button>
                   )}
                 </div>
-              </div>
-            )}
-
-            {doc && (blurPreview || doc.warnings.length > 0) && (
-              <div className="viewport-badge-stack">
-                {blurPreview && (
-                  <span className="view-pill is-accent">
-                    Live Blur Preview (uncommitted)
-                  </span>
-                )}
-                {doc.warnings.length > 0 && (
-                  <button
-                    type="button"
-                    className="view-pill is-warning"
-                    onClick={() => setCompatOpen(true)}
-                  >
-                    Approximate composite ({doc.warnings.length} warning
-                    {doc.warnings.length === 1 ? "" : "s"})
-                  </button>
-                )}
-              </div>
-            )}
+              )}
           </div>
         </main>
 
-        {/* 320px Right Inspector: Properties above, Layers below */}
-        <aside className="inspector-dock" aria-label="Properties and Layers">
-          <div className="inspector-top scroller">
-            <section className="inspector-section" aria-label="Target properties">
-              <div className="section-header">
-                <h2 className="section-title">Properties</h2>
-                {activeLayer && (
-                  <span
-                    className={`target-chip ${isTargetMask ? "is-mask" : ""}`}
-                  >
-                    {isTargetMask ? "Mask" : "Pixels"}
-                  </span>
-                )}
-              </div>
-
-              <div className="breadcrumb-box" aria-live="polite">
-                {targetBreadcrumb}
-              </div>
-
-              {activeLayer && (
-                <>
-                  <div className="control-row">
-                    <label htmlFor="prop-opacity" className="field-label">
-                      Opacity
-                    </label>
-                    <input
-                      id="prop-opacity"
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={displayedOpacity}
-                      disabled={busyCmd}
-                      onPointerDown={() => {
-                        if (activeLayer) void beginOpacityGesture(activeLayer);
-                      }}
-                      onChange={(e) =>
-                        void handleOpacityChange(parseFloat(e.target.value))
-                      }
-                      onPointerUp={() => void commitOpacityGesture()}
-                      onBlur={() => {
-                        if (opacityGestureRef.current) {
-                          void commitOpacityGesture();
-                        }
-                      }}
-                    />
-                    <span className="value-readout tabular">
-                      {Math.round(displayedOpacity * 100)}%
-                    </span>
-                  </div>
-
-                  {opacityDraft !== null && (
-                    <div className="scrub-hint">
-                      Scrubbing live (0 undo steps) · Release to commit or press{" "}
-                      <kbd>Esc</kbd> to cancel
-                    </div>
-                  )}
-
-                  <div className="lock-row">
-                    <label className="checkbox-label">
-                      <input
-                        type="checkbox"
-                        checked={isActiveLocked}
-                        disabled={busyCmd}
-                        onChange={(e) =>
-                          void handleSetLockContent(
-                            activeLayer.id,
-                            isTargetMask ? "mask" : "layer",
-                            e.target.checked
-                          )
-                        }
-                      />
-                      Lock {isTargetMask ? "mask" : "layer"} content
-                    </label>
-                    <span className="meta-dim tabular">
-                      {activeLayer.width}×{activeLayer.height} @{" "}
-                      {activeLayer.offsetX},{activeLayer.offsetY}
-                    </span>
-                  </div>
-                </>
-              )}
-            </section>
-
-            <BlurInspector
-              layer={activeLayer}
-              selectedFilter={selectedFilter}
-              activePreviewId={blurPreview?.previewId ?? null}
-              previewLayerId={blurPreview?.layerId ?? null}
-              busy={busyCmd}
-              onStartPreview={(layerId, x, y) =>
-                void handleStartBlurPreview(layerId, x, y)
+        {/* Accessible Vertical Dock Resizer (260..480px) */}
+        {!focusMode && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize inspector dock"
+            aria-valuemin={260}
+            aria-valuemax={480}
+            aria-valuenow={prefs.inspectorWidth}
+            tabIndex={0}
+            className="splitter-v"
+            onPointerDown={startInspectorResize}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                updatePrefs((p) => ({
+                  ...p,
+                  inspectorWidth: Math.min(480, p.inspectorWidth + 16),
+                }));
+              } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                updatePrefs((p) => ({
+                  ...p,
+                  inspectorWidth: Math.max(260, p.inspectorWidth - 16),
+                }));
               }
-              onUpdatePreview={handleUpdateBlurPreview}
-              onCommitPreview={() => void handleCommitBlurPreview()}
-              onAbortPreview={() => void handleAbortBlurPreview()}
-              onReviseFilter={(layerId, filterId, x, y) =>
-                void handleReviseFilter(layerId, filterId, x, y)
-              }
-              onClearSelectedFilter={() => {
-                if (!doc) return;
-                setTabs((prev) =>
-                  prev.map((t) =>
-                    t.snapshot.document === doc.document
-                      ? { ...t, selectedFilterId: null }
-                      : t
-                  )
-                );
+            }}
+          />
+        )}
+
+        {/* Right Inspector Dock (Properties above, Layers below, resizable split) */}
+        {!focusMode && (
+          <aside
+            ref={inspectorDockRef}
+            className="inspector-dock"
+            style={{ width: `${prefs.inspectorWidth}px`, flexBasis: `${prefs.inspectorWidth}px` }}
+            aria-label="Properties and Layers"
+          >
+            <div
+              ref={(el) => {
+                regionRefs.current[3] = el;
               }}
-            />
-          </div>
+              tabIndex={-1}
+              className="inspector-top scroller"
+              style={{ flexBasis: `${prefs.propertiesSplitPct}%` }}
+            >
+              <section className="inspector-section" aria-label="Target properties">
+                <div className="section-header">
+                  <h2 className="section-title">Properties</h2>
+                  {activeLayer && (
+                    <span
+                      className={`target-chip ${isTargetMask ? "is-mask" : ""}`}
+                    >
+                      {isMultiSelect
+                        ? `${selectedLayers.length} items`
+                        : isTargetMask
+                        ? "Mask"
+                        : activeLayer.kind === "group"
+                        ? "Group"
+                        : "Pixels"}
+                    </span>
+                  )}
+                </div>
 
-          <div className="inspector-bottom">
-            <div className="layers-header">
-              <h2 className="section-title">Layers</h2>
-              {doc && (
-                <span className="meta-dim tabular">
-                  Rev {doc.revision} · Undo {doc.history.undoDepth} / Redo{" "}
-                  {doc.history.redoDepth}
-                </span>
-              )}
-            </div>
-            <div className="layers-scroll scroller">
-              <LayerTree
-                layers={doc?.layers ?? []}
-                target={activeTarget}
-                selectedFilterId={activeTab?.selectedFilterId ?? null}
-                disabled={busyCmd}
-                onSelectTarget={handleSelectTarget}
-                onToggleVisibility={(id, vis) =>
-                  void handleToggleVisibility(id, vis)
+                <div className="breadcrumb-box" aria-live="polite">
+                  {targetBreadcrumb}
+                </div>
+
+                {activeLayer && (
+                  <>
+                    <div className="control-row">
+                      <label htmlFor="prop-blend" className="field-label">
+                        Blend
+                      </label>
+                      <select
+                        id="prop-blend"
+                        className="select-input"
+                        value={mixedMode ? "__mixed__" : activeLayer.mode ?? "normal"}
+                        disabled={busyCmd}
+                        onChange={(e) => {
+                          if (e.target.value !== "__mixed__") {
+                            void handleSetBlendMode(e.target.value);
+                          }
+                        }}
+                      >
+                        {mixedMode && <option value="__mixed__">— (Mixed)</option>}
+                        {availableBlendModes.map((m) => (
+                          <option key={m.nick} value={m.nick}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="value-readout meta-dim">
+                        {mixedMode ? "—" : ""}
+                      </span>
+                    </div>
+
+                    <div className="control-row">
+                      <label htmlFor="prop-opacity" className="field-label">
+                        Opacity
+                      </label>
+                      <input
+                        id="prop-opacity"
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={displayedOpacity}
+                        disabled={busyCmd}
+                        onPointerDown={() => {
+                          if (activeLayer) void beginOpacityGesture(activeLayer);
+                        }}
+                        onChange={(e) =>
+                          void handleOpacityChange(parseFloat(e.target.value))
+                        }
+                        onPointerUp={() => void commitOpacityGesture()}
+                        onBlur={() => {
+                          if (opacityGestureRef.current) {
+                            void commitOpacityGesture();
+                          }
+                        }}
+                      />
+                      <span className="value-readout tabular">
+                        {mixedOpacity && opacityDraft === null
+                          ? "—"
+                          : `${Math.round(displayedOpacity * 100)}%`}
+                      </span>
+                    </div>
+
+                    {opacityDraft !== null && (
+                      <div className="scrub-hint">
+                        Scrubbing live (0 undo steps) · Release to commit or{" "}
+                        <kbd>Esc</kbd> to cancel
+                      </div>
+                    )}
+
+                    <div className="lock-row">
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={isActiveLocked}
+                          disabled={busyCmd}
+                          onChange={(e) =>
+                            void handleSetLockContent(
+                              activeLayer.id,
+                              isTargetMask ? "mask" : "layer",
+                              e.target.checked
+                            )
+                          }
+                        />
+                        Lock {isTargetMask ? "mask" : "layer"} content
+                      </label>
+                      <span className="meta-dim tabular">
+                        {activeLayer.width}×{activeLayer.height} @{" "}
+                        {activeLayer.offsetX},{activeLayer.offsetY}
+                      </span>
+                    </div>
+
+                    {/* Mask Controls when layer has a mask */}
+                    {activeLayer.hasMask && (
+                      <div className="mask-controls">
+                        <button
+                          type="button"
+                          className={`btn btn-secondary ${
+                            activeLayer.showMask ? "btn-primary" : ""
+                          }`}
+                          disabled={busyCmd}
+                          onClick={() =>
+                            void handleToggleShowMask(
+                              activeLayer.id,
+                              !activeLayer.showMask
+                            )
+                          }
+                        >
+                          {activeLayer.showMask ? "Exit Mask View" : "Inspect Mask"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={busyCmd}
+                          onClick={() =>
+                            void handleToggleDisableMask(
+                              activeLayer.id,
+                              activeLayer.maskApplied !== false
+                            )
+                          }
+                        >
+                          {activeLayer.maskApplied === false ? "Enable Mask" : "Disable"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={busyCmd}
+                          onClick={() =>
+                            void handleDeleteMask(activeLayer.id, false)
+                          }
+                          title="Delete mask without applying"
+                        >
+                          Discard
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              <BlurInspector
+                layer={activeLayer}
+                selectedFilter={selectedFilter}
+                activePreviewId={blurPreview?.previewId ?? null}
+                previewLayerId={blurPreview?.layerId ?? null}
+                busy={busyCmd}
+                onStartPreview={(layerId, x, y) =>
+                  void handleStartBlurPreview(layerId, x, y)
                 }
-                onToggleFilterVisible={(layerId, filterId, vis) =>
-                  void handleToggleFilterVisible(layerId, filterId, vis)
+                onUpdatePreview={handleUpdateBlurPreview}
+                onCommitPreview={() => void handleCommitBlurPreview()}
+                onAbortPreview={() => void handleAbortBlurPreview()}
+                onReviseFilter={(layerId, filterId, x, y) =>
+                  void handleReviseFilter(layerId, filterId, x, y)
                 }
-                onSelectFilter={(layerId, fx) => {
+                onClearSelectedFilter={() => {
                   if (!doc) return;
                   setTabs((prev) =>
                     prev.map((t) =>
                       t.snapshot.document === doc.document
-                        ? {
-                            ...t,
-                            target: { layerId, component: "layer" },
-                            selectedFilterId: fx.id,
-                          }
+                        ? { ...t, selectedFilterId: null }
                         : t
                     )
                   );
                 }}
               />
             </div>
-          </div>
-        </aside>
+
+            {/* Accessible Horizontal Properties / Layers Splitter */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize properties and layers split"
+              aria-valuemin={22}
+              aria-valuemax={72}
+              aria-valuenow={prefs.propertiesSplitPct}
+              tabIndex={0}
+              className="splitter-h"
+              onPointerDown={startVerticalSplitResize}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  updatePrefs((p) => ({
+                    ...p,
+                    propertiesSplitPct: Math.max(22, p.propertiesSplitPct - 4),
+                  }));
+                } else if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  updatePrefs((p) => ({
+                    ...p,
+                    propertiesSplitPct: Math.min(72, p.propertiesSplitPct + 4),
+                  }));
+                }
+              }}
+            />
+
+            <div
+              ref={(el) => {
+                regionRefs.current[4] = el;
+              }}
+              tabIndex={-1}
+              className="inspector-bottom"
+            >
+              <div className="layers-header">
+                <h2 className="section-title">Layers</h2>
+                {doc && (
+                  <span className="meta-dim tabular">
+                    Rev {doc.revision} · Undo {doc.history.undoDepth} / Redo{" "}
+                    {doc.history.redoDepth}
+                  </span>
+                )}
+              </div>
+              <div className="layers-scroll scroller">
+                <LayerTree
+                  documentId={doc?.document ?? null}
+                  incarnation={doc?.incarnation ?? 0}
+                  revision={doc?.revision ?? 0}
+                  layers={doc?.layers ?? []}
+                  target={activeTarget}
+                  selectedIds={selectedIds}
+                  selectedFilterId={activeTab?.selectedFilterId ?? null}
+                  disabled={busyCmd}
+                  onSelectTarget={handleSelectTarget}
+                  onToggleVisibility={(id, vis) =>
+                    void handleToggleVisibility(id, vis)
+                  }
+                  onRenameLayer={(id, next) => void handleRenameLayer(id, next)}
+                  onReorderLayer={(id, dir) => void handleReorderLayer(id, dir)}
+                  onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
+                  onDeleteLayer={(id) => void handleDeleteLayer(id)}
+                  onToggleFilterVisible={(layerId, filterId, vis) =>
+                    void handleToggleFilterVisible(layerId, filterId, vis)
+                  }
+                  onRemoveFilter={(layerId, filterId) =>
+                    void handleRemoveFilter(layerId, filterId)
+                  }
+                  onSelectFilter={(layerId, fx) => {
+                    if (!doc) return;
+                    setTabs((prev) =>
+                      prev.map((t) =>
+                        t.snapshot.document === doc.document
+                          ? {
+                              ...t,
+                              target: { layerId, component: "layer" },
+                              selectedIds: [layerId],
+                              selectedFilterId: fx.id,
+                            }
+                          : t
+                      )
+                    );
+                  }}
+                />
+              </div>
+
+              {/* Layer Footer Action Bar (Section 4) */}
+              <div className="layers-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!doc || busyCmd}
+                  onClick={() => void handleCreateLayer("layer")}
+                  title="New transparent layer (⇧⌘N)"
+                >
+                  + Layer
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!doc || !activeLayer || activeLayer.hasMask || busyCmd}
+                  onClick={() => void handleAddMask("white")}
+                  title="Add white layer mask"
+                >
+                  + Mask
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!doc || busyCmd}
+                  onClick={() => void handleCreateLayer("group")}
+                  title="New layer group (⌘G)"
+                >
+                  + Group
+                </button>
+              </div>
+            </div>
+          </aside>
+        )}
       </div>
 
-      {/* Expandable Instrumentation Drawer */}
       {showTelemetry && <TelemetryStrip stats={telemetry} worker={worker} />}
 
       {/* 24px Status Bar */}
@@ -1710,7 +3021,11 @@ export const App: React.FC = () => {
               </span>
               <span>{doc.precision}</span>
               {doc.colorProfile?.name && (
-                <span title={`ICC Profile (${doc.colorProfile.isBuiltin ? "built-in" : "embedded"})`}>
+                <span
+                  title={`ICC Profile (${
+                    doc.colorProfile.isBuiltin ? "built-in" : "embedded"
+                  })`}
+                >
                   {doc.colorProfile.name}
                 </span>
               )}
@@ -1728,7 +3043,9 @@ export const App: React.FC = () => {
             </span>
           )}
           <span className="status-hint">
-            {tool === "brush"
+            {tool === "move"
+              ? "Drag layer or press Arrows (Shift = 10 px)"
+              : tool === "brush"
               ? isActiveLocked
                 ? "Target locked"
                 : isTargetMask
@@ -1740,6 +3057,19 @@ export const App: React.FC = () => {
           </span>
         </div>
       </footer>
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={paletteCommands}
+        onClose={() => setPaletteOpen(false)}
+      />
+
+      <NewDocumentDialog
+        open={newDocOpen}
+        defaults={prefs.lastNewDoc}
+        onClose={() => setNewDocOpen(false)}
+        onCreate={(req) => void handleCreateDocument(req)}
+      />
 
       {doc && (
         <CompatibilityDialog

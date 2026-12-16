@@ -1,46 +1,90 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActiveTarget,
   FilterNode,
   LayerNode,
   flattenLayers,
 } from "../protocol";
+import { LayerThumbnailCanvas } from "./LayerThumbnailCanvas";
 
 interface LayerTreeProps {
+  documentId: string | null;
+  incarnation: number;
+  revision: number;
   layers: LayerNode[];
   target: ActiveTarget | null;
+  selectedIds: string[];
   selectedFilterId: string | null;
   disabled: boolean;
-  onSelectTarget: (target: ActiveTarget) => void;
+  onSelectTarget: (target: ActiveTarget, modifiers?: { shift?: boolean; toggle?: boolean }) => void;
   onToggleVisibility: (layerId: string, visible: boolean) => void;
-  onToggleFilterVisible: (
-    layerId: string,
-    filterId: string,
-    visible: boolean
-  ) => void;
+  onRenameLayer: (layerId: string, nextName: string) => void;
+  onReorderLayer: (layerId: string, direction: "up" | "down") => void;
+  onDuplicateLayer: (layerId: string) => void;
+  onDeleteLayer: (layerId: string) => void;
+  onToggleFilterVisible: (layerId: string, filterId: string, visible: boolean) => void;
+  onRemoveFilter: (layerId: string, filterId: string) => void;
   onSelectFilter: (layerId: string, filter: FilterNode) => void;
 }
 
 export const LayerTree: React.FC<LayerTreeProps> = ({
+  documentId,
+  incarnation,
+  revision,
   layers,
   target,
+  selectedIds,
   selectedFilterId,
   disabled,
   onSelectTarget,
   onToggleVisibility,
+  onRenameLayer,
+  onReorderLayer,
+  onDuplicateLayer,
+  onDeleteLayer,
   onToggleFilterVisible,
+  onRemoveFilter,
   onSelectFilter,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (renamingId) {
+      requestAnimationFrame(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      });
+    }
+  }, [renamingId]);
 
   const toggleGroup = useCallback((id: string) => {
     setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
+  const startRename = useCallback((node: LayerNode) => {
+    setRenamingId(node.id);
+    setRenameDraft(node.name);
+  }, []);
+
+  const commitRename = useCallback(
+    (node: LayerNode) => {
+      const next = renameDraft.trim();
+      setRenamingId(null);
+      if (next && next !== node.name) {
+        onRenameLayer(node.id, next);
+      }
+    },
+    [onRenameLayer, renameDraft]
+  );
+
   const flat = flattenLayers(layers);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (renamingId) return;
       if (!target || flat.length === 0) return;
       const idx = flat.findIndex((item) => item.layer.id === target.layerId);
       if (idx < 0) return;
@@ -48,10 +92,24 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
 
       if (e.key === "ArrowDown" && idx < flat.length - 1) {
         e.preventDefault();
-        onSelectTarget({ layerId: flat[idx + 1].layer.id, component: "layer" });
+        if (e.altKey) {
+          onReorderLayer(current.id, "down");
+        } else {
+          onSelectTarget(
+            { layerId: flat[idx + 1].layer.id, component: "layer" },
+            { shift: e.shiftKey }
+          );
+        }
       } else if (e.key === "ArrowUp" && idx > 0) {
         e.preventDefault();
-        onSelectTarget({ layerId: flat[idx - 1].layer.id, component: "layer" });
+        if (e.altKey) {
+          onReorderLayer(current.id, "up");
+        } else {
+          onSelectTarget(
+            { layerId: flat[idx - 1].layer.id, component: "layer" },
+            { shift: e.shiftKey }
+          );
+        }
       } else if (e.key === "ArrowRight") {
         if (current.kind === "group" && collapsed[current.id]) {
           e.preventDefault();
@@ -71,18 +129,36 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
       } else if (e.key === " ") {
         e.preventDefault();
         onToggleVisibility(current.id, !current.visible);
+      } else if (e.key === "F2") {
+        e.preventDefault();
+        startRename(current);
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        onDeleteLayer(current.id);
       }
     },
-    [collapsed, flat, onSelectTarget, onToggleVisibility, target, toggleGroup]
+    [
+      collapsed,
+      flat,
+      onDeleteLayer,
+      onReorderLayer,
+      onSelectTarget,
+      onToggleVisibility,
+      renamingId,
+      startRename,
+      target,
+      toggleGroup,
+    ]
   );
 
   const renderNode = (node: LayerNode, depth: number): React.ReactNode => {
-    const isSelected = target?.layerId === node.id;
-    const isLayerActive = isSelected && target?.component === "layer";
-    const isMaskActive = isSelected && target?.component === "mask";
+    const isPrimary = target?.layerId === node.id;
+    const isSelected = selectedIds.includes(node.id) || isPrimary;
+    const isLayerActive = isPrimary && target?.component === "layer";
+    const isMaskActive = isPrimary && target?.component === "mask";
     const isGroup = node.kind === "group";
     const isCollapsed = !!collapsed[node.id];
-
+    const isRenaming = renamingId === node.id;
     const kindGlyph =
       node.kind === "group" ? "G" : node.kind === "text" ? "T" : "L";
 
@@ -96,10 +172,19 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
       >
         <div
           className={`layer-row ${isSelected ? "is-selected" : ""} ${
-            !node.visible ? "is-hidden" : ""
-          }`}
+            isPrimary ? "is-primary" : ""
+          } ${!node.visible ? "is-hidden" : ""}`}
           style={{ paddingLeft: `${8 + depth * 16}px` }}
-          onClick={() => onSelectTarget({ layerId: node.id, component: "layer" })}
+          onClick={(ev) =>
+            onSelectTarget(
+              { layerId: node.id, component: "layer" },
+              { shift: ev.shiftKey, toggle: ev.metaKey || ev.ctrlKey }
+            )
+          }
+          onDoubleClick={(ev) => {
+            ev.stopPropagation();
+            if (!disabled) startRename(node);
+          }}
         >
           <button
             type="button"
@@ -142,7 +227,18 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               onSelectTarget({ layerId: node.id, component: "layer" });
             }}
           >
-            <span className="thumb-glyph">{kindGlyph}</span>
+            {documentId ? (
+              <LayerThumbnailCanvas
+                documentId={documentId}
+                incarnation={incarnation}
+                revision={revision}
+                layerId={node.id}
+                component="layer"
+                fallbackGlyph={kindGlyph}
+              />
+            ) : (
+              <span className="thumb-glyph">{kindGlyph}</span>
+            )}
             {node.lockContent && (
               <span className="thumb-lock" title="Layer content locked">
                 L
@@ -153,9 +249,13 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           {node.hasMask && (
             <button
               type="button"
-              className={`thumb-btn mask-thumb ${isMaskActive ? "is-target" : ""}`}
+              className={`thumb-btn mask-thumb ${isMaskActive ? "is-target" : ""} ${
+                node.maskApplied === false ? "is-mask-disabled" : ""
+              }`}
               title={`Select ${node.name} mask${
                 node.maskLockContent ? " (locked)" : ""
+              }${node.showMask ? " (isolating)" : ""}${
+                node.maskApplied === false ? " (disabled)" : ""
               }`}
               aria-label={`Select ${node.name} mask${
                 node.maskLockContent ? " (locked)" : ""
@@ -166,7 +266,18 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 onSelectTarget({ layerId: node.id, component: "mask" });
               }}
             >
-              <span className="mask-swatch" aria-hidden="true" />
+              {documentId ? (
+                <LayerThumbnailCanvas
+                  documentId={documentId}
+                  incarnation={incarnation}
+                  revision={revision}
+                  layerId={node.id}
+                  component="mask"
+                  fallbackGlyph="M"
+                />
+              ) : (
+                <span className="mask-swatch" aria-hidden="true" />
+              )}
               {node.maskLockContent && (
                 <span className="thumb-lock" title="Mask content locked">
                   L
@@ -176,13 +287,85 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           )}
 
           <div className="layer-meta">
-            <span className="layer-name">{node.name}</span>
-            <span className="layer-sub tabular">
-              {Math.round(node.opacity * 100)}%
-              {node.hasMask ? " · Mask" : ""}
-              {node.filters.length > 0 ? ` · ${node.filters.length} fx` : ""}
-            </span>
+            {isRenaming ? (
+              <input
+                ref={renameInputRef}
+                type="text"
+                className="rename-input"
+                aria-label={`Rename ${node.name}`}
+                value={renameDraft}
+                onClick={(ev) => ev.stopPropagation()}
+                onChange={(ev) => setRenameDraft(ev.target.value)}
+                onBlur={() => commitRename(node)}
+                onKeyDown={(ev) => {
+                  ev.stopPropagation();
+                  if (ev.key === "Enter") {
+                    commitRename(node);
+                  } else if (ev.key === "Escape") {
+                    setRenamingId(null);
+                  }
+                }}
+              />
+            ) : (
+              <>
+                <span className="layer-name">{node.name}</span>
+                <span className="layer-sub tabular">
+                  {Math.round(node.opacity * 100)}%
+                  {node.mode && node.mode !== "normal" ? ` · ${node.mode}` : ""}
+                  {node.showMask ? " · Viewing mask" : ""}
+                  {node.filters.length > 0 ? ` · ${node.filters.length} fx` : ""}
+                </span>
+              </>
+            )}
           </div>
+
+          {isPrimary && !isRenaming && (
+            <div
+              className="row-actions"
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label={`Move ${node.name} up`}
+                title="Move up (⌥↑)"
+                disabled={disabled}
+                onClick={() => onReorderLayer(node.id, "up")}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label={`Move ${node.name} down`}
+                title="Move down (⌥↓)"
+                disabled={disabled}
+                onClick={() => onReorderLayer(node.id, "down")}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label={`Duplicate ${node.name}`}
+                title="Duplicate (⌘J)"
+                disabled={disabled}
+                onClick={() => onDuplicateLayer(node.id)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label={`Delete ${node.name}`}
+                title="Delete layer"
+                disabled={disabled}
+                onClick={() => onDeleteLayer(node.id)}
+              >
+                ×
+              </button>
+            </div>
+          )}
         </div>
 
         {node.filters.length > 0 && (
@@ -230,6 +413,16 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                       </span>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    className="icon-btn mini-btn"
+                    aria-label={`Remove effect ${fx.name}`}
+                    title={`Remove ${fx.name}`}
+                    disabled={disabled}
+                    onClick={() => onRemoveFilter(node.id, fx.id)}
+                  >
+                    ×
+                  </button>
                 </div>
               );
             })}
@@ -254,6 +447,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
       className="layer-tree"
       role="tree"
       aria-label="Document layers"
+      aria-multiselectable="true"
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >

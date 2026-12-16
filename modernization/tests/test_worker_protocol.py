@@ -64,20 +64,26 @@ class Client:
             return
 
         data = response["data"]
-        if command == "projection.readRect":
+        if command in ("projection.readRect", "layer.thumbnail"):
             assert data["format"] == "RGBA8" and data["stride"] == 4 * data["width"]
             assert len(payload) == data["stride"] * data["height"]
+            if command == "layer.thumbnail":
+                assert payload and "dirtyRegions" not in data
+                assert data["layerId"] == args["layerId"] and data["component"] == args["component"]
             return data, payload
 
         assert not payload, command
-        if command == "document.open":
+        if command in ("document.open", "document.create"):
             state = data["snapshot"]
+            for key in ("document", "incarnation", "revision"):
+                assert data[key] == state[key]
             self.document = state["document"]
             self.incarnation = state["incarnation"]
+            self.width, self.height = state["width"], state["height"]
         elif not command.startswith(("session.", "document.")):
             for rect in data["dirtyRegions"]:
-                assert 0 <= rect["x"] < rect["x"] + rect["width"] <= 1024
-                assert 0 <= rect["y"] < rect["y"] + rect["height"] <= 768
+                assert 0 <= rect["x"] < rect["x"] + rect["width"] <= self.width
+                assert 0 <= rect["y"] < rect["y"] + rect["height"] <= self.height
         return data
 
     def snapshot(self):
@@ -86,6 +92,23 @@ class Client:
 
 def layer(state, name):
     return next(item for item in state["layers"] if item["name"] == name)
+
+
+def edit(client, command, **args):
+    """Check that one native undo and redo restore the full layer tree."""
+    start = client.snapshot()
+    result = client.call(command, base=start["revision"], **args)
+    edited = result["snapshot"]
+    assert edited["revision"] == start["revision"] + 1, command
+    assert edited["history"]["undoDepth"] == start["history"]["undoDepth"] + 1, command
+    assert edited["history"]["canUndo"] and edited["dirty"]
+    for step, expected in (("history.undo", start), ("history.redo", edited)):
+        state = client.call(step)["snapshot"]
+        assert state["revision"] == expected["revision"] + 2, command
+        assert state["history"]["undoDepth"] == expected["history"]["undoDepth"], command
+        assert state["layers"] == expected["layers"], command
+        assert state["dirtyCount"] == expected["dirtyCount"], command
+    return result
 
 
 def check_projection(client):
@@ -111,6 +134,7 @@ def check_opacity(client, subject):
     gesture = begin["gestureId"]
     assert begin["baseline"] == layer(start, "Subject")["opacity"]
     call("opacity.begin", layerId=subject, error="BUSY_INTERACTION")
+    call("layer.create", error="BUSY_INTERACTION")
     for tick in range(10):
         update = call("opacity.update", gestureId=gesture, opacity=0.1 + tick * 0.05)
         assert update["dirtyRegions"]
@@ -194,6 +218,177 @@ def check_filters(client, background):
         result = call("filter.setVisible", **target, visible=visible)
         assert effect(result["snapshot"])["visible"] is visible
 
+    # Undo detaches the copied layer. Redo must reattach its filters too.
+    duplicate = edit(client, "layer.duplicate", layerId=background)
+    copied = next(n for n in duplicate["snapshot"]["layers"] if n["id"] == duplicate["layerId"])
+    assert copied["filters"][0]["properties"] == revised
+    call("history.undo")
+
+    # The blur affects the previously painted stroke. Check the projection,
+    # including after redo, so a restored but disconnected filter cannot pass.
+    def pixels():
+        return call("projection.readRect", x=48, y=48, width=128, height=64)[1]
+
+    blurred = pixels()
+    removed = edit(client, "filter.remove", **target)
+    assert not layer(removed["snapshot"], "Background")["filters"]
+    assert pixels() != blurred
+    call("filter.remove", **target, error="INVALID_TARGET")
+    kept = call("history.undo")["snapshot"]
+    assert effect(kept)["properties"] == revised and pixels() == blurred
+
+
+def check_document_create(client, directory):
+    call = client.call
+    start = call("document.create", width=64, height=48)["snapshot"]
+    assert start == client.snapshot() and start["name"] == "Untitled.xcf" and start["path"] == ""
+    assert start["precision"] == "u8-non-linear" and start["resolutionX"] == start["resolutionY"] == 300
+    assert start["revision"] == start["dirtyCount"] == start["history"]["undoDepth"] == 0
+    assert not start["dirty"] and not start["history"]["canUndo"]
+    assert [item["name"] for item in start["layers"]] == ["Background"]
+    bg = start["layers"][0]
+    assert (bg["width"], bg["height"], bg["mode"]) == (64, 48, "normal")
+    assert not bg["maskApplied"] and not bg["showMask"]
+    sample = dict(x=0, y=0, width=1, height=1)
+    assert call("projection.readRect", **sample)[1] == bytes(4)
+    call("document.close")
+
+    dest = directory / "created.xcf"
+    for precision, background, pixel in (
+        ("u16-non-linear", "white", b"\xff\xff\xff\xff"),
+        ("half-linear", "black", b"\x00\x00\x00\xff"),
+        ("float-linear", "transparent", bytes(4)),
+        ("u16-linear", "#3366cc", b"\x33\x66\xcc\xff"),
+    ):
+        snap = call("document.create", name=str(dest), width=32, height=24,
+                    precision=precision, background=background,
+                    resolutionX=72.5, resolutionY=144)["snapshot"]
+        assert snap["precision"] == precision and snap["name"] == dest.name and not snap["path"]
+        assert snap["resolutionX"] == 72.5 and snap["resolutionY"] == 144
+        assert not snap["dirty"] and snap["history"]["undoDepth"] == 0
+        assert call("projection.readRect", **sample)[1] == pixel
+        if background.startswith("#"):
+            # A new document's display name must never block Save Copy.
+            assert call("document.saveCopy", destPath=str(dest))["snapshot"] == snap
+            call("document.close")
+            copy = call("document.open", path=str(dest))["snapshot"]
+            assert copy["path"] == str(dest)
+            for key in ("width", "height", "precision", "resolutionX", "resolutionY"):
+                assert copy[key] == snap[key]
+            assert call("projection.readRect", **sample)[1] == pixel
+        call("document.close")
+
+    for invalid in (dict(width=0), dict(height=32769), dict(resolutionX=0.5),
+                    dict(resolutionY=2401), dict(background="#12345z"),
+                    dict(precision="u8-linear"), dict(precision=None)):
+        args = {"width": 32, "height": 24, **invalid}
+        call("document.create", error="INVALID_ARGUMENT", **args)
+
+
+def check_layer_edits(client):
+    call = client.call
+    call("document.create", width=96, height=64)
+    group = edit(client, "layer.create", name="Group", kind="group")
+    gid = group["layerId"]
+    assert group["snapshot"]["layers"][0]["id"] == gid
+    assert layer(group["snapshot"], "Group")["kind"] == "group"
+    nested = edit(client, "layer.create", name="Paper", fill="white", parentId=gid)
+    original = nested["layerId"]
+    duplicate = edit(client, "layer.duplicate", layerId=original)
+    copy = duplicate["layerId"]
+    children = layer(duplicate["snapshot"], "Group")["children"]
+    assert copy != original and [kid["id"] for kid in children] == [copy, original]
+    renamed = edit(client, "layer.rename", layerId=copy, name="Café")
+    assert layer(renamed["snapshot"], "Group")["children"][0]["name"] == "Café"
+    moved = edit(client, "layer.reorder", layerId=copy, parentId=None, position=1)
+    assert moved["snapshot"]["layers"][1]["id"] == copy
+    mode = edit(client, "layer.setMode", layerId=copy, mode="multiply")
+    assert layer(mode["snapshot"], "Café")["mode"] == "multiply"
+    mode = edit(client, "layer.setMode", layerId=gid, mode="pass-through")
+    assert layer(mode["snapshot"], "Group")["mode"] == "pass-through"
+    translated = edit(client, "layer.translate", layerId=copy, dx=-5, dy=7)
+    node = layer(translated["snapshot"], "Café")
+    assert (node["offsetX"], node["offsetY"]) == (-5, 7)
+
+    child = edit(client, "layer.create", kind="group", parentId=gid)["layerId"]
+    reordered = edit(client, "layer.reorder", layerId=child, parentId=gid, position=99)
+    assert layer(reordered["snapshot"], "Group")["children"][-1]["id"] == child
+    before = client.snapshot()
+    for parent in (gid, child):
+        call("layer.reorder", layerId=gid, parentId=parent, position=0, error="INVALID_ARGUMENT")
+    call("layer.create", parentId=copy, error="INVALID_TARGET")
+    call("layer.create", fill="red", error="INVALID_ARGUMENT")
+    call("layer.reorder", layerId=copy, position=-1, error="INVALID_ARGUMENT")
+    for name in ("", "é" * 129):
+        call("layer.rename", layerId=copy, name=name, error="INVALID_ARGUMENT")
+    for mode in ("pass-through", "unknown", "behind"):
+        call("layer.setMode", layerId=copy, mode=mode, error="INVALID_ARGUMENT")
+    call("layer.translate", layerId=copy, dx=1, dy=32769, error="INVALID_ARGUMENT")
+    assert call("layer.translate", layerId=copy, dx=0, dy=0)["snapshot"] == before
+    call("layer.setLockContent", layerId=copy, component="layer", locked=True)
+    call("layer.translate", layerId=copy, dx=1, dy=0, error="TARGET_LOCKED")
+    call("layer.setLockContent", layerId=copy, component="layer", locked=False)
+    deleted = edit(client, "layer.delete", layerId=copy)
+    assert all(n["id"] != copy for n in deleted["snapshot"]["layers"])
+    call("layer.duplicate", layerId=copy, error="INVALID_TARGET")
+    call("document.close")
+
+
+def check_masks_and_thumbnails(client):
+    call = client.call
+    call("document.create", width=192, height=96, background="white")
+    gid = edit(client, "layer.create", name="Group", kind="group")["layerId"]
+    lid = edit(client, "layer.create", name="Ink", fill="black", parentId=gid)["layerId"]
+
+    def ink(state):
+        return layer(state, "Group")["children"][0]
+
+    def thumbnail(target, component, size, pixel, **args):
+        before = client.snapshot()
+        meta, pixels = call("layer.thumbnail", layerId=target, component=component, **args)
+        assert (meta["width"], meta["height"]) == (size, size // 2)
+        assert meta["revision"] == before["revision"] and client.snapshot() == before
+        assert pixels == pixel * (size * size // 2)
+
+    black, white = b"\x00\x00\x00\xff", b"\xff" * 4
+    thumbnail(lid, "layer", 56, black)
+    thumbnail(gid, "layer", 8, black, maxSize=1)
+    call("layer.thumbnail", layerId=lid, component="mask", error="INVALID_TARGET")
+    call("layer.thumbnail", layerId=lid, component="layer", maxSize="big", error="INVALID_ARGUMENT")
+    added = edit(client, "mask.add", layerId=lid, init="alpha")
+    node = ink(added["snapshot"])
+    assert node["maskId"] == added["maskId"] and node["hasMask"] and node["maskApplied"]
+    thumbnail(lid, "mask", 128, white, maxSize=200)
+    call("mask.add", layerId=lid, error="INVALID_ARGUMENT")
+    call("mask.setShow", layerId=lid, show=1, error="INVALID_ARGUMENT")
+    before = client.snapshot()
+    shown = call("mask.setShow", layerId=lid, show=True)
+    assert shown["dirtyRegions"] and ink(shown["snapshot"])["showMask"]
+    for key in ("revision", "history", "dirty", "dirtyCount"):
+        assert shown["snapshot"][key] == before[key]
+    assert call("mask.setShow", layerId=lid, show=False)["snapshot"] == before
+    assert not ink(edit(client, "mask.delete", layerId=lid)["snapshot"])["hasMask"]
+
+    edit(client, "mask.add", layerId=lid, init="black")
+    thumbnail(lid, "mask", 56, black)
+    sample = dict(x=0, y=0, width=1, height=1)
+    assert call("projection.readRect", **sample)[1] == white
+    disabled = edit(client, "mask.setDisabled", layerId=lid, disabled=True)
+    assert not ink(disabled["snapshot"])["maskApplied"]
+    assert call("projection.readRect", **sample)[1] == black
+    edit(client, "mask.setDisabled", layerId=lid, disabled=False)
+    applied = edit(client, "mask.delete", layerId=lid, apply=True)
+    assert not ink(applied["snapshot"])["hasMask"]
+    thumbnail(lid, "layer", 56, bytes(4))
+    for command in ("mask.delete", "mask.setShow", "mask.setDisabled"):
+        call(command, layerId=lid, error="INVALID_TARGET")
+
+    edit(client, "mask.add", layerId=gid)
+    thumbnail(gid, "mask", 56, white)
+    call("mask.delete", layerId=gid, apply=True, error="INVALID_ARGUMENT")
+    edit(client, "mask.delete", layerId=gid)
+    call("document.close")
+
 
 def exercise(client, directory):
     call = client.call
@@ -212,6 +407,13 @@ def exercise(client, directory):
     check_projection(client)
 
     mask = dict(layerId=subject["id"], component="mask")
+    # A partially painted mask must return opaque grayscale, including midtones.
+    _, pixels = call("layer.thumbnail", **mask)
+    assert pixels[0::4] == pixels[1::4] == pixels[2::4]
+    assert len(set(pixels[0::4])) > 2 and set(pixels[3::4]) == {255}
+    shown = call("mask.setShow", layerId=subject["id"], show=True)["snapshot"]
+    assert not shown["dirty"] and not shown["history"]["canUndo"] and shown["revision"] == 0
+    assert call("mask.setShow", layerId=subject["id"], show=False)["snapshot"] == state
     locked = call("layer.setLockContent", **mask, locked=True)["snapshot"]
     assert layer(locked, "Subject")["maskLockContent"]
     call("paint.begin", **mask, brushSize=20, hardness=1, pressureToOpacity=True,
@@ -246,6 +448,10 @@ def exercise(client, directory):
     assert missing["incarnation"] > old_incarnation and missing["warnings"]
     assert client.snapshot()["warnings"] == missing["warnings"]
     call("document.close")
+
+    check_document_create(client, directory)
+    check_layer_edits(client)
+    check_masks_and_thumbnails(client)
 
 
 def main():

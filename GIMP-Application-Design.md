@@ -1083,4 +1083,38 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
   - F1 cold fit preview (`5.09 s`) sits at the `5 s` ceiling; M2/M3 should add progressive tile streaming / background viewport prioritization and non-blocking UI progress feedback for multi-gigabyte loads.
   - Wide-gamut monitor ICC targeting (Display P3 beyond sRGB display output) remains for M4 color management.
 
+---
+
+## 26. M2 product system evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Rust + TypeScript + Tauri 2 build/launch gate)** on macOS Apple Silicon (`aarch64 darwin`). Representative-user usability evaluation and M3 (First usable editor: inline typography, selection tools, inspection backdrops, PNG/JPEG/WebP export, recovery checkpoints) are next.
+
+### Engine & protocol expansion (38 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`):** Added 14 native GIMP 3.2.8 commands (100% backward-compatible with M1):
+  - `document.create` (`u8-non-linear`, `u16-non-linear`, `u16-linear`, `half-linear`, `float-linear`, resolution `1–2400 ppi`, `transparent`/`white`/`black`/`#RRGGBB` background, clean initial history).
+  - `layer.create` (raster layer or group), `layer.duplicate`, `layer.delete`, `layer.rename`, `layer.reorder` (with cycle rejection), `layer.setMode` (native `GIMP_TYPE_LAYER_MODE`, enforcing `pass-through` group-only), `layer.translate` (respecting position locks).
+  - `mask.add` (`white`/`black`/`alpha`), `mask.delete` (discard or apply, rejecting apply on groups), `mask.setShow` (view-only isolation without dirtying document), `mask.setDisabled` (undoable `apply_mask` toggle).
+  - `filter.remove` (undo-preserving removal via native `GimpDrawableFilter` undo push).
+  - `layer.thumbnail` (aspect-preserving binary RGBA8 thumbnails up to `128×128` directly from `GimpPickable` / `GeglBuffer`, supporting layers, masks, and groups).
+  - Snapshot extended with `resolutionX`, `resolutionY`, and per-layer `mode`, `maskApplied`, and `showMask`.
+  - Dynamic linkage audit (`otool -L`): **zero `libgtk-3` / `libgdk-3` linkage** across `gimp-next-worker` and all 6 linked `libgimp*` dylibs.
+
+### Product system desktop workbench (`modernization/desktop/`) [observed]
+
+- **Thin Rust host (`src-tauri/src/{worker.rs,lib.rs,prefs.rs}`):** Added allowlisted M2 command routing, zero-base64 binary `layer_thumbnail` IPC (`tauri::ipc::Response`), and atomic local workspace preference persistence (`workspace-prefs.json` in OS app config dir — strictly UI layout, theme, recent file list, and last confirmed New Document settings; never written into XCF projects).
+- **Accessible controls, navigation, and workspace chrome:**
+  - **Command Search Palette (`⌘K`):** Native `<dialog>` (`showModal()`) ranking exact command matches and GIMP synonyms across all implemented actions, showing disabled reasons, and restoring invoker focus on `Escape`.
+  - **New Document Dialog (`⌘N`):** Native `<dialog>` with HD sRGB (`1920×1080`), Print A4 300 ppi, Pixel Icon (`32×32`), and Square 16-bit presets, `px`/`in`/`mm`/`cm` unit conversion with whole-pixel resolution preview, linked aspect ratio, precision, and background choices.
+  - **Theme & resizable docks:** Persisted Dark (`#18191B`) / Light (`#ECEEF1`) / System theme synced to CSS `color-scheme` + WebGL2 neutral surround; pointer & keyboard accessible `role="separator"` splitters for Inspector width (`260–480 px`) and Properties/Layers split (`22–72%`); Focus Mode hiding docks while keeping active target & live Apply/Cancel controls accessible; `F6` / `Shift+F6` region cycling; empty-window Recent Documents list with clear & per-item removal.
+  - **Upgraded Layer Tree & Move tool:** Real binary RGBA8 layer & mask thumbnails (`LayerThumbnailCanvas.tsx`), inline `F2`/double-click rename, blend mode selector, multi-layer selection (`Shift` / `⌘`-click) with em-dash (`—`) mixed indicators, keyboard/button reorder/duplicate/delete (selecting nearest surviving sibling or parent), mask inspection/disable/discard controls, live filter removal, and Move tool (`V`) with live offset badge + exact 1 px / 10 px Arrow nudging.
+
+### Verification summary [observed]
+
+- `meson test -C _build-ref --suite modernization --repeat=2` (`G_DEBUG=fatal-warnings`): **8 / 8 PASS** (`m1-harness-f0` `1.22 s`, `m1-stock-gimp-roundtrip` `5.49 s`, `m1-worker-protocol` exercising all 38 commands `1.04 s`, `m1-fault-probes` `2.24 s`).
+- `cargo test -- --nocapture` (`modernization/desktop/src-tauri`): **6 / 6 PASS** (`prefs` persistence, allowlist/bounds, binary packing, real F0 round-trip, `SIGKILL` crash & restart recovery, and real M2 `document.create` + layer/mode/translate/mask + binary layer/mask thumbnail E2E test).
+- `pnpm tauri build --debug --no-bundle`: **PASS** (`tsc --noEmit` + Vite `485 ms`, standalone macOS Tauri 2 binary compiled with zero warnings).
+- **Untested / next (M3):** Manual interactive usability validation (Section 17 cohorts), plus M3 deliverables: inline editable Type (`GimpTextLayer` creation & editing), selection tools, inspection backdrops (black/white/checkerboard), PNG/JPEG/WebP export workspace, and periodic crash-recovery checkpoints.
+
+
 

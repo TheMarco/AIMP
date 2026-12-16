@@ -16,12 +16,24 @@ const STDERR_RING_CAPACITY: usize = 120;
 
 const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "session.ping",
+    "document.create",
     "document.open",
     "document.snapshot",
     "document.saveCopy",
     "document.close",
+    "layer.create",
+    "layer.duplicate",
+    "layer.delete",
+    "layer.rename",
+    "layer.reorder",
+    "layer.setMode",
+    "layer.translate",
     "layer.setVisibility",
     "layer.setLockContent",
+    "mask.add",
+    "mask.delete",
+    "mask.setShow",
+    "mask.setDisabled",
     "opacity.begin",
     "opacity.update",
     "opacity.cancel",
@@ -36,6 +48,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "filter.commitLive",
     "filter.revise",
     "filter.setVisible",
+    "filter.remove",
     "history.undo",
     "history.redo",
 ];
@@ -126,6 +139,22 @@ fn validate_abs_path(field: Option<&Value>, name: &str) -> Result<(), HostError>
         return Err(HostError::new(
             "INVALID_ARGUMENT",
             format!("Path '{name}' must be absolute"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_thumbnail_request(component: &str, max_size: i32) -> Result<(), HostError> {
+    if component != "layer" && component != "mask" {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            "Thumbnail component must be 'layer' or 'mask'",
+        ));
+    }
+    if !(8..=128).contains(&max_size) {
+        return Err(HostError::new(
+            "INVALID_ARGUMENT",
+            format!("Thumbnail maxSize {max_size} out of allowed range 8..=128"),
         ));
     }
     Ok(())
@@ -953,6 +982,119 @@ mod tests {
             )
             .expect("transport succeeds with structured protocol error");
         assert_eq!(bad_save["ok"], false);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn host_exercises_m2_document_layers_masks_and_thumbnails() {
+        let bin = locate_worker_binary().expect("gimp-next-worker must be built");
+        assert!(bin.is_file());
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        // Create a real 16-bit document cleanly
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({
+                    "name": "M2-Test.xcf",
+                    "width": 512,
+                    "height": 384,
+                    "precision": "u16-non-linear",
+                    "background": "white",
+                    "resolutionX": 300.0,
+                    "resolutionY": 300.0
+                }),
+            )
+            .expect("create doc");
+        assert_eq!(created["ok"], true, "create failed: {created}");
+        let doc_id = created["data"]["snapshot"]["document"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inc = created["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        assert_eq!(created["data"]["snapshot"]["width"], 512);
+        assert_eq!(created["data"]["snapshot"]["precision"], "u16-non-linear");
+
+        // Create a layer, rename, set blend mode, translate, add mask, and read binary RGBA8 thumbnails
+        let (l_new, _, _) = host
+            .request(
+                "layer.create",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "kind": "layer", "name": "Art", "fill": "black", "parentId": null, "position": 0 }),
+            )
+            .expect("create layer");
+        assert_eq!(l_new["ok"], true, "layer.create failed: {l_new}");
+        let layer_id = l_new["data"]["layerId"].as_str().unwrap().to_string();
+
+        let (renamed, _, _) = host
+            .request(
+                "layer.rename",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id, "name": "Foreground" }),
+            )
+            .expect("rename");
+        assert_eq!(renamed["ok"], true);
+
+        let (mode_set, _, _) = host
+            .request(
+                "layer.setMode",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id, "mode": "multiply" }),
+            )
+            .expect("setMode");
+        assert_eq!(mode_set["ok"], true);
+
+        let (moved, _, _) = host
+            .request(
+                "layer.translate",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id, "dx": 16, "dy": -8 }),
+            )
+            .expect("translate");
+        assert_eq!(moved["ok"], true);
+
+        let (masked, _, _) = host
+            .request(
+                "mask.add",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id, "init": "white" }),
+            )
+            .expect("mask.add");
+        assert_eq!(masked["ok"], true);
+
+        // Read binary RGBA8 thumbnails for both layer and mask
+        for comp in ["layer", "mask"] {
+            let (thumb_resp, thumb_bin, _) = host
+                .request(
+                    "layer.thumbnail",
+                    Some(&doc_id),
+                    Some(inc),
+                    None,
+                    json!({ "layerId": layer_id, "component": comp, "maxSize": 56 }),
+                )
+                .expect("thumbnail");
+            assert_eq!(thumb_resp["ok"], true, "thumbnail {comp} failed: {thumb_resp}");
+            let w = thumb_resp["data"]["width"].as_u64().unwrap() as usize;
+            let h = thumb_resp["data"]["height"].as_u64().unwrap() as usize;
+            assert!(w > 0 && w <= 56 && h > 0 && h <= 56);
+            assert_eq!(thumb_bin.len(), w * h * 4);
+        }
 
         host.shutdown();
     }

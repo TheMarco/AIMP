@@ -40,7 +40,14 @@ guint             gimp_next_session_get_warning_count (GimpNextSession  *session
 const gchar     * gimp_next_session_get_warning       (GimpNextSession  *session,
                                                        guint             index);
 
-/* Caller owns the opened image. Layer lookup returns a borrowed reference. */
+/* Caller owns the opened or created image. Layer lookup returns a borrowed reference. */
+GimpImage * gimp_next_create_image       (GimpNextSession  *session,
+                                          gint              width,
+                                          gint              height,
+                                          GimpPrecision     precision,
+                                          gdouble           resolution_x,
+                                          gdouble           resolution_y,
+                                          const gchar      *background);
 GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
@@ -50,6 +57,12 @@ gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GError          **error);
 GimpLayer * gimp_next_find_layer_by_name (GimpImage        *image,
                                           const gchar      *name);
+/* Returns a floating layer. Fill is transparent, white, black or #RRGGBB. */
+GimpLayer * gimp_next_new_layer          (GimpImage        *image,
+                                          const gchar      *name,
+                                          const gchar      *fill);
+/* The duplicate is inserted above the original and owned by the image. */
+GimpLayer * gimp_next_duplicate_layer    (GimpLayer        *original);
 
 /* Cancel and commit consume the gesture. Commit uses the last update. */
 GimpNextOpacity * gimp_next_opacity_begin  (GimpLayer       *layer);
@@ -101,6 +114,7 @@ gboolean             gimp_next_filter_preview_update_doubles
                                                       GError             **error);
 void                 gimp_next_filter_preview_abort  (GimpDrawableFilter  *filter);
 gboolean             gimp_next_filter_commit_live    (GimpDrawableFilter  *filter);
+gboolean             gimp_next_filter_remove         (GimpDrawableFilter  *filter);
 gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filter,
                                                       const gchar * const *prop_names,
                                                       const gdouble       *prop_doubles,

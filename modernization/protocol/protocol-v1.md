@@ -128,17 +128,30 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 - Item IDs derive from native GIMP IDs (`"layer-<gimp_item_id>"`, `"mask-<gimp_item_id>"`, `"filter-<gimp_drawable_filter_id>"`) so handles stay stable across reorders, snapshots, and undo/redo within a document incarnation.
 - `dirtyRegions` is an array of `{"x": int, "y": int, "width": int, "height": int}` in image coordinates captured from `GimpProjection::update` during the command.
 
-## Supported Commands (M1.3)
+## Supported Commands (M1.3 + M2: 38 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
 | `session.ping` | `{}` | `{ pong: true, protocol: 1, gimpVersion }` |
+| `document.create` | `{ name?, width, height, precision?, background?, resolutionX?, resolutionY? }` | `{ document, incarnation, revision, snapshot }` |
 | `document.open` | `{ path }` | `{ document, incarnation, revision, snapshot }` |
 | `document.snapshot` | `{}` | `{ snapshot }` |
 | `document.saveCopy` | `{ destPath }` | `{ destPath, snapshot }` |
 | `document.close` | `{}` | `{ closed: true }` |
+| `layer.create` | `{ name?, kind?: "layer"\|"group", fill?: "transparent"\|"white"\|"black", parentId?, position? }` | `{ layerId, snapshot, dirtyRegions }` |
+| `layer.duplicate` | `{ layerId }` | `{ layerId, snapshot, dirtyRegions }` |
+| `layer.delete` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
+| `layer.rename` | `{ layerId, name }` | `{ snapshot, dirtyRegions }` |
+| `layer.reorder` | `{ layerId, parentId?, position }` | `{ snapshot, dirtyRegions }` |
+| `layer.setMode` | `{ layerId, mode }` | `{ snapshot, dirtyRegions }` |
+| `layer.translate` | `{ layerId, dx, dy }` | `{ snapshot, dirtyRegions }` |
 | `layer.setVisibility` | `{ layerId, visible }` | `{ snapshot, dirtyRegions }` |
-| `layer.setLockContent` | `{ layerId, component: "layer"\|"mask", locked }` | `{ snapshot }` |
+| `layer.setLockContent` | `{ layerId, component: "layer"\|"mask", locked }` | `{ snapshot, dirtyRegions }` |
+| `layer.thumbnail` | `{ layerId, component: "layer"\|"mask", maxSize? }` | `{ layerId, component, width, height, stride, format: "RGBA8", revision }` + **raw RGBA8 binary payload** |
+| `mask.add` | `{ layerId, init?: "white"\|"black"\|"alpha" }` | `{ maskId, snapshot, dirtyRegions }` |
+| `mask.delete` | `{ layerId, apply?: bool }` | `{ snapshot, dirtyRegions }` |
+| `mask.setShow` | `{ layerId, show: bool }` | `{ snapshot, dirtyRegions }` |
+| `mask.setDisabled` | `{ layerId, disabled: bool }` | `{ snapshot, dirtyRegions }` |
 | `opacity.begin` | `{ layerId }` | `{ gestureId, baseline }` |
 | `opacity.update` | `{ gestureId, opacity }` | `{ gestureId, opacity, dirtyRegions }` |
 | `opacity.cancel` | `{ gestureId }` | `{ gestureId, canceled: true, snapshot, dirtyRegions }` |
@@ -153,6 +166,7 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 | `filter.commitLive` | `{ previewId }` | `{ previewId, filterId, snapshot, dirtyRegions }` |
 | `filter.revise` | `{ layerId, filterId, stdDevX, stdDevY }` | `{ filterId, snapshot, dirtyRegions }` |
 | `filter.setVisible` | `{ layerId, filterId, visible }` | `{ filterId, snapshot, dirtyRegions }` |
+| `filter.remove` | `{ layerId, filterId }` | `{ filterId, snapshot, dirtyRegions }` |
 | `history.undo` | `{}` | `{ snapshot, dirtyRegions }` |
 | `history.redo` | `{}` | `{ snapshot, dirtyRegions }` |
 | `projection.readRect` | `{ x, y, width, height, scale? }` | `{ revision, x, y, width, height, scale, stride, format: "RGBA8" }` + **raw RGBA8 binary payload** (`height * stride` bytes; `scale` in `(0.05..1.0]`) |

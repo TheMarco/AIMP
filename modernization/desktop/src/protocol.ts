@@ -25,6 +25,7 @@ export interface LayerNode {
   id: string;
   name: string;
   kind: "group" | "text" | "layer";
+  mode?: string;
   offsetX: number;
   offsetY: number;
   width: number;
@@ -35,6 +36,8 @@ export interface LayerNode {
   hasMask: boolean;
   maskId: string | null;
   maskLockContent: boolean;
+  maskApplied?: boolean;
+  showMask?: boolean;
   filters: FilterNode[];
   children: LayerNode[];
 }
@@ -63,6 +66,8 @@ export interface DocumentSnapshot {
   name: string;
   width: number;
   height: number;
+  resolutionX?: number;
+  resolutionY?: number;
   precision: string;
   colorProfile?: ColorProfileSummary;
   dirty: boolean;
@@ -108,6 +113,46 @@ export interface DefaultFixtures {
   defaultSaveDir: string;
 }
 
+export interface RecentDocument {
+  path: string;
+  name: string;
+  lastOpenedMs: number;
+}
+
+export interface NewDocumentDefaults {
+  width: number;
+  height: number;
+  unit: "px" | "in" | "mm" | "cm";
+  resolution: number;
+  precision: string;
+  background: "transparent" | "white" | "black";
+}
+
+export interface WorkspacePrefs {
+  theme: "dark" | "light" | "system";
+  inspectorWidth: number;
+  propertiesSplitPct: number;
+  recentEnabled: boolean;
+  recentFiles: RecentDocument[];
+  lastNewDoc: NewDocumentDefaults;
+}
+
+export const DEFAULT_PREFS: WorkspacePrefs = {
+  theme: "dark",
+  inspectorWidth: 320,
+  propertiesSplitPct: 48,
+  recentEnabled: true,
+  recentFiles: [],
+  lastNewDoc: {
+    width: 1920,
+    height: 1080,
+    unit: "px",
+    resolution: 300,
+    precision: "u8-non-linear",
+    background: "white",
+  },
+};
+
 export interface TileMeta {
   document?: string;
   incarnation?: number;
@@ -126,6 +171,24 @@ export interface TileMeta {
 
 export interface TilePayload {
   meta: TileMeta;
+  pixels: Uint8Array;
+}
+
+export interface ThumbnailMeta {
+  layerId: string;
+  component: TargetComponent;
+  width: number;
+  height: number;
+  stride: number;
+  format: string;
+  revision: number;
+  workerMs: number;
+  hostMs: number;
+  bytes: number;
+}
+
+export interface ThumbnailPayload {
+  meta: ThumbnailMeta;
   pixels: Uint8Array;
 }
 
@@ -177,6 +240,37 @@ export const EMPTY_TELEMETRY: TelemetryStats = {
   activeScale: 1,
 };
 
+export interface BlendModeOption {
+  nick: string;
+  label: string;
+  groupOnly?: boolean;
+}
+
+export const BLEND_MODES: BlendModeOption[] = [
+  { nick: "pass-through", label: "Pass Through", groupOnly: true },
+  { nick: "normal", label: "Normal" },
+  { nick: "multiply", label: "Multiply" },
+  { nick: "screen", label: "Screen" },
+  { nick: "overlay", label: "Overlay" },
+  { nick: "softlight", label: "Soft Light" },
+  { nick: "hardlight", label: "Hard Light" },
+  { nick: "darken-only", label: "Darken Only" },
+  { nick: "lighten-only", label: "Lighten Only" },
+  { nick: "addition", label: "Addition" },
+  { nick: "subtract", label: "Subtract" },
+  { nick: "difference", label: "Difference" },
+];
+
+export async function getWorkspacePrefs(): Promise<WorkspacePrefs> {
+  return invoke<WorkspacePrefs>("get_workspace_prefs");
+}
+
+export async function saveWorkspacePrefs(
+  prefs: WorkspacePrefs
+): Promise<WorkspacePrefs> {
+  return invoke<WorkspacePrefs>("save_workspace_prefs", { prefs });
+}
+
 export async function getWorkerStatus(): Promise<WorkerStatus> {
   return invoke<WorkerStatus>("worker_status");
 }
@@ -209,6 +303,27 @@ export async function docCommand<T = Record<string, unknown>>(
 
 const textDecoder = new TextDecoder("utf-8");
 
+function decodePackedBinary<M>(raw: ArrayBuffer | Uint8Array): {
+  meta: M;
+  pixels: Uint8Array;
+} {
+  const bytes =
+    raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+  if (bytes.byteLength < 4) {
+    throw new Error("Truncated binary response frame from host");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const metaLen = view.getUint32(0, true);
+  if (bytes.byteLength < 4 + metaLen) {
+    throw new Error(`Truncated binary metadata (${metaLen} bytes)`);
+  }
+  const meta = JSON.parse(
+    textDecoder.decode(bytes.subarray(4, 4 + metaLen))
+  ) as M;
+  const pixels = bytes.subarray(4 + metaLen);
+  return { meta, pixels };
+}
+
 export async function readProjectionTile(params: {
   document: string;
   incarnation: number;
@@ -227,29 +342,24 @@ export async function readProjectionTile(params: {
     height: params.height,
     scale: params.scale,
   });
+  return decodePackedBinary<TileMeta>(raw);
+}
 
-  const bytes =
-    raw instanceof Uint8Array
-      ? raw
-      : new Uint8Array(raw as ArrayBuffer);
-
-  if (bytes.byteLength < 4) {
-    throw new Error("Truncated binary tile frame from host");
-  }
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const metaLen = view.getUint32(0, true);
-  if (bytes.byteLength < 4 + metaLen) {
-    throw new Error(`Truncated tile metadata (${metaLen} bytes)`);
-  }
-
-  const metaJson = textDecoder.decode(
-    bytes.subarray(4, 4 + metaLen)
-  );
-  const meta = JSON.parse(metaJson) as TileMeta;
-  const pixels = bytes.subarray(4 + metaLen);
-
-  return { meta, pixels };
+export async function readLayerThumbnail(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  component: TargetComponent;
+  maxSize?: number;
+}): Promise<ThumbnailPayload> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>("layer_thumbnail", {
+    document: params.document,
+    incarnation: params.incarnation,
+    layerId: params.layerId,
+    component: params.component,
+    maxSize: params.maxSize ?? 56,
+  });
+  return decodePackedBinary<ThumbnailMeta>(raw);
 }
 
 export function findLayerById(
@@ -261,6 +371,32 @@ export function findLayerById(
     if (layer.id === id) return layer;
     if (layer.children.length > 0) {
       const found = findLayerById(layer.children, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export interface LayerLocation {
+  layer: LayerNode;
+  parentId: string | null;
+  index: number;
+  siblings: LayerNode[];
+}
+
+export function findLayerLocation(
+  layers: LayerNode[],
+  id: string | null,
+  parentId: string | null = null
+): LayerLocation | null {
+  if (!id) return null;
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    if (layer.id === id) {
+      return { layer, parentId, index: i, siblings: layers };
+    }
+    if (layer.children.length > 0) {
+      const found = findLayerLocation(layer.children, id, layer.id);
       if (found) return found;
     }
   }
