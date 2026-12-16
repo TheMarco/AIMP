@@ -664,10 +664,11 @@ gimp_next_open_xcf (GimpNextSession  *session,
  * before invoking a decoder, and never publish incomplete encoder output.
  */
 static gboolean
-check_raster (GFile        *file,
-              const gchar  *format,
-              goffset      *bytes,
-              GError      **error)
+check_raster (GFile               *file,
+              const gchar         *format,
+              const GeglRectangle *png_size,
+              goffset             *bytes,
+              GError             **error)
 {
   g_autoptr (GMappedFile) map = g_mapped_file_new (g_file_peek_path (file), FALSE, error);
   const guchar            *data;
@@ -680,7 +681,9 @@ check_raster (GFile        *file,
   size = g_mapped_file_get_length (map);
   if (g_str_equal (format, "png"))
     valid = size >= 45 && ! memcmp (data, "\211PNG\r\n\032\n\0\0\0\015IHDR", 16) &&
-            ! memcmp (data + size - 12, "\0\0\0\0IEND\256B\140\202", 12);
+            ! memcmp (data + size - 12, "\0\0\0\0IEND\256B\140\202", 12) &&
+            (! png_size || (read_be32 (data + 16) == (guint32) png_size->width &&
+                            read_be32 (data + 20) == (guint32) png_size->height));
   else if (g_str_equal (format, "tiff"))
     {
       /* A short write may leave the magic intact but truncate the IFD. */
@@ -743,6 +746,43 @@ gimp_next_raster_format (const gchar *path)
   return NULL;
 }
 
+static GeglBuffer *
+decode_raster (GFile               *file,
+               const gchar         *op,
+               const GeglRectangle *expected,
+               GError             **error)
+{
+  g_autoptr (GeglNode) graph = gegl_node_new ();
+  GeglBuffer          *buffer = NULL;
+  GeglNode            *load, *sink;
+  GeglRectangle        bounds;
+  gint                 limit = expected ? GIMP_MAX_IMAGE_SIZE : 32768;
+
+  load = gegl_node_new_child (graph, "operation", op, "path", g_file_peek_path (file), NULL);
+  bounds = gegl_node_get_bounding_box (load);
+  if (bounds.width < 1 || bounds.height < 1 ||
+      bounds.width > limit || bounds.height > limit ||
+      (expected && (bounds.width != expected->width || bounds.height != expected->height)))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Invalid image dimensions");
+      return NULL;
+    }
+  sink = gegl_node_new_child (graph, "operation", "gegl:buffer-sink", "buffer", &buffer, NULL);
+  gegl_node_link (load, sink);
+  gegl_node_process (sink);
+  if (! buffer)
+    g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Cannot decode image");
+  else if (expected && (gegl_buffer_get_width (buffer) != expected->width ||
+                        gegl_buffer_get_height (buffer) != expected->height))
+    {
+      g_clear_object (&buffer);
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Cannot decode image at requested dimensions");
+    }
+  return buffer;
+}
+
 GimpImage *
 gimp_next_import_image (GimpNextSession  *session,
                         const gchar      *path,
@@ -753,9 +793,7 @@ gimp_next_import_image (GimpNextSession  *session,
   gchar                 *ext = strrchr (name, '.');
   const gchar           *op;
   const gchar           *format = gimp_next_raster_format (name);
-  g_autoptr (GeglNode)   graph = gegl_node_new ();
   g_autoptr (GeglBuffer) buffer = NULL;
-  GeglNode              *load, *sink;
   GeglRectangle          bounds;
   GimpPrecision          precision = GIMP_PRECISION_U8_NON_LINEAR;
   GimpImage             *image;
@@ -777,26 +815,13 @@ gimp_next_import_image (GimpNextSession  *session,
                    "Cannot open %s with %s", path, op);
       return NULL;
     }
-  if (! check_raster (file, format, NULL, error))
+  if (! check_raster (file, format, NULL, NULL, error))
     return NULL;
 
-  load = gegl_node_new_child (graph, "operation", op, "path", g_file_peek_path (file), NULL);
-  bounds = gegl_node_get_bounding_box (load);
-  if (bounds.width < 1 || bounds.height < 1 ||
-      bounds.width > 32768 || bounds.height > 32768)
-    {
-      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                           "Invalid image dimensions");
-      return NULL;
-    }
-  sink = gegl_node_new_child (graph, "operation", "gegl:buffer-sink", "buffer", &buffer, NULL);
-  gegl_node_link (load, sink);
-  gegl_node_process (sink);
+  buffer = decode_raster (file, op, NULL, error);
   if (! buffer)
-    {
-      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Cannot decode image");
-      return NULL;
-    }
+    return NULL;
+  bounds = *gegl_buffer_get_extent (buffer);
   if (babl_format_get_type (gegl_buffer_get_format (buffer), 0) == babl_type ("u16"))
     precision = GIMP_PRECISION_U16_NON_LINEAR;
 
@@ -1737,26 +1762,41 @@ restore_inspected_masks (GList *shown)
 }
 
 static GeglBuffer *
-export_projection (GimpImage *image,
-                   gint       bit_depth)
+export_projection (GimpImage           *image,
+                   gint                 bit_depth,
+                   const GeglRectangle *bounds)
 {
   GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
-  GeglRectangle       rect = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
+  GeglRectangle       canvas = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
+  GeglRectangle       src, dest;
   const Babl         *format = babl_format (bit_depth == 32 ? "R'G'B'A float" :
                                             bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8");
   GimpColorTransform *transform = get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
                                                              format);
-  GeglBuffer         *pixels = gegl_buffer_new (&rect, format);
+  GeglBuffer         *pixels;
   GeglBuffer         *source;
-  GList              *shown = hide_inspected_masks (image);
+  GList              *shown;
 
+  /* Convert only the requested region. Leave transparent padding where
+   * the request extends beyond an isolated layer's canvas.
+   */
+  if (! bounds)
+    bounds = &canvas;
+  pixels = gegl_buffer_new (GEGL_RECTANGLE (0, 0, bounds->width, bounds->height), format);
+  if (! gegl_rectangle_intersect (&src, &canvas, bounds))
+    return pixels;
+  dest = src;
+  dest.x -= bounds->x;
+  dest.y -= bounds->y;
+
+  shown = hide_inspected_masks (image);
   gimp_image_flush (image);
   gimp_pickable_flush (projection);
   source = gimp_pickable_get_buffer (projection);
   if (transform)
-    gimp_color_transform_process_buffer (transform, source, &rect, pixels, &rect);
+    gimp_color_transform_process_buffer (transform, source, &src, pixels, &dest);
   else
-    gegl_buffer_copy (source, &rect, GEGL_ABYSS_NONE, pixels, &rect);
+    gegl_buffer_copy (source, &src, GEGL_ABYSS_NONE, pixels, &dest);
 
   restore_inspected_masks (shown);
   return pixels;
@@ -1952,7 +1992,7 @@ write_raster_copy (GimpImage       *image,
 
   if (! op)
     return FALSE;
-  pixels = render ? g_object_ref (render) : export_projection (image, options->bit_depth);
+  pixels = render ? g_object_ref (render) : export_projection (image, options->bit_depth, NULL);
   if (jpeg)
     apply_jpeg_matte (pixels, options->matte_hex);
   source = gegl_node_new_child (graph, "operation", "gegl:buffer-source", "buffer", pixels, NULL);
@@ -1981,7 +2021,7 @@ write_raster_copy (GimpImage       *image,
     gegl_node_set (sink, "quality", options->quality, NULL);
   gegl_node_link (source, sink);
   gegl_node_process (sink);
-  if (! check_raster (stage, options->format, &options->bytes, error))
+  if (! check_raster (stage, options->format, NULL, &options->bytes, error))
     return FALSE;
   stream = g_file_open_readwrite (stage, NULL, error);
   return stream && sync_output (g_io_stream_get_output_stream (G_IO_STREAM (stream)), error) &&
@@ -1993,38 +2033,31 @@ write_raster_copy (GimpImage       *image,
  * in a disposable image, with the target's origin at (0, 0).
  */
 static GeglBuffer *
-recipe_pixels (GimpImage     *image,
+render_region (GimpImage     *image,
                GimpLayer     *layer,
-               GeglRectangle  bounds)
+               GeglRectangle  bounds,
+               gint           bit_depth)
 {
-  g_autoptr (GeglBuffer) source = NULL;
-  GeglBuffer            *crop;
-
   if (layer)
     {
-      GimpImage *isolated = gimp_image_new_from_drawable (image->gimp, GIMP_DRAWABLE (layer));
-      GimpLayer *copy;
-      gint       x, y;
+      GimpImage  *isolated = gimp_image_new_from_drawable (image->gimp, GIMP_DRAWABLE (layer));
+      GimpLayer  *copy;
+      GeglBuffer *pixels;
+      gint        x, y;
 
       if (! isolated)
         return NULL;
       copy = GIMP_LAYER (gimp_container_get_child_by_index (gimp_image_get_layers (isolated), 0));
       gimp_layer_set_opacity (copy, gimp_layer_get_opacity (layer), FALSE);
-      source = export_projection (isolated, 32);
-      g_object_unref (isolated);
       gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
       bounds.x -= x;
       bounds.y -= y;
+      pixels = export_projection (isolated, bit_depth, &bounds);
+      g_object_unref (isolated);
+      return pixels;
     }
-  else
-    source = export_projection (image, 32);
 
-  if (gegl_rectangle_equal (&bounds, gegl_buffer_get_extent (source)))
-    return g_steal_pointer (&source);
-  crop = gegl_buffer_new (GEGL_RECTANGLE (0, 0, bounds.width, bounds.height),
-                          gegl_buffer_get_format (source));
-  gegl_buffer_copy (source, &bounds, GEGL_ABYSS_NONE, crop, gegl_buffer_get_extent (crop));
-  return crop;
+  return export_projection (image, bit_depth, &bounds);
 }
 
 static GeglBuffer *
@@ -2086,6 +2119,14 @@ scale_pixels (GeglBuffer      *source,
   return result;
 }
 
+static gchar *
+destination_key (GFile *file)
+{
+  g_autofree gchar *folded = g_utf8_casefold (g_file_peek_path (file), -1);
+
+  return g_utf8_normalize (folded, -1, G_NORMALIZE_DEFAULT);
+}
+
 /* Reject collisions before staging even the first output. The directory
  * identity also covers paths reached through different symlinked parents.
  */
@@ -2098,8 +2139,7 @@ recipe_destination (GimpImage   *image,
   g_autoptr (GFile)     file = g_file_new_for_path (path);
   g_autoptr (GFile)     parent = g_file_get_parent (file);
   g_autoptr (GFileInfo) info = NULL;
-  g_autofree gchar     *folded = g_utf8_casefold (g_file_peek_path (file), -1);
-  g_autofree gchar     *key = g_utf8_normalize (folded, -1, G_NORMALIZE_DEFAULT);
+  g_autofree gchar     *key = destination_key (file);
   g_autoptr (GError)    local_error = NULL;
   const gchar          *id;
 
@@ -2126,8 +2166,154 @@ recipe_destination (GimpImage   *image,
 
 collision:
   g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                       "Recipe output paths collide");
+                       "Output paths collide");
   return FALSE;
+}
+
+gchar *
+gimp_next_capture_patch (GimpImage           *image,
+                         GimpLayer           *layer,
+                         const GeglRectangle *bounds,
+                         const gchar         *crop_path,
+                         const gchar         *mask_path,
+                         GError             **error)
+{
+  g_autoptr (GHashTable) seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_autoptr (GFile)      crop_file = g_file_new_for_path (crop_path);
+  g_autoptr (GFile)      mask_file = g_file_new_for_path (mask_path);
+  GFile                 *source = gimp_image_get_file (image);
+  g_autoptr (GeglBuffer) crop = NULL;
+  g_autoptr (GeglBuffer) mask = NULL;
+  g_autofree guchar     *bytes = NULL;
+  g_autofree gchar      *digest = NULL;
+  GimpNextOutput         png = { 0 };
+
+  if (! source)
+    source = gimp_image_get_imported_file (image);
+  if (source)
+    g_hash_table_add (seen, destination_key (source));
+  if (! recipe_destination (image, crop_path, seen, error) ||
+      ! recipe_destination (image, mask_path, seen, error) ||
+      ! check_copy_path (mask_file, G_FILE_TYPE_REGULAR, crop_file, error))
+    return NULL;
+
+  crop = render_region (image, layer, *bounds, 8);
+  if (! crop)
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Cannot isolate layer");
+      return NULL;
+    }
+  bytes = g_try_malloc_n (bounds->height, (gsize) bounds->width * 4);
+  if (! bytes)
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Patch too large");
+      return NULL;
+    }
+  gegl_buffer_get (crop, gegl_buffer_get_extent (crop), 1.0, babl_format ("R'G'B'A u8"),
+                   bytes, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+  digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256, bytes,
+                                        (gsize) bounds->width * bounds->height * 4);
+  g_clear_pointer (&bytes, g_free);
+
+  /* Replicate linear coverage to RGB, then label those bytes as PNG
+   * samples without applying a transfer curve to the mask values.
+   */
+  mask = gegl_buffer_new (gegl_buffer_get_extent (crop), babl_format ("RGBA u8"));
+  gegl_buffer_copy (gimp_drawable_get_buffer (GIMP_DRAWABLE (gimp_image_get_mask (image))),
+                    bounds, GEGL_ABYSS_NONE, mask, gegl_buffer_get_extent (mask));
+  gegl_buffer_set_format (mask, babl_format ("R'G'B'A u8"));
+
+  png.format = "png";
+  png.bit_depth = 8;
+  png.width = bounds->width;
+  png.height = bounds->height;
+  if (! write_atomic (image, crop_path, &png, crop, FALSE, error) ||
+      ! write_atomic (image, mask_path, &png, mask, FALSE, error))
+    return NULL;
+  return g_steal_pointer (&digest);
+}
+
+GeglBuffer *
+gimp_next_load_patch_png (const gchar         *path,
+                          const GeglRectangle *bounds,
+                          GError             **error)
+{
+  g_autoptr (GFile)     file = g_file_new_for_path (path);
+  g_autoptr (GdkPixbuf) probe = NULL;
+
+  if (! gegl_has_operation ("gegl:png-load"))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Missing PNG decoder");
+      return NULL;
+    }
+  /* GEGL reports corrupt IDAT streams with a fatal warning. Ask the
+   * console's PNG reader to validate the stream with a tiny output first.
+   * GEGL still decodes the original samples at their native precision.
+   */
+  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL))
+    probe = gdk_pixbuf_new_from_file_at_scale (path, 1, 1, FALSE, NULL);
+  if (! probe)
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Expected a valid PNG file at the requested dimensions");
+      return NULL;
+    }
+  return decode_raster (file, "gegl:png-load", bounds, error);
+}
+
+GimpLayer *
+gimp_next_insert_candidate (GimpImage           *image,
+                            GimpLayer           *source,
+                            const GeglRectangle *bounds,
+                            const gchar         *name,
+                            GeglBuffer          *candidate,
+                            GeglBuffer          *mask_pixels,
+                            GError             **error)
+{
+  g_autoptr (GeglBuffer) coverage = NULL;
+  GimpLayer             *parent = source ? gimp_layer_get_parent (source) : NULL;
+  gint                   index = source ? gimp_item_get_index (GIMP_ITEM (source)) : 0;
+  GimpLayer             *layer;
+  GimpLayerMask         *mask;
+
+  /* Reverse capture's byte-preserving mapping before converting to the
+   * document's mask precision.
+   */
+  coverage = gegl_buffer_new (gegl_buffer_get_extent (mask_pixels), babl_format ("Y' u8"));
+  gegl_buffer_copy (mask_pixels, NULL, GEGL_ABYSS_NONE, coverage, NULL);
+  gegl_buffer_set_format (coverage, babl_format ("Y u8"));
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Insert repaired area");
+  layer = gimp_layer_new (image, bounds->width, bounds->height,
+                          gimp_image_get_layer_format (image, TRUE), name, 1.0,
+                          gimp_image_get_default_new_layer_mode (image));
+  if (layer)
+    {
+      gegl_buffer_copy (candidate, NULL, GEGL_ABYSS_NONE,
+                        gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)), NULL);
+      if (! gimp_image_add_layer (image, layer, parent, index, TRUE))
+        g_clear_object (&layer);
+    }
+  if (! layer)
+    {
+      gimp_image_undo_group_end (image);
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Cannot add repair layer");
+      return NULL;
+    }
+  gimp_item_translate (GIMP_ITEM (layer), bounds->x, bounds->y, TRUE);
+  mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_BLACK, NULL);
+  if (mask)
+    gegl_buffer_copy (coverage, NULL, GEGL_ABYSS_NONE,
+                      gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)), NULL);
+  if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, error))
+    {
+      g_clear_object (&mask);
+      gimp_image_undo_group_end (image);
+      gimp_image_undo (image);
+      return NULL;
+    }
+  gimp_image_undo_group_end (image);
+  return layer;
 }
 
 gboolean
@@ -2147,7 +2333,7 @@ gimp_next_export_recipe (GimpImage           *image,
   for (i = 0; i < count; i++)
     if (! recipe_destination (image, outputs[i].dest_path, seen, error))
       return FALSE;
-  source = recipe_pixels (image, layer, *bounds);
+  source = render_region (image, layer, *bounds, 32);
   if (! source)
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Cannot isolate layer");

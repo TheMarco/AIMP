@@ -1,8 +1,13 @@
+mod assist;
 mod prefs;
 mod recipes;
 mod recovery;
 mod worker;
 
+use assist::{
+    load_assist_config, save_assist_config, test_connection, AssistConfig, AssistJob,
+    AssistJobManager, CapturedBounds, ConnectionTestResult,
+};
 use prefs::{load_prefs, save_prefs, WorkspacePrefs};
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
@@ -21,6 +26,7 @@ use worker::{
 
 struct AppState {
     worker: Mutex<WorkerHost>,
+    assist: AssistJobManager,
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
@@ -57,6 +63,138 @@ fn recipes_delete(app: AppHandle, recipe_id: String) -> Result<Vec<ExportRecipe>
 #[tauri::command]
 fn recipes_portable_json(recipe: ExportRecipe) -> Value {
     portable_recipe_json(&recipe)
+}
+
+#[tauri::command]
+fn assist_get_config(app: AppHandle) -> AssistConfig {
+    load_assist_config(&resolve_config_dir(&app))
+}
+
+#[tauri::command]
+fn assist_save_config(app: AppHandle, config: AssistConfig) -> Result<AssistConfig, String> {
+    save_assist_config(&resolve_config_dir(&app), config)
+}
+
+#[tauri::command]
+fn assist_test_connection(config: AssistConfig) -> ConnectionTestResult {
+    test_connection(&config)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn assist_start_repair(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    scope: String,
+    layer_id: Option<String>,
+    padding: i32,
+    prompt: String,
+    seed: u64,
+) -> Result<AssistJob, String> {
+    let config_dir = resolve_config_dir(&app);
+    let cfg = load_assist_config(&config_dir);
+    if !cfg.enabled {
+        return Err("ASSIST_DISABLED: Enable local assistance in settings first".to_string());
+    }
+    let (job_id, crop_path, mask_path) = state.assist.prepare_capture_paths(&config_dir)?;
+
+    let capture_args = if scope == "layer" {
+        json!({
+            "cropPath": crop_path.display().to_string(),
+            "maskPath": mask_path.display().to_string(),
+            "scope": "layer",
+            "layerId": layer_id,
+            "padding": padding.clamp(0, 256)
+        })
+    } else {
+        json!({
+            "cropPath": crop_path.display().to_string(),
+            "maskPath": mask_path.display().to_string(),
+            "scope": "merged",
+            "padding": padding.clamp(0, 256)
+        })
+    };
+
+    let (cap_resp, _, _) = {
+        let mut host = state
+            .worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
+        host.request(
+            "assist.capturePatch",
+            Some(&document),
+            Some(incarnation),
+            None,
+            capture_args,
+        )
+        .map_err(|e| format!("{}: {}", e.code, e.message))?
+    };
+
+    if cap_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = cap_resp
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Capture failed")
+            .to_string();
+        return Err(msg);
+    }
+
+    let data = &cap_resp["data"];
+    let bounds = CapturedBounds {
+        x: data["bounds"]["x"].as_i64().unwrap_or(0) as i32,
+        y: data["bounds"]["y"].as_i64().unwrap_or(0) as i32,
+        width: data["bounds"]["width"].as_i64().unwrap_or(1) as i32,
+        height: data["bounds"]["height"].as_i64().unwrap_or(1) as i32,
+    };
+    let src_rev = data["revision"].as_u64().unwrap_or(0);
+    let patch_sha = data["patchSha256"].as_str().unwrap_or("").to_string();
+    let converted = data["convertedTo8BitSrgb"].as_bool().unwrap_or(false);
+
+    state.assist.start_job(
+        &config_dir,
+        &cfg,
+        job_id,
+        document,
+        incarnation,
+        src_rev,
+        layer_id,
+        bounds,
+        crop_path,
+        mask_path,
+        patch_sha,
+        converted,
+        prompt,
+        seed,
+    )
+}
+
+#[tauri::command]
+fn assist_list_jobs(state: State<'_, AppState>) -> Vec<AssistJob> {
+    state.assist.list_jobs()
+}
+
+#[tauri::command]
+fn assist_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<AssistJob, String> {
+    state.assist.cancel_job(&job_id)
+}
+
+#[tauri::command]
+fn assist_discard_job(app: AppHandle, state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    state.assist.discard_job(&resolve_config_dir(&app), &job_id)
+}
+
+#[tauri::command]
+fn assist_read_image(app: AppHandle, path: String) -> Result<Response, String> {
+    let root = AssistJobManager::jobs_root(&resolve_config_dir(&app));
+    let canon_root = std::fs::canonicalize(&root).map_err(|_| "Assist jobs directory missing".to_string())?;
+    let canon_file = std::fs::canonicalize(&path).map_err(|_| "Invalid image path".to_string())?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return Err("Refused read outside assist-jobs directory".to_string());
+    }
+    let bytes = std::fs::read(&canon_file).map_err(|e| format!("Cannot read image: {e}"))?;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -312,6 +450,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             worker: Mutex::new(WorkerHost::new()),
+            assist: AssistJobManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             get_workspace_prefs,
@@ -320,6 +459,14 @@ pub fn run() {
             recipes_upsert,
             recipes_delete,
             recipes_portable_json,
+            assist_get_config,
+            assist_save_config,
+            assist_test_connection,
+            assist_start_repair,
+            assist_list_jobs,
+            assist_cancel_job,
+            assist_discard_job,
+            assist_read_image,
             recovery_list,
             recovery_discard,
             recovery_checkpoint,
@@ -905,6 +1052,211 @@ mod m3_recovery_rehearsal {
             .expect("path.toSelection");
         assert_eq!(p2s["ok"], true);
         assert_eq!(p2s["data"]["snapshot"]["selection"]["empty"], false);
+
+        host.shutdown();
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn m6_a12_full_loopback_tab_switch_deleted_source_and_offline_redo() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let work_dir = std::env::temp_dir().join("gimp-next-m6-a12-e2e");
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("mkdir");
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        // Create Tab 1 (16-bit photo with Subject layer) and Tab 2 (for tab-switch check)
+        let (d1, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "Photo16", "width": 64, "height": 64, "precision": "u16-non-linear", "background": "white" }),
+            )
+            .expect("create doc1");
+        let doc1 = d1["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let inc1 = d1["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let (subj, _, _) = host
+            .request("layer.create", Some(&doc1), Some(inc1), None, json!({ "name": "Subject", "fill": "white" }))
+            .expect("subject layer");
+        let subj_id = subj["data"]["layerId"].as_str().unwrap().to_string();
+
+        let (d2, _, _) = host
+            .request("document.create", None, None, None, json!({ "name": "OtherTab", "width": 32, "height": 32 }))
+            .expect("create doc2");
+        let doc2 = d2["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let inc2 = d2["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+
+        // Select repair region on Tab 1 and capture patch + mask
+        let _ = host
+            .request(
+                "select.rect",
+                Some(&doc1),
+                Some(inc1),
+                None,
+                json!({ "x": 16, "y": 16, "width": 32, "height": 32, "mode": "replace" }),
+            )
+            .expect("select");
+
+        let mgr = AssistJobManager::new();
+        let (job_id, crop_path, mask_path) = mgr.prepare_capture_paths(&work_dir).unwrap();
+        let (cap, _, _) = host
+            .request(
+                "assist.capturePatch",
+                Some(&doc1),
+                Some(inc1),
+                None,
+                json!({
+                    "cropPath": crop_path.display().to_string(),
+                    "maskPath": mask_path.display().to_string(),
+                    "scope": "merged",
+                    "padding": 8
+                }),
+            )
+            .expect("capturePatch");
+        assert_eq!(cap["ok"], true, "capturePatch failed: {cap}");
+        assert_eq!(cap["data"]["convertedTo8BitSrgb"], true);
+        let src_rev = cap["data"]["revision"].as_u64().unwrap();
+        let bx = cap["data"]["bounds"]["x"].as_i64().unwrap() as i32;
+        let by = cap["data"]["bounds"]["y"].as_i64().unwrap() as i32;
+        let bw = cap["data"]["bounds"]["width"].as_i64().unwrap() as i32;
+        let bh = cap["data"]["bounds"]["height"].as_i64().unwrap() as i32;
+
+        // Spawn local loopback ComfyUI server returning the captured PNG bytes as a valid 48x48 candidate
+        let cand_png = fs::read(&crop_path).expect("read captured 48x48 png");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv_handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = vec![0u8; 65536];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let (ct, body): (&str, Vec<u8>) = if first.starts_with("POST /upload/image") {
+                            ("application/json", br#"{"name":"in.png"}"#.to_vec())
+                        } else if first.starts_with("POST /prompt") {
+                            ("application/json", br#"{"prompt_id":"a12-job"}"#.to_vec())
+                        } else if first.starts_with("GET /history/a12-job") {
+                            ("application/json", br#"{"a12-job":{"outputs":{"1":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}}}}"#.to_vec())
+                        } else {
+                            ("image/png", cand_png.clone())
+                        };
+                        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&body);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let cfg = AssistConfig {
+            enabled: true,
+            endpoint_url: format!("http://127.0.0.1:{port}"),
+            max_output_count: 1,
+            timeout_seconds: 10,
+            ..AssistConfig::default()
+        };
+        mgr.start_job(
+            &work_dir,
+            &cfg,
+            job_id.clone(),
+            doc1.clone(),
+            inc1,
+            src_rev,
+            Some(subj_id.clone()),
+            CapturedBounds { x: bx, y: by, width: bw, height: bh },
+            crop_path.clone(),
+            mask_path.clone(),
+            cap["data"]["patchSha256"].as_str().unwrap().to_string(),
+            true,
+            "repair".into(),
+            7,
+        )
+        .expect("start loopback job");
+
+        // A12: While job runs, switch to Tab 2 AND delete Subject source on Tab 1!
+        let _ = host.request("layer.create", Some(&doc2), Some(inc2), None, json!({ "name": "Tab2Work" }));
+        let _ = host.request("layer.delete", Some(&doc1), Some(inc1), None, json!({ "layerId": subj_id }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let done_job = loop {
+            let j = mgr.get_job(&job_id).unwrap();
+            if j.state == "completed" {
+                break j;
+            }
+            assert!(j.state != "failed", "job failed: {:?}", j.error);
+            assert!(Instant::now() < deadline, "job timeout");
+            thread::sleep(Duration::from_millis(20));
+        };
+        // Shut down provider completely -> 100% OFFLINE from here on!
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+
+        // A12: Verify ZERO automatic write happened, and stale revision requires explicit placement!
+        let (stale_rej, _, _) = host
+            .request(
+                "assist.insertCandidate",
+                Some(&doc1),
+                Some(inc1),
+                None,
+                json!({
+                    "candidatePath": done_job.candidates[0].path,
+                    "maskPath": done_job.mask_path,
+                    "x": bx, "y": by, "width": bw, "height": bh,
+                    "name": "A12 Repair",
+                    "sourceLayerId": subj_id,
+                    "expectedRevision": src_rev,
+                    "allowStalePlacement": false
+                }),
+            )
+            .expect("stale alignment check");
+        assert_eq!(stale_rej["ok"], false);
+        assert_eq!(stale_rej["error"]["code"], "STALE_ALIGNMENT");
+
+        // User explicitly accepts reviewed candidate offline -> succeeds in 1 undo step!
+        let (acc, _, _) = host
+            .request(
+                "assist.insertCandidate",
+                Some(&doc1),
+                Some(inc1),
+                None,
+                json!({
+                    "candidatePath": done_job.candidates[0].path,
+                    "maskPath": done_job.mask_path,
+                    "x": bx, "y": by, "width": bw, "height": bh,
+                    "name": "A12 Repair",
+                    "sourceLayerId": subj_id,
+                    "expectedRevision": src_rev,
+                    "allowStalePlacement": true
+                }),
+            )
+            .expect("accept candidate");
+        assert_eq!(acc["ok"], true, "accept failed: {acc}");
+        assert_eq!(acc["data"]["placedAboveDeletedSource"], true);
+
+        // Discard provider temp files -> undo & redo MUST work 100% offline!
+        mgr.discard_job(&work_dir, &job_id).unwrap();
+        let (u, _, _) = host.request("history.undo", Some(&doc1), Some(inc1), None, json!({})).unwrap();
+        assert_eq!(u["ok"], true);
+        let (r, _, _) = host.request("history.redo", Some(&doc1), Some(inc1), None, json!({})).unwrap();
+        assert_eq!(r["ok"], true);
+        assert!(r["data"]["snapshot"]["layers"].as_array().unwrap().iter().any(|l| l["name"] == "A12 Repair"));
 
         host.shutdown();
         let _ = fs::remove_dir_all(&work_dir);

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   ActiveTarget,
+  AssistConfig,
+  AssistJob,
   BLEND_MODES,
   ColorSampleResult,
   DEFAULT_PREFS,
@@ -27,9 +29,11 @@ import {
   findLayerById,
   findLayerLocation,
   flattenLayers,
+  getAssistConfig,
   getDefaultFixtures,
   getWorkerStatus,
   getWorkspacePrefs,
+  listAssistJobs,
   listExportRecipes,
   listRecoverable,
   pickDefaultLayer,
@@ -54,6 +58,7 @@ import { ExportRecipesDialog } from "./components/ExportRecipesDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
+import { AssistDialog } from "./components/AssistDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
@@ -128,6 +133,16 @@ export const App: React.FC = () => {
   const [histogram, setHistogram] = useState<HistogramResult | null>(null);
   const [recipes, setRecipes] = useState<ExportRecipe[]>([]);
   const [recipesOpen, setRecipesOpen] = useState(false);
+  const [assistConfig, setAssistConfig] = useState<AssistConfig>({
+    enabled: false,
+    endpointUrl: "http://127.0.0.1:8188",
+    workflowTemplate: "comfyui-inpaint-v1",
+    maxOutputCount: 2,
+    timeoutSeconds: 60,
+    maxBytes: 16 * 1024 * 1024,
+  });
+  const [assistJobs, setAssistJobs] = useState<AssistJob[]>([]);
+  const [assistOpen, setAssistOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
@@ -835,7 +850,25 @@ export const App: React.FC = () => {
     void listExportRecipes()
       .then((list) => setRecipes(list))
       .catch(() => {});
+    void getAssistConfig()
+      .then((cfg) => setAssistConfig(cfg))
+      .catch(() => {});
   }, [refreshWorkerStatus]);
+
+  // Poll background local assistance jobs only while one is running (zero background probes when idle/disabled)
+  useEffect(() => {
+    if (!assistConfig.enabled) return;
+    const hasRunning = assistJobs.some(
+      (j) => j.state === "running" || j.state === "queued"
+    );
+    if (!hasRunning && !assistOpen) return;
+    const id = window.setInterval(() => {
+      void listAssistJobs()
+        .then(setAssistJobs)
+        .catch(() => {});
+    }, 600);
+    return () => window.clearInterval(id);
+  }, [assistConfig.enabled, assistJobs, assistOpen]);
 
   // Periodic idle crash-recovery checkpoint for dirty documents (Section 8)
   useEffect(() => {
@@ -1686,6 +1719,48 @@ export const App: React.FC = () => {
         announce("Deleted path");
       } else {
         handleProtocolFailure("path.delete", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleAcceptAssistCandidate = useCallback(
+    async (
+      job: AssistJob,
+      candidatePath: string,
+      allowStalePlacement: boolean
+    ) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        layerId: string;
+        maskId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("assist.insertCandidate", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: {
+          candidatePath,
+          maskPath: job.maskPath,
+          x: job.bounds.x,
+          y: job.bounds.y,
+          width: job.bounds.width,
+          height: job.bounds.height,
+          name: `Repair (${job.promptPreview || "Candidate"})`.slice(0, 48),
+          ...(job.sourceLayerId ? { sourceLayerId: job.sourceLayerId } : {}),
+          expectedRevision: job.sourceRevision,
+          allowStalePlacement,
+        },
+      });
+      recordCommandTiming("assist.insertCandidate", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce("Inserted repaired area as new masked layer");
+      } else {
+        handleProtocolFailure("assist.insertCandidate", env);
       }
     },
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
@@ -2770,6 +2845,19 @@ export const App: React.FC = () => {
         run: () => setDiagnosticsOpen(true),
       },
       {
+        id: "assist.settings",
+        label: assistConfig.enabled
+          ? "Repair with Model / Local Assistance (W4)…"
+          : "Local AI Assistance Settings (Optional · Disabled)…",
+        category: "Effects",
+        synonyms: ["ai", "repair with model", "comfyui", "inpaint", "local model"],
+        enabled: true,
+        run: () => {
+          void listAssistJobs().then(setAssistJobs).catch(() => {});
+          setAssistOpen(true);
+        },
+      },
+      {
         id: "file.placeLinked",
         label: "Place Linked Asset (Retained Transform A04)…",
         category: "File",
@@ -3145,6 +3233,7 @@ export const App: React.FC = () => {
     ],
     [
       activeLayer,
+      assistConfig.enabled,
       blurPreview,
       busyCmd,
       doc,
@@ -3814,6 +3903,20 @@ export const App: React.FC = () => {
               >
                 Mask Background
               </button>
+              {assistConfig.enabled && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyCmd}
+                  onClick={() => {
+                    void listAssistJobs().then(setAssistJobs).catch(() => {});
+                    setAssistOpen(true);
+                  }}
+                  title="Repair selected area with configured local model (W4)"
+                >
+                  Repair with Model…
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -5088,6 +5191,20 @@ export const App: React.FC = () => {
         open={diagnosticsOpen}
         doc={doc}
         onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      <AssistDialog
+        open={assistOpen}
+        doc={doc}
+        activeLayer={activeLayer}
+        config={assistConfig}
+        jobs={assistJobs}
+        onClose={() => setAssistOpen(false)}
+        onConfigUpdated={(cfg) => setAssistConfig(cfg)}
+        onJobsChanged={() => {
+          void listAssistJobs().then(setAssistJobs).catch(() => {});
+        }}
+        onAcceptCandidate={handleAcceptAssistCandidate}
       />
     </div>
   );

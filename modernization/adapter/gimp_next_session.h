@@ -112,6 +112,27 @@ GimpLayer * gimp_next_new_layer          (GimpImage        *image,
 /* The duplicate is inserted above the original and owned by the image. */
 GimpLayer * gimp_next_duplicate_layer    (GimpLayer        *original);
 
+/* Capture returns an owned SHA-256 string. NULL layer means merged.
+ * Load each PNG at the placement size before starting the edit. The caller
+ * owns the buffers, and the image owns the inserted layer and mask.
+ */
+gchar     * gimp_next_capture_patch      (GimpImage           *image,
+                                          GimpLayer           *layer,
+                                          const GeglRectangle *bounds,
+                                          const gchar         *crop_path,
+                                          const gchar         *mask_path,
+                                          GError             **error);
+GeglBuffer * gimp_next_load_patch_png    (const gchar         *path,
+                                          const GeglRectangle *bounds,
+                                          GError             **error);
+GimpLayer * gimp_next_insert_candidate   (GimpImage           *image,
+                                          GimpLayer           *source,
+                                          const GeglRectangle *bounds,
+                                          const gchar         *name,
+                                          GeglBuffer          *candidate,
+                                          GeglBuffer          *mask_pixels,
+                                          GError             **error);
+
 /* Cancel and commit consume the gesture. Commit uses the last update. */
 GimpNextOpacity * gimp_next_opacity_begin  (GimpLayer       *layer);
 void              gimp_next_opacity_update (GimpNextOpacity *gesture,

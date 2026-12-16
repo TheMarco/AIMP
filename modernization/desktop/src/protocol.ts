@@ -114,6 +114,46 @@ export interface ColorSampleResult {
   precision: string;
 }
 
+export interface AssistConfig {
+  enabled: boolean;
+  endpointUrl: string;
+  workflowTemplate: string;
+  maxOutputCount: number;
+  timeoutSeconds: number;
+  maxBytes: number;
+}
+
+export interface AssistConnectionTest {
+  reachable: boolean;
+  endpoint: string;
+  statusCode: number | null;
+  serverInfo: string;
+  missingNodes: string[];
+  trustBoundaryNotice: string;
+  error: string | null;
+}
+
+export interface AssistJob {
+  jobId: string;
+  state: "queued" | "running" | "completed" | "canceled" | "failed";
+  endpoint: string;
+  workflowTemplate: string;
+  documentId: string;
+  incarnation: number;
+  sourceRevision: number;
+  sourceLayerId: string | null;
+  bounds: { x: number; y: number; width: number; height: number };
+  cropPath: string;
+  maskPath: string;
+  patchSha256: string;
+  convertedTo8bitSrgb: boolean;
+  promptPreview: string;
+  seed: number;
+  createdAtMs: number;
+  candidates: Array<{ index: number; path: string; bytes: number }>;
+  error: string | null;
+}
+
 export interface DiagnosticsReport {
   appName: string;
   appVersion: string;
@@ -475,6 +515,49 @@ export async function getDefaultFixtures(): Promise<DefaultFixtures> {
 
 export async function getDiagnosticsReport(): Promise<DiagnosticsReport> {
   return invoke<DiagnosticsReport>("get_diagnostics_report");
+}
+
+export async function getAssistConfig(): Promise<AssistConfig> {
+  return invoke<AssistConfig>("assist_get_config");
+}
+
+export async function saveAssistConfig(config: AssistConfig): Promise<AssistConfig> {
+  return invoke<AssistConfig>("assist_save_config", { config });
+}
+
+export async function testAssistConnection(
+  config: AssistConfig
+): Promise<AssistConnectionTest> {
+  return invoke<AssistConnectionTest>("assist_test_connection", { config });
+}
+
+export async function startAssistRepair(params: {
+  document: string;
+  incarnation: number;
+  scope: "merged" | "layer";
+  layerId: string | null;
+  padding: number;
+  prompt: string;
+  seed: number;
+}): Promise<AssistJob> {
+  return invoke<AssistJob>("assist_start_repair", params);
+}
+
+export async function listAssistJobs(): Promise<AssistJob[]> {
+  return invoke<AssistJob[]>("assist_list_jobs");
+}
+
+export async function cancelAssistJob(jobId: string): Promise<AssistJob> {
+  return invoke<AssistJob>("assist_cancel_job", { jobId });
+}
+
+export async function discardAssistJob(jobId: string): Promise<void> {
+  return invoke<void>("assist_discard_job", { jobId });
+}
+
+export async function readAssistImage(path: string): Promise<Uint8Array> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>("assist_read_image", { path });
+  return raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
 }
 
 export async function docCommand<T = Record<string, unknown>>(

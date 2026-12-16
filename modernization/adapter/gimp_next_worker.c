@@ -1475,6 +1475,157 @@ export_recipe (Request *r)
 }
 
 static gboolean
+capture_patch (Request *r)
+{
+  Document         *doc = r->doc;
+  GimpImage        *image = doc->image;
+  GimpChannel      *selection = gimp_image_get_mask (image);
+  GimpLayer        *layer = NULL;
+  const gchar      *scope = optional_string (r->args, "scope", "merged");
+  const gchar      *crop_path = get_string (r->args, "cropPath");
+  const gchar      *mask_path = get_string (r->args, "maskPath");
+  const gchar      *precision = NULL;
+  gint64            padding = 32;
+  GeglRectangle     selected, bounds;
+  JsonObject       *rect;
+  gboolean          converted;
+  g_autofree gchar *digest = NULL;
+  GError           *error = NULL;
+
+  if (! crop_path || ! g_path_is_absolute (crop_path))
+    return invalid (r, "cropPath");
+  if (! mask_path || ! g_path_is_absolute (mask_path))
+    return invalid (r, "maskPath");
+  if (json_object_has_member (r->args, "padding") &&
+      (! get_int (r->args, "padding", &padding) || padding < 0 || padding > 256))
+    return invalid (r, "padding");
+  if (g_strcmp0 (scope, "layer") == 0)
+    {
+      if (! get_string (r->args, "layerId"))
+        return invalid (r, "layerId");
+      layer = lookup_layer (r, "layerId");
+      if (! layer)
+        return FALSE;
+    }
+  else if (g_strcmp0 (scope, "merged") != 0)
+    return invalid (r, "scope");
+
+  if (gimp_channel_is_empty (selection) ||
+      ! gimp_item_bounds (GIMP_ITEM (selection), &selected.x, &selected.y,
+                          &selected.width, &selected.height))
+    return fail (r, "INVALID_ARGUMENT", "Make a selection before capturing a repair region",
+                 "selection");
+  bounds.x = MAX (0, selected.x - padding);
+  bounds.y = MAX (0, selected.y - padding);
+  bounds.width = MIN (gimp_image_get_width (image), selected.x + selected.width + padding) - bounds.x;
+  bounds.height = MIN (gimp_image_get_height (image), selected.y + selected.height + padding) - bounds.y;
+  digest = gimp_next_capture_patch (image, layer, &bounds, crop_path, mask_path, &error);
+  if (! digest)
+    return native_error (r, error, "cropPath");
+
+  gimp_enum_get_value (GIMP_TYPE_PRECISION, gimp_image_get_precision (image),
+                       NULL, &precision, NULL, NULL);
+  converted = gimp_image_get_precision (image) != GIMP_PRECISION_U8_NON_LINEAR;
+  if (! converted)
+    {
+      GimpColorProfile            *profile = gimp_image_get_color_profile (image);
+      g_autoptr (GimpColorProfile) srgb = gimp_color_profile_new_rgb_srgb ();
+
+      if (! profile)
+        profile = gimp_image_get_builtin_color_profile (image);
+      converted = ! gimp_color_profile_is_equal (profile, srgb);
+    }
+  json_object_set_int_member (r->data, "revision", doc->revision);
+  json_object_set_int_member (r->data, "incarnation", doc->incarnation);
+  json_object_set_string_member (r->data, "scope", scope);
+  if (layer)
+    set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  else
+    json_object_set_null_member (r->data, "layerId");
+  rect = json_object_new ();
+  set_rect (rect, bounds.x, bounds.y, bounds.width, bounds.height);
+  json_object_set_object_member (r->data, "bounds", rect);
+  rect = json_object_new ();
+  set_rect (rect, selected.x, selected.y, selected.width, selected.height);
+  json_object_set_object_member (r->data, "selectionBounds", rect);
+  json_object_set_string_member (r->data, "cropPath", crop_path);
+  json_object_set_string_member (r->data, "maskPath", mask_path);
+  json_object_set_string_member (r->data, "patchSha256", digest);
+  json_object_set_string_member (r->data, "sourcePrecision", precision);
+  json_object_set_boolean_member (r->data, "convertedTo8BitSrgb", converted);
+  return TRUE;
+}
+
+static gboolean
+insert_candidate (Request *r)
+{
+  JsonObject    *args = r->args;
+  const gchar   *candidate_path = get_string (args, "candidatePath");
+  const gchar   *mask_path = get_string (args, "maskPath");
+  const gchar   *name = optional_string (args, "name", "Repair Candidate");
+  const gchar   *source_id = get_string (args, "sourceLayerId");
+  GimpLayer     *source = NULL;
+  GimpLayer     *layer;
+  gint64         x, y, width, height, expected;
+  GeglRectangle  bounds;
+  gboolean       allow_stale = FALSE;
+  GError        *error = NULL;
+  g_autoptr (GeglBuffer) candidate = NULL;
+  g_autoptr (GeglBuffer) mask = NULL;
+
+  if (! candidate_path || ! g_path_is_absolute (candidate_path))
+    return invalid (r, "candidatePath");
+  if (! mask_path || ! g_path_is_absolute (mask_path))
+    return invalid (r, "maskPath");
+  if (! get_int (args, "x", &x) || x < -32768 || x > 32768)
+    return invalid (r, "x");
+  if (! get_int (args, "y", &y) || y < -32768 || y > 32768)
+    return invalid (r, "y");
+  if (! get_int (args, "width", &width) || width < 1 || width > GIMP_MAX_IMAGE_SIZE)
+    return invalid (r, "width");
+  if (! get_int (args, "height", &height) || height < 1 || height > GIMP_MAX_IMAGE_SIZE)
+    return invalid (r, "height");
+  if (! valid_name (name))
+    return invalid (r, "name");
+  if (json_object_has_member (args, "sourceLayerId"))
+    {
+      if (! parse_id (source_id, "layer-"))
+        return invalid (r, "sourceLayerId");
+      source = find_layer (r->doc->image, source_id);
+    }
+  if (json_object_has_member (args, "allowStalePlacement") &&
+      ! get_bool (args, "allowStalePlacement", &allow_stale))
+    return invalid (r, "allowStalePlacement");
+  if (json_object_has_member (args, "expectedRevision"))
+    {
+      if (! get_int (args, "expectedRevision", &expected))
+        return invalid (r, "expectedRevision");
+      if (! allow_stale && (expected < 0 || (guint64) expected != r->doc->revision))
+        return fail (r, "STALE_ALIGNMENT",
+                     "Document changed since repair job started; "
+                     "review alignment before placing candidate on a new layer",
+                     "expectedRevision");
+    }
+
+  bounds = *GEGL_RECTANGLE (x, y, width, height);
+  candidate = gimp_next_load_patch_png (candidate_path, &bounds, &error);
+  if (! candidate)
+    return native_error (r, error, "candidatePath");
+  mask = gimp_next_load_patch_png (mask_path, &bounds, &error);
+  if (! mask)
+    return native_error (r, error, "maskPath");
+  layer = gimp_next_insert_candidate (r->doc->image, source, &bounds, name,
+                                      candidate, mask, &error);
+  if (! layer)
+    return native_error (r, error, "layerId");
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  set_id (r->data, "maskId", "mask", gimp_item_get_id (GIMP_ITEM (gimp_layer_get_mask (layer))));
+  json_object_set_boolean_member (r->data, "placedAboveDeletedSource", source_id && ! source);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
 layer_destination (Request    *r,
                    GimpLayer  *moving,
                    GimpLayer **parent,
@@ -2850,6 +3001,8 @@ mutate (Request *r)
   if (doc->interaction)
     return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", doc->id);
 
+  if (g_str_equal (cmd, "assist.insertCandidate"))
+    return insert_candidate (r);
   if (g_str_equal (cmd, "path.create"))
     return create_path (r);
   if (g_str_equal (cmd, "path.delete") || g_str_equal (cmd, "path.toSelection") ||
@@ -2969,6 +3122,7 @@ dispatch (Request    *r,
   if (g_str_equal (r->command, "document.save") ||
       g_str_equal (r->command, "document.saveCopy") ||
       g_str_equal (r->command, "document.exportImage") ||
+      g_str_equal (r->command, "assist.capturePatch") ||
       g_str_equal (r->command, "export.recipeRun") ||
       g_str_equal (r->command, "image.setResolution"))
     {
@@ -2976,6 +3130,8 @@ dispatch (Request    *r,
         return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
       if (g_str_equal (r->command, "document.save"))
         return save_document (r);
+      if (g_str_equal (r->command, "assist.capturePatch"))
+        return capture_patch (r);
       if (g_str_equal (r->command, "export.recipeRun"))
         return export_recipe (r);
       if (g_str_equal (r->command, "document.exportImage"))

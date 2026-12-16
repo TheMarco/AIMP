@@ -48,6 +48,8 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "path.delete",
     "path.toSelection",
     "path.stroke",
+    "assist.capturePatch",
+    "assist.insertCandidate",
     "text.create",
     "text.update",
     "select.rect",
@@ -167,6 +169,14 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
                 validate_abs_path(item.get("destPath"), "outputs[].destPath")?;
             }
             Ok(())
+        }
+        "assist.capturePatch" => {
+            validate_abs_path(arguments.get("cropPath"), "cropPath")?;
+            validate_abs_path(arguments.get("maskPath"), "maskPath")
+        }
+        "assist.insertCandidate" => {
+            validate_abs_path(arguments.get("candidatePath"), "candidatePath")?;
+            validate_abs_path(arguments.get("maskPath"), "maskPath")
         }
         "document.save" => {
             if let Some(dest) = arguments.get("destPath") {

@@ -61,7 +61,7 @@ Error:
 }
 ```
 
-Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`, `IMPORTED_DOCUMENT`, `MISSING_TARGET`, `RESAMPLE_REQUIRED`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
+Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`, `IMPORTED_DOCUMENT`, `MISSING_TARGET`, `RESAMPLE_REQUIRED`, `STALE_ALIGNMENT`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
 
 ## Snapshot Schema
 
@@ -150,7 +150,7 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 - Retained linked layers (`kind: "link"`) include `"link": { "path": string, "broken": bool, "scaleX": number, "scaleY": number, "originalWidth": int, "originalHeight": int }`.
 - Vector paths appear in top-level `"paths": [{ "id": "path-<id>", "name": string, "visible": bool, "strokeCount": int, "anchorCount": int }]`.
 
-## Supported Commands (M1.3–M5: 64 Commands)
+## Supported Commands (M1.3–M6: 66 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
@@ -217,4 +217,6 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `filter.remove` | `{ layerId, filterId }` | `{ filterId, snapshot, dirtyRegions }` |
 | `history.undo` | `{}` | `{ snapshot, dirtyRegions }` |
 | `history.redo` | `{}` | `{ snapshot, dirtyRegions }` |
+| `assist.capturePatch` | `{ cropPath, maskPath, scope?: "merged"\|"layer", layerId?, padding? }` (`0..=256`, requires selection) | `{ revision, incarnation, scope, layerId, bounds, selectionBounds, cropPath, maskPath, patchSha256, sourcePrecision, convertedTo8BitSrgb }` (read-only, zero history mutation, excludes `showMask`) |
+| `assist.insertCandidate` | `{ candidatePath, maskPath, x, y, width, height, name?, sourceLayerId?, expectedRevision?, allowStalePlacement? }` | `{ layerId, maskId, placedAboveDeletedSource, snapshot, dirtyRegions }` (1 undo step; rejects stale revision with `STALE_ALIGNMENT` unless `allowStalePlacement: true`; offline undo/redo from native storage) |
 | `projection.readRect` | `{ x, y, width, height, scale? }` | `{ revision, x, y, width, height, scale, stride, format: "RGBA8" }` + **raw RGBA8 binary payload** (`height * stride` bytes; `scale` in `(0.05..1.0]`) |

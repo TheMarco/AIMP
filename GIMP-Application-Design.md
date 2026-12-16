@@ -1232,6 +1232,41 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **Manual hardware & assistive QA:** VoiceOver/NVDA/Orca screen-reader walkthrough, physical tablet tilt/pressure testing across macOS/Linux/Windows, and interactive 200% macOS/Windows display zoom screenshot review remain manual gates.
 - **Next milestone (M6 · Optional local assistance):** Implement **W4** and **A12** behind an explicit capability flag (`local-assist` disabled by default): local/configurable provider settings (defaulting offline/disabled, zero implicit network calls), **Repair with model** crop/mask selection preview, background job execution keeping other layers responsive, candidate strip comparison without modifying history, alignment check if source pixels changed while job ran, single-undo named masked candidate insertion with offline redo using stored pixels, and full automated **A12** test coverage.
 
+---
+
+## 30. M6 optional local assistance evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Rust loopback server + TypeScript + Tauri 2 + A12 gate)** on macOS Apple Silicon (`aarch64 darwin`). Completes **W4** and **A12** strictly behind an opt-in capability flag (`assist-config.json`, `enabled: false` by default).
+
+### Engine & protocol expansion (66 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`, `modernization/protocol/protocol-v1.md`):** Added 2 zero-network engine primitives (64 retained + 2 new = **66 commands**, zero upstream GIMP modifications, strict GNU C89 `-Werror`, zero GTK/GDK linkage):
+  - `assist.capturePatch`: Captures the active selection bounds expanded by optional `padding` (`0–256`, clamped to image bounds), exports color-managed 8-bit sRGB crop + feathered selection coverage mask PNGs atomically (`fsync` + rename), suppresses view-only `showMask` overlays without dirtying, discloses `convertedTo8BitSrgb`, and computes `patchSha256` with zero history mutation.
+  - `assist.insertCandidate`: Enforces `STALE_ALIGNMENT` rejection when the document revision changed since job capture unless the user explicitly approves placement (`allowStalePlacement: true`); verifies PNG integrity & dimensions; inserts a new named RGBA layer with an editable layer mask initialized from `maskPath` directly above the source layer (or top of stack if deleted, reporting `placedAboveDeletedSource`) in **1 native undo step**; leaves pixels outside mask coverage byte-identical; and guarantees offline undo/redo and XCF reopen even after temporary candidate files are removed.
+
+### Rust loopback ComfyUI broker & opt-in desktop UI (`modernization/desktop/`) [observed]
+
+- **Rust broker (`src-tauri/src/assist.rs`, `src-tauri/src/lib.rs`):**
+  - Default `AssistConfig.enabled == false` — zero startup probes, downloads, or network requests.
+  - Strict loopback endpoint validator accepting only `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` with no credentials/paths; minimal `TcpStream` HTTP/1.1 client forbidding all HTTP `3xx` redirects (`REDIRECT_REJECTED`) and enforcing per-response byte and timeout caps.
+  - Background `AssistJobManager` executing the reviewed `comfyui-inpaint-v1` template (`/upload/image`, `/prompt`, per-job `/history/<id>` polling without global `/interrupt`, `/view` PNG magic validation), per-job cancellation, discard cleanup, and canonicalized read containment (`assist_read_image` restricted strictly inside `<app_config_dir>/assist-jobs/`). Prompts and crops are excluded from `get_diagnostics_report`.
+- **Opt-in UI (`src/components/AssistDialog.tsx`, `src/App.tsx`):** Accessible via Command Palette (`⌘K`) without inactive toolbar promotions while disabled; when enabled, shows trust boundary notice, 8-bit sRGB conversion disclosure on high-precision projects, **Test Connection**, background **Repair with Model…**, non-history **Before / Candidate** image compare strip, stale-alignment warning banner, and single-undo masked insertion.
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **20 / 20 PASS** (`G_DEBUG=fatal-warnings`) | All 10 suites × 2 pass, including new **`m6-assist`** (`1.57 s`: 16-bit crop/mask capture, feathered coverage preservation, `STALE_ALIGNMENT` refusal after source deletion, byte-identical outside-mask pixels, offline undo/redo after candidate file deletion, XCF reopen). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.59 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **18 / 18 PASS** (`2.46 s`) | Covers non-loopback & `302` redirect rejection, disabled/offline refusal, mock loopback ComfyUI background job delivery, and full **`m6_a12_full_loopback_tab_switch_deleted_source_and_offline_redo`** E2E test (2 tabs, live loopback server → tab switch + source deletion → server shutdown 100% offline → `STALE_ALIGNMENT` refusal → explicit placement → temp discard → offline undo/redo). |
+| `pnpm tauri build --debug --no-bundle` + A15 smoke | **PASS** | `tsc --noEmit` + Vite (`525 ms`, `407.05 kB` JS / `21.76 kB` CSS) + standalone macOS Tauri 2 binary + full W1/W3 clean-profile smoke pass. |
+
+### Remaining untested items & next milestone (M7) [untested]
+
+- **Live third-party ComfyUI instance QA:** Automated tests verify the exact ComfyUI HTTP protocol against an in-process loopback server; live testing against a user-installed ComfyUI model checkpoint remains an opt-in manual check.
+- **Next milestone (M7 · Automation and compatibility):** Implement Section 14's **Automation model** (published command schema/registry introspection `session.commands`, first batch recipe — multi-file resize longest edge ≤ 1,600 px without upscaling → sRGB JPEG with matte preview, dry-run collision/conversion report, per-file independent failure handling, cancel leaving completed outputs intact and removing temp files), **Compatibility & Plugin Inventory** (`session.inventory` exposing available GEGL ops, raster codecs, and verified protocol capabilities), and automated M7 batch/cancel/inventory tests.
+
+
 
 
 
