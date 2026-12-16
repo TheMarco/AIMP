@@ -241,11 +241,10 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
         </div>
       )}
 
-      {/* 2D Saturation / Value Plane */}
+      {/* 2D Saturation / Value Plane (inner clip keeps thumb unclipped at 0% / 100%) */}
       <div
         ref={svRef}
         className="color-sv-plane"
-        style={{ backgroundColor: pureHueHex }}
         onPointerDown={(e) => {
           draggingSv.current = true;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -261,8 +260,10 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
           }
         }}
       >
-        <div className="color-sv-white" />
-        <div className="color-sv-black" />
+        <div className="color-sv-gradient" style={{ backgroundColor: pureHueHex }}>
+          <div className="color-sv-white" />
+          <div className="color-sv-black" />
+        </div>
         <div
           className="color-sv-thumb"
           style={{

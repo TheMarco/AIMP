@@ -64,7 +64,7 @@ impl Default for WorkspacePrefs {
             theme: "dark".to_string(),
             locale: "system".to_string(),
             inspector_width: 320,
-            properties_split_pct: 48,
+            properties_split_pct: 58,
             recent_enabled: true,
             recent_files: Vec::new(),
             last_new_doc: NewDocumentDefaults::default(),

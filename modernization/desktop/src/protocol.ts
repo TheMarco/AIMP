@@ -419,7 +419,7 @@ export const DEFAULT_PREFS: WorkspacePrefs = {
   theme: "dark",
   locale: "system",
   inspectorWidth: 320,
-  propertiesSplitPct: 48,
+  propertiesSplitPct: 58,
   recentEnabled: true,
   recentFiles: [],
   lastNewDoc: {

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { LayerNode } from "../protocol";
+import { StudioSlider } from "./StudioSlider";
 
 interface LinkLayerInspectorProps {
   layer: LayerNode;
@@ -31,19 +32,8 @@ export const LinkLayerInspector: React.FC<LinkLayerInspectorProps> = ({
 
   if (!isLink && layer.kind !== "layer") return null;
 
-  return (
-    <section className="inspector-section" aria-label="Transform and Linked Source">
-      <div className="section-header">
-        <h3 className="section-title">
-          {isLink ? "Retained Linked Asset (A04)" : "Raster Scale"}
-        </h3>
-        {isLink && (
-          <span className={`target-chip ${layer.link?.broken ? "is-mask" : ""}`}>
-            {layer.link?.broken ? "Broken Link" : "Retained"}
-          </span>
-        )}
-      </div>
-
+  const controls = (
+    <>
       {isLink && layer.link && (
         <div className="meta-dim tabular" style={{ marginBottom: 6 }}>
           <div style={{ overflow: "hidden", textOverflow: "ellipsis" }} title={layer.link.path}>
@@ -56,24 +46,20 @@ export const LinkLayerInspector: React.FC<LinkLayerInspectorProps> = ({
         </div>
       )}
 
-      <div className="control-row">
-        <label htmlFor="transform-scale-pct" className="field-label">
-          Scale
-        </label>
-        <input
-          id="transform-scale-pct"
-          type="range"
-          min={10}
-          max={250}
-          step={5}
-          value={scalePct}
-          disabled={busy}
-          onChange={(e) => setScalePct(parseInt(e.target.value, 10))}
-        />
-        <span className="value-readout tabular">{scalePct}%</span>
-      </div>
+      <StudioSlider
+        id="transform-scale-pct"
+        label="Scale"
+        min={10}
+        max={250}
+        step={5}
+        defaultValue={100}
+        unit="%"
+        value={scalePct}
+        disabled={busy}
+        onChange={(v) => setScalePct(Math.round(v))}
+      />
 
-      <div className="blur-actions" style={{ marginTop: 6 }}>
+      <div className="blur-actions" style={{ marginTop: 8 }}>
         {isLink ? (
           <>
             <div className="btn-group">
@@ -133,6 +119,27 @@ export const LinkLayerInspector: React.FC<LinkLayerInspectorProps> = ({
           </button>
         )}
       </div>
+    </>
+  );
+
+  if (!isLink) {
+    return (
+      <details className="studio-disclosure">
+        <summary>Transform &amp; Raster Scale</summary>
+        <div className="studio-disclosure-body">{controls}</div>
+      </details>
+    );
+  }
+
+  return (
+    <section className="inspector-section" aria-label="Retained Linked Asset">
+      <div className="section-header">
+        <h3 className="section-title">Retained Linked Asset (A04)</h3>
+        <span className={`target-chip ${layer.link?.broken ? "is-mask" : ""}`}>
+          {layer.link?.broken ? "Broken Link" : "Retained"}
+        </span>
+      </div>
+      {controls}
     </section>
   );
 };

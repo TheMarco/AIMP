@@ -540,15 +540,22 @@ export class TileCanvasController {
     this.invalidateDirtyRegions([]);
   }
 
+  private viewportInsets = { left: 78, right: 344, top: 68, bottom: 74 };
+
+  public setViewportInsets(insets: { left: number; right: number; top: number; bottom: number }): void {
+    this.viewportInsets = insets;
+  }
+
   public fitToViewport(): void {
     if (!this.doc) return;
-    const pad = 56;
-    const availW = Math.max(120, this.cssWidth - pad * 2);
-    const availH = Math.max(120, this.cssHeight - pad * 2);
+    const { left, right, top, bottom } = this.viewportInsets;
+    const pad = 20;
+    const availW = Math.max(120, this.cssWidth - left - right - pad * 2);
+    const availH = Math.max(120, this.cssHeight - top - bottom - pad * 2);
     const scale = Math.min(availW / this.doc.width, availH / this.doc.height, 1.0);
     this.zoom = Math.max(0.05, Math.min(scale, 8.0));
-    this.panX = (this.cssWidth - this.doc.width * this.zoom) * 0.5;
-    this.panY = (this.cssHeight - this.doc.height * this.zoom) * 0.5;
+    this.panX = left + pad + (availW - this.doc.width * this.zoom) * 0.5;
+    this.panY = top + pad + (availH - this.doc.height * this.zoom) * 0.5;
     this.emitViewport();
     this.requestVisibleTiles();
     this.scheduleDraw();
@@ -556,9 +563,12 @@ export class TileCanvasController {
 
   public setActualPixels(): void {
     if (!this.doc) return;
+    const { left, right, top, bottom } = this.viewportInsets;
+    const availW = Math.max(120, this.cssWidth - left - right);
+    const availH = Math.max(120, this.cssHeight - top - bottom);
     this.zoom = 1.0;
-    this.panX = (this.cssWidth - this.doc.width) * 0.5;
-    this.panY = (this.cssHeight - this.doc.height) * 0.5;
+    this.panX = left + (availW - this.doc.width) * 0.5;
+    this.panY = top + (availH - this.doc.height) * 0.5;
     this.emitViewport();
     this.requestVisibleTiles();
     this.scheduleDraw();
