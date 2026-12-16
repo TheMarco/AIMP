@@ -19,6 +19,7 @@ import {
   LayerNode,
   PaintCoord,
   RecoveryEntry,
+  SafeModeStatus,
   SupportedFilterOp,
   TelemetryStats,
   WorkerStatus,
@@ -31,17 +32,21 @@ import {
   flattenLayers,
   getAssistConfig,
   getDefaultFixtures,
+  getSafeModeStatus,
   getWorkerStatus,
   getWorkspacePrefs,
   listAssistJobs,
   listExportRecipes,
   listRecoverable,
+  markStartupHealthy,
   pickDefaultLayer,
+  resetSafeMode,
   restartWorker,
   saveExportRecipe,
   saveRecoveryCheckpoint,
   saveWorkspacePrefs,
 } from "./protocol";
+import { resolveLocale, t } from "./i18n";
 import {
   ActiveTool,
   CropRect,
@@ -60,6 +65,7 @@ import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { AutomationDialog } from "./components/AutomationDialog";
+import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
@@ -146,6 +152,12 @@ export const App: React.FC = () => {
   const [assistOpen, setAssistOpen] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
+  const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
+  const activeLocale = useMemo(
+    () => resolveLocale(prefs.locale ?? "system"),
+    [prefs.locale]
+  );
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
   const [pressureToOpacity, setPressureToOpacity] = useState(true);
@@ -837,9 +849,16 @@ export const App: React.FC = () => {
     activeLayer?.height,
   ]);
 
-  // Initial host + workspace prefs + crash recovery discovery
+  // Initial host + workspace prefs + Safe Mode + crash recovery discovery
   useEffect(() => {
-    void refreshWorkerStatus();
+    void getSafeModeStatus()
+      .then((sm) => setSafeMode(sm))
+      .catch(() => {});
+    void refreshWorkerStatus().then(() => {
+      void markStartupHealthy()
+        .then((sm) => setSafeMode(sm))
+        .catch(() => {});
+    });
     void getDefaultFixtures()
       .then((fx) => setFixtures(fx))
       .catch(() => {});
@@ -856,6 +875,10 @@ export const App: React.FC = () => {
       .then((cfg) => setAssistConfig(cfg))
       .catch(() => {});
   }, [refreshWorkerStatus]);
+
+  useEffect(() => {
+    document.documentElement.lang = activeLocale;
+  }, [activeLocale]);
 
   // Poll background local assistance jobs only while one is running (zero background probes when idle/disabled)
   useEffect(() => {
@@ -2855,6 +2878,27 @@ export const App: React.FC = () => {
         run: () => setAutomationOpen(true),
       },
       {
+        id: "help.shortcuts",
+        label: "Keyboard Shortcuts & Accessibility Help (?)",
+        category: "View",
+        synonyms: ["help", "shortcuts", "keyboard", "accessibility", "safe mode", "a11y"],
+        enabled: true,
+        run: () => setKeyboardHelpOpen(true),
+      },
+      {
+        id: "prefs.locale.cycle",
+        label: `Cycle Language (Current: ${prefs.locale ?? "system"})`,
+        category: "View",
+        synonyms: ["language", "locale", "i18n", "spanish", "german", "english"],
+        enabled: true,
+        run: () =>
+          updatePrefs((p) => {
+            const order: Array<"system" | "en" | "es" | "de"> = ["system", "en", "es", "de"];
+            const idx = order.indexOf(p.locale ?? "system");
+            return { ...p, locale: order[(idx + 1) % order.length] };
+          }),
+      },
+      {
         id: "assist.settings",
         label: assistConfig.enabled
           ? "Repair with Model / Local Assistance (W4)…"
@@ -3294,7 +3338,13 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen) return;
+      if (e.key === "F1" || (e.key === "?" && !mod && !isEditableField(e.target))) {
+        e.preventDefault();
+        setKeyboardHelpOpen((v) => !v);
+        return;
+      }
+
+      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen) return;
 
       if (e.key === "F6") {
         e.preventDefault();
@@ -3508,6 +3558,7 @@ export const App: React.FC = () => {
     handleSaveProject,
     handleSelectAction,
     handleUndo,
+    keyboardHelpOpen,
     newDocOpen,
     paletteOpen,
     tool,
@@ -3561,7 +3612,7 @@ export const App: React.FC = () => {
             onClick={() => setNewDocOpen(true)}
             title="New document (⌘N)"
           >
-            New…
+            {t(activeLocale, "app.new")}…
           </button>
           <button
             type="button"
@@ -3570,7 +3621,7 @@ export const App: React.FC = () => {
             onClick={() => void handleBrowseOpen()}
             title="Open XCF project (⌘O)"
           >
-            Open…
+            {t(activeLocale, "app.open")}…
           </button>
           <button
             type="button"
@@ -3583,7 +3634,7 @@ export const App: React.FC = () => {
                 : "Save project (⌘S)"
             }
           >
-            Save
+            {t(activeLocale, "app.save")}
           </button>
           <button
             type="button"
@@ -3592,7 +3643,7 @@ export const App: React.FC = () => {
             onClick={() => void handleSaveCopy()}
             title="Save a copy without altering the original (⇧⌘S)"
           >
-            Save Copy…
+            {t(activeLocale, "app.saveCopy")}…
           </button>
           <button
             type="button"
@@ -3601,7 +3652,7 @@ export const App: React.FC = () => {
             onClick={() => setExportOpen(true)}
             title="Export PNG, TIFF, JPEG, or WebP (⇧⌘E)"
           >
-            Export…
+            {t(activeLocale, "app.export")}…
           </button>
           <button
             type="button"
@@ -3610,7 +3661,7 @@ export const App: React.FC = () => {
             onClick={() => setRecipesOpen(true)}
             title="Multi-scale Export Recipes (W3 / A06)"
           >
-            Recipes
+            {t(activeLocale, "app.recipes")}
           </button>
           <button
             type="button"
@@ -4027,6 +4078,15 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-ghost"
+            onClick={() => setKeyboardHelpOpen(true)}
+            title={`${t(activeLocale, "app.shortcuts")} (?)`}
+          >
+            ?
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-ghost"
             onClick={() => setDiagnosticsOpen(true)}
             title="Diagnostics & Platform Support Report"
           >
@@ -4034,6 +4094,31 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {safeMode?.active && (
+        <div className="safe-mode-banner" role="status">
+          <div>
+            <strong>{t(activeLocale, "app.safeModeTitle")}</strong>{" "}
+            <span>{t(activeLocale, "app.safeModeBody")}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => {
+              void resetSafeMode()
+                .then((sm) => {
+                  setSafeMode(sm);
+                  void getWorkspacePrefs().then(setPrefs).catch(() => {});
+                  void getAssistConfig().then(setAssistConfig).catch(() => {});
+                  announce("Exited Safe Mode and restored saved workspace preferences");
+                })
+                .catch(() => {});
+            }}
+          >
+            {t(activeLocale, "app.exitSafeMode")}
+          </button>
+        </div>
+      )}
 
       {/* Main Workbench Body */}
       <div className="workbench-body">
@@ -5206,6 +5291,12 @@ export const App: React.FC = () => {
       <AutomationDialog
         open={automationOpen}
         onClose={() => setAutomationOpen(false)}
+      />
+
+      <KeyboardHelpDialog
+        open={keyboardHelpOpen}
+        locale={activeLocale}
+        onClose={() => setKeyboardHelpOpen(false)}
       />
 
       <AssistDialog

@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_locale() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentDocument {
@@ -11,7 +19,7 @@ pub struct RecentDocument {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct NewDocumentDefaults {
     pub width: u32,
     pub height: u32,
@@ -35,9 +43,13 @@ impl Default for NewDocumentDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct WorkspacePrefs {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub theme: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
     pub inspector_width: u32,
     pub properties_split_pct: u32,
     pub recent_enabled: bool,
@@ -48,7 +60,9 @@ pub struct WorkspacePrefs {
 impl Default for WorkspacePrefs {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             theme: "dark".to_string(),
+            locale: "system".to_string(),
             inspector_width: 320,
             properties_split_pct: 48,
             recent_enabled: true,
@@ -60,8 +74,14 @@ impl Default for WorkspacePrefs {
 
 impl WorkspacePrefs {
     pub fn sanitized(mut self) -> Self {
+        if self.schema_version == 0 {
+            self.schema_version = 1;
+        }
         if !matches!(self.theme.as_str(), "dark" | "light" | "system") {
             self.theme = "dark".to_string();
+        }
+        if !matches!(self.locale.as_str(), "system" | "en" | "es" | "de") {
+            self.locale = "system".to_string();
         }
         self.inspector_width = self.inspector_width.clamp(260, 480);
         self.properties_split_pct = self.properties_split_pct.clamp(22, 72);
@@ -76,8 +96,118 @@ impl WorkspacePrefs {
     }
 }
 
+/// Safe Mode & channel isolation state evaluated at desktop launch (M8).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeModeStatus {
+    pub active: bool,
+    pub reason: Option<String>,
+    pub consecutive_unclean_startups: u32,
+    pub channel: String,
+    pub assist_suppressed: bool,
+}
+
+impl Default for SafeModeStatus {
+    fn default() -> Self {
+        Self {
+            active: false,
+            reason: None,
+            consecutive_unclean_startups: 0,
+            channel: "rc".to_string(),
+            assist_suppressed: false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct StartupGuardState {
+    schema_version: u32,
+    consecutive_unclean: u32,
+}
+
 pub fn prefs_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join("workspace-prefs.json")
+}
+
+fn startup_state_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("startup-state.json")
+}
+
+/// Isolates settings/recovery directories per release channel (dev / beta / rc / stable)
+/// without ever touching stock GIMP's profile directory.
+pub fn resolve_channel_config_dir(
+    base_dir: PathBuf,
+    channel_override: Option<&str>,
+    explicit_dir: Option<&str>,
+) -> (PathBuf, String) {
+    let channel = match channel_override.unwrap_or("rc").trim().to_ascii_lowercase().as_str() {
+        "dev" | "development" => "dev".to_string(),
+        "beta" => "beta".to_string(),
+        "stable" => "stable".to_string(),
+        _ => "rc".to_string(),
+    };
+    if let Some(dir) = explicit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return (PathBuf::from(dir), channel);
+    }
+    if channel == "stable" {
+        (base_dir, channel)
+    } else {
+        (base_dir.join(format!("channel-{channel}")), channel)
+    }
+}
+
+pub fn evaluate_startup_safe_mode(
+    config_dir: &Path,
+    channel: &str,
+    explicit_flag: bool,
+) -> SafeModeStatus {
+    let _ = fs::create_dir_all(config_dir);
+    let path = startup_state_path(config_dir);
+    let mut guard: StartupGuardState = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    guard.schema_version = 1;
+    guard.consecutive_unclean = guard.consecutive_unclean.saturating_add(1);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&guard) {
+        let tmp = config_dir.join("startup-state.json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+
+    let (active, reason) = if explicit_flag {
+        (true, Some("explicit_flag".to_string()))
+    } else if guard.consecutive_unclean >= 2 {
+        (true, Some("repeated_startup_failure".to_string()))
+    } else {
+        (false, None)
+    };
+
+    SafeModeStatus {
+        active,
+        reason,
+        consecutive_unclean_startups: guard.consecutive_unclean,
+        channel: channel.to_string(),
+        assist_suppressed: active,
+    }
+}
+
+pub fn mark_startup_healthy_on_disk(config_dir: &Path) {
+    let _ = fs::create_dir_all(config_dir);
+    let path = startup_state_path(config_dir);
+    let guard = StartupGuardState {
+        schema_version: 1,
+        consecutive_unclean: 0,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&guard) {
+        let tmp = config_dir.join("startup-state.json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
 }
 
 pub fn load_prefs(config_dir: &Path) -> WorkspacePrefs {
@@ -85,13 +215,20 @@ pub fn load_prefs(config_dir: &Path) -> WorkspacePrefs {
     let Ok(text) = fs::read_to_string(&path) else {
         return WorkspacePrefs::default();
     };
-    serde_json::from_str::<WorkspacePrefs>(&text)
-        .map(WorkspacePrefs::sanitized)
-        .unwrap_or_default()
+    match serde_json::from_str::<WorkspacePrefs>(&text) {
+        Ok(p) => p.sanitized(),
+        Err(_) => {
+            // Preserve corrupted file as .corrupt backup instead of silently wiping it
+            let backup = config_dir.join("workspace-prefs.json.corrupt");
+            let _ = fs::copy(&path, &backup);
+            WorkspacePrefs::default()
+        }
+    }
 }
 
 pub fn save_prefs(config_dir: &Path, prefs: WorkspacePrefs) -> Result<WorkspacePrefs, String> {
-    let clean = prefs.sanitized();
+    let mut clean = prefs.sanitized();
+    clean.schema_version = 1;
     fs::create_dir_all(config_dir)
         .map_err(|e| format!("Cannot create config directory: {e}"))?;
     let target = prefs_file_path(config_dir);
@@ -113,10 +250,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut p = WorkspacePrefs::default();
         p.theme = "bogus".into();
+        p.locale = "xx".into();
         p.inspector_width = 999;
         p.properties_split_pct = 5;
         let saved = save_prefs(&dir, p).expect("save prefs");
+        assert_eq!(saved.schema_version, 1);
         assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.locale, "system");
         assert_eq!(saved.inspector_width, 480);
         assert_eq!(saved.properties_split_pct, 22);
 
@@ -124,5 +264,110 @@ mod tests {
         assert_eq!(loaded.inspector_width, 480);
         assert_eq!(loaded.properties_split_pct, 22);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_m2_prefs_and_tolerates_future_schema_downgrade() {
+        let dir = std::env::temp_dir().join("gimp-next-m8-prefs-migration");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy M2 file (missing schemaVersion and locale)
+        let legacy = r#"{
+            "theme": "light",
+            "inspectorWidth": 360,
+            "propertiesSplitPct": 52,
+            "recentEnabled": true,
+            "recentFiles": [],
+            "lastNewDoc": {
+                "width": 2048,
+                "height": 2048,
+                "unit": "px",
+                "resolution": 300.0,
+                "precision": "u16-non-linear",
+                "background": "transparent"
+            }
+        }"#;
+        fs::write(prefs_file_path(&dir), legacy).unwrap();
+        let migrated = load_prefs(&dir);
+        assert_eq!(migrated.schema_version, 1);
+        assert_eq!(migrated.theme, "light");
+        assert_eq!(migrated.locale, "system");
+        assert_eq!(migrated.inspector_width, 360);
+        assert_eq!(migrated.last_new_doc.width, 2048);
+
+        // 2. Future downgrade file (schemaVersion=99 + unknown extra fields)
+        let future = r#"{
+            "schemaVersion": 99,
+            "theme": "system",
+            "locale": "es",
+            "inspectorWidth": 340,
+            "futureExperimentalDockMode": "floating-ribbon",
+            "propertiesSplitPct": 44
+        }"#;
+        fs::write(prefs_file_path(&dir), future).unwrap();
+        let downgraded = load_prefs(&dir);
+        assert_eq!(downgraded.theme, "system");
+        assert_eq!(downgraded.locale, "es");
+        assert_eq!(downgraded.inspector_width, 340);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantines_corrupt_prefs_json_and_recovers_defaults() {
+        let dir = std::env::temp_dir().join("gimp-next-m8-prefs-corrupt");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(prefs_file_path(&dir), "{ not valid json").unwrap();
+
+        let loaded = load_prefs(&dir);
+        assert_eq!(loaded.theme, "dark");
+        assert!(dir.join("workspace-prefs.json.corrupt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_activates_after_repeated_unclean_startups_and_resets_when_healthy() {
+        let dir = std::env::temp_dir().join("gimp-next-m8-safe-mode");
+        let _ = fs::remove_dir_all(&dir);
+
+        // First launch: normal
+        let s1 = evaluate_startup_safe_mode(&dir, "rc", false);
+        assert!(!s1.active);
+        assert_eq!(s1.consecutive_unclean_startups, 1);
+
+        // Simulated crash before healthy signal -> second launch triggers Safe Mode!
+        let s2 = evaluate_startup_safe_mode(&dir, "rc", false);
+        assert!(s2.active);
+        assert_eq!(s2.reason.as_deref(), Some("repeated_startup_failure"));
+        assert!(s2.assist_suppressed);
+
+        // User marks healthy / exits safe mode -> next launch is normal again
+        mark_startup_healthy_on_disk(&dir);
+        let s3 = evaluate_startup_safe_mode(&dir, "rc", false);
+        assert!(!s3.active);
+        assert_eq!(s3.consecutive_unclean_startups, 1);
+
+        // Explicit --safe-mode flag always activates Safe Mode
+        let s4 = evaluate_startup_safe_mode(&dir, "rc", true);
+        assert!(s4.active);
+        assert_eq!(s4.reason.as_deref(), Some("explicit_flag"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_isolation_separates_dev_beta_and_stable_profiles() {
+        let base = PathBuf::from("/tmp/gimp-next-base");
+        let (dev_dir, dev_ch) = resolve_channel_config_dir(base.clone(), Some("dev"), None);
+        let (beta_dir, beta_ch) = resolve_channel_config_dir(base.clone(), Some("beta"), None);
+        let (stable_dir, stable_ch) = resolve_channel_config_dir(base.clone(), Some("stable"), None);
+        assert_eq!(dev_ch, "dev");
+        assert_eq!(beta_ch, "beta");
+        assert_eq!(stable_ch, "stable");
+        assert_ne!(dev_dir, beta_dir);
+        assert_ne!(beta_dir, stable_dir);
+        assert_eq!(stable_dir, base);
     }
 }

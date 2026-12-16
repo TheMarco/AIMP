@@ -396,7 +396,9 @@ export interface NewDocumentDefaults {
 }
 
 export interface WorkspacePrefs {
+  schemaVersion?: number;
   theme: "dark" | "light" | "system";
+  locale: "system" | "en" | "es" | "de";
   inspectorWidth: number;
   propertiesSplitPct: number;
   recentEnabled: boolean;
@@ -404,8 +406,18 @@ export interface WorkspacePrefs {
   lastNewDoc: NewDocumentDefaults;
 }
 
+export interface SafeModeStatus {
+  active: boolean;
+  reason: string | null;
+  consecutiveUncleanStartups: number;
+  channel: string;
+  assistSuppressed: boolean;
+}
+
 export const DEFAULT_PREFS: WorkspacePrefs = {
+  schemaVersion: 1,
   theme: "dark",
+  locale: "system",
   inspectorWidth: 320,
   propertiesSplitPct: 48,
   recentEnabled: true,
@@ -527,6 +539,18 @@ export const BLEND_MODES: BlendModeOption[] = [
   { nick: "subtract", label: "Subtract" },
   { nick: "difference", label: "Difference" },
 ];
+
+export async function getSafeModeStatus(): Promise<SafeModeStatus> {
+  return invoke<SafeModeStatus>("get_safe_mode_status");
+}
+
+export async function markStartupHealthy(): Promise<SafeModeStatus> {
+  return invoke<SafeModeStatus>("mark_startup_healthy");
+}
+
+export async function resetSafeMode(): Promise<SafeModeStatus> {
+  return invoke<SafeModeStatus>("reset_safe_mode");
+}
 
 export async function getWorkspacePrefs(): Promise<WorkspacePrefs> {
   return invoke<WorkspacePrefs>("get_workspace_prefs");

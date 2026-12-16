@@ -12,7 +12,10 @@ use assist::{
 use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
-use prefs::{load_prefs, save_prefs, WorkspacePrefs};
+use prefs::{
+    evaluate_startup_safe_mode, load_prefs, mark_startup_healthy_on_disk,
+    resolve_channel_config_dir, save_prefs, SafeModeStatus, WorkspacePrefs,
+};
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
     discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
@@ -32,16 +35,81 @@ struct AppState {
     worker: Mutex<WorkerHost>,
     assist: AssistJobManager,
     batch: BatchCoordinator,
+    safe_mode: Mutex<Option<SafeModeStatus>>,
+}
+
+fn resolve_config_and_channel(app: &AppHandle) -> (PathBuf, String) {
+    let base = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("gimp-next-config"));
+    let channel_env = std::env::var("GIMP_NEXT_CHANNEL").ok();
+    let dir_env = std::env::var("GIMP_NEXT_CONFIG_DIR").ok();
+    resolve_channel_config_dir(base, channel_env.as_deref(), dir_env.as_deref())
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("gimp-next-config"))
+    resolve_config_and_channel(app).0
+}
+
+fn ensure_safe_mode_evaluated(app: &AppHandle, state: &AppState) -> SafeModeStatus {
+    let mut guard = match state.safe_mode.lock() {
+        Ok(g) => g,
+        Err(_) => return SafeModeStatus::default(),
+    };
+    if let Some(ref existing) = *guard {
+        return existing.clone();
+    }
+    let (config_dir, channel) = resolve_config_and_channel(app);
+    let explicit = std::env::args().any(|a| a == "--safe-mode")
+        || std::env::var("GIMP_NEXT_SAFE_MODE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    let status = evaluate_startup_safe_mode(&config_dir, &channel, explicit);
+    *guard = Some(status.clone());
+    status
 }
 
 #[tauri::command]
-fn get_workspace_prefs(app: AppHandle) -> WorkspacePrefs {
+fn get_safe_mode_status(app: AppHandle, state: State<'_, AppState>) -> SafeModeStatus {
+    ensure_safe_mode_evaluated(&app, &state)
+}
+
+#[tauri::command]
+fn mark_startup_healthy(app: AppHandle, state: State<'_, AppState>) -> SafeModeStatus {
+    let (config_dir, _) = resolve_config_and_channel(&app);
+    mark_startup_healthy_on_disk(&config_dir);
+    let mut status = ensure_safe_mode_evaluated(&app, &state);
+    status.consecutive_unclean_startups = 0;
+    if let Ok(mut guard) = state.safe_mode.lock() {
+        *guard = Some(status.clone());
+    }
+    status
+}
+
+#[tauri::command]
+fn reset_safe_mode(app: AppHandle, state: State<'_, AppState>) -> SafeModeStatus {
+    let (config_dir, channel) = resolve_config_and_channel(&app);
+    mark_startup_healthy_on_disk(&config_dir);
+    let clean = SafeModeStatus {
+        active: false,
+        reason: None,
+        consecutive_unclean_startups: 0,
+        channel,
+        assist_suppressed: false,
+    };
+    if let Ok(mut guard) = state.safe_mode.lock() {
+        *guard = Some(clean.clone());
+    }
+    clean
+}
+
+#[tauri::command]
+fn get_workspace_prefs(app: AppHandle, state: State<'_, AppState>) -> WorkspacePrefs {
+    let safe = ensure_safe_mode_evaluated(&app, &state);
+    if safe.active {
+        return WorkspacePrefs::default();
+    }
     load_prefs(&resolve_config_dir(&app))
 }
 
@@ -71,8 +139,12 @@ fn recipes_portable_json(recipe: ExportRecipe) -> Value {
 }
 
 #[tauri::command]
-fn assist_get_config(app: AppHandle) -> AssistConfig {
-    load_assist_config(&resolve_config_dir(&app))
+fn assist_get_config(app: AppHandle, state: State<'_, AppState>) -> AssistConfig {
+    let mut cfg = load_assist_config(&resolve_config_dir(&app));
+    if ensure_safe_mode_evaluated(&app, &state).active {
+        cfg.enabled = false;
+    }
+    cfg
 }
 
 #[tauri::command]
@@ -98,6 +170,9 @@ fn assist_start_repair(
     prompt: String,
     seed: u64,
 ) -> Result<AssistJob, String> {
+    if ensure_safe_mode_evaluated(&app, &state).active {
+        return Err("SAFE_MODE_ACTIVE: Local assistance is disabled during Safe Mode".to_string());
+    }
     let config_dir = resolve_config_dir(&app);
     let cfg = load_assist_config(&config_dir);
     if !cfg.enabled {
@@ -518,7 +593,8 @@ fn get_default_fixtures() -> DefaultFixtures {
 
 #[tauri::command]
 fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    let config_dir = resolve_config_dir(&app);
+    let (config_dir, channel) = resolve_config_and_channel(&app);
+    let safe_mode = ensure_safe_mode_evaluated(&app, &state);
     let recoverable = list_recoverable(&config_dir);
     let mut host = state
         .worker
@@ -526,8 +602,11 @@ fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<
         .map_err(|_| "Worker host lock poisoned".to_string())?;
     let status = host.status();
     Ok(json!({
-        "appName": "GIMP-next Desktop (M4 Public Alpha)",
+        "appName": "GIMP-next Desktop (1.0.0-rc.1)",
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "channel": channel,
+        "frozenSchemaVersion": 1,
+        "safeMode": safe_mode,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "configDir": config_dir.display().to_string(),
@@ -681,8 +760,12 @@ pub fn run() {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
             batch: BatchCoordinator::new(),
+            safe_mode: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
+            get_safe_mode_status,
+            mark_startup_healthy,
+            reset_safe_mode,
             get_workspace_prefs,
             save_workspace_prefs,
             recipes_list,
@@ -1507,6 +1590,7 @@ mod m3_recovery_rehearsal {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
             batch: BatchCoordinator::new(),
+            safe_mode: Mutex::new(None),
         };
         {
             let mut h = state.worker.lock().unwrap();

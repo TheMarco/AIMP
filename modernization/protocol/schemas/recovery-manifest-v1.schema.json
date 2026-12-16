@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gimp-next.local/schemas/recovery-manifest-v1.schema.json",
+  "title": "GIMP-next Recovery Manifest v1 (Frozen M8)",
+  "description": "SHA-256 verified XCF checkpoint manifest for crash recovery and W5 external-save comparison.",
+  "type": "object",
+  "required": ["schema", "entries"],
+  "properties": {
+    "schema": { "type": "integer", "minimum": 1, "default": 1 },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "docKey",
+          "displayName",
+          "sourcePath",
+          "revision",
+          "width",
+          "height",
+          "savedAtMs",
+          "generation",
+          "checkpointPath",
+          "sha256"
+        ],
+        "properties": {
+          "docKey": { "type": "string", "minLength": 1 },
+          "displayName": { "type": "string", "minLength": 1 },
+          "sourcePath": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 0 },
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 },
+          "savedAtMs": { "type": "integer", "minimum": 0 },
+          "generation": { "type": "integer", "minimum": 1 },
+          "checkpointPath": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "sourceSavedAtMs": { "type": ["integer", "null"] },
+          "sourceSha256": { "type": ["string", "null"] },
+          "sourceExists": { "type": "boolean" },
+          "sourceCurrentMtimeMs": { "type": ["integer", "null"] },
+          "sourceChangedExternally": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

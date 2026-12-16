@@ -125,6 +125,17 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  test('m8-schema-upgrade',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_m8_schema_upgrade.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
   test('m5-a11-accessibility',
     python,
     args: [

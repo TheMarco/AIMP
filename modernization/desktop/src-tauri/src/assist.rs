@@ -14,9 +14,15 @@ const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const TRUST_BOUNDARY_NOTICE: &str =
     "Local AI services run independently outside GIMP-next. A local workflow can run its own nodes; GIMP-next does not control the service's storage or retention. Prompts and captured crops are never included in diagnostics.";
 
+fn default_assist_schema() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AssistConfig {
+    #[serde(default = "default_assist_schema")]
+    pub schema_version: u32,
     pub enabled: bool,
     pub endpoint_url: String,
     pub workflow_template: String,
@@ -28,6 +34,7 @@ pub struct AssistConfig {
 impl Default for AssistConfig {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             enabled: false,
             endpoint_url: "http://127.0.0.1:8188".to_string(),
             workflow_template: "comfyui-inpaint-v1".to_string(),
@@ -881,6 +888,36 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         mgr.discard_job(&dir, &jid).unwrap();
         assert!(mgr.get_job(&jid).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_m6_assist_config_and_tolerates_future_keys() {
+        let dir = std::env::temp_dir().join("gimp-next-m8-assist-migration");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Legacy M6 file without schemaVersion
+        fs::write(
+            config_path(&dir),
+            r#"{"enabled":false,"endpointUrl":"http://127.0.0.1:8188","workflowTemplate":"comfyui-inpaint-v1"}"#,
+        )
+        .unwrap();
+        let legacy = load_assist_config(&dir);
+        assert_eq!(legacy.schema_version, 1);
+        assert!(!legacy.enabled);
+        assert_eq!(legacy.max_output_count, 2);
+
+        // Future version with unknown keys
+        fs::write(
+            config_path(&dir),
+            r#"{"schemaVersion":99,"enabled":false,"endpointUrl":"http://localhost:8189","futureModelPolicy":"strict"}"#,
+        )
+        .unwrap();
+        let future = load_assist_config(&dir);
+        assert_eq!(future.endpoint_url, "http://localhost:8189");
+        assert!(!future.enabled);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

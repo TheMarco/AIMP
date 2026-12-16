@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gimp-next.local/schemas/assist-config-v1.schema.json",
+  "title": "GIMP-next Optional Local Assistance Config v1 (Frozen M8)",
+  "description": "M6 disposition: remains strictly opt-in (enabled=false default), loopback-only HTTP, zero implicit network activity.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": { "type": "integer", "minimum": 1, "default": 1 },
+    "enabled": { "type": "boolean", "default": false },
+    "endpointUrl": {
+      "type": "string",
+      "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}$",
+      "default": "http://127.0.0.1:8188"
+    },
+    "workflowTemplate": { "type": "string", "minLength": 1, "default": "comfyui-inpaint-v1" },
+    "maxOutputCount": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+    "timeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 300, "default": 60 },
+    "maxBytes": { "type": "integer", "minimum": 262144, "maximum": 67108864, "default": 16777216 }
+  },
+  "additionalProperties": true
+}

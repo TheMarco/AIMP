@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gimp-next.local/schemas/workspace-prefs-v1.schema.json",
+  "title": "GIMP-next Workspace Preferences v1 (Frozen M8)",
+  "description": "Persisted desktop workbench layout, theme, locale, recents, and new-document defaults.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": { "type": "integer", "minimum": 1, "default": 1 },
+    "theme": { "type": "string", "enum": ["dark", "light", "system"], "default": "dark" },
+    "locale": { "type": "string", "enum": ["system", "en", "es", "de"], "default": "system" },
+    "inspectorWidth": { "type": "integer", "minimum": 260, "maximum": 480, "default": 320 },
+    "propertiesSplitPct": { "type": "integer", "minimum": 22, "maximum": 72, "default": 48 },
+    "recentEnabled": { "type": "boolean", "default": true },
+    "recentFiles": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "required": ["path", "name", "lastOpenedMs"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "lastOpenedMs": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "lastNewDoc": {
+      "type": "object",
+      "required": ["width", "height", "unit", "resolution", "precision", "background"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1, "maximum": 32768 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 32768 },
+        "unit": { "type": "string", "enum": ["px", "in", "mm", "cm"] },
+        "resolution": { "type": "number", "minimum": 1, "maximum": 2400 },
+        "precision": { "type": "string" },
+        "background": { "type": "string", "enum": ["white", "black", "transparent"] }
+      }
+    }
+  },
+  "additionalProperties": true
+}

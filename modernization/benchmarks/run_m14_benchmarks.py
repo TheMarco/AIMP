@@ -352,7 +352,17 @@ def bench_f5(worker_bin, f5_path, f5_untagged_path):
     try:
         r_tagged, _, ms_tagged = client.call("document.open", path=str(f5_path))
         snap_t = r_tagged["data"]["snapshot"]
-        # Read in-gamut skin-tone patch (x=800, y=64) to verify AdobeRGB -> sRGB ICC display conversion
+        # Sample in-gamut skin-tone patch (x=800, y=64): working-space values differ between
+        # Adobe RGB (1998) and sRGB, while single-step ICC display conversion matches sRGB!
+        cs_t, _, _ = client.call(
+            "color.sample",
+            document=snap_t["document"],
+            incarnation=snap_t["incarnation"],
+            x=800,
+            y=64,
+            radius=1,
+            scope="merged",
+        )
         _, px_tagged, _ = client.call(
             "projection.readRect",
             document=snap_t["document"],
@@ -380,6 +390,15 @@ def bench_f5(worker_bin, f5_path, f5_untagged_path):
 
         r_un, _, _ = client.call("document.open", path=str(f5_untagged_path))
         snap_u = r_un["data"]["snapshot"]
+        cs_u, _, _ = client.call(
+            "color.sample",
+            document=snap_u["document"],
+            incarnation=snap_u["incarnation"],
+            x=800,
+            y=64,
+            radius=1,
+            scope="merged",
+        )
         _, px_untagged, _ = client.call(
             "projection.readRect",
             document=snap_u["document"],
@@ -392,8 +411,13 @@ def bench_f5(worker_bin, f5_path, f5_untagged_path):
         )
         client.call("document.close", document=snap_u["document"], incarnation=snap_u["incarnation"])
 
-        assert list(px_tagged) != list(px_untagged), (
-            f"Expected AdobeRGB -> sRGB ICC transform to differ from untagged sRGB: {list(px_tagged)}"
+        doc_t = cs_t["data"]["documentRgba"]
+        doc_u = cs_u["data"]["documentRgba"]
+        assert abs(doc_t[0] - doc_u[0]) > 0.03, (
+            f"Expected distinct AdobeRGB vs sRGB working-space values: {doc_t} vs {doc_u}"
+        )
+        assert all(abs(int(a) - int(b)) <= 1 for a, b in zip(px_tagged, px_untagged)), (
+            f"Expected single ICC display transform to match sRGB skin tone: {list(px_tagged)} vs {list(px_untagged)}"
         )
 
         return {
@@ -403,6 +427,8 @@ def bench_f5(worker_bin, f5_path, f5_untagged_path):
             "tagged_profile": snap_t.get("colorProfile"),
             "reopened_profile": snap_r.get("colorProfile"),
             "untagged_profile": snap_u.get("colorProfile"),
+            "skin_patch_work_adobe_rgba": [round(v, 4) for v in doc_t],
+            "skin_patch_work_srgb_rgba": [round(v, 4) for v in doc_u],
             "skin_patch_rgba8_adobe_to_srgb": list(px_tagged),
             "skin_patch_rgba8_untagged_srgb": list(px_untagged),
         }

@@ -1302,6 +1302,41 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **Legacy Script-Fu / third-party GIMP plugin execution:** Section 14 treats legacy GIMP 2.x/3.x Python/Script-Fu plugins as explicitly out of scope for the zero-GTK worker; `session.inventory` discloses supported native operations and codecs honestly so users know when to open in stock GIMP 3.2.8.
 - **Next milestone (M8 · Beta and release candidate):** Freeze persisted v1 schemas (`modernization/protocol/schemas/`), add automated schema-conformance & upgrade-migration tests (`m8-schema-upgrade`), implement Safe Mode startup fallback and localization/formatting groundwork, run full A01–A15 + benchmark regression audit, and update `PLATFORM_LIMITATIONS.md` with Beta/RC feature support and M6 capability-flag disposition.
 
+---
+
+## 32. M8 beta and release candidate evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (Beta / Release Candidate `1.0.0-rc.1` automated schema freeze, upgrade/downgrade, Safe Mode, localization, A01–A15, and F2/F5/F6 performance regression gate)** on macOS Apple Silicon (`aarch64 darwin`).
+
+### Schema freeze, M6 disposition, Safe Mode, and localization [observed]
+
+- **Frozen v1 Schemas (`modernization/protocol/schemas/`):** Froze 5 JSON Schema Draft 2020-12 specifications covering every persisted and wire contract: `protocol-v1.schema.json` (69 commands), `workspace-prefs-v1.schema.json`, `export-recipe-v1.schema.json`, `recovery-manifest-v1.schema.json`, and `assist-config-v1.schema.json`.
+- **M6 Capability-Flag Disposition:** Optional local assistance (`W4` / `A12`) remains shipped **strictly opt-in** (`enabled: false` default in both `assist.rs` and frozen `assist-config-v1.schema.json`, loopback-only HTTP validation, zero startup probes, and automatically paused when Safe Mode is active).
+- **Safe Mode, Channel Isolation & Settings Migration (`src-tauri/src/{prefs,assist,lib}.rs`):**
+  - Added `schemaVersion: 1` + `locale` (`system|en|es|de`) with `#[serde(default)]` forward/backward tolerance: legacy M2–M7 configs migrate without data loss, future-version configs with extra keys load safely without crashing, and unparseable corrupt JSON files are preserved as `.corrupt` backups before restoring defaults.
+  - Added per-channel config/recovery isolation (`dev`, `beta`, `rc`, `stable`, or `GIMP_NEXT_CONFIG_DIR`) keeping development/RC profiles isolated from each other and from stock GIMP 3.0.
+  - Added automatic **Safe Mode** activation via `--safe-mode`, `GIMP_NEXT_SAFE_MODE=1`, or 2 consecutive unclean launches (`startup-state.json`), pausing optional local assistance and loading conservative dock defaults while keeping saved settings and recovery checkpoints intact on disk, with one-click **Exit Safe Mode** and automatic `mark_startup_healthy` clearing once the worker responds.
+- **Localization & Accessible Keyboard Help (`src/i18n.ts`, `src/components/KeyboardHelpDialog.tsx`, `src/App.tsx`, `tauri.conf.json`):**
+  - Added `Intl.NumberFormat` / `Intl.DateTimeFormat` localization engine with complete `en`, `es`, and `de` UI dictionaries (`document.documentElement.lang` synced live, zero missing keys verified automatically).
+  - Added native `<dialog>` **Keyboard Shortcuts & Accessibility Help** (`?` / `F1` / Command Palette) covering Canvas, Tools, Layer Tree, `F6` landmarks, dock splitters, and `--safe-mode`; bumped desktop identity to `GIMP-next` `1.0.0-rc.1` (`org.gimpnext.desktop`).
+- **Updated CI & Published Support Matrix:** Fixed macOS `grep -E` check and expanded workerless cross-OS Rust/A11 checks in `.github/workflows/modernization-ci.yml`; updated `modernization/packaging/PLATFORM_LIMITATIONS.md` with Beta/RC OS/WebView ranges, XCF compatibility, frozen schema upgrade/downgrade policy, and manual QA gates.
+
+### Automated verification & benchmark regression results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **24 / 24 PASS** (`G_DEBUG=fatal-warnings`) | All 12 suites × 2 pass, including new **`m8-schema-upgrade`** (`1.45 s`: validates all 5 frozen schemas, live 69-command C worker ↔ Rust allowlist parity, M6 `enabled: false` default, and 3-locale i18n key parity) and **`m5-a11-accessibility`** (`0.04 s`, all 10 native `<dialog>`s). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.43 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **26 / 26 PASS** (`2.19 s`) | Includes legacy M2/M6 schema migrations, future-schema downgrade tolerance, `.corrupt` quarantine, Safe Mode crash-loop trigger & healthy reset, and `dev`/`beta`/`stable` channel isolation. |
+| `pnpm tauri build --debug --no-bundle` + A15 smoke | **PASS** | `tsc --noEmit` + Vite (`584 ms`, `424.28 kB` JS / `22.48 kB` CSS) + Tauri 2 binary (`15.81 s`); full A15 W1+W3 offline clean-profile desktop smoke passed. |
+| **M8 Benchmark Regression Check (`F2`, `F5`, `F6`, 20-cycle RSS)** | **PASS — zero regression** | Warm worker launch `637.82 ms`; **F2** (`3840×2160 × 20 layers`) open `268.34 ms`, opacity scrub `p50 0.191 ms / p95 0.421 ms`, blur preview begin `2.12 ms`, blur cancel `0.53 ms`; **F5** 16-bit Adobe RGB verified single ICC conversion (Adobe working `[0.6684, 0.4847, 0.3729]` → sRGB `[187, 125, 93]` matching sRGB ref `[0.7324, 0.4883, 0.3662]` — eliminating M1.4's double conversion!); **F6** 600-sample pressure brush+tiles `p50 0.498 ms / p95 1.195 ms`, pencil `p50 0.346 ms / p95 0.774 ms`; **20-cycle F2 memory** `997.86 → 998.02 MiB` (**`+0.02%` growth**). |
+
+### Remaining untested items & final milestone (M9) [untested]
+
+- **Manual cross-platform & hardware QA:** Interactive Linux WebKitGTK, Windows WebView2/Win32 `FlushFileBuffers`, physical stylus tilt/pressure calibration, and VoiceOver/NVDA/Orca screen-reader walkthroughs remain manual release gates.
+- **Next milestone (M9 · Stable release and maintenance):** Finalize standalone release packaging (`modernization/packaging/build_macos_release.sh` producing a relocatable macOS `GIMP-next.app` bundle with bundled `gimp-next-worker` + 6 internal `libgimp*-3.0.0.dylib` frameworks + `otool -L` zero-GTK verification + SHA-256 release manifest), bump release version to `1.0.0`, publish `THIRD_PARTY_NOTICES.md` (full GPL-3.0 / LGPL / MIT / Apache-2.0 BOM & source correspondence), `RECOVERY_AND_COMPATIBILITY_GUIDE.md`, and `README-GIMP-NEXT.md`, verify the real release binary offline via A15 clean-profile smoke, and record final M9 release readiness evidence.
+
+
 
 
 

@@ -1,28 +1,37 @@
-# GIMP-next M4 Public Alpha — Platform Support & Published Limitations
+# GIMP-next 1.0.0-rc.1 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream files modified) · **Desktop shell:** Tauri 2 + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream files modified) · **Desktop shell:** Tauri 2 (`1.0.0-rc.1`, `org.gimpnext.desktop`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1 frozen at 69 commands).
 
-## Platform Verification Matrix
+## 1. Platform & WebView Support Matrix
 
-| Platform | Architecture | Native C Worker | Desktop Shell & Bundle | Status in M4 |
+| Platform | Architecture | WebView Runtime | Native C Worker | Desktop Shell & Verification Status |
 |---|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | Verified (`_build-ref`, zero GTK/GDK, Apple Clang) | Verified (`pnpm tauri build --debug --no-bundle`, launch smoke test, `cargo test`) | **Primary verified alpha target** |
-| **Linux** | `x86_64` (WebKitGTK) | Meson build & tests defined in `.github/workflows/modernization-ci.yml` | Tauri 2 build defined in CI | **CI-defined · interactive WebKitGTK QA pending** |
-| **Windows** | `x86_64` (WebView2) | MSYS2/UCRT64 Meson build target planned | Tauri 2 WebView2 build defined in CI | **CI-defined · interactive WebView2 & Win32 fsync QA pending** |
+| **macOS** | Apple Silicon (`arm64`, macOS 13+) | WKWebView (system) | Verified (`_build-ref`, Apple Clang, zero GTK/GDK3 linkage) | **Primary verified RC target** (`24/24` Meson modernization tests, `26/26` Rust tests, A11, A15 W1+W3 clean-profile smoke, F0/F2/F5/F6 benchmarks) |
+| **Linux** | `x86_64` (Ubuntu 22.04+ / Debian 12+) | WebKitGTK 4.1 | Meson build & zero-GTK adapter supported (CI-defined) | **CI UI/Rust verified · interactive WebKitGTK & tablet QA pending hardware run** |
+| **Windows** | `x86_64` (Windows 10/11) | Microsoft Edge WebView2 | MSYS2/UCRT64 Meson build target planned | **CI UI/Rust verified · native Win32 worker & `FlushFileBuffers` QA pending hardware run** |
 
-## Declared M4 Alpha Tool & Feature Subset
+## 2. XCF Compatibility & Tested Codecs / Live Filters
 
-- **Project storage:** Native GIMP 3.2.8 XCF via `gimp-next-worker` (atomic sibling temp + `fsync` + rename). Protected-open documents (`missing GEGL ops` / compatibility issues) block ordinary `Save` and require explicit `Save Converted Copy`. Imported rasters (`.png`, `.jpg`, `.webp`) never implicitly overwrite source rasters.
-- **Editing tools:** Move (`V` + Arrow 1/10 px nudges), Rectangle Select (`M`), Contiguous Select (`W`) + one-step `Mask Background`, Crop (`C`, non-destructive default + explicit permanent trim option), Paintbrush (`B`), Eraser (`E`, prompts before adding alpha to opaque layers), Pencil (`P`), Authoritative Eyedropper (`I`, excludes inspection backdrops and reports working-space RGB + sRGB Hex + out-of-gamut flag), Live Editable Type (`T`), Hand (`H`/Space), Zoom (`Z`).
-- **Live non-destructive effects:** `gegl:gaussian-blur`, `gegl:exposure`, `gegl:levels`, `gegl:unsharp-mask` with live preview, Hold-to-Compare, Apply/Cancel, Revise, Bypass, Remove, and XCF round-trip.
-- **Export & inspection:** View-only WebGL2 inspection backdrops (Checkerboard, White, Black, Dark Garment) excluded from authoritative export; PNG (8/16-bit with `pHYs` DPI metadata), JPEG (matted), WebP (alpha).
-- **Recovery (W5) & Compatibility (W6):** Private SHA-256 verified XCF recovery checkpoints with external-change detection (`Open Both` comparison); layer-grouped Compatibility Report flagging unfaithful composites.
+- **XCF producer & round-trip compatibility:** Full read/write native GIMP 3.2.8 XCF (including 8/16/32-bit precision, embedded ICC profiles such as `Adobe RGB (1998)`, layer groups, layer masks, live text layers, native `GimpLinkLayer` retained transforms, native `GimpPath` vector paths, and live non-destructive filters). Verified bi-directionally with stock `_build-ref/app/gimp-console-3.2`.
+- **Protected-open safety (W6 / A13):** Files referencing missing GEGL operations or unfaithful dependencies open in Protected mode: ordinary `Save` refuses with `PROTECTED_DOCUMENT`, presenting a layer-grouped Compatibility Report and explicit `Save Converted Copy` or `Close` exits.
+- **Tested raster codecs (`session.inventory`):** `xcf` (`gimp:xcf`), `png` (`gegl:png`, 8/16-bit + `pHYs` DPI), `jpeg` (`gegl:jpg`, sRGB + matte), `webp` (`gegl:webp`, alpha), `tiff` (`gegl:tiff`, 8/16-bit + DPI + alpha).
+- **Tested native live non-destructive filters:** `gegl:gaussian-blur`, `gegl:exposure`, `gegl:levels`, `gegl:unsharp-mask`, `gimp:curves` (`GimpCurvesConfig`).
 
-## Published Alpha Limitations (Scheduled for M5–M8)
+## 3. Frozen Persisted Schemas & Upgrade / Downgrade Policy (M8)
 
-1. **Color management:** Working precision up to `32-bit float` and embedded ICC profiles (e.g., `Adobe RGB (1998)`) are preserved end-to-end and converted once to display sRGB via lcms2. Wide-gamut Display P3 WebView targeting and CMYK soft-proofing are deferred to M5+.
-2. **Retained transforms & smart assets (A04):** Linked/smart-object retained scale round-trip (`20% → 100%`) is scheduled for M5.
-3. **Export recipes & batch variants (W3 / A06):** Scheduled for M5.
-4. **Vector paths, clone/heal, and curves spline editor:** Scheduled for M5.
-5. **Optional local AI masked repair (W4 / A12):** Scheduled for M6 behind an explicit capability flag.
-6. **Hardware & assistive QA:** Physical pressure tablet testing across platforms, VoiceOver/NVDA/Orca screen-reader audits, and IME composition QA remain manual release gates before M8 Beta.
+All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` (JSON Schema Draft 2020-12):
+1. `protocol-v1.schema.json` (69 commands, verified live against `session.commands` and Rust allowlist)
+2. `workspace-prefs-v1.schema.json` (`schemaVersion: 1`, theme, locale `system|en|es|de`, dock layout, recents)
+3. `export-recipe-v1.schema.json` (W3/A06 recipes with explicit native ID binding & portable JSON export)
+4. `recovery-manifest-v1.schema.json` (W5 SHA-256 verified generation checkpoints & external-save detection)
+5. `assist-config-v1.schema.json` (**M6 Disposition:** remains strictly opt-in behind `enabled: false` default and loopback-only HTTP validation)
+
+- **Upgrade & Downgrade:** Legacy pre-RC settings files missing `schemaVersion` or `locale` migrate automatically on load without data loss. Newer future-version settings files with extra keys load safely without crashing (`additionalProperties: true`). Unparseable corrupt JSON files are preserved as `.corrupt` backups before reverting to safe defaults.
+- **Channel & Profile Isolation:** Development (`dev`), Beta (`beta`), RC (`rc`), and Stable (`stable`) channels isolate their settings and recovery directories (`channel-<name>` or `GIMP_NEXT_CONFIG_DIR`) and never touch stock GIMP's `~/.config/GIMP/3.0` profile.
+- **Safe Mode:** Passing `--safe-mode` or `GIMP_NEXT_SAFE_MODE=1`—or experiencing 2 consecutive unclean launches—activates Safe Mode automatically, pausing optional local assistance and loading conservative dock defaults while preserving all saved preferences and recovery checkpoints untouched.
+
+## 4. Published Limitations & Out-of-Scope Items for 1.0
+
+1. **Legacy Script-Fu / third-party GIMP 2.x/3.x plugins:** Not executed inside the zero-GTK worker; open projects requiring legacy plugins in stock GIMP 3.2.8 (side-by-side coexistence verified by A15).
+2. **Wide-gamut Display P3 WebView presentation & CMYK soft-proofing:** High-precision working spaces (e.g. 16-bit Adobe RGB) are preserved end-to-end in GIMP/GEGL/lcms2 and converted once for display/sRGB export (`color.sample` flags out-of-sRGB-gamut colors); native Display P3 WebGL presentation and CMYK soft-proofing are scheduled beyond 1.0.
+3. **Interactive hardware & assistive QA (manual release gates):** Physical pressure/tilt stylus calibration across macOS/Linux/Windows, VoiceOver/NVDA/Orca screen-reader walkthroughs, live third-party ComfyUI checkpoint runs, and Linux WebKitGTK / Windows WebView2 interactive smoke tests remain manual QA gates before non-macOS stable promotion.

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gimp-next.local/schemas/protocol-v1.schema.json",
+  "title": "GIMP-next Worker Protocol v1 (Frozen M8)",
+  "description": "Binary-framed JSON request/response contract between the GIMP-next Rust host and the zero-GTK gimp-next-worker C process.",
+  "type": "object",
+  "properties": {
+    "protocolVersion": { "const": 1 },
+    "frozenMilestone": { "const": "M8" },
+    "expectedCommandCount": { "const": 69 },
+    "requestEnvelope": {
+      "type": "object",
+      "required": ["version", "id", "command"],
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "command": { "type": "string", "pattern": "^[a-z]+\\.[A-Za-z0-9]+$" },
+        "document": { "type": ["string", "null"] },
+        "incarnation": { "type": ["integer", "null"], "minimum": 1 },
+        "baseRevision": { "type": ["integer", "null"], "minimum": 0 },
+        "arguments": { "type": "object" }
+      }
+    },
+    "responseEnvelope": {
+      "type": "object",
+      "required": ["version", "id", "ok"],
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "workerMs": { "type": "number", "minimum": 0 },
+        "data": { "type": "object" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 },
+            "retryable": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "commandDescriptor": {
+      "type": "object",
+      "required": [
+        "id",
+        "version",
+        "category",
+        "mutatesDocument",
+        "createsUndo",
+        "previewSupported",
+        "requiredGrants"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z]+\\.[A-Za-z0-9]+$" },
+        "version": { "type": "integer", "const": 1 },
+        "category": { "type": "string", "minLength": 1 },
+        "mutatesDocument": { "type": "boolean" },
+        "createsUndo": { "type": "boolean" },
+        "previewSupported": { "type": "boolean" },
+        "requiredGrants": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "read:file",
+              "write:destination",
+              "edit:document",
+              "read:document",
+              "read:selection"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

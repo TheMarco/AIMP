@@ -8,7 +8,7 @@ on:
 
 jobs:
   frontend-and-rust-check:
-    name: Desktop UI & Rust unit checks (${{ matrix.os }})
+    name: Desktop UI, A11, & Rust unit checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -43,12 +43,15 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Run Rust host unit tests (prefs, recovery W5, protocol validation)
+      - name: Run A11 automated accessibility & 200%-scale UI audit
+        run: python3 modernization/tests/test_m5_a11_accessibility.py modernization/desktop
+
+      - name: Run Rust host unit tests (prefs, migration, Safe Mode, recovery W5, recipes, assist, automation)
         working-directory: modernization/desktop/src-tauri
-        run: cargo test --lib -- --skip real_worker --skip host_ --skip recovery_rehearsal --skip m3_host
+        run: cargo test --lib -- --skip real_worker --skip host_ --skip recovery_rehearsal --skip m3_host --skip m4_host --skip m5_host --skip m6_a12 --skip m7_host
 
   macos-full-modernization-suite:
-    name: macOS Full Zero-GTK Worker + Meson Modernization Suite
+    name: macOS Full Zero-GTK Worker + Meson M1–M8 Modernization Suite
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,12 +73,15 @@ jobs:
       - name: Build zero-GTK worker and harness
         run: ninja -C _build-ci modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness
 
-      - name: Verify zero GTK/GDK linkage in worker
+      - name: Verify zero GTK/GDK3 linkage in worker
         run: |
-          ! otool -L _build-ci/modernization/adapter/gimp-next-worker | grep -iE 'lib(gtk|gdk)(?!_pixbuf)'
+          ! otool -L _build-ci/modernization/adapter/gimp-next-worker | grep -iE 'lib(gtk|gdk)-'
 
-      - name: Run modernization Meson test suite
+      - name: Run full M1–M8 modernization Meson test suite
         run: meson test -C _build-ci --suite modernization --print-errorlogs
 
-      - name: Run A15 offline clean-profile W1 smoke test
+      - name: Run upstream GIMP XCF suite
+        run: meson test -C _build-ci --suite app xcf --print-errorlogs
+
+      - name: Run A15 offline clean-profile W1+W3 smoke test
         run: python3 modernization/tests/test_m4_smoke_a15.py _build-ci/modernization/adapter/gimp-next-worker
