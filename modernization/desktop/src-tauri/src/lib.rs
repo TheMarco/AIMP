@@ -128,6 +128,26 @@ fn get_default_fixtures() -> DefaultFixtures {
 }
 
 #[tauri::command]
+fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let config_dir = resolve_config_dir(&app);
+    let recoverable = list_recoverable(&config_dir);
+    let mut host = state
+        .worker
+        .lock()
+        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let status = host.status();
+    Ok(json!({
+        "appName": "GIMP-next Desktop (M4 Public Alpha)",
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "configDir": config_dir.display().to_string(),
+        "recoverableCount": recoverable.len(),
+        "worker": status,
+    }))
+}
+
+#[tauri::command]
 fn doc_command(
     state: State<'_, AppState>,
     command: String,
@@ -280,6 +300,7 @@ pub fn run() {
             worker_status,
             worker_restart,
             get_default_fixtures,
+            get_diagnostics_report,
             doc_command,
             projection_tile,
             layer_thumbnail
@@ -562,5 +583,144 @@ mod m3_recovery_rehearsal {
 
         host.shutdown();
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn m4_host_alpha_tools_effects_and_protected_save() {
+        let fixtures = default_fixtures();
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        // 1. A13 + W6: Open f0-missing-op.xcf -> protectedOpen == true -> document.save blocked with PROTECTED_DOCUMENT
+        let (prot, _, _) = host
+            .request(
+                "document.open",
+                None,
+                None,
+                None,
+                json!({ "path": fixtures.f0_missing_op_path }),
+            )
+            .expect("open missing-op");
+        assert_eq!(prot["ok"], true);
+        let pdoc = prot["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let pinc = prot["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        assert_eq!(prot["data"]["snapshot"]["compatibility"]["protectedOpen"], true);
+        assert_eq!(prot["data"]["snapshot"]["compatibility"]["canDisplayFaithfully"], false);
+
+        let (save_rej, _, _) = host
+            .request("document.save", Some(&pdoc), Some(pinc), None, json!({}))
+            .expect("blocked save");
+        assert_eq!(save_rej["ok"], false);
+        assert_eq!(save_rej["error"]["code"], "PROTECTED_DOCUMENT");
+
+        let _ = host.request("document.close", Some(&pdoc), Some(pinc), None, json!({}));
+
+        // 2. Create opaque doc -> sample -> crop -> live exposure -> eraser NO_ALPHA_CHANNEL -> addAlpha -> eraser succeeds
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "M4Host", "width": 200, "height": 160, "background": "#2060c0" }),
+            )
+            .expect("create");
+        assert_eq!(created["ok"], true);
+        let doc_id = created["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let layer_id = created["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+
+        let (sample, _, _) = host
+            .request(
+                "color.sample",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 50, "y": 50, "scope": "merged", "radius": 1 }),
+            )
+            .expect("color.sample");
+        assert_eq!(sample["ok"], true, "color.sample failed: {sample}");
+        assert_eq!(sample["data"]["srgbHex"], "#2060c0");
+
+        let (cropped, _, _) = host
+            .request(
+                "image.crop",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 20, "y": 20, "width": 120, "height": 100, "deletePixels": false }),
+            )
+            .expect("crop");
+        assert_eq!(cropped["ok"], true, "crop failed: {cropped}");
+        assert_eq!(cropped["data"]["snapshot"]["width"], 120);
+        assert_eq!(cropped["data"]["snapshot"]["height"], 100);
+
+        let (prev, _, _) = host
+            .request(
+                "filter.previewBegin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "operation": "gegl:exposure",
+                    "name": "Exposure",
+                    "properties": { "exposure": 0.75, "blackLevel": 0.0 }
+                }),
+            )
+            .expect("exposure preview");
+        assert_eq!(prev["ok"], true, "exposure preview failed: {prev}");
+        let pid = prev["data"]["previewId"].as_str().unwrap().to_string();
+        let (committed, _, _) = host
+            .request(
+                "filter.commitLive",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "previewId": pid }),
+            )
+            .expect("commit exposure");
+        assert_eq!(committed["ok"], true);
+        assert_eq!(
+            committed["data"]["snapshot"]["layers"][0]["filters"][0]["operation"],
+            "gegl:exposure"
+        );
+
+        let (add_a, _, _) = host
+            .request(
+                "layer.addAlpha",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id }),
+            )
+            .expect("addAlpha");
+        assert_eq!(add_a["ok"], true);
+
+        let (er_begin, _, _) = host
+            .request(
+                "paint.begin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "tool": "eraser",
+                    "layerId": layer_id,
+                    "component": "layer",
+                    "brushSize": 16,
+                    "hardness": 1.0,
+                    "pressureToOpacity": false,
+                    "coords": { "x": 40, "y": 40, "pressure": 1.0 }
+                }),
+            )
+            .expect("eraser begin");
+        assert_eq!(er_begin["ok"], true, "eraser failed: {er_begin}");
+        let sid = er_begin["data"]["strokeId"].as_str().unwrap().to_string();
+        let (er_commit, _, _) = host
+            .request("paint.commit", Some(&doc_id), Some(inc), None, json!({ "strokeId": sid }))
+            .expect("eraser commit");
+        assert_eq!(er_commit["ok"], true);
+
+        host.shutdown();
     }
 }

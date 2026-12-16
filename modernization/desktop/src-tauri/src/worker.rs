@@ -21,10 +21,13 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "document.importImage",
     "document.exportImage",
     "document.snapshot",
+    "document.save",
     "document.saveCopy",
     "document.close",
     "image.setResolution",
     "image.resizeCanvas",
+    "image.crop",
+    "color.sample",
     "layer.create",
     "layer.duplicate",
     "layer.delete",
@@ -33,6 +36,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.setMode",
     "layer.translate",
     "layer.alignCenter",
+    "layer.addAlpha",
     "layer.setVisibility",
     "layer.setLockContent",
     "text.create",
@@ -134,6 +138,14 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
         "document.open" | "document.importImage" => validate_abs_path(arguments.get("path"), "path"),
         "document.saveCopy" | "document.exportImage" => {
             validate_abs_path(arguments.get("destPath"), "destPath")
+        }
+        "document.save" => {
+            if let Some(dest) = arguments.get("destPath") {
+                if !dest.is_null() {
+                    return validate_abs_path(Some(dest), "destPath");
+                }
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -777,38 +789,7 @@ mod tests {
             .expect("subject blur id")
             .to_string();
 
-        // A01: Lock Subject mask -> paint.begin rejected with TARGET_LOCKED
-        let (lock_resp, _, _) = host
-            .request(
-                "layer.setLockContent",
-                Some(&doc_id),
-                Some(inc),
-                None,
-                json!({ "layerId": subject_id, "component": "mask", "locked": true }),
-            )
-            .expect("lock mask");
-        assert_eq!(lock_resp["ok"], true);
-        let (paint_rej, _, _) = host
-            .request(
-                "paint.begin",
-                Some(&doc_id),
-                Some(inc),
-                None,
-                json!({
-                    "layerId": subject_id,
-                    "component": "mask",
-                    "brushSize": 24,
-                    "hardness": 0.6,
-                    "pressureToOpacity": true,
-                    "colorHex": "#ffffff",
-                    "coords": { "x": 320, "y": 240, "pressure": 0.8 }
-                }),
-            )
-            .expect("paint locked mask");
-        assert_eq!(paint_rej["ok"], false);
-        assert_eq!(paint_rej["error"]["code"], "TARGET_LOCKED");
-
-        // A02: Opacity scrub + cancel leaves dirty=false and undoDepth=0
+        // A02: Opacity scrub + cancel on clean doc leaves dirty=false and undoDepth=0
         let (op_begin, _, _) = host
             .request(
                 "opacity.begin",
@@ -841,6 +822,38 @@ mod tests {
         assert_eq!(op_cancel["ok"], true);
         assert_eq!(op_cancel["data"]["snapshot"]["dirty"], false);
         assert_eq!(op_cancel["data"]["snapshot"]["history"]["undoDepth"], 0);
+
+        // A01: Lock Subject mask -> marks metadata dirty & paint.begin rejected with TARGET_LOCKED
+        let (lock_resp, _, _) = host
+            .request(
+                "layer.setLockContent",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": subject_id, "component": "mask", "locked": true }),
+            )
+            .expect("lock mask");
+        assert_eq!(lock_resp["ok"], true);
+        assert_eq!(lock_resp["data"]["snapshot"]["dirty"], true);
+        let (paint_rej, _, _) = host
+            .request(
+                "paint.begin",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "layerId": subject_id,
+                    "component": "mask",
+                    "brushSize": 24,
+                    "hardness": 0.6,
+                    "pressureToOpacity": true,
+                    "colorHex": "#ffffff",
+                    "coords": { "x": 320, "y": 240, "pressure": 0.8 }
+                }),
+            )
+            .expect("paint locked mask");
+        assert_eq!(paint_rej["ok"], false);
+        assert_eq!(paint_rej["error"]["code"], "TARGET_LOCKED");
 
         // A03: Revise live blur + saveCopy + verify XCF header
         let (rev_resp, _, blur_ms) = host

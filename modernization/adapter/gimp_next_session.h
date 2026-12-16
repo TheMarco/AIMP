@@ -12,6 +12,13 @@ typedef struct _GimpNextSession GimpNextSession;
 typedef struct _GimpNextOpacity GimpNextOpacity;
 typedef struct _GimpNextPaint   GimpNextPaint;
 
+typedef enum
+{
+  GIMP_NEXT_BRUSH,
+  GIMP_NEXT_PENCIL,
+  GIMP_NEXT_ERASER
+} GimpNextPaintTool;
+
 typedef struct
 {
   gboolean      now;
@@ -24,7 +31,8 @@ typedef enum
 {
   GIMP_NEXT_ERROR_TARGET_LOCKED,
   GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-  GIMP_NEXT_ERROR_FAILED
+  GIMP_NEXT_ERROR_FAILED,
+  GIMP_NEXT_ERROR_SOURCE
 } GimpNextError;
 
 GQuark gimp_next_error_quark (void);
@@ -66,6 +74,10 @@ gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GimpImage        *image,
                                           const gchar      *dest_path,
                                           GError          **error);
+gboolean    gimp_next_save_xcf           (GimpImage        *image,
+                                          const gchar      *dest_path,
+                                          gboolean          protected_open,
+                                          GError          **error);
 GimpLayer * gimp_next_find_layer_by_name (GimpImage        *image,
                                           const gchar      *name);
 /* Returns a floating layer. Fill is transparent, white, black or #RRGGBB. */
@@ -102,6 +114,17 @@ GimpNextPaint * gimp_next_paint_begin_with_color
                                         const gchar       *color_hex,
                                         const GimpCoords  *first_coords,
                                         GError           **error);
+GimpNextPaint * gimp_next_paint_begin_tool
+                                       (GimpNextSession   *session,
+                                        GimpImage         *image,
+                                        GimpDrawable      *drawable,
+                                        GimpNextPaintTool  tool,
+                                        gdouble            brush_size,
+                                        gdouble            hardness,
+                                        gboolean           pressure_to_opacity,
+                                        const gchar       *color_hex,
+                                        const GimpCoords  *first_coords,
+                                        GError           **error);
 void            gimp_next_paint_append (GimpNextPaint     *tx,
                                         const GimpCoords  *coords,
                                         guint32            time_ms);
@@ -132,6 +155,15 @@ gboolean             gimp_next_filter_revise_doubles (GimpDrawableFilter  *filte
                                                       guint                n_props,
                                                       GError             **error);
 
+/* Sample straight RGBA before display quantization. NULL layer means merged. */
+#define GIMP_NEXT_MAX_SAMPLE_RADIUS 10
+void     gimp_next_sample_color          (GimpImage           *image,
+                                          GimpLayer           *layer,
+                                          gint                 x,
+                                          gint                 y,
+                                          gint                 radius,
+                                          gfloat               document[4],
+                                          gfloat               srgb[4]);
 void     gimp_next_projection_read_rgba8 (GimpImage           *image,
                                           const GeglRectangle *rect,
                                           guchar              *out_buf,

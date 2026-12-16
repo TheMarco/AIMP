@@ -1155,6 +1155,44 @@ Audited and implemented across `modernization/adapter/gimp_next_session.c`, `mod
 - **A04 (Retained smart-object asset transform):** Not part of M3; scheduled for M5 (Section 18).
 - **Next milestone (M4 · Daily editing and public alpha):** Complete the alpha tool set (Eraser, Pencil, authoritative Eyedropper excluding inspection backdrops, Crop with non-destructive/trim choice, Levels / Exposure / Unsharp Mask live filters), W5 crash-recovery side-by-side comparison vs. newer saves, W6 layer-grouped Compatibility Report with protected inspection, automated A07–A10 and A13–A14 acceptance coverage, and cross-platform packaging/CI definitions (`modernization/packaging/`, `.github/workflows/`).
 
+---
+
+## 28. M4 daily editing and public alpha evidence
+
+**Recorded:** 16 December 2026 · **Status:** **PASS (automated C + Python + Rust + TypeScript + Tauri 2 + A15 clean-profile smoke gate)** on macOS Apple Silicon (`aarch64 darwin`). Completes the declared M4 public alpha subset: alpha tool set, basic color/gamut checks, W5 external-save recovery comparison, W6 layer-grouped compatibility report, diagnostics/error reporting, published platform limitations, cross-platform CI workflow, and automated **A07–A10**, **A13–A14**, and the **W1 portion of A15**.
+
+### Engine & protocol expansion (55 commands total) [observed]
+
+- **Zero-GTK C worker (`modernization/adapter/gimp_next_session.{h,c}`, `modernization/adapter/gimp_next_worker.c`, `modernization/protocol/protocol-v1.md`):** Added 4 new commands and extended paint, filter, and snapshot schemas (51 retained + 4 new = **55 commands**, zero upstream GIMP modifications, strict GNU C89 `-Werror`):
+  - **Paint tools (`paint.begin` `tool` + `layer.addAlpha`):** Extended `paint.begin` with native `GimpEraser` (`tool: "eraser"`) and pixel-aligned hard-edged `GimpPencil` (`tool: "pencil"`). Erasing on a raster layer without an alpha channel rejects with `NO_ALPHA_CHANNEL` rather than painting background color; `layer.addAlpha` adds an alpha channel undoably, and `LayerNode.hasAlpha` exposes alpha presence in snapshots.
+  - **Authoritative Eyedropper (`color.sample`):** Samples pre-quantization document pixels (`merged` projection with view-only `showMask` overlays temporarily suppressed without dirtying, or layer-local `layer` scope, configurable `0–10` averaging radius). Configures `GIMP_COLOR_TRANSFORM_DISABLE_BABL=1` before GEGL thread startup so lcms2's unbounded float transform preserves out-of-sRGB-gamut excursions and reports `documentRgba`, `srgb8`, `srgbHex`, `outOfGamut`, `profile`, and `precision`.
+  - **Crop (`image.crop`):** Non-destructive default (`deletePixels: false`, preserving off-canvas layer bounds/pixels across undo/redo) plus explicit permanent trim (`deletePixels: true`).
+  - **Curated alpha live effects:** Generalized `filter.previewBegin`, `filter.previewUpdate`, `filter.revise`, and `snapshot_filters` to support **Gaussian Blur** (`gegl:gaussian-blur`), **Exposure** (`gegl:exposure`), **Levels** (`gegl:levels`), and **Sharpen / Unsharp Mask** (`gegl:unsharp-mask`) via real `GimpDrawableFilter` nodes surviving XCF save & reopen.
+  - **W6 structured compatibility & A13/A14 atomic save (`document.save`):** Added structured `snapshot.compatibility` (`protectedOpen`, `canDisplayFaithfully`, `issues[]` classified as `needs-resource` / `appearance-only` / `approximate` with parsed GEGL operation resource & unambiguous layer matching). Added `document.save` (`destPath?`, `expectedRevision?`) using private sibling temp + `fsync` + atomic rename; rejects overwriting protected originals with `PROTECTED_DOCUMENT` (A13) and imported rasters with `IMPORTED_DOCUMENT`, enforces `expectedRevision` (`STALE_REVISION`), and cleanly marks post-save edits dirty (A14).
+  - **Dynamic linkage audit (`otool -L`):** **zero `libgtk-3` / `libgdk-3` linkage** across 31 direct dependencies (`libgdk_pixbuf-2.0` and `libgegl-0.4` only).
+
+### Desktop alpha workbench, W5/W6 & packaging (`modernization/desktop/`, `modernization/packaging/`, `.github/workflows/`) [observed]
+
+- **W5 recovery comparison (`src-tauri/src/recovery.rs`):** Records source file mtime and SHA-256 alongside each checkpoint; on startup `list_recoverable` recomputes live source file state (`sourceExists`, `sourceCurrentMtimeMs`, `sourceChangedExternally`) so independently updated originals are flagged with **Open Both** comparison alongside **Open recovered copy** and **Discard**.
+- **Diagnostics & error reporting (`src-tauri/src/lib.rs`, `src/components/DiagnosticsDialog.tsx`):** Privacy-safe JSON diagnostics report (versions, OS/arch, worker status, recovery count, recent stderr ring, platform limitations — zero artwork pixels).
+- **Alpha UI (`src/App.tsx`, `src/canvas/TileCanvasController.ts`, `src/components/{EffectsInspector,CompatibilityDialog,LayerTree}.tsx`):** Added Eraser (`E`, with non-replaying **Add Alpha Channel** recovery banner), Pencil (`P`), Eyedropper (`I`, with live Document RGB + sRGB Hex + Out-of-Gamut readout), interactive Crop (`C`, darkened surround + rule-of-thirds grid + Non-destructive vs Trim toggle + `Enter`/`Escape`), unified 4-effect `EffectsInspector` with **Hold Compare**, `Save` (`⌘S`) vs `Save Copy…` (`⇧⌘S`) with **Protected** tab badge, and W6 layer-grouped `CompatibilityDialog` with **Reveal in Layers** and **Save Converted Copy…**.
+- **Packaging & CI:** Published `modernization/packaging/PLATFORM_LIMITATIONS.md`, cross-platform `.github/workflows/modernization-ci.yml` (`macos-latest`, `ubuntu-latest`, `windows-latest`), and offline clean-profile `modernization/tests/test_m4_smoke_a15.py` (`m4-smoke-a15`).
+
+### Automated verification results [observed]
+
+| Suite / check | Result | Measured timings / notes |
+|---|---|---|
+| `meson test -C _build-ref --suite modernization --repeat=2` (`GIMP_NEXT_F5=f5.xcf`) | **12 / 12 PASS** + **`m4-smoke-a15` PASS** (`G_DEBUG=fatal-warnings`) | All 7 modernization tests pass: `m1-harness-f0` (`1.43 s`), `m1-stock-gimp-roundtrip` (`5.71 s`), `m1-worker-protocol` (`1.50 s`), `m1-fault-probes` (`2.64–3.33 s`), `m3-workflows` (`1.53–2.21 s`), **`m4-acceptance`** (`2.02–2.72 s`, covering A07 with real 16-bit Adobe RGB F5 + gamut detection + 16-bit PNG/sRGB JPEG, A08 incarnation/revision isolation, A10 Brush/Eraser/`addAlpha`/Pencil/rapid dots, non-destructive vs trim Crop, Exposure/Levels/Unsharp Mask live XCF round-trip, A13 W6 protected-open `PROTECTED_DOCUMENT`, and A14 revision-coherent save + post-save dirty), and **`m4-smoke-a15`** (`0.88 s`). |
+| `meson test -C _build-ref --suite app xcf` | **1 / 1 PASS** | `1.44 s` — upstream GIMP XCF suite unaffected. |
+| `cargo test -- --nocapture` (`modernization/desktop/src-tauri`) | **12 / 12 PASS** (`1.75 s`) | Includes W5 external-save detection unit test (`w5_recovery_detects_newer_independent_save_and_preserves_both`), full crash-recovery rehearsal, M3 W1 host round-trip, and `m4_host_alpha_tools_effects_and_protected_save`. |
+| `pnpm tauri build --debug --no-bundle` + A15 clean-profile desktop smoke | **PASS** | `tsc --noEmit` + Vite (`507 ms`, `370.43 kB` JS / `20.83 kB` CSS) + Tauri 2 binary (`14.48 s`); `test_m4_smoke_a15.py` ran both worker (full W1 offline) and standalone macOS desktop binary under an isolated clean `HOME` / `XDG_CONFIG_HOME` / `GIMP3_DIRECTORY` with zero stderr and byte-identical untouched simulated stock GIMP 3.0 profile (`A15_W1_OFFLINE_CLEAN_PROFILE_SMOKE_PASS`). |
+
+### Remaining untested items & next milestone (M5) [untested]
+
+- **Cross-platform interactive QA:** Linux WebKitGTK and Windows WebView2 builds are defined in `.github/workflows/modernization-ci.yml` but unexecuted on this macOS-only workstation; real pressure tablets and assistive technology (VoiceOver/NVDA/Orca) remain manual verification items.
+- **Next milestone (M5 · Professional artwork):** Complete **W2** (16-bit photograph workflow with Curves & histogram), **W3** (Export Recipes + multi-scale nearest/cubic batch export + **A06** group binding / missing-target refusal), **A04** (retained/linked asset transform round-trip `20% → 100%` or explicit resample-copy honesty based on native GIMP 3.2.8 `GimpLinkLayer` verification), Vector Paths, Clone & Heal tools, linked-resource repair, and **A11** keyboard/200%-scale accessibility suite.
+
+
 
 
 

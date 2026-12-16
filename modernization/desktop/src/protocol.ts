@@ -10,7 +10,61 @@ export interface DirtyRect {
 export interface FilterProperties {
   stdDevX?: number;
   stdDevY?: number;
+  blackLevel?: number;
+  exposure?: number;
+  inLow?: number;
+  inHigh?: number;
+  outLow?: number;
+  outHigh?: number;
+  stdDev?: number;
+  scale?: number;
+  threshold?: number;
   [key: string]: number | string | boolean | undefined;
+}
+
+export type SupportedFilterOp =
+  | "gegl:gaussian-blur"
+  | "gegl:exposure"
+  | "gegl:levels"
+  | "gegl:unsharp-mask";
+
+export interface CompatibilityIssue {
+  classification: "needs-resource" | "appearance-only" | "approximate" | "editable";
+  layerId: string | null;
+  layerName: string | null;
+  resource: string | null;
+  summary: string;
+  detail: string;
+  canDisplayFaithfully: boolean;
+}
+
+export interface CompatibilityReport {
+  protectedOpen: boolean;
+  canDisplayFaithfully: boolean;
+  issues: CompatibilityIssue[];
+}
+
+export interface ColorSampleResult {
+  x: number;
+  y: number;
+  scope: "merged" | "layer";
+  radius: number;
+  documentRgba: [number, number, number, number];
+  srgb8: [number, number, number, number];
+  srgbHex: string;
+  outOfGamut: boolean;
+  profile: ColorProfileSummary;
+  precision: string;
+}
+
+export interface DiagnosticsReport {
+  appName: string;
+  appVersion: string;
+  os: string;
+  arch: string;
+  configDir: string;
+  recoverableCount: number;
+  worker: WorkerStatus;
 }
 
 export interface FilterNode {
@@ -40,6 +94,7 @@ export interface LayerNode {
   opacity: number;
   visible: boolean;
   lockContent: boolean;
+  hasAlpha?: boolean;
   hasMask: boolean;
   maskId: string | null;
   maskLockContent: boolean;
@@ -91,6 +146,7 @@ export interface DocumentSnapshot {
   dirty: boolean;
   dirtyCount: number;
   warnings: string[];
+  compatibility?: CompatibilityReport;
   history: HistorySummary;
   layers: LayerNode[];
 }
@@ -106,6 +162,11 @@ export interface RecoveryEntry {
   generation: number;
   checkpointPath: string;
   sha256: string;
+  sourceSavedAtMs?: number | null;
+  sourceSha256?: string | null;
+  sourceExists?: boolean;
+  sourceCurrentMtimeMs?: number | null;
+  sourceChangedExternally?: boolean;
 }
 
 export interface ProtocolError {
@@ -333,6 +394,10 @@ export async function restartWorker(): Promise<WorkerStatus> {
 
 export async function getDefaultFixtures(): Promise<DefaultFixtures> {
   return invoke<DefaultFixtures>("get_default_fixtures");
+}
+
+export async function getDiagnosticsReport(): Promise<DiagnosticsReport> {
+  return invoke<DiagnosticsReport>("get_diagnostics_report");
 }
 
 export async function docCommand<T = Record<string, unknown>>(

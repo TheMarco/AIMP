@@ -9,10 +9,21 @@ export type ActiveTool =
   | "move"
   | "rect-select"
   | "wand"
+  | "crop"
   | "brush"
+  | "eraser"
+  | "pencil"
+  | "eyedropper"
   | "text"
   | "hand"
   | "zoom";
+
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export type InspectionBackdrop = "checker" | "white" | "black" | "garment";
 
@@ -47,6 +58,8 @@ export interface CanvasCallbacks {
   onRectSelect: (x: number, y: number, w: number, h: number) => Promise<void>;
   onWandSelect: (x: number, y: number) => Promise<void>;
   onPlaceText: (x: number, y: number) => Promise<void>;
+  onSampleColor: (x: number, y: number) => Promise<void>;
+  onCropRectChange: (rect: CropRect | null) => void;
 }
 
 interface CachedTile {
@@ -194,6 +207,12 @@ export class TileCanvasController {
   private rectStartDocY = 0;
   private rectCurDocX = 0;
   private rectCurDocY = 0;
+
+  private isCropping = false;
+  private cropPointerId: number | null = null;
+  private cropStartDocX = 0;
+  private cropStartDocY = 0;
+  private cropRect: CropRect | null = null;
 
   private zoom = 1.0;
   private panX = 0;
@@ -374,6 +393,11 @@ export class TileCanvasController {
     bounds: { x: number; y: number; width: number; height: number } | null
   ): void {
     this.activeLayerBounds = bounds;
+    this.scheduleDraw();
+  }
+
+  public setCropRect(rect: CropRect | null): void {
+    this.cropRect = rect;
     this.scheduleDraw();
   }
 
@@ -637,6 +661,35 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.tool === "crop" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const sx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
+      const sy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
+      this.isCropping = true;
+      this.cropPointerId = ev.pointerId;
+      this.cropStartDocX = sx;
+      this.cropStartDocY = sy;
+      this.cropRect = { x: sx, y: sy, width: 1, height: 1 };
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.callbacks.onCropRectChange(this.cropRect);
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.tool === "eyedropper" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
+      const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
+      void this.callbacks.onSampleColor(ix, iy);
+      return;
+    }
+
     if (this.tool === "text" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
@@ -644,7 +697,10 @@ export class TileCanvasController {
       return;
     }
 
-    if (this.tool === "brush" && ev.button === 0) {
+    if (
+      (this.tool === "brush" || this.tool === "eraser" || this.tool === "pencil") &&
+      ev.button === 0
+    ) {
       ev.preventDefault();
       if (this.isPainting || this.paintStarting) return;
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
@@ -724,6 +780,20 @@ export class TileCanvasController {
     if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
       this.rectCurDocX = pt.x;
       this.rectCurDocY = pt.y;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isCropping && ev.pointerId === this.cropPointerId && this.doc) {
+      const cx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
+      const cy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
+      const x = Math.min(this.cropStartDocX, cx);
+      const y = Math.min(this.cropStartDocY, cy);
+      const width = Math.max(1, Math.abs(cx - this.cropStartDocX));
+      const height = Math.max(1, Math.abs(cy - this.cropStartDocY));
+      this.cropRect = { x, y, width, height };
+      this.callbacks.onCropRectChange(this.cropRect);
       this.emitViewport();
       this.scheduleDraw();
       return;
@@ -822,6 +892,22 @@ export class TileCanvasController {
       if (w >= 2 && h >= 2) {
         void this.callbacks.onRectSelect(x, y, w, h);
       }
+      return;
+    }
+
+    if (this.isCropping && ev.pointerId === this.cropPointerId) {
+      this.isCropping = false;
+      this.cropPointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      if (this.cropRect && (this.cropRect.width < 2 || this.cropRect.height < 2)) {
+        this.cropRect = null;
+        this.callbacks.onCropRectChange(null);
+      }
+      this.scheduleDraw();
       return;
     }
 
@@ -1422,9 +1508,47 @@ export class TileCanvasController {
       );
     }
 
-    // Brush size outline + center indicator
+    // Interactive Crop overlay: outside dimming + rule-of-thirds grid + dimension readout
+    if (this.cropRect && this.tool === "crop") {
+      const cx = this.panX + this.cropRect.x * this.zoom;
+      const cy = this.panY + this.cropRect.y * this.zoom;
+      const cw = this.cropRect.width * this.zoom;
+      const ch = this.cropRect.height * this.zoom;
+      ctx.save();
+      ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
+      ctx.beginPath();
+      ctx.rect(dx, dy, dw, dh);
+      ctx.rect(cx, cy, cw, ch);
+      ctx.fill("evenodd");
+
+      ctx.strokeStyle = "#91BFFF";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(cx + 0.5, cy + 0.5, cw, ch);
+
+      // Rule of thirds
+      ctx.strokeStyle = "rgba(241, 243, 245, 0.35)";
+      ctx.lineWidth = 1;
+      for (let i = 1; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(cx + (cw * i) / 3, cy);
+        ctx.lineTo(cx + (cw * i) / 3, cy + ch);
+        ctx.moveTo(cx, cy + (ch * i) / 3);
+        ctx.lineTo(cx + cw, cy + (ch * i) / 3);
+        ctx.stroke();
+      }
+      const badge = `${this.cropRect.width} × ${this.cropRect.height} px`;
+      ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(badge).width + 12;
+      ctx.fillStyle = "rgba(24, 25, 27, 0.9)";
+      ctx.fillRect(cx, Math.max(4, cy - 24), tw, 20);
+      ctx.fillStyle = "#F1F3F5";
+      ctx.fillText(badge, cx + 6, Math.max(18, cy - 10));
+      ctx.restore();
+    }
+
+    // Brush / Eraser / Pencil size outline + center indicator
     if (
-      this.tool === "brush" &&
+      (this.tool === "brush" || this.tool === "eraser" || this.tool === "pencil") &&
       !this.spaceHeld &&
       !this.isPanning &&
       this.cursorDocX !== null &&

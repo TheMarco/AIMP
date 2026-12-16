@@ -18,6 +18,16 @@ pub struct RecoveryEntry {
     pub generation: u64,
     pub checkpoint_path: String,
     pub sha256: String,
+    #[serde(default)]
+    pub source_saved_at_ms: Option<u64>,
+    #[serde(default)]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub source_exists: bool,
+    #[serde(default)]
+    pub source_current_mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub source_changed_externally: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -115,7 +125,52 @@ fn quarantine_file(root: &Path, file_path: &Path) {
     }
 }
 
-/// Validates stored checkpoints, quarantines incomplete/corrupted files, and returns valid entries newest-first.
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+fn file_fingerprint(path: &Path) -> (Option<u64>, Option<String>) {
+    if !path.is_file() {
+        return (None, None);
+    }
+    let mtime = file_mtime_ms(path);
+    let sha = fs::read(path).ok().map(|b| sha256_hex(&b));
+    (mtime, sha)
+}
+
+fn refresh_source_status(entry: &mut RecoveryEntry) {
+    if entry.source_path.is_empty() {
+        entry.source_exists = false;
+        entry.source_current_mtime_ms = None;
+        entry.source_changed_externally = false;
+        return;
+    }
+    let src = Path::new(&entry.source_path);
+    if !src.is_file() {
+        entry.source_exists = false;
+        entry.source_current_mtime_ms = None;
+        entry.source_changed_externally = false;
+        return;
+    }
+    entry.source_exists = true;
+    let (cur_mtime, cur_sha) = file_fingerprint(src);
+    entry.source_current_mtime_ms = cur_mtime;
+    entry.source_changed_externally = match (&entry.source_sha256, &cur_sha) {
+        (Some(orig), Some(now)) => orig != now,
+        _ => match (entry.source_saved_at_ms, cur_mtime) {
+            (Some(orig_m), Some(now_m)) => now_m != orig_m,
+            _ => false,
+        },
+    };
+}
+
+/// Validates stored checkpoints, quarantines incomplete/corrupted files, inspects W5 source status, and returns valid entries newest-first.
 pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     let root = recovery_root(config_dir);
     if !root.exists() {
@@ -125,9 +180,10 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     let mut valid = Vec::new();
     let mut changed = false;
 
-    for entry in manifest.entries.drain(..) {
+    for mut entry in manifest.entries.drain(..) {
         let cp = PathBuf::from(&entry.checkpoint_path);
         if verify_xcf_checksum(&cp, &entry.sha256) {
+            refresh_source_status(&mut entry);
             valid.push(entry);
         } else {
             quarantine_file(&root, &cp);
@@ -173,7 +229,13 @@ pub fn record_checkpoint(
         .map(|e| e.generation)
         .unwrap_or(0);
 
-    let entry = RecoveryEntry {
+    let (source_saved_at_ms, source_sha256) = if source_path.is_empty() {
+        (None, None)
+    } else {
+        file_fingerprint(Path::new(&source_path))
+    };
+
+    let mut entry = RecoveryEntry {
         doc_key: doc_key.clone(),
         display_name,
         source_path,
@@ -184,7 +246,13 @@ pub fn record_checkpoint(
         generation: prev_gen + 1,
         checkpoint_path: checkpoint_path.display().to_string(),
         sha256: digest,
+        source_saved_at_ms,
+        source_sha256,
+        source_exists: false,
+        source_current_mtime_ms: None,
+        source_changed_externally: false,
     };
+    refresh_source_status(&mut entry);
 
     manifest.entries.retain(|e| e.doc_key != doc_key);
     manifest.entries.insert(0, entry.clone());
@@ -330,6 +398,57 @@ mod tests {
         fs::write(&cp, b"gimp xcf CORRUPTED").expect("corrupt");
         assert!(list_recoverable(&dir).is_empty());
         assert!(recovery_root(&dir).join("quarantine").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w5_recovery_detects_newer_independent_save_and_preserves_both() {
+        let dir = std::env::temp_dir().join("gimp-next-recovery-w5");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let orig = dir.join("project.xcf");
+        fs::write(&orig, b"gimp xcf v014 original saved state").expect("write orig");
+
+        let cp = next_checkpoint_path(&dir, "w5-doc", 0).expect("cp path");
+        fs::write(&cp, b"gimp xcf v014 checkpoint with added title").expect("write cp");
+
+        let rec = record_checkpoint(
+            &dir,
+            "w5-doc".into(),
+            "project.xcf".into(),
+            orig.display().to_string(),
+            5,
+            1024,
+            768,
+            &cp,
+        )
+        .expect("record");
+        assert!(rec.source_exists);
+        assert!(!rec.source_changed_externally);
+        assert!(rec.source_saved_at_ms.is_some());
+
+        // Independent external save modifies original file on disk
+        fs::write(&orig, b"gimp xcf v014 independently saved newer version").expect("update orig");
+
+        let found = list_recoverable(&dir);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].source_exists);
+        assert!(
+            found[0].source_changed_externally,
+            "W5 must flag externally modified original so user can compare both"
+        );
+        assert!(found[0].source_current_mtime_ms.is_some());
+        // Both files intact
+        assert_eq!(
+            fs::read(&orig).unwrap(),
+            b"gimp xcf v014 independently saved newer version"
+        );
+        assert_eq!(
+            fs::read(&cp).unwrap(),
+            b"gimp xcf v014 checkpoint with added title"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

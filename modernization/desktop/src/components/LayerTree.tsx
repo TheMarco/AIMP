@@ -375,7 +375,24 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           >
             {node.filters.map((fx) => {
               const isFxSelected = selectedFilterId === fx.id;
-              const isBlur = fx.operation === "gegl:gaussian-blur";
+              const supported =
+                fx.operation === "gegl:gaussian-blur" ||
+                fx.operation === "gegl:exposure" ||
+                fx.operation === "gegl:levels" ||
+                fx.operation === "gegl:unsharp-mask";
+              let summary = "";
+              if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
+                summary = `${Number(fx.properties.stdDevX).toFixed(1)} px`;
+              } else if (fx.operation === "gegl:exposure" && fx.properties.exposure !== undefined) {
+                const ev = Number(fx.properties.exposure);
+                summary = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
+              } else if (fx.operation === "gegl:levels") {
+                summary = `${Number(fx.properties.inLow ?? 0).toFixed(2)}–${Number(
+                  fx.properties.inHigh ?? 1
+                ).toFixed(2)}`;
+              } else if (fx.operation === "gegl:unsharp-mask" && fx.properties.stdDev !== undefined) {
+                summary = `${Number(fx.properties.stdDev).toFixed(1)} px`;
+              }
               return (
                 <div
                   key={fx.id}
@@ -398,19 +415,17 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                   <button
                     type="button"
                     className="filter-select-btn"
-                    disabled={disabled || !isBlur}
+                    disabled={disabled || !supported}
                     title={
-                      isBlur
+                      supported
                         ? `Edit live effect ${fx.name}`
                         : `Native effect (${fx.operation})`
                     }
                     onClick={() => onSelectFilter(node.id, fx)}
                   >
                     <span className="filter-name">{fx.name}</span>
-                    {isBlur && fx.properties.stdDevX !== undefined && (
-                      <span className="filter-param tabular">
-                        {fx.properties.stdDevX.toFixed(1)} px
-                      </span>
+                    {summary && (
+                      <span className="filter-param tabular">{summary}</span>
                     )}
                   </button>
                   <button

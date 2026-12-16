@@ -3,6 +3,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import {
   ActiveTarget,
   BLEND_MODES,
+  ColorSampleResult,
   DEFAULT_PREFS,
   DefaultFixtures,
   DirtyRect,
@@ -10,9 +11,11 @@ import {
   EMPTY_TELEMETRY,
   Envelope,
   FilterNode,
+  FilterProperties,
   LayerNode,
   PaintCoord,
   RecoveryEntry,
+  SupportedFilterOp,
   TelemetryStats,
   WorkerStatus,
   WorkspacePrefs,
@@ -32,16 +35,18 @@ import {
 } from "./protocol";
 import {
   ActiveTool,
+  CropRect,
   InspectionBackdrop,
   TileCanvasController,
   ViewportState,
 } from "./canvas/TileCanvasController";
 import { LayerTree } from "./components/LayerTree";
-import { BlurInspector } from "./components/BlurInspector";
+import { EffectsInspector } from "./components/EffectsInspector";
 import { TextInspector } from "./components/TextInspector";
 import { ExportDialog, ExportRequest } from "./components/ExportDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
 import { CompatibilityDialog } from "./components/CompatibilityDialog";
+import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
@@ -65,6 +70,8 @@ interface ActionBanner {
     component: "layer" | "mask";
     label: string;
   };
+  addAlphaLayerId?: string;
+  offerSaveCopy?: boolean;
 }
 
 interface OpacityGestureState {
@@ -76,10 +83,11 @@ interface OpacityGestureState {
   canceling: boolean;
 }
 
-interface BlurPreviewState {
+interface EffectPreviewState {
   previewId: string;
   layerId: string;
-  pending: { x: number; y: number } | null;
+  operation: SupportedFilterOp;
+  pending: FilterProperties | null;
   inFlight: boolean;
 }
 
@@ -103,6 +111,11 @@ export const App: React.FC = () => {
   const [garmentHex, setGarmentHex] = useState("#2d4a3e");
   const [wandThreshold, setWandThreshold] = useState(18);
   const [wandSampleMerged, setWandSampleMerged] = useState(false);
+  const [sampleScope, setSampleScope] = useState<"merged" | "layer">("merged");
+  const [sampledColor, setSampledColor] = useState<ColorSampleResult | null>(null);
+  const [cropRect, setCropRect] = useState<CropRect | null>(null);
+  const [cropDeletePixels, setCropDeletePixels] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [brushHardness, setBrushHardness] = useState(0.6);
   const [pressureToOpacity, setPressureToOpacity] = useState(true);
@@ -145,7 +158,7 @@ export const App: React.FC = () => {
 
   const activeStrokeIdRef = useRef<string | null>(null);
   const opacityGestureRef = useRef<OpacityGestureState | null>(null);
-  const blurPreviewRef = useRef<BlurPreviewState | null>(null);
+  const blurPreviewRef = useRef<EffectPreviewState | null>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.snapshot.document === activeDocId) ?? null,
@@ -322,6 +335,32 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (code === "NO_ALPHA_CHANNEL") {
+        const st = stateRef.current;
+        setBanner({
+          severity: "warning",
+          code,
+          message:
+            message ||
+            "This layer has no alpha channel. Add an alpha channel before erasing to transparency.",
+          addAlphaLayerId: st.activeLayer?.id,
+        });
+        announce("Layer requires an alpha channel to erase to transparency");
+        return;
+      }
+
+      if (code === "PROTECTED_DOCUMENT") {
+        setBanner({
+          severity: "warning",
+          code,
+          message:
+            "This project opened protected due to compatibility warnings. Save a Converted Copy instead of overwriting the original.",
+          offerSaveCopy: true,
+        });
+        announce("Protected document cannot overwrite original");
+        return;
+      }
+
       setBanner({
         severity: "error",
         code,
@@ -448,8 +487,40 @@ export const App: React.FC = () => {
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
 
+  // Authoritative Eyedropper sample (excludes overlays & inspection backdrops)
+  const handleSampleColor = useCallback(
+    async (x: number, y: number) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const args: Record<string, unknown> = {
+        x,
+        y,
+        scope: st.sampleScope,
+        radius: 0,
+      };
+      if (st.sampleScope === "layer" && st.activeTarget?.layerId) {
+        args.layerId = st.activeTarget.layerId;
+      }
+      const env = await docCommand<ColorSampleResult>("color.sample", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: args,
+      });
+      recordCommandTiming("color.sample", env);
+      if (env.ok && env.data) {
+        setSampledColor(env.data);
+        setBrushColor(env.data.srgbHex);
+        announce(`Sampled ${env.data.srgbHex}`);
+      } else {
+        handleProtocolFailure("color.sample", env);
+      }
+    },
+    [announce, handleProtocolFailure, recordCommandTiming]
+  );
+
   const stateRef = useRef({
     doc,
+    tool,
     activeTarget,
     activeLayer,
     brushSize,
@@ -458,13 +529,16 @@ export const App: React.FC = () => {
     brushColor,
     wandThreshold,
     wandSampleMerged,
+    sampleScope,
     translateActiveLayer,
     handleRectSelect,
     handleWandSelect,
     handlePlaceText,
+    handleSampleColor,
   });
   stateRef.current = {
     doc,
+    tool,
     activeTarget,
     activeLayer,
     brushSize,
@@ -473,10 +547,12 @@ export const App: React.FC = () => {
     brushColor,
     wandThreshold,
     wandSampleMerged,
+    sampleScope,
     translateActiveLayer,
     handleRectSelect,
     handleWandSelect,
     handlePlaceText,
+    handleSampleColor,
   };
 
   // Mount imperative WebGL2 canvas controller once
@@ -519,9 +595,21 @@ export const App: React.FC = () => {
       onPlaceText: async (x, y) => {
         await stateRef.current.handlePlaceText(x, y);
       },
+      onSampleColor: async (x, y) => {
+        await stateRef.current.handleSampleColor(x, y);
+      },
+      onCropRectChange: (rect) => {
+        setCropRect(rect);
+      },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
         if (!st.doc || !st.activeTarget) return false;
+        const paintTool =
+          st.tool === "eraser"
+            ? "eraser"
+            : st.tool === "pencil"
+            ? "pencil"
+            : "brush";
         const env = await docCommand<{
           strokeId: string;
           dirtyRegions?: DirtyRect[];
@@ -530,11 +618,12 @@ export const App: React.FC = () => {
           incarnation: st.doc.incarnation,
           baseRevision: st.doc.revision,
           arguments: {
+            tool: paintTool,
             layerId: st.activeTarget.layerId,
             component: st.activeTarget.component,
             brushSize: st.brushSize,
-            hardness: st.brushHardness,
-            pressureToOpacity: st.pressureToOpacity,
+            hardness: paintTool === "pencil" ? 1.0 : st.brushHardness,
+            pressureToOpacity: paintTool === "pencil" ? false : st.pressureToOpacity,
             colorHex: st.brushColor,
             coords: {
               x: coord.x,
@@ -1132,6 +1221,142 @@ export const App: React.FC = () => {
     }
   }, [announce, applySnapshot, doc, fixtures, handleProtocolFailure, recordCommandTiming]);
 
+  const handleSaveProject = useCallback(async () => {
+    if (!doc) return;
+    if (doc.compatibility?.protectedOpen) {
+      setBanner({
+        severity: "warning",
+        code: "PROTECTED_DOCUMENT",
+        message:
+          "This project opened protected due to missing operations. Use Save Converted Copy instead of overwriting the original.",
+        offerSaveCopy: true,
+      });
+      setCompatOpen(true);
+      return;
+    }
+    let destPath: string | undefined;
+    if (!doc.path || doc.imported) {
+      const stem = doc.name.replace(/\.(xcf|png|jpe?g|webp)$/i, "");
+      const suggested = fixtures
+        ? `${fixtures.defaultSaveDir}/${stem}.xcf`
+        : `${stem}.xcf`;
+      const picked = await saveDialog({
+        title: `Save Project — ${doc.name}`,
+        defaultPath: suggested,
+        filters: [{ name: "GIMP XCF", extensions: ["xcf"] }],
+      });
+      if (!picked) return;
+      destPath = picked;
+    }
+    setBusyCmd(true);
+    try {
+      const args: Record<string, unknown> = { expectedRevision: doc.revision };
+      if (destPath) args.destPath = destPath;
+      const env = await docCommand<{
+        destPath: string;
+        savedRevision: number;
+        snapshot: DocumentSnapshot;
+      }>("document.save", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: args,
+      });
+      recordCommandTiming("document.save", env);
+      if (!env.ok || !env.data?.snapshot) {
+        handleProtocolFailure("document.save", env);
+        return;
+      }
+      applySnapshot(env.data.snapshot);
+      const docKey = doc.path || doc.document;
+      void discardRecovery(docKey).then(() =>
+        setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
+      );
+      setBanner({
+        severity: "info",
+        message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
+      });
+      announce(`Saved ${env.data.snapshot.name}`);
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [
+    announce,
+    applySnapshot,
+    doc,
+    fixtures,
+    handleProtocolFailure,
+    recordCommandTiming,
+  ]);
+
+  const handleAddAlphaChannel = useCallback(
+    async (layerId: string) => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.addAlpha", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId },
+      });
+      recordCommandTiming("layer.addAlpha", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        setBanner(null);
+        announce("Added alpha channel");
+      } else {
+        handleProtocolFailure("layer.addAlpha", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleCommitCrop = useCallback(async () => {
+    if (!doc || !cropRect) return;
+    const env = await docCommand<{
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("image.crop", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: {
+        x: cropRect.x,
+        y: cropRect.y,
+        width: cropRect.width,
+        height: cropRect.height,
+        deletePixels: cropDeletePixels,
+      },
+    });
+    recordCommandTiming("image.crop", env);
+    if (env.ok && env.data?.snapshot) {
+      setCropRect(null);
+      controllerRef.current?.setCropRect(null);
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      announce(
+        cropDeletePixels
+          ? `Cropped and trimmed pixels to ${cropRect.width} by ${cropRect.height}`
+          : `Cropped canvas non-destructively to ${cropRect.width} by ${cropRect.height}`
+      );
+    } else {
+      handleProtocolFailure("image.crop", env);
+    }
+  }, [
+    announce,
+    applySnapshot,
+    cropDeletePixels,
+    cropRect,
+    doc,
+    handleProtocolFailure,
+    recordCommandTiming,
+  ]);
+
+  const handleCancelCrop = useCallback(() => {
+    setCropRect(null);
+    controllerRef.current?.setCropRect(null);
+  }, []);
+
   const handleCloseDoc = useCallback(
     async (targetDocId: string) => {
       const targetTab = tabs.find((t) => t.snapshot.document === targetDocId);
@@ -1698,7 +1923,7 @@ export const App: React.FC = () => {
     return true;
   }, [announce, applySnapshot, doc, recordCommandTiming]);
 
-  // Live Gaussian Blur (A03 + remove)
+  // Live Effects (Gaussian Blur, Exposure, Levels, Unsharp Mask)
   const flushBlurUpdate = useCallback(async () => {
     const bp = blurPreviewRef.current;
     const currentDoc = stateRef.current.doc;
@@ -1707,14 +1932,14 @@ export const App: React.FC = () => {
     bp.inFlight = true;
     try {
       while (blurPreviewRef.current === bp && bp.pending) {
-        const { x, y } = bp.pending;
+        const nextProps = bp.pending;
         bp.pending = null;
         const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
           "filter.previewUpdate",
           {
             document: currentDoc.document,
             incarnation: currentDoc.incarnation,
-            arguments: { previewId: bp.previewId, stdDevX: x, stdDevY: y },
+            arguments: { previewId: bp.previewId, properties: nextProps },
           }
         );
         recordCommandTiming("filter.previewUpdate", env);
@@ -1727,8 +1952,13 @@ export const App: React.FC = () => {
     }
   }, [recordCommandTiming]);
 
-  const handleStartBlurPreview = useCallback(
-    async (layerId: string, stdDevX: number, stdDevY: number) => {
+  const handleStartEffectPreview = useCallback(
+    async (
+      layerId: string,
+      operation: SupportedFilterOp,
+      name: string,
+      properties: FilterProperties
+    ) => {
       if (!doc || blurPreviewRef.current) return;
       const env = await docCommand<{
         previewId: string;
@@ -1738,10 +1968,9 @@ export const App: React.FC = () => {
         incarnation: doc.incarnation,
         arguments: {
           layerId,
-          operation: "gegl:gaussian-blur",
-          name: "Gaussian Blur",
-          stdDevX,
-          stdDevY,
+          operation,
+          name,
+          properties,
         },
       });
       recordCommandTiming("filter.previewBegin", env);
@@ -1752,6 +1981,7 @@ export const App: React.FC = () => {
       blurPreviewRef.current = {
         previewId: env.data.previewId,
         layerId,
+        operation,
         pending: null,
         inFlight: false,
       };
@@ -1759,16 +1989,16 @@ export const App: React.FC = () => {
       if (env.data.dirtyRegions) {
         controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
       }
-      announce("Gaussian blur preview started");
+      announce(`${name} live preview started`);
     },
     [announce, doc, handleProtocolFailure, recordCommandTiming]
   );
 
-  const handleUpdateBlurPreview = useCallback(
-    (stdDevX: number, stdDevY: number) => {
+  const handleUpdateEffectPreview = useCallback(
+    (properties: FilterProperties) => {
       const bp = blurPreviewRef.current;
       if (!bp) return;
-      bp.pending = { x: stdDevX, y: stdDevY };
+      bp.pending = properties;
       void flushBlurUpdate();
     },
     [flushBlurUpdate]
@@ -1840,8 +2070,7 @@ export const App: React.FC = () => {
     async (
       layerId: string,
       filterId: string,
-      stdDevX: number,
-      stdDevY: number
+      properties: FilterProperties
     ) => {
       if (!doc) return;
       const env = await docCommand<{
@@ -1852,12 +2081,12 @@ export const App: React.FC = () => {
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
-        arguments: { layerId, filterId, stdDevX, stdDevY },
+        arguments: { layerId, filterId, properties },
       });
       recordCommandTiming("filter.revise", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Live Gaussian blur updated");
+        announce("Live effect updated");
       } else {
         handleProtocolFailure("filter.revise", env);
       }
@@ -2140,6 +2369,73 @@ export const App: React.FC = () => {
         run: () => setTool("text"),
       },
       {
+        id: "tool.eraser",
+        label: "Eraser Tool",
+        category: "Tools",
+        synonyms: ["erase", "alpha", "transparency"],
+        shortcut: "E",
+        enabled: true,
+        run: () => setTool("eraser"),
+      },
+      {
+        id: "tool.pencil",
+        label: "Pencil Tool (Hard Pixel Edge)",
+        category: "Tools",
+        synonyms: ["pixel", "hard brush", "draw"],
+        shortcut: "P",
+        enabled: true,
+        run: () => setTool("pencil"),
+      },
+      {
+        id: "tool.eyedropper",
+        label: "Eyedropper / Color Picker (Authoritative Sample)",
+        category: "Tools",
+        synonyms: ["sample", "color picker", "pipette"],
+        shortcut: "I",
+        enabled: true,
+        run: () => setTool("eyedropper"),
+      },
+      {
+        id: "tool.crop",
+        label: "Crop Tool (Non-destructive or Trim)",
+        category: "Tools",
+        synonyms: ["trim", "cut canvas"],
+        shortcut: "C",
+        enabled: true,
+        run: () => setTool("crop"),
+      },
+      {
+        id: "file.save",
+        label: "Save Project (XCF)",
+        category: "File",
+        synonyms: ["write xcf", "save"],
+        shortcut: "⌘S",
+        enabled: !!doc && !doc.compatibility?.protectedOpen,
+        disabledReason: doc?.compatibility?.protectedOpen
+          ? "Protected document — use Save Copy instead"
+          : "Open a document first",
+        run: () => void handleSaveProject(),
+      },
+      {
+        id: "layer.addAlpha",
+        label: "Add Alpha Channel to Active Layer",
+        category: "Layer",
+        synonyms: ["transparency", "alpha channel", "enable erase"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && activeLayer.hasAlpha === false,
+        disabledReason: "Active layer already has alpha or is not a raster layer",
+        run: () => {
+          if (activeLayer) void handleAddAlphaChannel(activeLayer.id);
+        },
+      },
+      {
+        id: "help.diagnostics",
+        label: "Diagnostics & Platform Support Report",
+        category: "Help",
+        synonyms: ["error report", "version", "limitations", "debug"],
+        enabled: true,
+        run: () => setDiagnosticsOpen(true),
+      },
+      {
         id: "view.inspectCycle",
         label: "Cycle Inspect Edges Backdrop (Checker / White / Black / Garment)",
         category: "View",
@@ -2297,14 +2593,79 @@ export const App: React.FC = () => {
         id: "fx.blur",
         label: "Preview Live Gaussian Blur",
         category: "Effects",
-        synonyms: ["gegl:gaussian-blur", "soften", "unsharp", "filter"],
+        synonyms: ["gegl:gaussian-blur", "soften", "filter"],
         enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
         disabledReason: blurPreview
-          ? "Blur preview already active"
+          ? "Live effect preview already active"
           : "Select a raster layer",
         run: () => {
           if (activeLayer && activeLayer.kind === "layer") {
-            void handleStartBlurPreview(activeLayer.id, 4.5, 4.5);
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:gaussian-blur",
+              "Gaussian Blur",
+              { stdDevX: 4.5, stdDevY: 4.5 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.exposure",
+        label: "Preview Live Exposure Adjustment",
+        category: "Effects",
+        synonyms: ["gegl:exposure", "brightness", "ev", "stops"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        disabledReason: blurPreview
+          ? "Live effect preview already active"
+          : "Select a raster layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind === "layer") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:exposure",
+              "Exposure",
+              { exposure: 0.4, blackLevel: 0.0 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.levels",
+        label: "Preview Live Levels Adjustment",
+        category: "Effects",
+        synonyms: ["gegl:levels", "contrast", "shadows", "highlights"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        disabledReason: blurPreview
+          ? "Live effect preview already active"
+          : "Select a raster layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind === "layer") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:levels",
+              "Levels",
+              { inLow: 0.05, inHigh: 0.95, outLow: 0.0, outHigh: 1.0 }
+            );
+          }
+        },
+      },
+      {
+        id: "fx.unsharp",
+        label: "Preview Live Sharpen (Unsharp Mask)",
+        category: "Effects",
+        synonyms: ["gegl:unsharp-mask", "unsharp", "sharpen", "crisp"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        disabledReason: blurPreview
+          ? "Live effect preview already active"
+          : "Select a raster layer",
+        run: () => {
+          if (activeLayer && activeLayer.kind === "layer") {
+            void handleStartEffectPreview(
+              activeLayer.id,
+              "gegl:unsharp-mask",
+              "Sharpen (Unsharp Mask)",
+              { stdDev: 3.0, scale: 0.8, threshold: 0.0 }
+            );
           }
         },
       },
@@ -2386,6 +2747,7 @@ export const App: React.FC = () => {
       busyCmd,
       doc,
       focusMode,
+      handleAddAlphaChannel,
       handleAddMask,
       handleAlignCenter,
       handleBrowseOpen,
@@ -2396,8 +2758,9 @@ export const App: React.FC = () => {
       handleRedo,
       handleRestartWorker,
       handleSaveCopy,
+      handleSaveProject,
       handleSelectAction,
-      handleStartBlurPreview,
+      handleStartEffectPreview,
       handleToggleShowMask,
       handleUndo,
       prefs.theme,
@@ -2459,6 +2822,17 @@ export const App: React.FC = () => {
           void controllerRef.current?.cancelActiveStroke();
           return;
         }
+        if (cropRect) {
+          e.preventDefault();
+          handleCancelCrop();
+          return;
+        }
+      }
+
+      if (e.key === "Enter" && cropRect && !isEditableField(e.target)) {
+        e.preventDefault();
+        void handleCommitCrop();
+        return;
       }
 
       if (isEditableField(e.target)) return;
@@ -2475,6 +2849,11 @@ export const App: React.FC = () => {
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
         void handleBrowseOpen();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSaveProject();
         return;
       }
       if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
@@ -2560,7 +2939,11 @@ export const App: React.FC = () => {
         if (k === "v") setTool("move");
         else if (k === "m") setTool("rect-select");
         else if (k === "w") setTool("wand");
+        else if (k === "c") setTool("crop");
         else if (k === "b") setTool("brush");
+        else if (k === "e") setTool("eraser");
+        else if (k === "p") setTool("pencil");
+        else if (k === "i") setTool("eyedropper");
         else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
@@ -2592,14 +2975,18 @@ export const App: React.FC = () => {
     cancelOpacityGesture,
     canvasSizeOpen,
     compatOpen,
+    cropRect,
     doc,
     exportOpen,
     handleAbortBlurPreview,
     handleBrowseOpen,
+    handleCancelCrop,
+    handleCommitCrop,
     handleCreateLayer,
     handleDuplicateLayer,
     handleRedo,
     handleSaveCopy,
+    handleSaveProject,
     handleSelectAction,
     handleUndo,
     newDocOpen,
@@ -2670,6 +3057,19 @@ export const App: React.FC = () => {
             type="button"
             className="btn btn-secondary"
             disabled={!doc || busyCmd}
+            onClick={() => void handleSaveProject()}
+            title={
+              doc?.compatibility?.protectedOpen
+                ? "Protected document — Save Copy instead"
+                : "Save project (⌘S)"
+            }
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={!doc || busyCmd}
             onClick={() => void handleSaveCopy()}
             title="Save a copy without altering the original (⇧⌘S)"
           >
@@ -2725,8 +3125,15 @@ export const App: React.FC = () => {
         </div>
 
         <div className="options-group">
-          {tool === "brush" && (
+          {(tool === "brush" || tool === "eraser" || tool === "pencil") && (
             <>
+              <span className="inline-label">
+                {tool === "eraser"
+                  ? "Eraser"
+                  : tool === "pencil"
+                  ? "Pencil"
+                  : "Brush"}
+              </span>
               <label htmlFor="opt-brush-size" className="inline-label">
                 Size
               </label>
@@ -2824,6 +3231,86 @@ export const App: React.FC = () => {
             <span className="inline-label">
               Click canvas to place live editable Type layer
             </span>
+          )}
+
+          {tool === "eyedropper" && (
+            <>
+              <label htmlFor="opt-sample-scope" className="inline-label">
+                Sample
+              </label>
+              <select
+                id="opt-sample-scope"
+                className="select-input"
+                style={{ width: 92 }}
+                value={sampleScope}
+                onChange={(e) =>
+                  setSampleScope(e.target.value as "merged" | "layer")
+                }
+              >
+                <option value="merged">Merged</option>
+                <option value="layer">Layer</option>
+              </select>
+              {sampledColor ? (
+                <div className="sample-chip tabular" title={`Profile: ${sampledColor.profile.name} (${sampledColor.precision})`}>
+                  <span
+                    className="sample-swatch"
+                    style={{ backgroundColor: sampledColor.srgbHex }}
+                  />
+                  <span>{sampledColor.srgbHex.toUpperCase()}</span>
+                  <span className="meta-dim">
+                    doc({sampledColor.documentRgba[0].toFixed(2)},
+                    {sampledColor.documentRgba[1].toFixed(2)},
+                    {sampledColor.documentRgba[2].toFixed(2)})
+                  </span>
+                  {sampledColor.outOfGamut && (
+                    <span className="gamut-warn">Out of sRGB gamut</span>
+                  )}
+                </div>
+              ) : (
+                <span className="inline-label">
+                  Click canvas to sample authoritative pixels (excludes backdrops)
+                </span>
+              )}
+            </>
+          )}
+
+          {tool === "crop" && (
+            <>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={cropDeletePixels}
+                  onChange={(e) => setCropDeletePixels(e.target.checked)}
+                />
+                Trim pixels permanently
+              </label>
+              {cropRect ? (
+                <>
+                  <span className="inline-val tabular">
+                    {cropRect.width}×{cropRect.height}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyCmd}
+                    onClick={() => void handleCommitCrop()}
+                  >
+                    Apply Crop
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={handleCancelCrop}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <span className="inline-label">
+                  Drag canvas to define crop ({cropDeletePixels ? "permanent trim" : "non-destructive"})
+                </span>
+              )}
+            </>
           )}
 
           {doc && doc.selection && !doc.selection.empty && (
@@ -2933,6 +3420,15 @@ export const App: React.FC = () => {
           >
             Metrics
           </button>
+
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setDiagnosticsOpen(true)}
+            title="Diagnostics & Platform Support Report"
+          >
+            Info
+          </button>
         </div>
       </header>
 
@@ -2979,6 +3475,16 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
+              className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
+              aria-label="Crop tool (C)"
+              aria-pressed={tool === "crop"}
+              title="Crop (C)"
+              onClick={() => setTool("crop")}
+            >
+              C
+            </button>
+            <button
+              type="button"
               className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
               aria-label="Paintbrush tool (B)"
               aria-pressed={tool === "brush"}
@@ -2986,6 +3492,36 @@ export const App: React.FC = () => {
               onClick={() => setTool("brush")}
             >
               B
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "eraser" ? "is-active" : ""}`}
+              aria-label="Eraser tool (E)"
+              aria-pressed={tool === "eraser"}
+              title="Eraser (E)"
+              onClick={() => setTool("eraser")}
+            >
+              E
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "pencil" ? "is-active" : ""}`}
+              aria-label="Pencil tool (P)"
+              aria-pressed={tool === "pencil"}
+              title="Pencil — hard pixel edge (P)"
+              onClick={() => setTool("pencil")}
+            >
+              P
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${tool === "eyedropper" ? "is-active" : ""}`}
+              aria-label="Eyedropper tool (I)"
+              aria-pressed={tool === "eyedropper"}
+              title="Eyedropper — sample authoritative pixels (I)"
+              onClick={() => setTool("eyedropper")}
+            >
+              I
             </button>
             <button
               type="button"
@@ -3080,6 +3616,14 @@ export const App: React.FC = () => {
                         Imported
                       </span>
                     )}
+                    {t.snapshot.compatibility?.protectedOpen && (
+                      <span
+                        className="protected-pill"
+                        title="Protected open — ordinary Save disabled to preserve original"
+                      >
+                        Protected
+                      </span>
+                    )}
                     {t.snapshot.dirty && (
                       <span
                         className="dirty-dot"
@@ -3140,6 +3684,26 @@ export const App: React.FC = () => {
                     }
                   >
                     Unlock {banner.unlockTarget.label}
+                  </button>
+                )}
+                {banner.addAlphaLayerId && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() =>
+                      void handleAddAlphaChannel(banner.addAlphaLayerId!)
+                    }
+                  >
+                    Add Alpha Channel
+                  </button>
+                )}
+                {banner.offerSaveCopy && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleSaveCopy()}
+                  >
+                    Save Converted Copy…
                   </button>
                 )}
                 {banner.code === "ENGINE_EXITED" && (
@@ -3253,10 +3817,35 @@ export const App: React.FC = () => {
                               Open recovered copy: {rec.displayName} (rev {rec.revision})
                             </span>
                             <span className="recent-path tabular">
-                              {rec.width}×{rec.height} ·{" "}
+                              {rec.width}×{rec.height} · Recovered{" "}
                               {new Date(rec.savedAtMs).toLocaleTimeString()}
+                              {rec.sourceCurrentMtimeMs
+                                ? ` · Original saved ${new Date(
+                                    rec.sourceCurrentMtimeMs
+                                  ).toLocaleTimeString()}`
+                                : ""}
+                              {rec.sourcePath ? ` · ${rec.sourcePath}` : ""}
                             </span>
+                            {rec.sourceChangedExternally && (
+                              <span className="recovery-ext-warn">
+                                Original file changed independently on disk — open both to compare before saving.
+                              </span>
+                            )}
                           </button>
+                          {rec.sourceExists && rec.sourcePath && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => {
+                                void openAnyPath(rec.sourcePath).then(() =>
+                                  openAnyPath(rec.checkpointPath)
+                                );
+                              }}
+                              title="Open original file and recovered copy in side-by-side tabs"
+                            >
+                              Open Both
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-ghost"
@@ -3617,20 +4206,20 @@ export const App: React.FC = () => {
                 />
               )}
 
-              <BlurInspector
+              <EffectsInspector
                 layer={activeLayer}
                 selectedFilter={selectedFilter}
                 activePreviewId={blurPreview?.previewId ?? null}
                 previewLayerId={blurPreview?.layerId ?? null}
                 busy={busyCmd}
-                onStartPreview={(layerId, x, y) =>
-                  void handleStartBlurPreview(layerId, x, y)
+                onStartPreview={(layerId, op, name, props) =>
+                  void handleStartEffectPreview(layerId, op, name, props)
                 }
-                onUpdatePreview={handleUpdateBlurPreview}
+                onUpdatePreview={handleUpdateEffectPreview}
                 onCommitPreview={() => void handleCommitBlurPreview()}
                 onAbortPreview={() => void handleAbortBlurPreview()}
-                onReviseFilter={(layerId, filterId, x, y) =>
-                  void handleReviseFilter(layerId, filterId, x, y)
+                onReviseFilter={(layerId, filterId, props) =>
+                  void handleReviseFilter(layerId, filterId, props)
                 }
                 onClearSelectedFilter={() => {
                   if (!doc) return;
@@ -3860,10 +4449,21 @@ export const App: React.FC = () => {
           documentName={doc.name}
           documentPath={doc.path}
           warnings={doc.warnings}
+          compatibility={doc.compatibility}
           onClose={() => setCompatOpen(false)}
           onCloseDocument={() => void handleCloseDoc(doc.document)}
+          onSaveConvertedCopy={() => void handleSaveCopy()}
+          onJumpToLayer={(layerId) =>
+            handleSelectTarget({ layerId, component: "layer" })
+          }
         />
       )}
+
+      <DiagnosticsDialog
+        open={diagnosticsOpen}
+        doc={doc}
+        onClose={() => setDiagnosticsOpen(false)}
+      />
     </div>
   );
 };

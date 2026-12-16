@@ -27,6 +27,7 @@
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
+#include "core/gimpimage-crop.h"
 #include "core/gimpimage-private.h"
 #include "core/gimpimage-resize.h"
 #include "core/gimpimage-undo.h"
@@ -68,7 +69,11 @@ typedef struct
   gboolean            imported;
   guint64             incarnation;
   guint64             revision;
-  GPtrArray          *open_warnings;
+  JsonArray          *open_warnings;
+  JsonArray          *issues;
+  gboolean            protected_open;
+  gboolean            faithful;
+  gboolean            metadata_dirty;
 
   /* At most one transaction may be active in a document. */
   gchar              *interaction;
@@ -122,6 +127,12 @@ native_error (Request     *r,
     code = "TARGET_LOCKED";
   else if (g_error_matches (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT))
     code = "INVALID_ARGUMENT";
+  else if (g_error_matches (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE))
+    {
+      code = "INVALID_ARGUMENT";
+      if (g_str_equal (r->command, "document.save"))
+        code = r->doc->protected_open ? "PROTECTED_DOCUMENT" : "IMPORTED_DOCUMENT";
+    }
 
   fail (r, code, error ? error->message : "GIMP operation failed", target);
   g_clear_error (&error);
@@ -315,6 +326,63 @@ component (Request   *r,
   return NULL;
 }
 
+#define MAX_FILTER_PROPERTIES 4
+
+typedef struct
+{
+  const gchar *key;
+  const gchar *name;
+  gdouble      minimum;
+  gdouble      maximum;
+  gdouble      initial;
+} FilterProperty;
+
+typedef struct
+{
+  const gchar   *operation;
+  const gchar   *label;
+  FilterProperty properties[MAX_FILTER_PROPERTIES];
+} FilterSpec;
+
+typedef struct
+{
+  const gchar *names[MAX_FILTER_PROPERTIES];
+  gdouble      values[MAX_FILTER_PROPERTIES];
+  guint        count;
+} FilterValues;
+
+/* One allowlist for protocol validation, defaults and live node snapshots.
+ * The session also validates the installed GEGL property specs before writes.
+ */
+static const FilterSpec *
+filter_spec (const gchar *operation)
+{
+  static const FilterSpec specs[] =
+  {
+    { "gegl:gaussian-blur", "Gaussian Blur", {
+      { "stdDevX", "std-dev-x", 0, 250, 3 },
+      { "stdDevY", "std-dev-y", 0, 250, 3 } } },
+    { "gegl:exposure", "Exposure", {
+      { "blackLevel", "black-level", -0.1, 0.1, 0 },
+      { "exposure",   "exposure",    -4,   4,   0 } } },
+    { "gegl:levels", "Levels", {
+      { "inLow",   "in-low",   0, 1, 0 },
+      { "inHigh",  "in-high",  0, 1, 1 },
+      { "outLow",  "out-low",  0, 1, 0 },
+      { "outHigh", "out-high", 0, 1, 1 } } },
+    { "gegl:unsharp-mask", "Unsharp Mask", {
+      { "stdDev",    "std-dev",   0.1, 100, 3 },
+      { "scale",     "scale",     0,   10,  0.5 },
+      { "threshold", "threshold", 0,   1,   0 } } }
+  };
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (specs); i++)
+    if (g_strcmp0 (operation, specs[i].operation) == 0)
+      return &specs[i];
+  return NULL;
+}
+
 static JsonArray *
 snapshot_filters (GimpDrawable *drawable)
 {
@@ -330,6 +398,8 @@ snapshot_filters (GimpDrawable *drawable)
       const gchar        *operation;
       JsonObject         *entry;
       JsonObject         *props;
+      const FilterSpec   *spec;
+      guint               j;
 
       if (! GIMP_IS_DRAWABLE_FILTER (item))
         continue;
@@ -345,13 +415,14 @@ snapshot_filters (GimpDrawable *drawable)
       json_object_set_string_member (entry, "name", gimp_object_get_name (item));
       json_object_set_string_member (entry, "operation", operation);
       json_object_set_boolean_member (entry, "visible", gimp_filter_get_active (GIMP_FILTER (filter)));
-      if (g_strcmp0 (operation, "gegl:gaussian-blur") == 0)
+      spec = filter_spec (operation);
+      for (j = 0; spec && j < MAX_FILTER_PROPERTIES && spec->properties[j].key; j++)
         {
-          gdouble x, y;
+          const FilterProperty *prop = &spec->properties[j];
+          gdouble               value;
 
-          gegl_node_get (node, "std-dev-x", &x, "std-dev-y", &y, NULL);
-          json_object_set_double_member (props, "stdDevX", x);
-          json_object_set_double_member (props, "stdDevY", y);
+          gegl_node_get (node, prop->name, &value, NULL);
+          json_object_set_double_member (props, prop->key, value);
         }
       json_object_set_object_member (entry, "properties", props);
       json_array_add_object_element (result, entry);
@@ -415,6 +486,7 @@ snapshot_layers (GimpContainer *layers)
       json_object_set_double_member (entry, "opacity", gimp_layer_get_opacity (layer));
       json_object_set_boolean_member (entry, "visible", gimp_item_get_visible (item));
       json_object_set_boolean_member (entry, "lockContent", gimp_item_get_lock_content (item));
+      json_object_set_boolean_member (entry, "hasAlpha", gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)));
       json_object_set_boolean_member (entry, "hasMask", mask != NULL);
       json_object_set_boolean_member (entry, "maskApplied", mask && gimp_layer_get_apply_mask (layer));
       json_object_set_boolean_member (entry, "showMask", mask && gimp_layer_get_show_mask (layer));
@@ -480,6 +552,103 @@ set_rect (JsonObject *object,
 }
 
 static void
+record_open_warning (Document    *doc,
+                     const gchar *message)
+{
+  JsonObject       *issue = json_object_new ();
+  const gchar      *classification = "approximate";
+  const gchar      *summary = "Some project data could not be restored";
+  const gchar      *discard = strstr (message, ") was discarded.");
+  const gchar      *link = strstr (message, "link layer \"");
+  g_autofree gchar *resource = NULL;
+  g_autofree gchar *label = NULL;
+  GimpLayer        *layer = NULL;
+  gboolean          faithful = FALSE;
+
+  /* xcf_load_effect reports the filter's display name and operation,
+   * but drops the node before the adapter can inspect its owner.
+   */
+  if (discard)
+    {
+      const gchar *op = g_strrstr_len (message, discard - message, " (");
+      const gchar *quote = strchr (message, '"');
+
+      if (op)
+        {
+          resource = g_strndup (op + 2, discard - op - 2);
+          if (quote && quote + 1 < op && op[-1] == '"')
+            label = g_strndup (quote + 1, op - quote - 2);
+        }
+      classification = "needs-resource";
+      summary = "An unavailable filter was discarded";
+    }
+  else if (link && strstr (link, "downgraded to a raster layer"))
+    {
+      const gchar *start = strchr (link, '"') + 1;
+      const gchar *end = strchr (start, '"');
+
+      if (end)
+        label = g_strndup (start, end - start);
+      classification = "appearance-only";
+      summary = "A linked layer was opened as raster pixels";
+      faithful = TRUE;
+    }
+  else if (strstr (message, "was discarded") || strstr (message, "not installed"))
+    {
+      const gchar *start = strstr (message, "gegl:");
+
+      if (start)
+        resource = g_strndup (start, strcspn (start, "'\" )\n"));
+      classification = "needs-resource";
+      summary = "A project resource was unavailable";
+    }
+  else if (strstr (message, "metadata") || strstr (message, "exif-data") ||
+           g_str_has_prefix (message, "Ignoring off-canvas"))
+    faithful = TRUE;
+
+  if (label)
+    {
+      GList *layers = gimp_image_get_layer_list (doc->image);
+      GList *iter;
+
+      /* A filter name can include its layer name. Require a unique
+       * whole-name match, leaving ambiguous owners unassigned.
+       */
+      for (iter = layers; iter; iter = iter->next)
+        {
+          const gchar *name = gimp_object_get_name (iter->data);
+          const gchar *match = name && *name ? strstr (label, name) : NULL;
+
+          if (match && (match == label || match[-1] == ' ') &&
+              (! match[strlen (name)] || match[strlen (name)] == ' '))
+            {
+              if (layer)
+                {
+                  layer = NULL;
+                  break;
+                }
+              layer = iter->data;
+            }
+        }
+      g_list_free (layers);
+    }
+  if (layer)
+    set_id (issue, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  else
+    json_object_set_null_member (issue, "layerId");
+  json_object_set_string_member (issue, "layerName", layer ? gimp_object_get_name (layer) : NULL);
+  json_object_set_string_member (issue, "resource", resource);
+  json_object_set_string_member (issue, "classification", classification);
+  json_object_set_string_member (issue, "summary", summary);
+  json_object_set_string_member (issue, "detail", message);
+  json_object_set_boolean_member (issue, "canDisplayFaithfully", faithful);
+  json_array_add_object_element (doc->issues, issue);
+  json_array_add_string_element (doc->open_warnings, message);
+  doc->faithful = doc->faithful && faithful;
+  doc->protected_open = TRUE;
+}
+
+static void
 snapshot (Request *r)
 {
   Document         *doc = r->doc;
@@ -490,10 +659,9 @@ snapshot (Request *r)
   GimpChannel      *mask = gimp_image_get_mask (image);
   gboolean          empty = gimp_channel_is_empty (mask);
   gint              x = 0, y = 0, w = 0, h = 0;
-  JsonArray        *warnings = json_array_new ();
+  JsonObject       *compatibility = json_object_new ();
   const gchar      *precision = NULL;
   gdouble           resolution_x, resolution_y;
-  guint             i;
 
   gimp_enum_get_value (GIMP_TYPE_PRECISION, gimp_image_get_precision (image),
                        NULL, &precision, NULL, NULL);
@@ -515,11 +683,17 @@ snapshot (Request *r)
   json_object_set_double_member (state, "resolutionY", resolution_y);
   json_object_set_string_member (state, "precision", precision);
   json_object_set_object_member (state, "colorProfile", snapshot_color_profile (image));
-  json_object_set_boolean_member (state, "dirty", gimp_image_is_dirty (image));
+  /* dirtyCount is GIMP's signed distance from the saved undo position.
+   * Content locks and filter visibility have never pushed protocol v1 undo.
+   * Keep them separate so they cannot cancel a negative undo distance.
+   */
+  json_object_set_boolean_member (state, "dirty", doc->metadata_dirty || gimp_image_is_dirty (image));
   json_object_set_int_member (state, "dirtyCount", GIMP_IMAGE_GET_PRIVATE (image)->dirty);
-  for (i = 0; i < doc->open_warnings->len; i++)
-    json_array_add_string_element (warnings, g_ptr_array_index (doc->open_warnings, i));
-  json_object_set_array_member (state, "warnings", warnings);
+  json_object_set_array_member (state, "warnings", json_array_ref (doc->open_warnings));
+  json_object_set_boolean_member (compatibility, "protectedOpen", doc->protected_open);
+  json_object_set_boolean_member (compatibility, "canDisplayFaithfully", doc->faithful);
+  json_object_set_array_member (compatibility, "issues", json_array_ref (doc->issues));
+  json_object_set_object_member (state, "compatibility", compatibility);
   snapshot_stack (history, gimp_image_get_undo_stack (image), FALSE);
   snapshot_stack (history, gimp_image_get_redo_stack (image), TRUE);
   json_object_set_object_member (state, "history", history);
@@ -573,6 +747,68 @@ finish_damage (Request *r,
     }
   cairo_region_destroy (region);
   json_object_set_array_member (r->data, "dirtyRegions", rects);
+}
+
+static gboolean
+sample_color (Request *r)
+{
+  JsonObject  *args = r->args;
+  GimpImage   *image = r->doc->image;
+  GimpLayer   *layer = NULL;
+  const gchar *scope = optional_string (args, "scope", "merged");
+  const gchar *precision = NULL;
+  gint64       x, y, radius = 0;
+  JsonArray   *rgba, *rgb8;
+  gfloat       document[4], srgb[4];
+  gint         bytes[4];
+  gboolean     outside = FALSE;
+  gchar        hex[8];
+  guint        i;
+
+  if (! get_int (args, "x", &x) || x < 0 || x >= gimp_image_get_width (image))
+    return invalid (r, "x");
+  if (! get_int (args, "y", &y) || y < 0 || y >= gimp_image_get_height (image))
+    return invalid (r, "y");
+  if (json_object_has_member (args, "radius") &&
+      (! get_int (args, "radius", &radius) || radius < 0 || radius > GIMP_NEXT_MAX_SAMPLE_RADIUS))
+    return invalid (r, "radius");
+  if (g_strcmp0 (scope, "layer") == 0)
+    {
+      layer = lookup_layer (r, "layerId");
+      if (! layer)
+        return FALSE;
+    }
+  else if (g_strcmp0 (scope, "merged") != 0)
+    return invalid (r, "scope");
+
+  gimp_next_sample_color (image, layer, x, y, radius, document, srgb);
+  rgba = json_array_new ();
+  rgb8 = json_array_new ();
+  for (i = 0; i < 4; i++)
+    {
+      /* Test the unbounded RGB result before display clipping. Ignore
+       * small matrix/TRC rounding errors and never test alpha for gamut.
+       */
+      if (i < 3 && (srgb[i] < -0.001f || srgb[i] > 1.001f))
+        outside = TRUE;
+      bytes[i] = round (255.0 * CLAMP (srgb[i], 0.0, 1.0));
+      json_array_add_double_element (rgba, document[i]);
+      json_array_add_int_element (rgb8, bytes[i]);
+    }
+  g_snprintf (hex, sizeof (hex), "#%02x%02x%02x", bytes[0], bytes[1], bytes[2]);
+  gimp_enum_get_value (GIMP_TYPE_PRECISION, gimp_image_get_precision (image),
+                       NULL, &precision, NULL, NULL);
+  json_object_set_int_member (r->data, "x", x);
+  json_object_set_int_member (r->data, "y", y);
+  json_object_set_string_member (r->data, "scope", scope);
+  json_object_set_int_member (r->data, "radius", radius);
+  json_object_set_array_member (r->data, "documentRgba", rgba);
+  json_object_set_array_member (r->data, "srgb8", rgb8);
+  json_object_set_string_member (r->data, "srgbHex", hex);
+  json_object_set_boolean_member (r->data, "outOfGamut", outside);
+  json_object_set_object_member (r->data, "profile", snapshot_color_profile (image));
+  json_object_set_string_member (r->data, "precision", precision);
+  return TRUE;
 }
 
 static gboolean
@@ -694,7 +930,8 @@ free_document (gpointer data)
   cancel_interaction (doc);
   /* gimp->images is weak. The last unref also disconnects the image there. */
   g_object_unref (doc->image);
-  g_ptr_array_unref (doc->open_warnings);
+  json_array_unref (doc->open_warnings);
+  json_array_unref (doc->issues);
   g_free (doc->name);
   g_free (doc->path);
   g_free (doc->id);
@@ -719,9 +956,11 @@ register_document (Request     *r,
   doc->id = g_strdup_printf ("doc-%" G_GUINT64_FORMAT, doc->incarnation);
   doc->name = g_path_get_basename (name);
   doc->path = g_strdup (has_file_path ? name : "");
-  doc->open_warnings = g_ptr_array_new_with_free_func (g_free);
+  doc->open_warnings = json_array_new ();
+  doc->issues = json_array_new ();
+  doc->faithful = TRUE;
   for (i = 0; i < gimp_next_session_get_warning_count (session); i++)
-    g_ptr_array_add (doc->open_warnings, g_strdup (gimp_next_session_get_warning (session, i)));
+    record_open_warning (doc, gimp_next_session_get_warning (session, i));
   gimp_next_session_clear_warnings (session);
 
   /* Drain the initial invalidation before recording the first edit. */
@@ -796,6 +1035,46 @@ create_document (Request *r)
 
   /* Save Copy checks the native image's file. A display name is never a path. */
   return register_document (r, image, name, FALSE);
+}
+
+static gboolean
+save_document (Request *r)
+{
+  Document    *doc = r->doc;
+  gboolean     save_as = json_object_has_member (r->args, "destPath");
+  const gchar *path = optional_string (r->args, "destPath", doc->path);
+  gint64       expected;
+  GError      *error = NULL;
+
+  if (! save_as && doc->protected_open)
+    return fail (r, "PROTECTED_DOCUMENT", "Save the converted project to a new file", "destPath");
+  if (! save_as && doc->imported)
+    return fail (r, "IMPORTED_DOCUMENT", "Choose an XCF destination for this import", "destPath");
+  if (! path || ! *path)
+    return invalid (r, "destPath");
+  if (json_object_has_member (r->args, "expectedRevision"))
+    {
+      if (! get_int (r->args, "expectedRevision", &expected))
+        return invalid (r, "expectedRevision");
+      if (expected < 0 || (guint64) expected != doc->revision)
+        return fail (r, "STALE_REVISION", "Document revision has changed", "expectedRevision");
+    }
+  if (! gimp_next_save_xcf (doc->image, path, doc->protected_open, &error))
+    return native_error (r, error, "destPath");
+  doc->metadata_dirty = FALSE;
+  if (save_as)
+    {
+      g_free (doc->path);
+      g_free (doc->name);
+      doc->path = g_strdup (path);
+      doc->name = g_path_get_basename (path);
+      doc->imported = FALSE;
+      doc->protected_open = FALSE;
+    }
+  json_object_set_string_member (r->data, "destPath", doc->path);
+  json_object_set_int_member (r->data, "savedRevision", doc->revision);
+  snapshot (r);
+  return TRUE;
 }
 
 static gboolean
@@ -952,6 +1231,15 @@ change_layer (Request   *r,
     return add_layer (r, layer);
   if (g_str_equal (r->command, "layer.delete"))
     gimp_image_remove_layer (r->doc->image, layer, TRUE, NULL);
+  else if (g_str_equal (r->command, "layer.addAlpha"))
+    {
+      if (GIMP_IS_GROUP_LAYER (layer))
+        return fail (r, "INVALID_TARGET", "Cannot add alpha to a layer group", "layerId");
+      if (gimp_item_is_content_locked (target, NULL))
+        return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
+    }
   else if (g_str_equal (r->command, "layer.rename"))
     {
       const gchar *name = get_string (r->args, "name");
@@ -1036,6 +1324,7 @@ change_layer (Request   *r,
       if (gimp_item_get_lock_content (target) == value)
         return TRUE;
       gimp_item_set_lock_content (target, value, FALSE);
+      r->doc->metadata_dirty = TRUE;
     }
   r->doc->revision++;
   return TRUE;
@@ -1218,17 +1507,31 @@ static gboolean
 paint_begin (Request   *r,
              GimpLayer *layer)
 {
-  GimpItem    *target = component (r, layer);
-  GimpCoords   coords;
-  gdouble      size, hardness;
-  gboolean     pressure;
-  const gchar *color = "#ff00ff";
-  GError      *error = NULL;
+  const gchar      *name = optional_string (r->args, "tool", "brush");
+  GimpNextPaintTool tool = GIMP_NEXT_BRUSH;
+  GimpItem         *target = component (r, layer);
+  GimpCoords        coords;
+  gdouble           size, hardness;
+  gboolean          pressure;
+  const gchar      *color = "#ff00ff";
+  GError           *error = NULL;
 
   if (! target)
     return FALSE;
   if (gimp_viewable_get_children (GIMP_VIEWABLE (target)))
     return fail (r, "INVALID_TARGET", "Cannot paint a layer group", "component");
+  if (g_strcmp0 (name, "pencil") == 0)
+    tool = GIMP_NEXT_PENCIL;
+  else if (g_strcmp0 (name, "eraser") == 0)
+    {
+      if (target == GIMP_ITEM (layer) && ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        return fail (r, "NO_ALPHA_CHANNEL",
+                     "Layer has no alpha channel; add an alpha channel before erasing to transparency",
+                     "layerId");
+      tool = GIMP_NEXT_ERASER;
+    }
+  else if (g_strcmp0 (name, "brush") != 0)
+    return invalid (r, "tool");
   if (! get_number (r->args, "brushSize", &size) ||
       ! get_number (r->args, "hardness", &hardness) ||
       ! get_bool (r->args, "pressureToOpacity", &pressure))
@@ -1238,9 +1541,9 @@ paint_begin (Request   *r,
   if (json_object_has_member (r->args, "colorHex"))
     color = get_string (r->args, "colorHex");
 
-  r->doc->paint = gimp_next_paint_begin_with_color (r->worker->session, r->doc->image,
-                                                    GIMP_DRAWABLE (target), size, hardness,
-                                                    pressure, color, &coords, &error);
+  r->doc->paint = gimp_next_paint_begin_tool (r->worker->session, r->doc->image,
+                                              GIMP_DRAWABLE (target), tool, size, hardness,
+                                              pressure, color, &coords, &error);
   if (! r->doc->paint)
     return native_error (r, error, "component");
   start_interaction (r, "strokeId", "stroke");
@@ -1302,38 +1605,91 @@ paint_command (Request *r)
   return TRUE;
 }
 
-static const gchar * const blur_props[] = { "std-dev-x", "std-dev-y" };
+static gboolean
+filter_values (Request          *r,
+               const FilterSpec *spec,
+               gboolean          begin,
+               FilterValues     *values)
+{
+  JsonNode   *node = json_object_get_member (r->args, "properties");
+  JsonObject *props = r->args;
+  guint       i, supplied = 0;
+
+  if (! spec)
+    return invalid (r, "operation");
+  if (node)
+    {
+      if (! JSON_NODE_HOLDS_OBJECT (node))
+        return invalid (r, "properties");
+      props = json_node_get_object (node);
+    }
+
+  values->count = 0;
+  for (i = 0; i < MAX_FILTER_PROPERTIES && spec->properties[i].key; i++)
+    {
+      const FilterProperty *prop = &spec->properties[i];
+      gdouble               value = prop->initial;
+
+      if (node && json_object_has_member (r->args, prop->key))
+        return invalid (r, prop->key);
+      if (json_object_has_member (props, prop->key))
+        {
+          if (! get_number (props, prop->key, &value) ||
+              value < prop->minimum || value > prop->maximum)
+            return invalid (r, prop->key);
+          supplied++;
+        }
+      else if (! begin)
+        continue; /* A partial update keeps the other node properties. */
+
+      values->names[values->count] = prop->name;
+      values->values[values->count++] = value;
+    }
+  if (! values->count || (node && supplied != json_object_get_size (props)))
+    return invalid (r, "properties");
+  return TRUE;
+}
 
 static gboolean
-blur_values (Request *r,
-             gdouble *values)
+update_filter (Request            *r,
+               GimpDrawableFilter *filter,
+               gboolean            preview)
 {
-  if (! get_number (r->args, "stdDevX", &values[0]))
-    return invalid (r, "stdDevX");
-  if (! get_number (r->args, "stdDevY", &values[1]))
-    return invalid (r, "stdDevY");
-  return TRUE;
+  GeglNode         *node = gimp_drawable_filter_get_operation (filter);
+  const FilterSpec *spec = filter_spec (gegl_node_get_operation (node));
+  FilterValues      props;
+  GError           *error = NULL;
+  gboolean          ok;
+
+  if (! filter_values (r, spec, FALSE, &props))
+    return FALSE;
+  if (preview)
+    ok = gimp_next_filter_preview_update_doubles (filter, props.names, props.values,
+                                                  props.count, &error);
+  else
+    ok = gimp_next_filter_revise_doubles (filter, props.names, props.values,
+                                          props.count, &error);
+  return ok || native_error (r, error, preview ? "previewId" : "filterId");
 }
 
 static gboolean
 preview_begin (Request      *r,
                GimpDrawable *drawable)
 {
-  const gchar *op = get_string (r->args, "operation");
-  const gchar *name = get_string (r->args, "name");
-  gdouble      values[2];
-  GError      *error = NULL;
+  const FilterSpec *spec = filter_spec (get_string (r->args, "operation"));
+  const gchar      *name;
+  FilterValues      props;
+  GError           *error = NULL;
 
-  if (! op || ! *op)
-    return invalid (r, "operation");
-  if (! name && json_object_has_member (r->args, "name"))
-    return invalid (r, "name");
-  if (! blur_values (r, values))
+  if (! filter_values (r, spec, TRUE, &props))
     return FALSE;
+  name = optional_string (r->args, "name", spec->label);
+  if (! name)
+    return invalid (r, "name");
 
   r->doc->preview = gimp_next_filter_preview_begin (r->worker->session, drawable,
-                                                   op, name, blur_props, values,
-                                                   G_N_ELEMENTS (blur_props), &error);
+                                                    spec->operation, name, props.names,
+                                                    props.values, props.count, &error);
   if (! r->doc->preview)
     return native_error (r, error, "operation");
 
@@ -1351,16 +1707,7 @@ preview_command (Request *r)
   if (! check_interaction (r, "previewId", doc->preview != NULL))
     return FALSE;
   if (g_str_equal (r->command, "filter.previewUpdate"))
-    {
-      gdouble  values[2];
-      GError  *error = NULL;
-
-      if (! blur_values (r, values))
-        return FALSE;
-      if (! gimp_next_filter_preview_update_doubles (doc->preview, blur_props, values,
-                                                     G_N_ELEMENTS (blur_props), &error))
-        return native_error (r, error, "previewId");
-    }
+    return update_filter (r, doc->preview, TRUE);
   else if (g_str_equal (r->command, "filter.previewAbort"))
     {
       cancel_interaction (doc);
@@ -1411,19 +1758,11 @@ change_filter (Request      *r,
        * Use the same active/update path as the native filter editor.
        */
       gimp_filter_set_active (GIMP_FILTER (filter), visible);
+      r->doc->metadata_dirty = TRUE;
       gimp_drawable_update (drawable, 0, 0, -1, -1);
     }
-  else
-    {
-      gdouble  values[2];
-      GError  *error = NULL;
-
-      if (! blur_values (r, values))
-        return FALSE;
-      if (! gimp_next_filter_revise_doubles (filter, blur_props, values,
-                                             G_N_ELEMENTS (blur_props), &error))
-        return native_error (r, error, "filterId");
-    }
+  else if (! update_filter (r, filter, FALSE))
+    return FALSE;
   r->doc->revision++;
   return TRUE;
 }
@@ -1681,6 +2020,31 @@ change_selection (Request *r)
 }
 
 static gboolean
+crop_image (Request *r)
+{
+  JsonObject *args = r->args;
+  GimpImage  *image = r->doc->image;
+  gint64      x, y, w, h;
+  gboolean    trim = FALSE;
+
+  if (! get_int (args, "x", &x) || x < 0 || x >= gimp_image_get_width (image))
+    return invalid (r, "x");
+  if (! get_int (args, "y", &y) || y < 0 || y >= gimp_image_get_height (image))
+    return invalid (r, "y");
+  if (! get_int (args, "width", &w) || w < 1 || w > gimp_image_get_width (image) - x)
+    return invalid (r, "width");
+  if (! get_int (args, "height", &h) || h < 1 || h > gimp_image_get_height (image) - y)
+    return invalid (r, "height");
+  if (json_object_has_member (args, "deletePixels") && ! get_bool (args, "deletePixels", &trim))
+    return invalid (r, "deletePixels");
+
+  gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
+                   x, y, w, h, trim);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
 resize_canvas (Request *r)
 {
   JsonObject *args = r->args;
@@ -1725,7 +2089,7 @@ mutate (Request *r)
   {
     "layer.setVisibility", "layer.setLockContent", "layer.duplicate", "layer.delete",
     "layer.rename", "layer.reorder", "layer.setMode", "layer.translate",
-    "layer.alignCenter", "text.update", "select.maskBackground",
+    "layer.alignCenter", "layer.addAlpha", "text.update", "select.maskBackground",
     "mask.add", "mask.delete", "mask.setShow", "mask.setDisabled",
     "opacity.begin", "paint.begin", "filter.previewBegin", "filter.revise",
     "filter.setVisible", "filter.remove", NULL
@@ -1761,6 +2125,8 @@ mutate (Request *r)
     return change_text (r, NULL);
   if (g_str_equal (cmd, "image.resizeCanvas"))
     return resize_canvas (r);
+  if (g_str_equal (cmd, "image.crop"))
+    return crop_image (r);
   if (g_str_has_prefix (cmd, "select.") && ! g_str_equal (cmd, "select.maskBackground"))
     return change_selection (r);
 
@@ -1852,14 +2218,19 @@ dispatch (Request    *r,
     }
   if (g_str_equal (r->command, "projection.readRect"))
     return read_rect (r);
+  if (g_str_equal (r->command, "color.sample"))
+    return sample_color (r);
   if (g_str_equal (r->command, "layer.thumbnail"))
     return read_thumbnail (r);
-  if (g_str_equal (r->command, "document.saveCopy") ||
+  if (g_str_equal (r->command, "document.save") ||
+      g_str_equal (r->command, "document.saveCopy") ||
       g_str_equal (r->command, "document.exportImage") ||
       g_str_equal (r->command, "image.setResolution"))
     {
       if (r->doc->interaction)
         return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
+      if (g_str_equal (r->command, "document.save"))
+        return save_document (r);
       if (g_str_equal (r->command, "document.exportImage"))
         return export_image (r);
       if (g_str_equal (r->command, "image.setResolution"))
@@ -2134,6 +2505,10 @@ main (int    argc,
 
   g_setenv ("GIMP3_DATADIR", M1_SOURCE_ROOT "/data", FALSE);
   g_setenv ("GIMP3_SYSCONFDIR", M1_SOURCE_ROOT "/etc", FALSE);
+  /* Select GimpColorTransform's LCMS backend before GEGL starts threads.
+   * Its unoptimized float path preserves excursions beyond the sRGB gamut.
+   */
+  g_setenv ("GIMP_COLOR_TRANSFORM_DISABLE_BABL", "1", FALSE);
   cache = g_build_filename (dir, ".cache", NULL);
   g_setenv ("XDG_CACHE_HOME", cache, TRUE);
 

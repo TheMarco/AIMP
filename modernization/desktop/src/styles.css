@@ -1357,3 +1357,78 @@ input[type="range"]::-moz-range-thumb {
   background: var(--surface-selected);
   border: 1px solid var(--accent-focus);
 }
+
+/* M4 Alpha Tools, W5 Recovery Comparison, W6 Grouped Compatibility & Diagnostics */
+.protected-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 208, 134, 0.16);
+  border: 1px solid var(--ink-warning);
+  color: var(--ink-warning);
+}
+
+.sample-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.sample-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+}
+
+.gamut-warn {
+  font-size: 11px;
+  color: var(--ink-warning);
+  font-weight: 600;
+}
+
+.compat-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.compat-group {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+}
+
+.compat-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.recovery-ext-warn {
+  font-size: 11px;
+  color: var(--ink-warning);
+  margin-top: 2px;
+}
+
+.diag-pre {
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px;
+  margin: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-window);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}

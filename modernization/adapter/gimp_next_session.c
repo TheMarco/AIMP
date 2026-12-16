@@ -39,8 +39,10 @@
 #include "file/file-open.h"
 #include "gegl/gimp-gegl.h"
 #include "gegl/gimp-gegl-utils.h"
+#include "paint/gimperaser.h"
 #include "paint/gimppaintbrush.h"
 #include "paint/gimppaintoptions.h"
+#include "paint/gimppencil.h"
 #include "pdb/gimppdb.h"
 #include "plug-in/gimppluginprocedure.h"
 #include "xcf/xcf-private.h"
@@ -458,7 +460,12 @@ gimp_next_import_image (GimpNextSession  *session,
     return NULL;
   gimp_image_undo_disable (image);
   gimp_image_set_imported_file (image, file);
-  layer = gimp_next_new_layer (image, *name ? name : "Illustration", "transparent");
+  /* Preserve the decoder's alpha model, including RGB-only imports. */
+  layer = gimp_layer_new (image, bounds.width, bounds.height,
+                          gimp_image_get_layer_format (image,
+                            babl_format_has_alpha (gegl_buffer_get_format (buffer))),
+                          *name ? name : "Illustration", 1.0,
+                          gimp_image_get_default_new_layer_mode (image));
   if (layer)
     gegl_buffer_copy (buffer, &bounds, GEGL_ABYSS_NONE,
                       gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)), NULL);
@@ -506,13 +513,19 @@ check_copy_path (GFile      *file,
     {
       g_autoptr (GFileInfo) original = g_file_query_info (source, G_FILE_ATTRIBUTE_ID_FILE,
                                                          G_FILE_QUERY_INFO_NONE, NULL, NULL);
-      const gchar          *id = g_file_info_get_attribute_string (info, G_FILE_ATTRIBUTE_ID_FILE);
+      g_autoptr (GFileInfo) linked = NULL;
+      const gchar          *id;
+
+      if (g_file_info_get_file_type (info) == G_FILE_TYPE_SYMBOLIC_LINK)
+        linked = g_file_query_info (file, G_FILE_ATTRIBUTE_ID_FILE,
+                                    G_FILE_QUERY_INFO_NONE, NULL, NULL);
+      id = g_file_info_get_attribute_string (linked ? linked : info, G_FILE_ATTRIBUTE_ID_FILE);
 
       if (original && id &&
           g_strcmp0 (id, g_file_info_get_attribute_string (original, G_FILE_ATTRIBUTE_ID_FILE)) == 0)
         {
-          g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                               "Save Copy requires a different destination");
+          g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE,
+                               "Choose a different destination from the source file");
           return FALSE;
         }
     }
@@ -588,12 +601,13 @@ static gboolean write_raster_copy (GimpImage           *image,
                                     GError             **error);
 
 static gboolean
-save_copy (GimpImage           *image,
-           const gchar         *dest_path,
-           const RasterExport  *options,
-           GError             **error)
+write_atomic (GimpImage           *image,
+              const gchar         *dest_path,
+              const RasterExport  *options,
+              gboolean             replace_project,
+              GError             **error)
 {
-  GFile                    *source = gimp_image_get_file (image);
+  GFile                    *source = replace_project ? NULL : gimp_image_get_file (image);
   g_autoptr (GFile)         file = g_file_new_for_path (dest_path);
   g_autoptr (GFile)         parent = g_file_get_parent (file);
   g_autoptr (GFile)         stage = NULL;
@@ -604,10 +618,16 @@ save_copy (GimpImage           *image,
 
   if (! source)
     source = gimp_image_get_imported_file (image);
-  if (! parent || (source && g_file_equal (file, source)))
+  if (! parent)
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                           "Save Copy requires a different destination");
+                           "Invalid destination");
+      return FALSE;
+    }
+  if (source && g_file_equal (file, source))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE,
+                           "Choose a different destination from the source file");
       return FALSE;
     }
   if (! check_copy_path (parent, G_FILE_TYPE_DIRECTORY, NULL, error) ||
@@ -652,7 +672,27 @@ gimp_next_save_xcf_copy (GimpNextSession  *session,
                          const gchar      *dest_path,
                          GError          **error)
 {
-  return save_copy (image, dest_path, NULL, error);
+  return write_atomic (image, dest_path, NULL, FALSE, error);
+}
+
+gboolean
+gimp_next_save_xcf (GimpImage    *image,
+                    const gchar  *dest_path,
+                    gboolean      protected_open,
+                    GError      **error)
+{
+  g_autoptr (GFile) file = g_file_new_for_path (dest_path);
+
+  if (! write_atomic (image, dest_path, NULL, ! protected_open, error))
+    return FALSE;
+
+  /* Publish the new association and clean point only after replacement.
+   * The imported raster is never an eligible in-place save target.
+   */
+  gimp_image_set_imported_file (image, NULL);
+  gimp_image_set_file (image, file);
+  gimp_image_clean_all (image);
+  return TRUE;
 }
 
 gboolean
@@ -667,7 +707,7 @@ gimp_next_export_image (GimpImage    *image,
 {
   RasterExport options = { format, quality, matte_hex, bit_depth, bytes };
 
-  return save_copy (image, dest_path, &options, error);
+  return write_atomic (image, dest_path, &options, FALSE, error);
 }
 
 GimpLayer *
@@ -758,8 +798,35 @@ gimp_next_paint_begin_with_color (GimpNextSession   *session,
                                   const GimpCoords  *first_coords,
                                   GError           **error)
 {
+  return gimp_next_paint_begin_tool (session, image, drawable, GIMP_NEXT_BRUSH,
+                                     brush_size, hardness, pressure_to_opacity,
+                                     color_hex, first_coords, error);
+}
+
+static void
+align_pencil (GimpCoords *coords)
+{
+  coords->x = floor (coords->x) + 0.5;
+  coords->y = floor (coords->y) + 0.5;
+}
+
+GimpNextPaint *
+gimp_next_paint_begin_tool (GimpNextSession   *session,
+                            GimpImage         *image,
+                            GimpDrawable      *drawable,
+                            GimpNextPaintTool  tool,
+                            gdouble            brush_size,
+                            gdouble            hardness,
+                            gboolean           pressure_to_opacity,
+                            const gchar       *color_hex,
+                            const GimpCoords  *first_coords,
+                            GError           **error)
+{
   GimpNextPaint *tx;
   GimpPaintInfo *info;
+  GimpCoords     start;
+  const gchar   *identifier = "gimp-paintbrush";
+  const gchar   *label = "Pressure stroke";
   GimpContext   *context;
   GimpData      *brush;
   GimpDynamics  *dynamics;
@@ -795,18 +862,32 @@ gimp_next_paint_begin_with_color (GimpNextSession   *session,
       return NULL;
     }
 
+  start = *first_coords;
+  if (tool == GIMP_NEXT_PENCIL)
+    {
+      identifier = "gimp-pencil";
+      label = "Pencil";
+      hardness = 1.0;
+      align_pencil (&start);
+    }
+  else if (tool == GIMP_NEXT_ERASER)
+    {
+      identifier = "gimp-eraser";
+      label = "Eraser";
+    }
   info = GIMP_PAINT_INFO (gimp_container_get_child_by_name (session->gimp->paint_info_list,
-                                                            "gimp-paintbrush"));
+                                                            identifier));
   if (! info)
     {
-      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
-                           "Paintbrush is not registered");
+      g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                   "Paint tool %s is not registered", identifier);
       return NULL;
     }
 
   tx = g_new0 (GimpNextPaint, 1);
   tx->drawables = g_list_prepend (NULL, g_object_ref (drawable));
-  tx->core = g_object_new (GIMP_TYPE_PAINTBRUSH, "undo-desc", "Pressure stroke", NULL);
+  /* Use the registered core and its matching options subclass together. */
+  tx->core = g_object_new (info->paint_type, "undo-desc", label, NULL);
   tx->options = gimp_paint_options_new (info);
   context = GIMP_CONTEXT (tx->options);
 
@@ -816,8 +897,17 @@ gimp_next_paint_begin_with_color (GimpNextSession   *session,
   dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "M1 pressure"));
   g_object_set (gimp_dynamics_get_output (dynamics, GIMP_DYNAMICS_OUTPUT_OPACITY),
                 "use-pressure", pressure_to_opacity, "use-random", FALSE, NULL);
-  color = gegl_color_new (color_hex);
-  gimp_context_set_foreground (context, color);
+  if (GIMP_IS_ERASER (tx->core))
+    {
+      /* GimpEraser uses ERASE on RGBA, background paint on a mask. */
+      color = gegl_color_new ("black");
+      gimp_context_set_background (context, color);
+    }
+  else
+    {
+      color = gegl_color_new (color_hex);
+      gimp_context_set_foreground (context, color);
+    }
   gimp_context_set_opacity (context, 1.0);
   gimp_context_set_paint_mode (context, GIMP_LAYER_MODE_NORMAL);
   gimp_context_set_brush (context, GIMP_BRUSH (brush));
@@ -837,13 +927,13 @@ gimp_next_paint_begin_with_color (GimpNextSession   *session,
   g_object_unref (dynamics);
 
   if (! gimp_paint_core_start (tx->core, tx->drawables, tx->options,
-                               first_coords, error))
+                               &start, error))
     {
       paint_free (tx);
       return NULL;
     }
 
-  tx->core->last_coords = *first_coords;
+  tx->core->last_coords = start;
   tx->core->distance = 0.0;
   tx->core->pixel_dist = 0.0;
   gimp_paint_core_paint (tx->core, tx->drawables, tx->options, GIMP_PAINT_STATE_INIT, 0);
@@ -856,8 +946,12 @@ gimp_next_paint_append (GimpNextPaint    *tx,
                         const GimpCoords *coords,
                         guint32           time_ms)
 {
+  GimpCoords point = *coords;
+
+  if (GIMP_IS_PENCIL (tx->core))
+    align_pencil (&point);
   tx->time = time_ms;
-  gimp_paint_core_interpolate (tx->core, tx->drawables, tx->options, coords, time_ms);
+  gimp_paint_core_interpolate (tx->core, tx->drawables, tx->options, &point, time_ms);
 }
 
 static void
@@ -1151,7 +1245,9 @@ get_display_srgb_transform (GimpImage   *image,
 
   transform = gimp_color_transform_new (src, src_format, dst, dst_format,
                                         GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC,
-                                        GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION);
+                                        GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION |
+                                        (dst_format == babl_format ("R'G'B'A float") ?
+                                         GIMP_COLOR_TRANSFORM_FLAGS_NOOPTIMIZE : 0));
   g_object_unref (dst);
   if (! transform)
     return NULL;
@@ -1165,20 +1261,12 @@ get_display_srgb_transform (GimpImage   *image,
   return transform;
 }
 
-static GeglBuffer *
-export_projection (GimpImage *image,
-                   gint       bit_depth)
+static GList *
+hide_inspected_masks (GimpImage *image)
 {
-  GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
-  GeglRectangle       rect = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
-  const Babl         *format = babl_format (bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8");
-  GimpColorTransform *transform = get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
-                                                             format);
-  GeglBuffer         *pixels = gegl_buffer_new (&rect, format);
-  GeglBuffer         *source;
-  GList              *layers = gimp_image_get_layer_list (image);
-  GList              *shown = NULL;
-  GList              *iter;
+  GList *layers = gimp_image_get_layer_list (image);
+  GList *shown = NULL;
+  GList *iter;
 
   /* Mask inspection changes the projection. Suppress it only for the
    * synchronous copy, including on nested layers, without pushing undo.
@@ -1190,6 +1278,32 @@ export_projection (GimpImage *image,
         gimp_layer_set_show_mask (iter->data, FALSE, FALSE);
       }
   g_list_free (layers);
+  return shown;
+}
+
+static void
+restore_inspected_masks (GList *shown)
+{
+  GList *iter;
+
+  for (iter = shown; iter; iter = iter->next)
+    gimp_layer_set_show_mask (iter->data, TRUE, FALSE);
+  g_list_free (shown);
+}
+
+static GeglBuffer *
+export_projection (GimpImage *image,
+                   gint       bit_depth)
+{
+  GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
+  GeglRectangle       rect = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
+  const Babl         *format = babl_format (bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8");
+  GimpColorTransform *transform = get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
+                                                             format);
+  GeglBuffer         *pixels = gegl_buffer_new (&rect, format);
+  GeglBuffer         *source;
+  GList              *shown = hide_inspected_masks (image);
+
   gimp_image_flush (image);
   gimp_pickable_flush (projection);
   source = gimp_pickable_get_buffer (projection);
@@ -1198,10 +1312,81 @@ export_projection (GimpImage *image,
   else
     gegl_buffer_copy (source, &rect, GEGL_ABYSS_NONE, pixels, &rect);
 
-  for (iter = shown; iter; iter = iter->next)
-    gimp_layer_set_show_mask (iter->data, TRUE, FALSE);
-  g_list_free (shown);
+  restore_inspected_masks (shown);
   return pixels;
+}
+
+void
+gimp_next_sample_color (GimpImage *image,
+                        GimpLayer *layer,
+                        gint       x,
+                        gint       y,
+                        gint       radius,
+                        gfloat     document[4],
+                        gfloat     srgb[4])
+{
+  const Babl         *format = babl_format ("R'G'B'A float");
+  GimpColorTransform *transform;
+  GList              *shown = NULL;
+  GeglBuffer         *source;
+  GeglRectangle       rect;
+  gint                size = 2 * radius + 1;
+  gdouble             sum[4] = { 0 };
+  gfloat              pixels[2 * GIMP_NEXT_MAX_SAMPLE_RADIUS + 1]
+                            [2 * GIMP_NEXT_MAX_SAMPLE_RADIUS + 1][4];
+  gint                i, j, k;
+
+  g_return_if_fail (radius >= 0 && radius <= GIMP_NEXT_MAX_SAMPLE_RADIUS);
+  gegl_rectangle_intersect (&rect, GEGL_RECTANGLE (x - radius, y - radius, size, size),
+                            GEGL_RECTANGLE (0, 0, gimp_image_get_width (image),
+                                            gimp_image_get_height (image)));
+  if (layer)
+    {
+      GimpItem *item = GIMP_ITEM (layer);
+      gint      dx, dy;
+
+      gimp_item_get_offset (item, &dx, &dy);
+      if (x < dx || y < dy || x - dx >= gimp_item_get_width (item) ||
+          y - dy >= gimp_item_get_height (item))
+        {
+          memset (document, 0, 4 * sizeof (gfloat));
+          memset (srgb, 0, 4 * sizeof (gfloat));
+          return;
+        }
+      rect.x -= dx;
+      rect.y -= dy;
+      source = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+      gegl_rectangle_intersect (&rect, &rect, gegl_buffer_get_extent (source));
+    }
+  else
+    {
+      GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
+
+      shown = hide_inspected_masks (image);
+      gimp_image_flush (image);
+      gimp_pickable_flush (projection);
+      source = gimp_pickable_get_buffer (projection);
+    }
+
+  /* Keep the source space through averaging. A bare babl format would
+   * convert to sRGB on read. Bypass GEGL's stale single-pixel fast path.
+   */
+  gegl_buffer_get (source, GEGL_RECTANGLE (rect.x, rect.y, MAX (rect.width, 2), rect.height),
+                   1.0, babl_format_with_space ("R'G'B'A float", gegl_buffer_get_format (source)),
+                   pixels, sizeof (pixels[0]), GEGL_ABYSS_NONE);
+  restore_inspected_masks (shown);
+  for (i = 0; i < rect.height; i++)
+    for (j = 0; j < rect.width; j++)
+      for (k = 0; k < 4; k++)
+        sum[k] += pixels[i][j][k];
+  for (k = 0; k < 4; k++)
+    document[k] = sum[k] / (rect.width * rect.height);
+
+  transform = get_display_srgb_transform (image, format, format);
+  if (transform)
+    gimp_color_transform_process_pixels (transform, format, document, format, srgb, 1);
+  else
+    memcpy (srgb, document, 4 * sizeof (gfloat));
 }
 
 static void
@@ -1347,7 +1532,13 @@ gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
       g_autofree guchar *work_buf = g_malloc ((gsize) work_stride * rect->height);
       gint               y;
 
-      read_projection_pixels (image, projection, rect, scale, work_format, work_buf, work_stride);
+      /* Keep the working space intact until the explicit ICC transform,
+       * just as in the full-precision sampler.
+       */
+      read_projection_pixels (image, projection, rect, scale,
+                              babl_format_with_space ("R'G'B'A float",
+                                                      gimp_image_get_layer_format (image, TRUE)),
+                              work_buf, work_stride);
       for (y = 0; y < rect->height; y++)
         gimp_color_transform_process_pixels (transform,
                                              work_format,

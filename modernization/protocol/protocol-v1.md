@@ -61,7 +61,7 @@ Error:
 }
 ```
 
-Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
+Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`, `IMPORTED_DOCUMENT`, `INVALID_TARGET`, `STALE_INCARNATION`, `STALE_REVISION`, `STALE_INTERACTION`, `STALE_SESSION`, `INVALID_ARGUMENT`, `INVALID_JSON`, `BUSY_INTERACTION`, `FRAME_TOO_LARGE`, `UNSUPPORTED_PROTOCOL`, `UNKNOWN_COMMAND`, `FAILED`.
 
 ## Snapshot Schema
 
@@ -94,6 +94,11 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
   "dirty": false,
   "dirtyCount": 0,
   "warnings": [],
+  "compatibility": {
+    "protectedOpen": false,
+    "canDisplayFaithfully": true,
+    "issues": []
+  },
   "history": {
     "canUndo": false,
     "undoLabel": null,
@@ -115,6 +120,7 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
       "opacity": 0.85,
       "visible": true,
       "lockContent": false,
+      "hasAlpha": true,
       "hasMask": true,
       "maskId": "mask-5",
       "maskLockContent": false,
@@ -142,7 +148,7 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 - `dirtyRegions` is an array of `{"x": int, "y": int, "width": int, "height": int}` in image coordinates captured from `GimpProjection::update` during the command.
 - Editable text layers (`kind: "text"`) include `"text": { "content": string, "font": string, "fontSize": number, "colorHex": "#rrggbb" }`.
 
-## Supported Commands (M1.3 + M2 + M3: 51 Commands)
+## Supported Commands (M1.3 + M2 + M3 + M4: 55 Commands)
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
@@ -152,10 +158,13 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 | `document.importImage` | `{ path }` (`.png`, `.jpg`/`.jpeg`, `.webp` via in-process GEGL) | `{ document, incarnation, revision, snapshot }` (`snapshot.imported: true`, `snapshot.path: ""`) |
 | `document.exportImage` | `{ destPath, format: "png"\|"jpeg"\|"webp", quality?, matteHex?, bitDepth? }` | `{ destPath, format, width, height, resolutionX, resolutionY, hasAlpha, bytes }` (atomic sibling temp + `fsync`, PNG `pHYs` DPI chunk, view overlays excluded, dirty/undo unchanged) |
 | `document.snapshot` | `{}` | `{ snapshot }` |
+| `document.save` | `{ destPath?, expectedRevision? }` | `{ destPath, savedRevision, snapshot }` (atomic sibling temp + `fsync`; blocks `PROTECTED_DOCUMENT` and `IMPORTED_DOCUMENT` without explicit new `destPath`; clears `dirty` for saved state) |
 | `document.saveCopy` | `{ destPath }` | `{ destPath, snapshot }` |
 | `document.close` | `{}` | `{ closed: true }` |
 | `image.setResolution` | `{ resolutionX, resolutionY }` (`1..=2400`) | `{ snapshot }` (pixels untouched) |
 | `image.resizeCanvas` | `{ width, height, offsetX?, offsetY? }` (centers existing content if offsets omitted) | `{ snapshot, dirtyRegions }` |
+| `image.crop` | `{ x, y, width, height, deletePixels?: bool }` (`deletePixels` defaults `false` = non-destructive canvas crop) | `{ snapshot, dirtyRegions }` |
+| `color.sample` | `{ x, y, scope?: "merged"\|"layer", layerId?, radius? }` (`0..=10`) | `{ x, y, scope, radius, documentRgba, srgb8, srgbHex, outOfGamut, profile, precision }` (authoritative pre-quantization pixels, excludes view overlays) |
 | `layer.create` | `{ name?, kind?: "layer"\|"group", fill?: "transparent"\|"white"\|"black", parentId?, position? }` | `{ layerId, snapshot, dirtyRegions }` |
 | `layer.duplicate` | `{ layerId }` | `{ layerId, snapshot, dirtyRegions }` |
 | `layer.delete` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
@@ -164,6 +173,7 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 | `layer.setMode` | `{ layerId, mode }` | `{ snapshot, dirtyRegions }` |
 | `layer.translate` | `{ layerId, dx, dy }` | `{ snapshot, dirtyRegions }` |
 | `layer.alignCenter` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
+| `layer.addAlpha` | `{ layerId }` | `{ snapshot, dirtyRegions }` |
 | `layer.setVisibility` | `{ layerId, visible }` | `{ snapshot, dirtyRegions }` |
 | `layer.setLockContent` | `{ layerId, component: "layer"\|"mask", locked }` | `{ snapshot, dirtyRegions }` |
 | `layer.thumbnail` | `{ layerId, component: "layer"\|"mask", maxSize? }` | `{ layerId, component, width, height, stride, format: "RGBA8", revision }` + **raw RGBA8 binary payload** |
@@ -183,15 +193,15 @@ Standard error codes: `TARGET_LOCKED`, `INVALID_TARGET`, `STALE_INCARNATION`, `S
 | `opacity.update` | `{ gestureId, opacity }` | `{ gestureId, opacity, dirtyRegions }` |
 | `opacity.cancel` | `{ gestureId }` | `{ gestureId, canceled: true, snapshot, dirtyRegions }` |
 | `opacity.commit` | `{ gestureId }` | `{ gestureId, committed: bool, snapshot, dirtyRegions }` |
-| `paint.begin` | `{ layerId, component: "layer"\|"mask", brushSize, hardness, pressureToOpacity, colorHex?, coords: { x, y, pressure, xtilt?, ytilt? } }` | `{ strokeId, dirtyRegions }` |
+| `paint.begin` | `{ tool?: "brush"\|"eraser"\|"pencil", layerId, component: "layer"\|"mask", brushSize, hardness, pressureToOpacity, colorHex?, coords: { x, y, pressure, xtilt?, ytilt? } }` | `{ strokeId, dirtyRegions }` (`eraser` on layer without alpha returns `NO_ALPHA_CHANNEL`) |
 | `paint.append` | `{ strokeId, points: [{ x, y, pressure, xtilt?, ytilt?, timeMs }] }` | `{ strokeId, dirtyRegions }` |
 | `paint.cancel` | `{ strokeId }` | `{ strokeId, canceled: true, snapshot, dirtyRegions }` |
 | `paint.commit` | `{ strokeId }` | `{ strokeId, committed: true, snapshot, dirtyRegions }` |
-| `filter.previewBegin` | `{ layerId, operation, name?, stdDevX, stdDevY }` | `{ previewId, dirtyRegions }` |
-| `filter.previewUpdate` | `{ previewId, stdDevX, stdDevY }` | `{ previewId, dirtyRegions }` |
+| `filter.previewBegin` | `{ layerId, operation: "gegl:gaussian-blur"\|"gegl:exposure"\|"gegl:levels"\|"gegl:unsharp-mask", name?, properties? }` | `{ previewId, dirtyRegions }` |
+| `filter.previewUpdate` | `{ previewId, properties? }` | `{ previewId, dirtyRegions }` |
 | `filter.previewAbort` | `{ previewId }` | `{ previewId, aborted: true, snapshot, dirtyRegions }` |
 | `filter.commitLive` | `{ previewId }` | `{ previewId, filterId, snapshot, dirtyRegions }` |
-| `filter.revise` | `{ layerId, filterId, stdDevX, stdDevY }` | `{ filterId, snapshot, dirtyRegions }` |
+| `filter.revise` | `{ layerId, filterId, properties? }` | `{ filterId, snapshot, dirtyRegions }` |
 | `filter.setVisible` | `{ layerId, filterId, visible }` | `{ filterId, snapshot, dirtyRegions }` |
 | `filter.remove` | `{ layerId, filterId }` | `{ filterId, snapshot, dirtyRegions }` |
 | `history.undo` | `{}` | `{ snapshot, dirtyRegions }` |
