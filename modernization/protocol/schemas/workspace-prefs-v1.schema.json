@@ -8,6 +8,14 @@
     "schemaVersion": { "type": "integer", "minimum": 1, "default": 1 },
     "theme": { "type": "string", "enum": ["dark", "light", "system"], "default": "dark" },
     "locale": { "type": "string", "enum": ["system", "en", "es", "de"], "default": "system" },
+    "workspacePreset": {
+      "type": "string",
+      "enum": ["essentials", "photography", "design", "illustration", "retouching", "advanced"],
+      "default": "essentials"
+    },
+    "density": { "type": "string", "enum": ["comfortable", "compact"], "default": "comfortable" },
+    "layoutLocked": { "type": "boolean", "default": false },
+    "autoExpandLayer": { "type": "boolean", "default": true },
     "inspectorWidth": { "type": "integer", "minimum": 260, "maximum": 480, "default": 320 },
     "propertiesSplitPct": { "type": "integer", "minimum": 22, "maximum": 72, "default": 48 },
     "recentEnabled": { "type": "boolean", "default": true },

@@ -19,6 +19,10 @@ export interface FilterProperties {
   stdDev?: number;
   scale?: number;
   threshold?: number;
+  x?: number;
+  y?: number;
+  radius?: number;
+  opacity?: number;
   channel?: "value" | "red" | "green" | "blue" | "alpha";
   points?: Array<[number, number]>;
   [key: string]: unknown;
@@ -29,7 +33,30 @@ export type SupportedFilterOp =
   | "gegl:exposure"
   | "gegl:levels"
   | "gegl:unsharp-mask"
+  | "gegl:dropshadow"
   | "gimp:curves";
+
+export type ShapeKind = "rect" | "rounded-rect" | "ellipse" | "line" | "arrow";
+
+export type AlignMode =
+  | "left"
+  | "centerH"
+  | "right"
+  | "top"
+  | "centerV"
+  | "bottom"
+  | "distributeH"
+  | "distributeV";
+
+export type WorkspacePreset =
+  | "essentials"
+  | "photography"
+  | "design"
+  | "illustration"
+  | "retouching"
+  | "advanced";
+
+export type UiDensity = "comfortable" | "compact";
 
 export interface LayerLinkInfo {
   path: string;
@@ -253,6 +280,13 @@ export interface LayerTextInfo {
   font: string;
   fontSize: number;
   colorHex: string;
+  lineSpacing?: number;
+  letterSpacing?: number;
+  justify?: "left" | "center" | "right" | "fill";
+  boxMode?: "dynamic" | "fixed";
+  boxWidth?: number;
+  boxHeight?: number;
+  hasMarkup?: boolean;
 }
 
 export interface LayerNode {
@@ -399,6 +433,10 @@ export interface WorkspacePrefs {
   schemaVersion?: number;
   theme: "dark" | "light" | "system";
   locale: "system" | "en" | "es" | "de";
+  workspacePreset?: WorkspacePreset;
+  density?: UiDensity;
+  layoutLocked?: boolean;
+  autoExpandLayer?: boolean;
   inspectorWidth: number;
   propertiesSplitPct: number;
   recentEnabled: boolean;
@@ -418,6 +456,10 @@ export const DEFAULT_PREFS: WorkspacePrefs = {
   schemaVersion: 1,
   theme: "dark",
   locale: "system",
+  workspacePreset: "essentials",
+  density: "comfortable",
+  layoutLocked: false,
+  autoExpandLayer: true,
   inspectorWidth: 320,
   propertiesSplitPct: 58,
   recentEnabled: true,

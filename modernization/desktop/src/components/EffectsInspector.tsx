@@ -56,14 +56,76 @@ const OP_META: Record<
     defaults: { inLow: 0.0, inHigh: 1.0, outLow: 0.0, outHigh: 1.0 },
   },
   "gegl:unsharp-mask": {
-    label: "Sharpen (Unsharp Mask)",
+    label: "Sharpen",
     defaults: { stdDev: 3.0, scale: 0.8, threshold: 0.0 },
+  },
+  "gegl:dropshadow": {
+    label: "Drop Shadow",
+    defaults: { x: 8, y: 10, radius: 16, opacity: 0.55 },
   },
   "gimp:curves": {
     label: "Curves",
     defaults: { channel: "value", points: DEFAULT_CURVE },
   },
 };
+
+function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
+  switch (op) {
+    case "gegl:gaussian-blur":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <defs>
+            <radialGradient id="fxBlurG" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#91BFFF" stopOpacity="0.95" />
+              <stop offset="55%" stopColor="#5EA3FF" stopOpacity="0.45" />
+              <stop offset="100%" stopColor="#5EA3FF" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+          <circle cx="14" cy="9" r="8" fill="url(#fxBlurG)" />
+        </svg>
+      );
+    case "gegl:dropshadow":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="9" y="5" width="12" height="9" rx="2.5" fill="rgba(0,0,0,0.65)" />
+          <rect x="6" y="3" width="12" height="9" rx="2.5" fill="#DCEBFF" stroke="#5EA3FF" strokeWidth="1" />
+        </svg>
+      );
+    case "gimp:curves":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <line x1="3" y1="15" x2="25" y2="3" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1" />
+          <path d="M3 15 C 10 14, 14 4, 25 3" fill="none" stroke="#5EA3FF" strokeWidth="1.8" strokeLinecap="round" />
+          <circle cx="14" cy="8.5" r="2" fill="#FFFFFF" stroke="#5EA3FF" strokeWidth="1" />
+        </svg>
+      );
+    case "gegl:exposure":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <circle cx="14" cy="9" r="4.2" fill="#FFD086" />
+          <g stroke="#FFD086" strokeWidth="1.3" strokeLinecap="round">
+            <line x1="14" y1="1.8" x2="14" y2="3.5" />
+            <line x1="14" y1="14.5" x2="14" y2="16.2" />
+            <line x1="6.8" y1="9" x2="8.5" y2="9" />
+            <line x1="19.5" y1="9" x2="21.2" y2="9" />
+          </g>
+        </svg>
+      );
+    case "gegl:levels":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <path d="M3 15 L7 15 L10 7 L14 4 L18 9 L22 15 L25 15 Z" fill="rgba(94,163,255,0.45)" stroke="#91BFFF" strokeWidth="1" />
+        </svg>
+      );
+    case "gegl:unsharp-mask":
+      return (
+        <svg viewBox="0 0 28 18" className="fx-thumb-svg" aria-hidden="true">
+          <polygon points="14,2.5 22,15 6,15" fill="none" stroke="#91BFFF" strokeWidth="1.6" strokeLinejoin="round" />
+          <polygon points="14,6.5 18,13 10,13" fill="rgba(94,163,255,0.35)" />
+        </svg>
+      );
+  }
+}
 
 function isSupportedOp(op: string): op is SupportedFilterOp {
   return op in OP_META;
@@ -110,7 +172,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   }, [selectedFilter, activePreviewId]);
 
   const isPreviewing = activePreviewId !== null;
-  const canEditLayer = layer !== null && layer.kind === "layer";
+  const canEditLayer = layer !== null && layer.kind !== "group";
 
   const updateProp = (patch: FilterProperties) => {
     const next = { ...props, ...patch };
@@ -140,6 +202,8 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         return { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 };
       case "gegl:unsharp-mask":
         return { stdDev: 0.1, scale: 0, threshold: 0 };
+      case "gegl:dropshadow":
+        return { x: 0, y: 0, radius: 0, opacity: 0 };
       case "gimp:curves":
         return {
           channel: props.channel ?? "value",
@@ -164,9 +228,9 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   };
 
   return (
-    <section className="inspector-section" aria-label="Live Effects">
+    <section className="inspector-section" aria-label="Effects and Filters">
       <div className="section-header">
-        <h3 className="section-title">Live Effects</h3>
+        <h3 className="section-title">Effects &amp; Filters</h3>
         {selectedFilter && !isPreviewing && (
           <button
             type="button"
@@ -183,14 +247,15 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
 
       {!canEditLayer ? (
         <p className="field-hint">
-          Select a raster layer to preview or edit live non-destructive effects.
+          Select a layer, text, or shape to preview live non-destructive effects.
         </p>
       ) : (
         <>
-          <div className="effect-chip-bar" role="group" aria-label="Choose live effect">
+          <div className="effect-visual-grid" role="group" aria-label="Choose live effect">
             {(
               [
                 ["gegl:gaussian-blur", "Blur"],
+                ["gegl:dropshadow", "Shadow"],
                 ["gimp:curves", "Curves"],
                 ["gegl:exposure", "Exposure"],
                 ["gegl:levels", "Levels"],
@@ -200,12 +265,13 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               <button
                 key={id}
                 type="button"
-                className={`effect-chip ${op === id ? "is-active" : ""}`}
+                className={`effect-card ${op === id ? "is-active" : ""}`}
                 aria-pressed={op === id}
                 disabled={busy || isPreviewing}
                 onClick={() => handleOpSelect(id)}
               >
-                {label}
+                {renderEffectThumb(id)}
+                <span>{label}</span>
               </button>
             ))}
           </div>
@@ -337,6 +403,63 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                 value={Number(props.outHigh ?? 1)}
                 disabled={busy}
                 onChange={(v) => updateProp({ outHigh: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:dropshadow" && (
+            <div className="slider-stack">
+              <div className="typo-dual-sliders">
+                <StudioSlider
+                  id="ds-x"
+                  label="Offset X"
+                  min={-60}
+                  max={60}
+                  step={1}
+                  defaultValue={8}
+                  unit=" px"
+                  compact
+                  value={Number(props.x ?? 8)}
+                  disabled={busy}
+                  onChange={(v) => updateProp({ x: v })}
+                />
+                <StudioSlider
+                  id="ds-y"
+                  label="Offset Y"
+                  min={-60}
+                  max={60}
+                  step={1}
+                  defaultValue={10}
+                  unit=" px"
+                  compact
+                  value={Number(props.y ?? 10)}
+                  disabled={busy}
+                  onChange={(v) => updateProp({ y: v })}
+                />
+              </div>
+              <StudioSlider
+                id="ds-radius"
+                label="Softness"
+                min={0}
+                max={64}
+                step={0.5}
+                defaultValue={16}
+                unit=" px"
+                value={Number(props.radius ?? 16)}
+                disabled={busy}
+                onChange={(v) => updateProp({ radius: v })}
+              />
+              <StudioSlider
+                id="ds-opacity"
+                label="Opacity"
+                min={0}
+                max={1.5}
+                step={0.02}
+                defaultValue={0.55}
+                value={Number(props.opacity ?? 0.55)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ opacity: v })}
               />
             </div>
           )}

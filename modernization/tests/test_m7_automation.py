@@ -16,12 +16,12 @@ from test_worker_protocol import FIXTURES
 
 CATEGORIES = {"document", "session", "image", "layer", "mask", "text",
               "select", "paint", "opacity", "filter", "path", "history",
-              "export", "assist", "batch", "color", "projection"}
+              "export", "assist", "batch", "color", "projection", "shape"}
 CODECS = {"xcf": "gimp:xcf", "png": "gegl:png", "jpeg": "gegl:jpg",
           "webp": "gegl:webp", "tiff": "gegl:tiff"}
 GRANTS = {"read:file", "write:destination", "edit:document", "read:document", "read:selection"}
 FILTERS = ("gegl:gaussian-blur", "gegl:exposure", "gegl:levels",
-           "gegl:unsharp-mask", "gimp:curves")
+           "gegl:unsharp-mask", "gegl:dropshadow", "gimp:curves")
 TRIPLE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -40,7 +40,7 @@ def check_inventory(client):
         assert entry["loaderOp"] == prefix + "-load" and entry["saverOp"] == prefix + "-save"
         assert entry["required"] is (cid in ("xcf", "png", "jpeg"))
     filters = {entry["operation"]: entry for entry in inv["liveFilters"]}
-    assert len(inv["liveFilters"]) == len(filters) == 5
+    assert len(inv["liveFilters"]) == len(filters) == 6
     for op in FILTERS:
         entry = filters[op]
         assert entry["available"] is True and entry["label"], (op, entry)
@@ -49,9 +49,9 @@ def check_inventory(client):
 def check_commands(client):
     listed = client.call("session.commands")
     assert listed["protocol"] == 1
-    assert listed["count"] == 69 == len(listed["commands"])
+    assert listed["count"] == 75 == len(listed["commands"])
     commands = {entry["id"]: entry for entry in listed["commands"]}
-    assert len(commands) == 69
+    assert len(commands) == 75
     for cid, entry in commands.items():
         assert entry["version"] == 1, cid
         assert entry["category"] == cid.split(".")[0] and entry["category"] in CATEGORIES
@@ -218,6 +218,54 @@ def check_options(client, directory):
     assert not list(directory.glob(".gimp-next-*"))
 
 
+def check_ux_studio_commands(client):
+    call = client.call
+    fonts = call("text.listFonts")["fonts"]
+    assert isinstance(fonts, list) and len(fonts) > 0, fonts
+
+    call("document.create", width=320, height=240, background="white")
+    # First-class shapes (rounded rect + arrow)
+    rect_id = call("shape.create", kind="rounded-rect", x=20, y=30, width=100, height=60,
+                   cornerRadius=12, fillEnabled=True, fillHex="#3b82f6",
+                   strokeEnabled=True, strokeHex="#ffffff", strokeWidth=3)["layerId"]
+    arrow_id = call("shape.create", kind="arrow", x1=30, y1=150, x2=180, y2=180,
+                    strokeHex="#ff5500", strokeWidth=4)["layerId"]
+
+    # Alignment + Expand to canvas
+    call("layer.align", layerId=rect_id, alignment="centerH")
+    snap = call("document.snapshot")["snapshot"]
+    rect_layer = next(l for l in snap["layers"] if l["id"] == rect_id)
+    assert rect_layer["width"] < 320
+    call("layer.resizeToImage", layerId=rect_id)
+    snap2 = call("document.snapshot")["snapshot"]
+    rect_expanded = next(l for l in snap2["layers"] if l["id"] == rect_id)
+    assert (rect_expanded["width"], rect_expanded["height"]) == (320, 240)
+
+    # Selection direct pixel move + outline stroke
+    call("select.rect", x=100, y=30, width=80, height=60)
+    call("select.moveContent", layerId=rect_id, dx=25, dy=15)
+    snap3 = call("document.snapshot")["snapshot"]
+    assert not snap3["selection"]["empty"]
+    assert snap3["selection"]["x"] == 125 and snap3["selection"]["y"] == 45
+    call("select.stroke", layerId=rect_id, colorHex="#ff00aa", lineWidth=3)
+    call("select.clear")
+
+    # Drop shadow live filter + rich text typography
+    pv = call("filter.previewBegin", layerId=arrow_id, operation="gegl:dropshadow",
+              properties=dict(x=6, y=8, radius=10, opacity=0.6))
+    call("filter.commitLive", previewId=pv["previewId"])
+    txt_id = call("text.create", content="Studio", x=24, y=24, fontSize=36,
+                  colorHex="#111111", justify="center", lineSpacing=4.0, letterSpacing=1.5)["layerId"]
+    call("text.update", layerId=txt_id, justify="right", lineSpacing=8.0,
+         letterSpacing=2.5, boxMode="fixed", boxWidth=220, boxHeight=90)
+    snap4 = call("document.snapshot")["snapshot"]
+    txt_layer = next(l for l in snap4["layers"] if l["id"] == txt_id)
+    assert txt_layer["text"]["justify"] == "right"
+    assert txt_layer["text"]["boxMode"] == "fixed"
+    assert abs(txt_layer["text"]["letterSpacing"] - 2.5) < 0.01
+    call("document.close")
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
         [sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -227,6 +275,7 @@ def main():
             client = Client(process)
             check_inventory(client)
             check_commands(client)
+            check_ux_studio_commands(client)
             check_batch(client, Path(directory))
             check_mask_inspection(client, Path(directory))
             check_options(client, Path(directory))

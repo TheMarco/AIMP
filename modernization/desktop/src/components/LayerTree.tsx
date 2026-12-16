@@ -1,14 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  ArrowsOut,
   CaretDown,
   CaretRight,
   Copy,
   Eye,
   EyeSlash,
+  FolderSimple,
+  Image as ImageIcon,
+  LinkSimple,
   LockSimple,
+  MagnifyingGlass,
   Sparkle,
+  TextT,
   Trash,
   X,
 } from "@phosphor-icons/react";
@@ -20,10 +26,14 @@ import {
 } from "../protocol";
 import { LayerThumbnailCanvas } from "./LayerThumbnailCanvas";
 
+type LayerFilterKind = "all" | "text" | "fx" | "masked" | "locked";
+
 interface LayerTreeProps {
   documentId: string | null;
   incarnation: number;
   revision: number;
+  docWidth?: number;
+  docHeight?: number;
   layers: LayerNode[];
   target: ActiveTarget | null;
   selectedIds: string[];
@@ -35,6 +45,7 @@ interface LayerTreeProps {
   onReorderLayer: (layerId: string, direction: "up" | "down") => void;
   onDuplicateLayer: (layerId: string) => void;
   onDeleteLayer: (layerId: string) => void;
+  onExpandLayerToCanvas?: (layerId: string) => void;
   onToggleFilterVisible: (layerId: string, filterId: string, visible: boolean) => void;
   onRemoveFilter: (layerId: string, filterId: string) => void;
   onSelectFilter: (layerId: string, filter: FilterNode) => void;
@@ -44,6 +55,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   documentId,
   incarnation,
   revision,
+  docWidth,
+  docHeight,
   layers,
   target,
   selectedIds,
@@ -55,6 +68,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onReorderLayer,
   onDuplicateLayer,
   onDeleteLayer,
+  onExpandLayerToCanvas,
   onToggleFilterVisible,
   onRemoveFilter,
   onSelectFilter,
@@ -62,7 +76,34 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<LayerFilterKind>("all");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const matchesNode = useCallback(
+    (node: LayerNode): boolean => {
+      const q = searchQuery.trim().toLowerCase();
+      const nameMatch =
+        !q ||
+        node.name.toLowerCase().includes(q) ||
+        node.kind.toLowerCase().includes(q) ||
+        (node.text?.content.toLowerCase().includes(q) ?? false);
+      const kindMatch =
+        kindFilter === "all" ||
+        (kindFilter === "text" && node.kind === "text") ||
+        (kindFilter === "fx" && node.filters.length > 0) ||
+        (kindFilter === "masked" && node.hasMask) ||
+        (kindFilter === "locked" && (node.lockContent || node.maskLockContent));
+      if (nameMatch && kindMatch) return true;
+      return node.children.some((ch) => matchesNode(ch));
+    },
+    [kindFilter, searchQuery]
+  );
+
+  const visibleLayers = useMemo(() => {
+    if (!searchQuery.trim() && kindFilter === "all") return layers;
+    return layers.filter((l) => matchesNode(l));
+  }, [kindFilter, layers, matchesNode, searchQuery]);
 
   useEffect(() => {
     if (renamingId) {
@@ -335,12 +376,42 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               />
             ) : (
               <>
-                <span className="layer-name">{node.name}</span>
+                <span className="layer-name-row">
+                  <span className={`layer-kind-pill is-${node.kind}`} title={`Layer type: ${node.kind}`}>
+                    {node.kind === "group" ? (
+                      <FolderSimple size={10} weight="fill" aria-hidden="true" />
+                    ) : node.kind === "text" ? (
+                      <TextT size={10} weight="bold" aria-hidden="true" />
+                    ) : node.kind === "link" ? (
+                      <LinkSimple size={10} weight="bold" aria-hidden="true" />
+                    ) : (
+                      <ImageIcon size={10} aria-hidden="true" />
+                    )}
+                  </span>
+                  <span className="layer-name">{node.name}</span>
+                  {isMaskActive && (
+                    <span className="layer-state-tag is-mask">Mask</span>
+                  )}
+                  {node.kind === "layer" && node.hasAlpha === false && (
+                    <span
+                      className="layer-state-tag"
+                      title="No transparency enabled (enable transparency to erase cleanly)"
+                    >
+                      Opaque
+                    </span>
+                  )}
+                </span>
                 <span className="layer-sub tabular">
                   {Math.round(node.opacity * 100)}%
                   {node.mode && node.mode !== "normal" ? ` · ${node.mode}` : ""}
                   {node.showMask ? " · Viewing mask" : ""}
                   {node.filters.length > 0 ? ` · ${node.filters.length} fx` : ""}
+                  {node.kind === "layer" &&
+                  docWidth &&
+                  docHeight &&
+                  (node.width < docWidth || node.height < docHeight)
+                    ? ` · ${node.width}×${node.height}`
+                    : ""}
                 </span>
               </>
             )}
@@ -351,6 +422,25 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               className={`row-actions ${isPrimary ? "is-visible" : ""}`}
               onClick={(ev) => ev.stopPropagation()}
             >
+              {node.kind === "layer" &&
+                onExpandLayerToCanvas &&
+                docWidth &&
+                docHeight &&
+                (node.width < docWidth ||
+                  node.height < docHeight ||
+                  node.offsetX !== 0 ||
+                  node.offsetY !== 0) && (
+                  <button
+                    type="button"
+                    className="icon-btn mini-btn"
+                    aria-label={`Expand ${node.name} to canvas`}
+                    title="Expand layer to full canvas"
+                    disabled={disabled}
+                    onClick={() => onExpandLayerToCanvas(node.id)}
+                  >
+                    <ArrowsOut size={12} weight="bold" aria-hidden="true" />
+                  </button>
+                )}
               <button
                 type="button"
                 className="icon-btn mini-btn"
@@ -407,10 +497,15 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 fx.operation === "gegl:exposure" ||
                 fx.operation === "gegl:levels" ||
                 fx.operation === "gegl:unsharp-mask" ||
+                fx.operation === "gegl:dropshadow" ||
                 fx.operation === "gimp:curves";
               let summary = "";
               if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
                 summary = `${Number(fx.properties.stdDevX).toFixed(1)} px`;
+              } else if (fx.operation === "gegl:dropshadow") {
+                summary = `${Math.round(Number(fx.properties.x ?? 8))}, ${Math.round(
+                  Number(fx.properties.y ?? 10)
+                )} · r${Math.round(Number(fx.properties.radius ?? 16))}`;
               } else if (fx.operation === "gegl:exposure" && fx.properties.exposure !== undefined) {
                 const ev = Number(fx.properties.exposure);
                 summary = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
@@ -481,7 +576,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
 
         {isGroup && !isCollapsed && node.children.length > 0 && (
           <div role="group" className="layer-children">
-            {node.children.map((child) => renderNode(child, depth + 1))}
+            {node.children
+              .filter((child) => (!searchQuery.trim() && kindFilter === "all") || matchesNode(child))
+              .map((child) => renderNode(child, depth + 1))}
           </div>
         )}
       </div>
@@ -493,15 +590,68 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   }
 
   return (
-    <div
-      className="layer-tree"
-      role="tree"
-      aria-label="Document layers"
-      aria-multiselectable="true"
-      tabIndex={0}
-      onKeyDown={handleKeyDown}
-    >
-      {layers.map((layer) => renderNode(layer, 0))}
+    <div className="layer-tree-wrap">
+      {layers.length > 1 && (
+        <div className="layer-search-bar">
+          <div className="layer-search-input-wrap">
+            <MagnifyingGlass size={12} aria-hidden="true" />
+            <input
+              type="text"
+              className="layer-search-input"
+              placeholder="Filter layers…"
+              aria-label="Filter layers by name"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="layer-search-clear"
+                aria-label="Clear layer filter"
+                onClick={() => setSearchQuery("")}
+              >
+                <X size={10} weight="bold" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <div className="layer-filter-chips" role="group" aria-label="Filter layer types">
+            {(
+              [
+                ["all", "All"],
+                ["text", "Type"],
+                ["fx", "FX"],
+                ["masked", "Mask"],
+                ["locked", "Lock"],
+              ] as Array<[LayerFilterKind, string]>
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                className={`layer-filter-chip ${kindFilter === k ? "is-active" : ""}`}
+                aria-pressed={kindFilter === k}
+                onClick={() => setKindFilter(k)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div
+        className="layer-tree"
+        role="tree"
+        aria-label="Document layers"
+        aria-multiselectable="true"
+        tabIndex={0}
+        onKeyDown={handleKeyDown}
+      >
+        {visibleLayers.length === 0 ? (
+          <p className="empty-hint">No layers match “{searchQuery || kindFilter}”.</p>
+        ) : (
+          visibleLayers.map((layer) => renderNode(layer, 0))
+        )}
+      </div>
     </div>
   );
 };

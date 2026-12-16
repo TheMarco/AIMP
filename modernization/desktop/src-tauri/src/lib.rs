@@ -813,8 +813,9 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("layer.group", "New Group", None)?)
         .item(&item("layer.duplicate", "Duplicate Layer", None)?)
         .separator()
+        .item(&item("layer.expandToCanvas", "Expand Layer to Canvas", None)?)
         .item(&item("layer.addMask", "Add Layer Mask", None)?)
-        .item(&item("layer.addAlpha", "Add Alpha Channel", None)?)
+        .item(&item("layer.addAlpha", "Enable Transparency", None)?)
         .separator()
         .item(&item("layer.delete", "Delete Layer", None)?)
         .build()?;
@@ -824,23 +825,28 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("select.clear", "Deselect", None)?)
         .item(&item("select.invert", "Invert Selection", None)?)
         .separator()
+        .item(&item("select.liftToLayer", "Lift Selected Pixels to Layer", None)?)
+        .item(&item("select.outline", "Outline Selection", None)?)
         .item(&item("select.maskBackground", "Mask Background", None)?)
         .build()?;
 
     let effects_menu = SubmenuBuilder::new(app, "Effects")
         .item(&item("effect.blur", "Gaussian Blur…", None)?)
+        .item(&item("effect.dropshadow", "Drop Shadow…", None)?)
         .item(&item("effect.exposure", "Exposure…", None)?)
         .item(&item("effect.levels", "Levels…", None)?)
-        .item(&item("effect.unsharp", "Unsharp Mask…", None)?)
+        .item(&item("effect.unsharp", "Sharpen…", None)?)
         .item(&item("effect.curves", "Curves & Histogram…", None)?)
         .separator()
-        .item(&item("effect.assist", "Local AI Repair (W4)…", None)?)
+        .item(&item("effect.assist", "Local AI Repair…", None)?)
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
         .item(&item("view.fit", "Zoom to Fit", Some("CmdOrCtrl+0"))?)
         .item(&item("view.actual", "Actual Size (100%)", Some("CmdOrCtrl+1"))?)
         .separator()
+        .item(&item("view.resetWorkspace", "Reset Workspace & Panels", None)?)
+        .item(&item("view.toggleDensity", "Toggle Compact Pro Mode", None)?)
         .item(&item("view.focus", "Toggle Focus Mode", None)?)
         .item(&item("view.backdrop", "Cycle Inspection Backdrop", None)?)
         .item(&item("view.theme", "Cycle Appearance Theme", None)?)
@@ -1727,7 +1733,7 @@ mod m3_recovery_rehearsal {
 
             let (cmds, _, _) = h.request("session.commands", None, None, None, json!({})).expect("cmds");
             assert_eq!(cmds["ok"], true, "commands failed: {cmds}");
-            assert_eq!(cmds["data"]["count"], 69);
+            assert_eq!(cmds["data"]["count"], 75);
         }
 
         // Dry run on f0.xcf + missing-op XCF -> zero files written, accurate dimensions & warnings

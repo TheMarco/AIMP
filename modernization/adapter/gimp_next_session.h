@@ -45,6 +45,7 @@ GQuark gimp_next_error_quark (void);
 GimpNextSession * gimp_next_session_new               (const gchar      *temp_gimpdir,
                                                        GError          **error);
 void              gimp_next_session_free              (GimpNextSession  *session);
+Gimp            * gimp_next_session_get_gimp          (GimpNextSession  *session);
 gint              gimp_next_session_get_image_count   (GimpNextSession  *session);
 void              gimp_next_session_clear_warnings    (GimpNextSession  *session);
 guint             gimp_next_session_get_warning_count (GimpNextSession  *session);

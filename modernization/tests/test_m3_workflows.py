@@ -181,7 +181,11 @@ def exercise(client, directory):
     assert text["id"] == title["layerId"] and text["kind"] == "text"
     assert (text["offsetX"], text["offsetY"]) == (10, 12)
     assert text["text"]["font"]
-    assert text["text"] == dict(content="Café", font=text["text"]["font"], fontSize=28, colorHex="#1a2b3c")
+    assert text["text"] == dict(
+        content="Café", font=text["text"]["font"], fontSize=28, colorHex="#1a2b3c",
+        lineSpacing=0, letterSpacing=0, justify="left", boxMode="dynamic",
+        boxWidth=0, boxHeight=0, hasMarkup=False,
+    )
     client.undo_redo(before)
     call("layer.translate", **target, dx=-12, dy=8)
     call("layer.alignCenter", **target)

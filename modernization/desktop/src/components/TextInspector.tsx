@@ -1,110 +1,416 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  MagnifyingGlass,
+  Sparkle,
+  TextAlignCenter,
+  TextAlignJustify,
+  TextAlignLeft,
+  TextAlignRight,
+  TextT,
+} from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
+import { StudioSlider } from "./StudioSlider";
+
+export interface TextUpdatePayload {
+  layerId: string;
+  content?: string;
+  font?: string;
+  fontSize?: number;
+  colorHex?: string;
+  lineSpacing?: number;
+  letterSpacing?: number;
+  justify?: "left" | "center" | "right" | "fill";
+  boxMode?: "dynamic" | "fixed";
+  boxWidth?: number;
+  boxHeight?: number;
+}
 
 interface TextInspectorProps {
   layer: LayerNode;
+  availableFonts: string[];
   busy: boolean;
-  onUpdateText: (params: {
-    layerId: string;
-    content: string;
-    fontSize: number;
-    colorHex: string;
-  }) => void;
+  onUpdateText: (params: TextUpdatePayload) => void;
+  onAddDropShadow?: () => void;
 }
+
+const FALLBACK_FONTS = [
+  "Helvetica Neue",
+  "Avenir Next",
+  "SF Pro Display",
+  "Georgia",
+  "Baskerville",
+  "Futura",
+  "Menlo",
+  "Sans-serif",
+];
 
 export const TextInspector: React.FC<TextInspectorProps> = ({
   layer,
+  availableFonts,
   busy,
   onUpdateText,
+  onAddDropShadow,
 }) => {
-  const [content, setContent] = useState(layer.text?.content ?? "");
-  const [fontSize, setFontSize] = useState(layer.text?.fontSize ?? 48);
-  const [colorHex, setColorHex] = useState(layer.text?.colorHex ?? "#ffffff");
+  const t = layer.text;
+  const [content, setContent] = useState(t?.content ?? "");
+  const [font, setFont] = useState(t?.font ?? "");
+  const [fontQuery, setFontQuery] = useState("");
+  const [fontListOpen, setFontListOpen] = useState(false);
+  const [fontSize, setFontSize] = useState(t?.fontSize ?? 48);
+  const [lineSpacing, setLineSpacing] = useState(t?.lineSpacing ?? 0);
+  const [letterSpacing, setLetterSpacing] = useState(t?.letterSpacing ?? 0);
+  const [justify, setJustify] = useState<"left" | "center" | "right" | "fill">(
+    t?.justify ?? "left"
+  );
+  const [boxMode, setBoxMode] = useState<"dynamic" | "fixed">(t?.boxMode ?? "dynamic");
+  const [boxWidth, setBoxWidth] = useState(
+    t?.boxWidth && t.boxWidth > 0 ? Math.round(t.boxWidth) : Math.max(180, layer.width)
+  );
+  const [boxHeight, setBoxHeight] = useState(
+    t?.boxHeight && t.boxHeight > 0 ? Math.round(t.boxHeight) : Math.max(80, layer.height)
+  );
+  const [colorHex, setColorHex] = useState(t?.colorHex ?? "#ffffff");
 
   useEffect(() => {
-    setContent(layer.text?.content ?? "");
-    setFontSize(layer.text?.fontSize ?? 48);
-    setColorHex(layer.text?.colorHex ?? "#ffffff");
-  }, [layer.id, layer.text?.content, layer.text?.fontSize, layer.text?.colorHex]);
+    setContent(t?.content ?? "");
+    setFont(t?.font ?? "");
+    setFontSize(t?.fontSize ?? 48);
+    setLineSpacing(t?.lineSpacing ?? 0);
+    setLetterSpacing(t?.letterSpacing ?? 0);
+    setJustify(t?.justify ?? "left");
+    setBoxMode(t?.boxMode ?? "dynamic");
+    setBoxWidth(
+      t?.boxWidth && t.boxWidth > 0 ? Math.round(t.boxWidth) : Math.max(180, layer.width)
+    );
+    setBoxHeight(
+      t?.boxHeight && t.boxHeight > 0 ? Math.round(t.boxHeight) : Math.max(80, layer.height)
+    );
+    setColorHex(t?.colorHex ?? "#ffffff");
+  }, [
+    layer.id,
+    layer.width,
+    layer.height,
+    t?.content,
+    t?.font,
+    t?.fontSize,
+    t?.lineSpacing,
+    t?.letterSpacing,
+    t?.justify,
+    t?.boxMode,
+    t?.boxWidth,
+    t?.boxHeight,
+    t?.colorHex,
+  ]);
+
+  const fontPool = useMemo(() => {
+    const base = availableFonts.length > 0 ? availableFonts : FALLBACK_FONTS;
+    const q = fontQuery.trim().toLowerCase();
+    const list = q ? base.filter((f) => f.toLowerCase().includes(q)) : base;
+    return list.slice(0, 48);
+  }, [availableFonts, fontQuery]);
 
   const dirty =
-    content !== (layer.text?.content ?? "") ||
-    Math.abs(fontSize - (layer.text?.fontSize ?? 48)) > 0.05 ||
-    colorHex.toLowerCase() !== (layer.text?.colorHex ?? "#ffffff").toLowerCase();
+    content !== (t?.content ?? "") ||
+    font !== (t?.font ?? "") ||
+    Math.abs(fontSize - (t?.fontSize ?? 48)) > 0.05 ||
+    Math.abs(lineSpacing - (t?.lineSpacing ?? 0)) > 0.05 ||
+    Math.abs(letterSpacing - (t?.letterSpacing ?? 0)) > 0.05 ||
+    justify !== (t?.justify ?? "left") ||
+    boxMode !== (t?.boxMode ?? "dynamic") ||
+    (boxMode === "fixed" &&
+      (Math.abs(boxWidth - (t?.boxWidth ?? 0)) > 0.5 ||
+        Math.abs(boxHeight - (t?.boxHeight ?? 0)) > 0.5)) ||
+    colorHex.toLowerCase() !== (t?.colorHex ?? "#ffffff").toLowerCase();
 
-  const submit = () => {
-    if (!content.trim() || busy) return;
+  const applyAll = (override?: Partial<TextUpdatePayload>) => {
+    const nextContent = override?.content ?? content;
+    if (!nextContent.trim() || busy) return;
+    const nextBoxMode = override?.boxMode ?? boxMode;
     onUpdateText({
       layerId: layer.id,
-      content,
-      fontSize: Math.max(4, Math.min(1000, fontSize)),
-      colorHex,
+      content: nextContent,
+      font: (override?.font ?? font) || undefined,
+      fontSize: Math.max(4, Math.min(1000, override?.fontSize ?? fontSize)),
+      colorHex: override?.colorHex ?? colorHex,
+      lineSpacing: override?.lineSpacing ?? lineSpacing,
+      letterSpacing: override?.letterSpacing ?? letterSpacing,
+      justify: override?.justify ?? justify,
+      boxMode: nextBoxMode,
+      boxWidth: nextBoxMode === "fixed" ? Math.max(20, override?.boxWidth ?? boxWidth) : 0,
+      boxHeight: nextBoxMode === "fixed" ? Math.max(20, override?.boxHeight ?? boxHeight) : 0,
     });
   };
 
   return (
-    <section className="inspector-section" aria-label="Editable Text">
+    <section className="inspector-section typo-inspector" aria-label="Typography Inspector">
       <div className="section-header">
-        <h3 className="section-title">Live Type</h3>
-        <span className="meta-dim">{layer.text?.font || "Default font"}</span>
+        <h3 className="section-title">
+          <TextT size={13} weight="bold" style={{ marginRight: 4 }} aria-hidden="true" />
+          Typography
+        </h3>
+        <span className="typo-badge">Editable Type</span>
       </div>
 
+      {t?.hasMarkup && (
+        <p className="field-hint typo-mixed-hint">
+          Mixed inline formatting detected — applying typography unifies the layer cleanly.
+        </p>
+      )}
+
+      {/* Text content */}
       <label htmlFor="text-content-edit" className="visually-hidden">
         Text content
       </label>
       <textarea
         id="text-content-edit"
         className="text-area-input"
-        rows={3}
+        rows={2}
         value={content}
         disabled={busy}
+        placeholder="Type your headline or copy…"
         onChange={(e) => setContent(e.target.value)}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
-            submit();
+            applyAll();
           }
         }}
       />
 
-      <div className="control-row" style={{ marginTop: 8 }}>
-        <label htmlFor="text-size-input" className="field-label">
-          Size
-        </label>
-        <input
+      {/* Searchable Font Picker with live preview */}
+      <div className="typo-font-picker">
+        <button
+          type="button"
+          className="typo-font-trigger"
+          disabled={busy}
+          aria-expanded={fontListOpen}
+          onClick={() => setFontListOpen((o) => !o)}
+          title="Choose font family"
+        >
+          <span
+            className="typo-font-preview"
+            style={{ fontFamily: font ? `"${font}", sans-serif` : undefined }}
+          >
+            {font || "System Sans"}
+          </span>
+          <span className="meta-dim">{fontListOpen ? "▲" : "▼"}</span>
+        </button>
+
+        {fontListOpen && (
+          <div className="typo-font-dropdown">
+            <div className="typo-font-search">
+              <MagnifyingGlass size={12} aria-hidden="true" />
+              <input
+                type="text"
+                placeholder="Search installed fonts…"
+                value={fontQuery}
+                autoFocus
+                onChange={(e) => setFontQuery(e.target.value)}
+              />
+            </div>
+            <div className="typo-font-list scroller" role="listbox" aria-label="Fonts">
+              {fontPool.length === 0 ? (
+                <div className="empty-hint">No matching fonts</div>
+              ) : (
+                fontPool.map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    role="option"
+                    aria-selected={name === font}
+                    className={`typo-font-option ${name === font ? "is-active" : ""}`}
+                    style={{ fontFamily: `"${name}", sans-serif` }}
+                    onClick={() => {
+                      setFont(name);
+                      setFontListOpen(false);
+                      setFontQuery("");
+                      applyAll({ font: name });
+                    }}
+                  >
+                    <span>{name}</span>
+                    <span className="typo-font-sample">Aa</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Size, Line Height, Tracking (all click-to-type AND drag-to-scrub!) */}
+      <div className="slider-stack" style={{ marginTop: 8 }}>
+        <StudioSlider
           id="text-size-input"
-          type="range"
+          label="Size"
           min={8}
           max={240}
           step={1}
-          value={Math.min(240, fontSize)}
+          defaultValue={48}
+          unit=" px"
+          value={fontSize}
           disabled={busy}
-          onChange={(e) => setFontSize(parseFloat(e.target.value))}
+          onChange={(v) => setFontSize(v)}
+          onEnd={(v) => applyAll({ fontSize: v })}
         />
-        <span className="value-readout tabular">{Math.round(fontSize)} px</span>
+        <div className="typo-dual-sliders">
+          <StudioSlider
+            id="text-leading-input"
+            label="Line Space"
+            min={-30}
+            max={120}
+            step={1}
+            defaultValue={0}
+            unit=" px"
+            compact
+            value={lineSpacing}
+            disabled={busy}
+            onChange={(v) => setLineSpacing(v)}
+            onEnd={(v) => applyAll({ lineSpacing: v })}
+          />
+          <StudioSlider
+            id="text-tracking-input"
+            label="Tracking"
+            min={-15}
+            max={60}
+            step={0.5}
+            defaultValue={0}
+            unit=" px"
+            compact
+            value={letterSpacing}
+            disabled={busy}
+            onChange={(v) => setLetterSpacing(v)}
+            onEnd={(v) => applyAll({ letterSpacing: v })}
+          />
+        </div>
       </div>
 
-      <div className="blur-actions">
-        <label className="checkbox-label">
+      {/* Alignment + Box Mode */}
+      <div className="typo-row-controls">
+        <div className="segmented-mini" role="group" aria-label="Text alignment">
+          {(
+            [
+              ["left", "Align Left", <TextAlignLeft key="l" size={13} />],
+              ["center", "Align Center", <TextAlignCenter key="c" size={13} />],
+              ["right", "Align Right", <TextAlignRight key="r" size={13} />],
+              ["fill", "Justify", <TextAlignJustify key="f" size={13} />],
+            ] as const
+          ).map(([val, title, icon]) => (
+            <button
+              key={val}
+              type="button"
+              className={`seg-btn ${justify === val ? "is-active" : ""}`}
+              title={title}
+              aria-label={title}
+              aria-pressed={justify === val}
+              disabled={busy}
+              onClick={() => {
+                setJustify(val);
+                applyAll({ justify: val });
+              }}
+            >
+              {icon}
+            </button>
+          ))}
+        </div>
+
+        <div className="segmented-mini" role="group" aria-label="Text box resizing">
+          <button
+            type="button"
+            className={`seg-btn ${boxMode === "dynamic" ? "is-active" : ""}`}
+            aria-pressed={boxMode === "dynamic"}
+            disabled={busy}
+            onClick={() => {
+              setBoxMode("dynamic");
+              applyAll({ boxMode: "dynamic" });
+            }}
+            title="Auto-size box to fit text"
+          >
+            Auto
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${boxMode === "fixed" ? "is-active" : ""}`}
+            aria-pressed={boxMode === "fixed"}
+            disabled={busy}
+            onClick={() => {
+              setBoxMode("fixed");
+              applyAll({ boxMode: "fixed", boxWidth, boxHeight });
+            }}
+            title="Wrap text inside a fixed width & height frame"
+          >
+            Fixed
+          </button>
+        </div>
+      </div>
+
+      {boxMode === "fixed" && (
+        <div className="typo-box-dims">
+          <label className="typo-dim-field">
+            <span>W</span>
+            <input
+              type="number"
+              min={20}
+              max={16000}
+              value={boxWidth}
+              disabled={busy}
+              onChange={(e) => setBoxWidth(Math.max(20, parseInt(e.target.value, 10) || 20))}
+              onBlur={() => applyAll({ boxMode: "fixed", boxWidth, boxHeight })}
+            />
+          </label>
+          <label className="typo-dim-field">
+            <span>H</span>
+            <input
+              type="number"
+              min={20}
+              max={16000}
+              value={boxHeight}
+              disabled={busy}
+              onChange={(e) => setBoxHeight(Math.max(20, parseInt(e.target.value, 10) || 20))}
+              onBlur={() => applyAll({ boxMode: "fixed", boxWidth, boxHeight })}
+            />
+          </label>
+        </div>
+      )}
+
+      {/* Fill color + Drop Shadow shortcut + Apply */}
+      <div className="blur-actions" style={{ marginTop: 8 }}>
+        <label className="checkbox-label" title="Text fill color">
           <input
             type="color"
             className="color-well"
             value={colorHex}
             disabled={busy}
-            onChange={(e) => setColorHex(e.target.value)}
+            onChange={(e) => {
+              setColorHex(e.target.value);
+              applyAll({ colorHex: e.target.value });
+            }}
           />
           <span className="tabular">{colorHex.toUpperCase()}</span>
         </label>
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={busy || !dirty || !content.trim()}
-          onClick={submit}
-          title="Commit text edit (⌘Enter)"
-        >
-          Apply Text
-        </button>
+        <div style={{ display: "flex", gap: 6 }}>
+          {onAddDropShadow && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={onAddDropShadow}
+              title="Add a live editable Drop Shadow effect"
+            >
+              <Sparkle size={12} aria-hidden="true" />
+              Shadow
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || !dirty || !content.trim()}
+            onClick={() => applyAll()}
+            title="Apply text changes (⌘Enter)"
+          >
+            Apply
+          </button>
+        </div>
       </div>
     </section>
   );

@@ -240,6 +240,12 @@ gimp_next_session_free (GimpNextSession *session)
   g_free (session);
 }
 
+Gimp *
+gimp_next_session_get_gimp (GimpNextSession *session)
+{
+  return session ? session->gimp : NULL;
+}
+
 gint
 gimp_next_session_get_image_count (GimpNextSession *session)
 {

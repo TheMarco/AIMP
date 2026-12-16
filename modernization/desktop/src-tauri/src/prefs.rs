@@ -10,6 +10,18 @@ fn default_locale() -> String {
     "system".to_string()
 }
 
+fn default_workspace_preset() -> String {
+    "essentials".to_string()
+}
+
+fn default_density() -> String {
+    "comfortable".to_string()
+}
+
+fn default_auto_expand_layer() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentDocument {
@@ -50,6 +62,14 @@ pub struct WorkspacePrefs {
     pub theme: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    #[serde(default = "default_workspace_preset")]
+    pub workspace_preset: String,
+    #[serde(default = "default_density")]
+    pub density: String,
+    #[serde(default)]
+    pub layout_locked: bool,
+    #[serde(default = "default_auto_expand_layer")]
+    pub auto_expand_layer: bool,
     pub inspector_width: u32,
     pub properties_split_pct: u32,
     pub recent_enabled: bool,
@@ -63,6 +83,10 @@ impl Default for WorkspacePrefs {
             schema_version: 1,
             theme: "dark".to_string(),
             locale: "system".to_string(),
+            workspace_preset: "essentials".to_string(),
+            density: "comfortable".to_string(),
+            layout_locked: false,
+            auto_expand_layer: true,
             inspector_width: 320,
             properties_split_pct: 58,
             recent_enabled: true,
@@ -82,6 +106,15 @@ impl WorkspacePrefs {
         }
         if !matches!(self.locale.as_str(), "system" | "en" | "es" | "de") {
             self.locale = "system".to_string();
+        }
+        if !matches!(
+            self.workspace_preset.as_str(),
+            "essentials" | "photography" | "design" | "illustration" | "retouching" | "advanced"
+        ) {
+            self.workspace_preset = "essentials".to_string();
+        }
+        if !matches!(self.density.as_str(), "comfortable" | "compact") {
+            self.density = "comfortable".to_string();
         }
         self.inspector_width = self.inspector_width.clamp(260, 480);
         self.properties_split_pct = self.properties_split_pct.clamp(22, 72);

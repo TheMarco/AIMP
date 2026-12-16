@@ -3,11 +3,21 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AlignBottomSimple,
   AlignCenterHorizontalSimple,
+  AlignCenterVerticalSimple,
+  AlignLeftSimple,
+  AlignRightSimple,
+  AlignTopSimple,
   ArrowUUpLeft,
   ArrowUUpRight,
+  ArrowUpRight,
+  ArrowsHorizontal,
+  ArrowsOut,
+  ArrowsVertical,
   Bandaids,
   Checkerboard,
+  Circle,
   Copy,
   CornersIn,
   CornersOut,
@@ -23,6 +33,8 @@ import {
   FolderSimplePlus,
   Hand,
   Info,
+  Layout,
+  LineSegment,
   LockSimple,
   LockSimpleOpen,
   MagicWand,
@@ -34,7 +46,9 @@ import {
   PencilSimple,
   Plus,
   Question,
+  Rectangle,
   Selection,
+  Shapes,
   Sliders,
   SquareHalf,
   Stamp,
@@ -46,6 +60,7 @@ import {
 import appIconUrl from "./assets/app-icon.png";
 import {
   ActiveTarget,
+  AlignMode,
   AssistConfig,
   AssistJob,
   BLEND_MODES,
@@ -64,10 +79,13 @@ import {
   PaintCoord,
   RecoveryEntry,
   SafeModeStatus,
+  ShapeKind,
   SupportedFilterOp,
   TelemetryStats,
+  UiDensity,
   WorkerStatus,
   WorkspacePrefs,
+  WorkspacePreset,
   deleteExportRecipe,
   discardRecovery,
   docCommand,
@@ -93,15 +111,18 @@ import {
 import { resolveLocale, t } from "./i18n";
 import {
   ActiveTool,
+  CanvasLayerBox,
   CropRect,
   InspectionBackdrop,
+  MoveTargetMode,
+  ShapeDraftConfig,
   TileCanvasController,
   ViewportState,
 } from "./canvas/TileCanvasController";
 import { LayerTree } from "./components/LayerTree";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
-import { TextInspector } from "./components/TextInspector";
+import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
 import { ExportDialog, ExportRequest } from "./components/ExportDialog";
 import { ExportRecipesDialog } from "./components/ExportRecipesDialog";
 import { CanvasSizeDialog } from "./components/CanvasSizeDialog";
@@ -115,6 +136,23 @@ import { ColorPickerPopover } from "./components/ColorPickerPopover";
 import { WelcomeStudio } from "./components/WelcomeStudio";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
+import {
+  CanvasUnstuckBanner,
+  UnstuckNotice,
+} from "./components/CanvasUnstuckBanner";
+import {
+  CanvasContextMenu,
+  CanvasContextMenuState,
+} from "./components/CanvasContextMenu";
+import {
+  CloseDocumentDialog,
+  ExportRecord,
+} from "./components/CloseDocumentDialog";
+import {
+  PanelVisibility,
+  WorkspacePopover,
+} from "./components/WorkspacePopover";
+import { ToolDockTooltip } from "./components/ToolDockTooltip";
 import {
   CreateDocumentRequest,
   NewDocumentDialog,
@@ -164,7 +202,30 @@ export const App: React.FC = () => {
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
 
-  const [tool, setTool] = useState<ActiveTool>("brush");
+  const [tool, setTool] = useState<ActiveTool>("move");
+  const [moveTargetMode, setMoveTargetMode] = useState<MoveTargetMode>("auto");
+  const [shapeConfig, setShapeConfig] = useState<ShapeDraftConfig>({
+    kind: "rounded-rect",
+    fillEnabled: true,
+    fillHex: "#5ea3ff",
+    strokeEnabled: false,
+    strokeHex: "#ffffff",
+    strokeWidth: 4,
+    cornerRadius: 18,
+  });
+  const [availableFonts, setAvailableFonts] = useState<string[]>([]);
+  const [unstuckNotice, setUnstuckNotice] = useState<UnstuckNotice | null>(null);
+  const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const [panelVisibility, setPanelVisibility] = useState<PanelVisibility>({
+    toolDock: true,
+    inspector: true,
+    toolHud: true,
+    zoomPill: true,
+  });
+  const [exportRecords, setExportRecords] = useState<Record<string, ExportRecord>>({});
+  const [pendingCloseDocId, setPendingCloseDocId] = useState<string | null>(null);
+  const [hoveredTool, setHoveredTool] = useState<{ tool: ActiveTool; topPx: number } | null>(null);
   const [backdrop, setBackdrop] = useState<InspectionBackdrop>("checker");
   const [garmentHex, setGarmentHex] = useState("#2d4a3e");
   const [wandThreshold, setWandThreshold] = useState(18);
@@ -317,7 +378,7 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Apply theme to root element and notify WebGL surround
+  // Apply theme & UI density to root element and notify WebGL surround
   useEffect(() => {
     const root = document.documentElement;
     if (prefs.theme === "system") {
@@ -327,8 +388,9 @@ export const App: React.FC = () => {
       root.dataset.theme = prefs.theme;
       root.style.colorScheme = prefs.theme;
     }
+    root.dataset.density = prefs.density ?? "comfortable";
     controllerRef.current?.requestRedraw();
-  }, [prefs.theme]);
+  }, [prefs.theme, prefs.density]);
 
   const announce = useCallback((text: string) => {
     setPoliteAnnouncement("");
@@ -627,11 +689,248 @@ export const App: React.FC = () => {
     [announce, handleProtocolFailure, recordCommandTiming]
   );
 
+  // Expand raster layer to match canvas dimensions ("Layer to Image Size" in plain English)
+  const handleExpandLayerToCanvas = useCallback(
+    async (layerId?: string) => {
+      const st = stateRef.current;
+      const targetId = layerId ?? st.activeTarget?.layerId;
+      if (!st.doc || !targetId) return false;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.resizeToImage", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: { layerId: targetId },
+      });
+      recordCommandTiming("layer.resizeToImage", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        setUnstuckNotice(null);
+        announce("Expanded layer to full canvas");
+        return true;
+      }
+      handleProtocolFailure("layer.resizeToImage", env);
+      return false;
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Align or distribute active or multi-selected layers
+  const handleAlignLayers = useCallback(
+    async (alignment: AlignMode) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeLayer) return;
+      const ids =
+        st.selectedIds.length > 1 ? st.selectedIds : [st.activeLayer.id];
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.align", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: { layerIds: ids, alignment },
+      });
+      recordCommandTiming("layer.align", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Aligned (${alignment})`);
+      } else {
+        handleProtocolFailure("layer.align", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Direct manipulation of selected pixels or selection outline (no confusing floating selection!)
+  const handleMoveSelectionContent = useCallback(
+    async (dx: number, dy: number, outlineOnly: boolean, detach = false) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeLayer) return;
+      const args: Record<string, unknown> = {
+        dx,
+        dy,
+        translateOutlineOnly: outlineOnly,
+        detach,
+      };
+      if (!outlineOnly) {
+        args.layerId = st.activeLayer.id;
+      }
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.moveContent", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: args,
+      });
+      recordCommandTiming("select.moveContent", env);
+      if (env.ok && env.data?.snapshot) {
+        const nextTarget =
+          detach && env.data.layerId
+            ? { layerId: env.data.layerId, component: "layer" as const }
+            : undefined;
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, nextTarget);
+        setUnstuckNotice(null);
+        announce(
+          detach
+            ? "Lifted selected pixels to a new layer"
+            : outlineOnly
+            ? `Moved selection outline by ${dx}, ${dy} px`
+            : `Moved selected pixels by ${dx}, ${dy} px`
+        );
+      } else {
+        handleProtocolFailure("select.moveContent", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // One-click Outline Selection ("Stroke Selection" in plain English)
+  const handleStrokeSelection = useCallback(async () => {
+    const st = stateRef.current;
+    if (!st.doc || !st.activeLayer) return;
+    const env = await docCommand<{
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("select.stroke", {
+      document: st.doc.document,
+      incarnation: st.doc.incarnation,
+      baseRevision: st.doc.revision,
+      arguments: {
+        layerId: st.activeLayer.id,
+        colorHex: st.brushColor,
+        lineWidth: 3,
+      },
+    });
+    recordCommandTiming("select.stroke", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      announce("Outlined selection");
+    } else {
+      handleProtocolFailure("select.stroke", env);
+    }
+  }, [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]);
+
+  // First-class Shape creation (rect, rounded-rect, ellipse, line, arrow)
+  const handleCreateShape = useCallback(
+    async (spec: {
+      kind: ShapeKind;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+    }) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const cfg = st.shapeConfig;
+      const env = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("shape.create", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: {
+          kind: spec.kind,
+          x: spec.x,
+          y: spec.y,
+          width: spec.width,
+          height: spec.height,
+          x1: spec.x1,
+          y1: spec.y1,
+          x2: spec.x2,
+          y2: spec.y2,
+          cornerRadius: cfg.cornerRadius,
+          fillEnabled: cfg.fillEnabled,
+          fillHex: cfg.fillHex,
+          strokeEnabled: cfg.strokeEnabled,
+          strokeHex: cfg.strokeHex,
+          strokeWidth: cfg.strokeWidth,
+        },
+      });
+      recordCommandTiming("shape.create", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: env.data.layerId,
+          component: "layer",
+        });
+        announce(`Created ${spec.kind} shape layer`);
+      } else {
+        handleProtocolFailure("shape.create", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Direct canvas bounding-box handle resize (scale + optional origin shift)
+  const handleResizeLayerCommit = useCallback(
+    async (
+      layerId: string,
+      scaleX: number,
+      scaleY: number,
+      dx: number,
+      dy: number
+    ) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.setTransform", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: {
+          layerId,
+          scaleX,
+          scaleY,
+          allowResample: true,
+        },
+      });
+      recordCommandTiming("layer.setTransform", env);
+      if (!env.ok || !env.data?.snapshot) {
+        handleProtocolFailure("layer.setTransform", env);
+        return;
+      }
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      if (dx !== 0 || dy !== 0) {
+        const moveEnv = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.translate", {
+          document: env.data.snapshot.document,
+          incarnation: env.data.snapshot.incarnation,
+          baseRevision: env.data.snapshot.revision,
+          arguments: { layerId, dx, dy },
+        });
+        recordCommandTiming("layer.translate", moveEnv);
+        if (moveEnv.ok && moveEnv.data?.snapshot) {
+          applySnapshot(moveEnv.data.snapshot, moveEnv.data.dirtyRegions);
+        }
+      }
+      announce("Resized layer");
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
   const stateRef = useRef({
     doc,
     tool,
     activeTarget,
     activeLayer,
+    selectedIds,
+    prefs,
+    shapeConfig,
     brushSize,
     brushHardness,
     pressureToOpacity,
@@ -645,12 +944,32 @@ export const App: React.FC = () => {
     handleWandSelect,
     handlePlaceText,
     handleSampleColor,
+    handleExpandLayerToCanvas,
+    handleMoveSelectionContent,
+    handleCreateShape,
+    handleResizeLayerCommit,
+    setLayerSelected: (
+      _layerId: string,
+      _mods?: { shift?: boolean; toggle?: boolean }
+    ) => {},
+    toggleVisibility: (_id: string, _vis: boolean) => Promise.resolve(),
+    setLock: (_id: string, _comp: "layer" | "mask", _locked: boolean) =>
+      Promise.resolve(),
+    addAlpha: (_id: string) => Promise.resolve(),
+    createPaintLayer: () => Promise.resolve(),
+    selectAction: (_cmd: "select.all" | "select.clear" | "select.invert") =>
+      Promise.resolve(),
+    setOpacityFull: (_layer: LayerNode) => Promise.resolve(),
   });
   stateRef.current = {
+    ...stateRef.current,
     doc,
     tool,
     activeTarget,
     activeLayer,
+    selectedIds,
+    prefs,
+    shapeConfig,
     brushSize,
     brushHardness,
     pressureToOpacity,
@@ -664,6 +983,10 @@ export const App: React.FC = () => {
     handleWandSelect,
     handlePlaceText,
     handleSampleColor,
+    handleExpandLayerToCanvas,
+    handleMoveSelectionContent,
+    handleCreateShape,
+    handleResizeLayerCommit,
   };
 
   // Mount imperative WebGL2 canvas controller once
@@ -697,6 +1020,41 @@ export const App: React.FC = () => {
       onMoveCommit: async (dx, dy) => {
         await stateRef.current.translateActiveLayer(dx, dy);
       },
+      onSelectLayerByHit: (layerId, modifiers) => {
+        stateRef.current.setLayerSelected(layerId, modifiers);
+        setUnstuckNotice(null);
+      },
+      onDoubleClickLayer: (layerId) => {
+        const st = stateRef.current;
+        if (!st.doc) return;
+        const hit = findLayerById(st.doc.layers, layerId);
+        if (hit) {
+          st.setLayerSelected(hit.id);
+          if (hit.kind === "text") {
+            setFocusMode(false);
+            setPanelVisibility((p) => ({ ...p, inspector: true }));
+            requestAnimationFrame(() => {
+              const el = document.getElementById("text-content-edit");
+              if (el instanceof HTMLTextAreaElement) {
+                el.focus();
+                el.select();
+              }
+            });
+          }
+        }
+      },
+      onResizeLayerCommit: async (layerId, sx, sy, dx, dy) => {
+        await stateRef.current.handleResizeLayerCommit(layerId, sx, sy, dx, dy);
+      },
+      onMoveSelectionCommit: async (dx, dy, outlineOnly) => {
+        await stateRef.current.handleMoveSelectionContent(dx, dy, outlineOnly, false);
+      },
+      onShapeCommit: async (spec) => {
+        await stateRef.current.handleCreateShape(spec);
+      },
+      onContextMenu: (info) => {
+        setContextMenu(info);
+      },
       onRectSelect: async (x, y, w, h) => {
         await stateRef.current.handleRectSelect(x, y, w, h);
       },
@@ -714,6 +1072,7 @@ export const App: React.FC = () => {
       },
       onSetCloneSource: (pt) => {
         setCloneSource(pt);
+        setUnstuckNotice(null);
         announce(`Clone/Heal source set to ${pt.x}, ${pt.y}`);
       },
       onAddPathPoint: (pt) => {
@@ -725,7 +1084,9 @@ export const App: React.FC = () => {
       },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
-        if (!st.doc || !st.activeTarget) return false;
+        if (!st.doc || !st.activeTarget || !st.activeLayer) return false;
+        const layer = st.activeLayer;
+        const isMask = st.activeTarget.component === "mask";
         const paintTool =
           st.tool === "eraser"
             ? "eraser"
@@ -736,13 +1097,249 @@ export const App: React.FC = () => {
             : st.tool === "heal"
             ? "heal"
             : "brush";
-        if ((paintTool === "clone" || paintTool === "heal") && !st.cloneSource) {
-          setBanner({
-            severity: "warning",
-            message: `Alt+click on the canvas first to set a ${paintTool} source point.`,
+
+        // Actionable On-Canvas Unstuck Coach — ZERO silent failures!
+        if (!layer.visible) {
+          setUnstuckNotice({
+            id: "hidden-layer",
+            tone: "warning",
+            title: `Layer “${layer.name}” is hidden.`,
+            detail: "Your strokes won't appear until the layer is visible.",
+            actions: [
+              {
+                label: "Show Layer",
+                primary: true,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.toggleVisibility(layer.id, true);
+                },
+              },
+            ],
           });
           return false;
         }
+
+        if (layer.opacity <= 0.005) {
+          setUnstuckNotice({
+            id: "zero-opacity",
+            tone: "warning",
+            title: `Layer “${layer.name}” opacity is 0%.`,
+            detail: "Increase opacity to see your brush strokes.",
+            actions: [
+              {
+                label: "Set Opacity to 100%",
+                primary: true,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.setOpacityFull(layer);
+                },
+              },
+            ],
+          });
+          return false;
+        }
+
+        const targetLocked = isMask ? layer.maskLockContent : layer.lockContent;
+        if (targetLocked) {
+          setUnstuckNotice({
+            id: "locked-layer",
+            tone: "warning",
+            title: `${isMask ? "Mask" : "Layer"} “${layer.name}” is locked.`,
+            detail: "Unlock it to resume painting.",
+            actions: [
+              {
+                label: `Unlock ${isMask ? "Mask" : "Layer"}`,
+                primary: true,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.setLock(
+                    layer.id,
+                    isMask ? "mask" : "layer",
+                    false
+                  );
+                },
+              },
+            ],
+          });
+          return false;
+        }
+
+        if (layer.kind === "group") {
+          const firstChild = layer.children[0];
+          setUnstuckNotice({
+            id: "group-target",
+            tone: "warning",
+            title: `You can't paint directly on group “${layer.name}”.`,
+            detail: "Select a child layer inside the group or create a new paint layer.",
+            actions: [
+              ...(firstChild
+                ? [
+                    {
+                      label: `Select “${firstChild.name}”`,
+                      primary: true,
+                      onClick: () => {
+                        setUnstuckNotice(null);
+                        stateRef.current.setLayerSelected(firstChild.id);
+                      },
+                    },
+                  ]
+                : []),
+              {
+                label: "New Paint Layer",
+                primary: !firstChild,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.createPaintLayer();
+                },
+              },
+            ],
+          });
+          return false;
+        }
+
+        if (!isMask && (layer.kind === "text" || layer.kind === "link")) {
+          setUnstuckNotice({
+            id: "non-raster-target",
+            tone: "info",
+            title: `${
+              layer.kind === "text" ? "Text" : "Linked"
+            } layer “${layer.name}” stays live and editable.`,
+            detail: "Create a transparent paint layer above it to paint without losing editability.",
+            actions: [
+              {
+                label: "New Paint Layer Above",
+                primary: true,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.createPaintLayer();
+                },
+              },
+            ],
+          });
+          return false;
+        }
+
+        if (paintTool === "eraser" && !isMask && layer.hasAlpha === false) {
+          setUnstuckNotice({
+            id: "no-alpha",
+            tone: "warning",
+            title: `Layer “${layer.name}” doesn't have transparency enabled.`,
+            detail: "Enable transparency to erase cleanly to transparent pixels.",
+            actions: [
+              {
+                label: "Enable Transparency",
+                primary: true,
+                onClick: () => {
+                  setUnstuckNotice(null);
+                  void stateRef.current.addAlpha(layer.id);
+                },
+              },
+            ],
+          });
+          return false;
+        }
+
+        if ((paintTool === "clone" || paintTool === "heal") && !st.cloneSource) {
+          setUnstuckNotice({
+            id: "need-clone-source",
+            tone: "info",
+            title: `Set a ${paintTool} source first.`,
+            detail: "Hold Option (⌥) and click the area you want to sample from.",
+            actions: [],
+          });
+          return false;
+        }
+
+        // Painting outside active selection bounds? Tell the user immediately with 1-click fixes!
+        const sel = st.doc.selection;
+        if (sel && !sel.empty) {
+          const margin = st.brushSize * 0.5;
+          const outsideSel =
+            coord.x + margin < sel.x ||
+            coord.x - margin > sel.x + sel.width ||
+            coord.y + margin < sel.y ||
+            coord.y - margin > sel.y + sel.height;
+          if (outsideSel) {
+            setUnstuckNotice({
+              id: "outside-selection",
+              tone: "warning",
+              title: "You're painting outside the active selection.",
+              detail: "Only pixels inside the dashed selection outline can be painted right now.",
+              actions: [
+                {
+                  label: "Deselect",
+                  primary: true,
+                  onClick: () => {
+                    setUnstuckNotice(null);
+                    void stateRef.current.selectAction("select.clear");
+                  },
+                },
+                {
+                  label: "Invert Selection",
+                  onClick: () => {
+                    setUnstuckNotice(null);
+                    void stateRef.current.selectAction("select.invert");
+                  },
+                },
+              ],
+            });
+            return false;
+          }
+        }
+
+        // Painting outside layer boundaries: auto-expand by default (or coach with 1-click fix!)
+        let activeDocRev = st.doc.revision;
+        if (!isMask && layer.kind === "layer") {
+          const outsideLayer =
+            coord.x < layer.offsetX ||
+            coord.x > layer.offsetX + layer.width ||
+            coord.y < layer.offsetY ||
+            coord.y > layer.offsetY + layer.height;
+          if (outsideLayer) {
+            if (st.prefs.autoExpandLayer !== false) {
+              const expandEnv = await docCommand<{
+                snapshot: DocumentSnapshot;
+                dirtyRegions?: DirtyRect[];
+              }>("layer.resizeToImage", {
+                document: st.doc.document,
+                incarnation: st.doc.incarnation,
+                baseRevision: activeDocRev,
+                arguments: { layerId: layer.id },
+              });
+              recordCommandTiming("layer.resizeToImage", expandEnv);
+              if (expandEnv.ok && expandEnv.data?.snapshot) {
+                applySnapshot(expandEnv.data.snapshot, expandEnv.data.dirtyRegions);
+                activeDocRev = expandEnv.data.snapshot.revision;
+                announce(`Auto-expanded ${layer.name} to canvas`);
+              }
+            } else {
+              setUnstuckNotice({
+                id: "outside-layer-bounds",
+                tone: "warning",
+                title: `You're painting outside “${layer.name}” boundaries (${layer.width}×${layer.height}).`,
+                detail: "Expand the layer to the canvas so strokes appear anywhere.",
+                actions: [
+                  {
+                    label: "Expand Layer to Canvas",
+                    primary: true,
+                    onClick: () => {
+                      void stateRef.current.handleExpandLayerToCanvas(layer.id);
+                    },
+                  },
+                  {
+                    label: "Enable Auto-Expand",
+                    onClick: () => {
+                      updatePrefs((p) => ({ ...p, autoExpandLayer: true }));
+                      void stateRef.current.handleExpandLayerToCanvas(layer.id);
+                    },
+                  },
+                ],
+              });
+              return false;
+            }
+          }
+        }
+
         const strokeArgs: Record<string, unknown> = {
           tool: paintTool,
           layerId: st.activeTarget.layerId,
@@ -771,7 +1368,7 @@ export const App: React.FC = () => {
         }>("paint.begin", {
           document: st.doc.document,
           incarnation: st.doc.incarnation,
-          baseRevision: st.doc.revision,
+          baseRevision: activeDocRev,
           arguments: strokeArgs,
         });
         recordCommandTiming("paint.begin", env);
@@ -780,6 +1377,7 @@ export const App: React.FC = () => {
           return false;
         }
         setBanner(null);
+        setUnstuckNotice(null);
         activeStrokeIdRef.current = env.data.strokeId;
         if (env.data.dirtyRegions) {
           controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
@@ -897,9 +1495,41 @@ export const App: React.FC = () => {
     controllerRef.current?.setViewportInsets(
       focusMode
         ? { left: 24, right: 24, top: 62, bottom: 72 }
-        : { left: 78, right: prefs.inspectorWidth + 28, top: 64, bottom: 74 }
+        : {
+            left: panelVisibility.toolDock ? 78 : 24,
+            right: panelVisibility.inspector ? prefs.inspectorWidth + 28 : 24,
+            top: 64,
+            bottom: panelVisibility.toolHud ? 74 : 28,
+          }
     );
-  }, [focusMode, prefs.inspectorWidth]);
+  }, [focusMode, panelVisibility, prefs.inspectorWidth]);
+
+  useEffect(() => {
+    controllerRef.current?.setMoveTargetMode(moveTargetMode);
+  }, [moveTargetMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setShapeConfig(shapeConfig);
+  }, [shapeConfig]);
+
+  useEffect(() => {
+    if (!doc) {
+      controllerRef.current?.setLayerBoxes([]);
+      return;
+    }
+    const boxes: CanvasLayerBox[] = flattenLayers(doc.layers).map(({ layer }) => ({
+      id: layer.id,
+      name: layer.name,
+      kind: layer.kind,
+      x: layer.offsetX,
+      y: layer.offsetY,
+      width: layer.width,
+      height: layer.height,
+      locked: layer.lockContent,
+      visible: layer.visible,
+    }));
+    controllerRef.current?.setLayerBoxes(boxes);
+  }, [doc?.layers]);
 
   useEffect(() => {
     controllerRef.current?.setDocument(doc, true);
@@ -907,17 +1537,22 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeLayer) {
-      controllerRef.current?.setActiveLayerBounds({
-        x: activeLayer.offsetX,
-        y: activeLayer.offsetY,
-        width: activeLayer.width,
-        height: activeLayer.height,
-      });
+      controllerRef.current?.setActiveLayerMeta(
+        activeLayer.id,
+        {
+          x: activeLayer.offsetX,
+          y: activeLayer.offsetY,
+          width: activeLayer.width,
+          height: activeLayer.height,
+        },
+        activeLayer.kind === "layer" || activeLayer.kind === "link"
+      );
     } else {
-      controllerRef.current?.setActiveLayerBounds(null);
+      controllerRef.current?.setActiveLayerMeta(null, null, false);
     }
   }, [
     activeLayer?.id,
+    activeLayer?.kind,
     activeLayer?.offsetX,
     activeLayer?.offsetY,
     activeLayer?.width,
@@ -953,6 +1588,13 @@ export const App: React.FC = () => {
       .catch(() => {});
     void getAssistConfig()
       .then((cfg) => setAssistConfig(cfg))
+      .catch(() => {});
+    void docCommand<{ fonts: string[] }>("text.listFonts")
+      .then((res) => {
+        if (res.ok && res.data?.fonts) {
+          setAvailableFonts(res.data.fonts);
+        }
+      })
       .catch(() => {});
   }, [refreshWorkerStatus]);
 
@@ -1117,16 +1759,58 @@ export const App: React.FC = () => {
           },
           layers: [
             {
+              id: "preview-title",
+              name: "Headline",
+              kind: "text",
+              visible: true,
+              opacity: 1,
+              mode: "normal",
+              width: Math.round(req.width * 0.42),
+              height: Math.round(req.height * 0.14),
+              offsetX: Math.round(req.width * 0.1),
+              offsetY: Math.round(req.height * 0.12),
+              hasAlpha: true,
+              hasMask: false,
+              maskId: null,
+              maskApplied: false,
+              showMask: false,
+              lockContent: false,
+              maskLockContent: false,
+              text: {
+                content: "Studio Edition",
+                font: "Helvetica Neue",
+                fontSize: 72,
+                colorHex: "#ffffff",
+                lineSpacing: 4,
+                letterSpacing: 1.5,
+                justify: "left",
+                boxMode: "dynamic",
+                boxWidth: 0,
+                boxHeight: 0,
+                hasMarkup: false,
+              },
+              filters: [
+                {
+                  id: "preview-ds-1",
+                  name: "Drop Shadow",
+                  operation: "gegl:dropshadow",
+                  visible: true,
+                  properties: { x: 8, y: 12, radius: 18, opacity: 0.55 },
+                },
+              ],
+              children: [],
+            },
+            {
               id: "preview-subject",
               name: "Subject",
               kind: "layer",
               visible: true,
               opacity: 0.92,
               mode: "normal",
-              width: req.width,
-              height: req.height,
-              offsetX: 0,
-              offsetY: 0,
+              width: Math.round(req.width * 0.6),
+              height: Math.round(req.height * 0.65),
+              offsetX: Math.round(req.width * 0.2),
+              offsetY: Math.round(req.height * 0.2),
               hasAlpha: true,
               hasMask: true,
               maskId: "preview-mask-1",
@@ -1300,11 +1984,19 @@ export const App: React.FC = () => {
           handleProtocolFailure("document.exportImage", env);
           return;
         }
+        setExportRecords((prev) => ({
+          ...prev,
+          [doc.document]: {
+            revision: doc.revision,
+            format: env.data!.format,
+            path: env.data!.destPath,
+          },
+        }));
         setBanner({
           severity: "info",
           message: `Exported ${env.data.format.toUpperCase()} (${env.data.width}×${env.data.height}, ${(
             env.data.bytes / 1024
-          ).toFixed(1)} KiB) to ${env.data.destPath}. Project save state unchanged.`,
+          ).toFixed(1)} KiB) to ${env.data.destPath.split("/").pop()}. Save .xcf anytime to preserve layers.`,
         });
         announce(`Exported ${env.data.format.toUpperCase()}`);
       } finally {
@@ -1314,15 +2006,21 @@ export const App: React.FC = () => {
     [announce, doc, fixtures, handleProtocolFailure, recordCommandTiming]
   );
 
-  // M3 Type, Selection, Canvas Size & Align handlers
+  // M3/UX6 Unified Typography, Selection, Canvas Size & Align handlers
   const handleUpdateText = useCallback(
-    async (params: {
-      layerId: string;
-      content: string;
-      fontSize: number;
-      colorHex: string;
-    }) => {
+    async (params: TextUpdatePayload) => {
       if (!doc) return;
+      const args: Record<string, unknown> = { layerId: params.layerId };
+      if (params.content !== undefined) args.content = params.content;
+      if (params.font !== undefined) args.font = params.font;
+      if (params.fontSize !== undefined) args.fontSize = params.fontSize;
+      if (params.colorHex !== undefined) args.colorHex = params.colorHex;
+      if (params.lineSpacing !== undefined) args.lineSpacing = params.lineSpacing;
+      if (params.letterSpacing !== undefined) args.letterSpacing = params.letterSpacing;
+      if (params.justify !== undefined) args.justify = params.justify;
+      if (params.boxMode !== undefined) args.boxMode = params.boxMode;
+      if (params.boxWidth !== undefined) args.boxWidth = params.boxWidth;
+      if (params.boxHeight !== undefined) args.boxHeight = params.boxHeight;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -1330,12 +2028,12 @@ export const App: React.FC = () => {
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
-        arguments: params,
+        arguments: args,
       });
       recordCommandTiming("text.update", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Updated live text layer");
+        announce("Updated typography");
       } else {
         handleProtocolFailure("text.update", env);
       }
@@ -1994,6 +2692,19 @@ export const App: React.FC = () => {
       announce(`Closed ${targetTab.snapshot.name}`);
     },
     [activeDocId, announce, recordCommandTiming, tabs]
+  );
+
+  const handleRequestCloseDoc = useCallback(
+    (targetDocId: string) => {
+      const targetTab = tabs.find((t) => t.snapshot.document === targetDocId);
+      if (!targetTab) return;
+      if (targetTab.snapshot.dirty) {
+        setPendingCloseDocId(targetDocId);
+        return;
+      }
+      void handleCloseDoc(targetDocId);
+    },
+    [handleCloseDoc, tabs]
   );
 
   const handleRestartWorker = useCallback(async () => {
@@ -2808,8 +3519,142 @@ export const App: React.FC = () => {
     }
   }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
+  // Keep Unstuck Coach callbacks fresh inside stateRef without re-mounting WebGL2
+  stateRef.current.setLayerSelected = (layerId, mods) => {
+    handleSelectTarget({ layerId, component: "layer" }, mods);
+  };
+  stateRef.current.toggleVisibility = async (id, vis) => {
+    await handleToggleVisibility(id, vis);
+  };
+  stateRef.current.setLock = async (id, comp, locked) => {
+    await handleSetLockContent(id, comp, locked);
+  };
+  stateRef.current.addAlpha = async (id) => {
+    await handleAddAlphaChannel(id);
+  };
+  stateRef.current.createPaintLayer = async () => {
+    await handleCreateLayer("layer");
+  };
+  stateRef.current.selectAction = async (cmd) => {
+    await handleSelectAction(cmd);
+  };
+  stateRef.current.setOpacityFull = async (layer) => {
+    await beginOpacityGesture(layer);
+    await handleOpacityChange(1.0);
+    await commitOpacityGesture();
+  };
+
+  const handleAddDropShadow = useCallback(async () => {
+    if (!activeLayer || activeLayer.kind === "group") return;
+    await handleStartEffectPreview(activeLayer.id, "gegl:dropshadow", "Drop Shadow", {
+      x: 8,
+      y: 10,
+      radius: 16,
+      opacity: 0.55,
+    });
+  }, [activeLayer, handleStartEffectPreview]);
+
+  const handleSelectWorkspacePreset = useCallback(
+    (preset: WorkspacePreset) => {
+      setFocusMode(false);
+      setPanelVisibility({
+        toolDock: true,
+        inspector: true,
+        toolHud: true,
+        zoomPill: true,
+      });
+      if (preset === "photography") {
+        setTool("crop");
+        setShowTelemetry(false);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: preset,
+          density: "comfortable",
+          inspectorWidth: 332,
+          propertiesSplitPct: 62,
+        }));
+        void handleRefreshHistogram();
+      } else if (preset === "design") {
+        setTool("move");
+        setShowTelemetry(false);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: preset,
+          density: "comfortable",
+          inspectorWidth: 320,
+          propertiesSplitPct: 56,
+        }));
+      } else if (preset === "illustration") {
+        setTool("brush");
+        setShowTelemetry(false);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: preset,
+          density: "comfortable",
+          inspectorWidth: 288,
+          propertiesSplitPct: 52,
+        }));
+      } else if (preset === "retouching") {
+        setTool("heal");
+        setShowTelemetry(false);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: preset,
+          density: "comfortable",
+          inspectorWidth: 324,
+          propertiesSplitPct: 58,
+        }));
+      } else if (preset === "advanced") {
+        setShowTelemetry(true);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: preset,
+          density: "compact",
+          inspectorWidth: 344,
+          propertiesSplitPct: 58,
+        }));
+      } else {
+        setTool("move");
+        setShowTelemetry(false);
+        updatePrefs((p) => ({
+          ...p,
+          workspacePreset: "essentials",
+          density: "comfortable",
+          inspectorWidth: 320,
+          propertiesSplitPct: 58,
+        }));
+      }
+      setWorkspaceMenuOpen(false);
+      announce(`Switched workspace to ${preset}`);
+    },
+    [announce, handleRefreshHistogram, updatePrefs]
+  );
+
+  const handleResetWorkspace = useCallback(() => {
+    setFocusMode(false);
+    setShowTelemetry(false);
+    setPanelVisibility({
+      toolDock: true,
+      inspector: true,
+      toolHud: true,
+      zoomPill: true,
+    });
+    updatePrefs((p) => ({
+      ...p,
+      workspacePreset: "essentials",
+      density: "comfortable",
+      layoutLocked: false,
+      autoExpandLayer: true,
+      inspectorWidth: 320,
+      propertiesSplitPct: 58,
+    }));
+    setWorkspaceMenuOpen(false);
+    announce("Reset workspace to Essentials defaults");
+  }, [announce, updatePrefs]);
+
   // Accessible Workbench Splitters (Section 4)
   const startInspectorResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (prefs.layoutLocked) return;
     ev.preventDefault();
     const startX = ev.clientX;
     const startW = prefs.inspectorWidth;
@@ -2830,6 +3675,7 @@ export const App: React.FC = () => {
   };
 
   const startVerticalSplitResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (prefs.layoutLocked) return;
     ev.preventDefault();
     const dock = inspectorDockRef.current;
     if (!dock) return;
@@ -2946,13 +3792,131 @@ export const App: React.FC = () => {
         run: () => void handleSelectAction("select.invert"),
       },
       {
-        id: "layer.alignCenter",
-        label: "Align Active Layer to Canvas Center",
+        id: "tool.shape",
+        label: "Shapes & Arrows Tool (Rect, Rounded, Ellipse, Line, Arrow)",
+        category: "Tools",
+        hint: "Draw crisp vector-styled shapes in one drag",
+        synonyms: [
+          "draw rectangle",
+          "rounded rectangle",
+          "draw arrow",
+          "circle",
+          "ellipse",
+          "line",
+          "box",
+          "border",
+          "shape",
+        ],
+        shortcut: "U",
+        enabled: true,
+        run: () => setTool("shape"),
+      },
+      {
+        id: "effect.dropshadow",
+        label: "Add Drop Shadow (Live Effect)",
+        category: "Effects & Filters",
+        hint: "Non-destructive soft shadow behind any layer or text",
+        synonyms: ["shadow", "drop shadow", "gegl", "gegl operation", "elevation", "glow"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        disabledReason: "Select a layer, text, or shape first",
+        run: () => void handleAddDropShadow(),
+      },
+      {
+        id: "layer.expandToCanvas",
+        label: "Expand Layer to Canvas",
         category: "Layer",
-        synonyms: ["center", "align"],
+        hint: "GIMP: Layer to Image Size",
+        synonyms: ["layer to image size", "expand layer", "layer boundaries", "canvas size", "stuck painting"],
+        enabled: !!activeLayer && activeLayer.kind === "layer",
+        disabledReason: "Select a raster layer first",
+        run: () => void handleExpandLayerToCanvas(),
+      },
+      {
+        id: "layer.enableTransparency",
+        label: "Enable Transparency on Layer",
+        category: "Layer",
+        hint: "GIMP: Add Alpha Channel",
+        synonyms: ["add alpha channel", "alpha", "transparent", "eraser", "cutout"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && activeLayer.hasAlpha === false,
+        disabledReason: activeLayer?.hasAlpha ? "Transparency already enabled" : "Select an opaque raster layer",
+        run: () => activeLayer && void handleAddAlphaChannel(activeLayer.id),
+      },
+      {
+        id: "select.outline",
+        label: "Outline Selection (Add Border)",
+        category: "Select",
+        hint: "GIMP: Stroke Selection",
+        synonyms: ["stroke selection", "border", "outline", "frame"],
+        enabled: !!doc && !!activeLayer && activeLayer.kind === "layer" && !!doc.selection && !doc.selection.empty,
+        disabledReason: "Make a selection on a raster layer first",
+        run: () => void handleStrokeSelection(),
+      },
+      {
+        id: "select.liftToLayer",
+        label: "Lift Selected Pixels to New Layer",
+        category: "Select",
+        hint: "Clean alternative to floating selections",
+        synonyms: ["float", "floating selection", "anchor floating selection", "cut out", "move selection", "detach"],
+        enabled: !!doc && !!activeLayer && activeLayer.kind === "layer" && !!doc.selection && !doc.selection.empty,
+        disabledReason: "Make a selection on a raster layer first",
+        run: () => void handleMoveSelectionContent(0, 0, false, true),
+      },
+      {
+        id: "layer.alignCenter",
+        label: "Center Layer on Canvas",
+        category: "Layer",
+        synonyms: ["center", "align", "center object"],
         enabled: !!activeLayer,
         disabledReason: "Select a layer first",
         run: () => void handleAlignCenter(),
+      },
+      {
+        id: "workspace.reset",
+        label: "Reset Workspace & Restore Panels",
+        category: "Workspace",
+        hint: "Restore Essentials layout and all missing panels",
+        synonyms: ["missing panels", "dockable dialogs", "lost dock", "reset layout", "panels"],
+        enabled: true,
+        run: () => handleResetWorkspace(),
+      },
+      {
+        id: "workspace.density",
+        label:
+          prefs.density === "compact"
+            ? "Switch to Comfortable Density"
+            : "Switch to Compact Pro Density",
+        category: "Workspace",
+        synonyms: ["compact mode", "density", "spacing", "pro mode"],
+        enabled: true,
+        run: () =>
+          updatePrefs((p) => ({
+            ...p,
+            density: p.density === "compact" ? "comfortable" : "compact",
+          })),
+      },
+      {
+        id: "workspace.photography",
+        label: "Workspace: Photography",
+        category: "Workspace",
+        synonyms: ["photo", "retouch", "color grade", "workspace"],
+        enabled: true,
+        run: () => handleSelectWorkspacePreset("photography"),
+      },
+      {
+        id: "workspace.design",
+        label: "Workspace: Graphic Design",
+        category: "Workspace",
+        synonyms: ["graphic design", "layout", "typography", "shapes", "workspace"],
+        enabled: true,
+        run: () => handleSelectWorkspacePreset("design"),
+      },
+      {
+        id: "workspace.illustration",
+        label: "Workspace: Illustration",
+        category: "Workspace",
+        synonyms: ["drawing", "painting", "brush", "workspace"],
+        enabled: true,
+        run: () => handleSelectWorkspacePreset("illustration"),
       },
       {
         id: "tool.rectSelect",
@@ -3539,6 +4503,12 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Escape") {
+        setContextMenu(null);
+        setWorkspaceMenuOpen(false);
+        if (controllerRef.current?.cancelActiveGesture()) {
+          e.preventDefault();
+          return;
+        }
         if (opacityGestureRef.current) {
           e.preventDefault();
           void cancelOpacityGesture();
@@ -3680,6 +4650,7 @@ export const App: React.FC = () => {
       if (!mod && !e.altKey && !inTree) {
         const k = e.key.toLowerCase();
         if (k === "v") setTool("move");
+        else if (k === "u") setTool("shape");
         else if (k === "m") setTool("rect-select");
         else if (k === "w") setTool("wand");
         else if (k === "c") setTool("crop");
@@ -3783,7 +4754,7 @@ export const App: React.FC = () => {
         if (doc) setRecipesOpen(true);
       } else if (id === "file.batch") setAutomationOpen(true);
       else if (id === "file.close") {
-        if (doc) void handleCloseDoc(doc.document);
+        if (doc) handleRequestCloseDoc(doc.document);
       } else if (id === "edit.undo") void handleUndo();
       else if (id === "edit.redo") void handleRedo();
       else if (id === "edit.palette") setPaletteOpen(true);
@@ -3794,27 +4765,38 @@ export const App: React.FC = () => {
       else if (id === "layer.new") void handleCreateLayer("layer");
       else if (id === "layer.group") void handleCreateLayer("group");
       else if (id === "layer.duplicate" && activeLayer) void handleDuplicateLayer(activeLayer.id);
+      else if (id === "layer.expandToCanvas" && activeLayer) void handleExpandLayerToCanvas(activeLayer.id);
       else if (id === "layer.addMask") void handleAddMask("white");
       else if (id === "layer.addAlpha" && activeLayer) void handleAddAlphaChannel(activeLayer.id);
       else if (id === "layer.delete" && activeLayer) void handleDeleteLayer(activeLayer.id);
       else if (id === "select.all") void handleSelectAction("select.all");
       else if (id === "select.clear") void handleSelectAction("select.clear");
       else if (id === "select.invert") void handleSelectAction("select.invert");
+      else if (id === "select.liftToLayer") void handleMoveSelectionContent(0, 0, false, true);
+      else if (id === "select.outline") void handleStrokeSelection();
       else if (id === "select.maskBackground") void handleMaskBackground();
       else if (id === "effect.blur" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gegl:gaussian-blur", "Gaussian Blur", { stdDevX: 4.5, stdDevY: 4.5 });
+      } else if (id === "effect.dropshadow" && activeLayer) {
+        void handleAddDropShadow();
       } else if (id === "effect.exposure" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gegl:exposure", "Exposure", { exposure: 0.4, blackLevel: 0 });
       } else if (id === "effect.levels" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gegl:levels", "Levels", { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 });
       } else if (id === "effect.unsharp" && activeLayer) {
-        void handleStartEffectPreview(activeLayer.id, "gegl:unsharp-mask", "Unsharp Mask", { stdDev: 3.0, scale: 0.8, threshold: 0 });
+        void handleStartEffectPreview(activeLayer.id, "gegl:unsharp-mask", "Sharpen", { stdDev: 3.0, scale: 0.8, threshold: 0 });
       } else if (id === "effect.curves" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });
       } else if (id === "effect.assist") setAssistOpen(true);
       else if (id === "view.fit") controllerRef.current?.fitToViewport();
       else if (id === "view.actual") controllerRef.current?.setActualPixels();
-      else if (id === "view.focus") setFocusMode((v) => !v);
+      else if (id === "view.resetWorkspace") handleResetWorkspace();
+      else if (id === "view.toggleDensity") {
+        updatePrefs((p) => ({
+          ...p,
+          density: p.density === "compact" ? "comfortable" : "compact",
+        }));
+      } else if (id === "view.focus") setFocusMode((v) => !v);
       else if (id === "view.backdrop") {
         setBackdrop((b) =>
           b === "checker" ? "white" : b === "white" ? "black" : b === "black" ? "garment" : "checker"
@@ -3904,6 +4886,54 @@ export const App: React.FC = () => {
     const isGroup = activeLayer?.kind === "group";
     return BLEND_MODES.filter((m) => !m.groupOnly || isGroup);
   }, [activeLayer?.kind]);
+
+  // Context-sensitive "Suggested Next" actions for the ⌘K Command Palette
+  const suggestedPaletteIds = useMemo(() => {
+    const out: string[] = [];
+    if (!doc) {
+      return ["file.new", "file.open", "workspace.design", "workspace.photography"];
+    }
+    if (doc.selection && !doc.selection.empty) {
+      out.push("select.liftToLayer", "select.maskBackground", "select.outline", "select.clear");
+    } else if (activeLayer?.kind === "text") {
+      out.push("effect.dropshadow", "layer.alignCenter", "tool.shape");
+    } else {
+      if (
+        activeLayer &&
+        activeLayer.kind === "layer" &&
+        (activeLayer.width < doc.width || activeLayer.height < doc.height)
+      ) {
+        out.push("layer.expandToCanvas");
+      }
+      if (activeLayer && activeLayer.kind === "layer" && activeLayer.hasAlpha === false) {
+        out.push("layer.enableTransparency");
+      }
+      out.push("tool.shape", "effect.dropshadow", "file.export");
+    }
+    return out.slice(0, 4);
+  }, [activeLayer, doc]);
+
+  const pendingCloseTab = useMemo(
+    () => (pendingCloseDocId ? tabs.find((x) => x.snapshot.document === pendingCloseDocId) ?? null : null),
+    [pendingCloseDocId, tabs]
+  );
+
+  const hoverToolProps = (id: ActiveTool) => ({
+    onMouseEnter: (e: React.MouseEvent<HTMLButtonElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      setHoveredTool({ tool: id, topPx: rect.top - 8 });
+    },
+    onMouseLeave: () => setHoveredTool((cur) => (cur?.tool === id ? null : cur)),
+  });
+
+  const activeLayerSmaller =
+    !!doc &&
+    !!activeLayer &&
+    activeLayer.kind === "layer" &&
+    (activeLayer.width < doc.width ||
+      activeLayer.height < doc.height ||
+      activeLayer.offsetX !== 0 ||
+      activeLayer.offsetY !== 0);
 
   return (
     <div className="workbench studio-shell">
@@ -4047,7 +5077,7 @@ export const App: React.FC = () => {
                           aria-label={`Close ${tab.snapshot.name}`}
                           onClick={(ev) => {
                             ev.stopPropagation();
-                            void handleCloseDoc(tab.snapshot.document);
+                            handleRequestCloseDoc(tab.snapshot.document);
                           }}
                         >
                           <X size={11} weight="bold" aria-hidden="true" />
@@ -4164,6 +5194,50 @@ export const App: React.FC = () => {
                   </>
                 )}
 
+                <div className="workspace-trigger-wrap">
+                  <button
+                    type="button"
+                    className={`studio-pill-btn ws-trigger-btn ${workspaceMenuOpen ? "is-active" : ""}`}
+                    aria-expanded={workspaceMenuOpen}
+                    onClick={() => setWorkspaceMenuOpen((o) => !o)}
+                    title="Switch curated workspace, Compact Pro mode, or reset panels"
+                  >
+                    <Layout size={14} weight="regular" aria-hidden="true" />
+                    <span className="ws-trigger-label">
+                      {(prefs.workspacePreset ?? "essentials") === "design"
+                        ? "Design"
+                        : (prefs.workspacePreset ?? "essentials").charAt(0).toUpperCase() +
+                          (prefs.workspacePreset ?? "essentials").slice(1)}
+                    </span>
+                  </button>
+                  <WorkspacePopover
+                    open={workspaceMenuOpen}
+                    preset={prefs.workspacePreset ?? "essentials"}
+                    density={prefs.density ?? "comfortable"}
+                    layoutLocked={prefs.layoutLocked ?? false}
+                    autoExpandLayer={prefs.autoExpandLayer ?? true}
+                    panels={panelVisibility}
+                    onClose={() => setWorkspaceMenuOpen(false)}
+                    onSelectPreset={handleSelectWorkspacePreset}
+                    onChangeDensity={(density: UiDensity) =>
+                      updatePrefs((p) => ({ ...p, density }))
+                    }
+                    onToggleLayoutLocked={() =>
+                      updatePrefs((p) => ({ ...p, layoutLocked: !p.layoutLocked }))
+                    }
+                    onToggleAutoExpand={() =>
+                      updatePrefs((p) => ({
+                        ...p,
+                        autoExpandLayer: p.autoExpandLayer === false,
+                      }))
+                    }
+                    onTogglePanel={(key) =>
+                      setPanelVisibility((prev) => ({ ...prev, [key]: !prev[key] }))
+                    }
+                    onResetWorkspace={handleResetWorkspace}
+                  />
+                </div>
+
                 <button
                   type="button"
                   className="search-pill-btn"
@@ -4238,7 +5312,7 @@ export const App: React.FC = () => {
                   className="icon-btn header-icon-btn"
                   aria-label="Diagnostics and Engine Inventory"
                   onClick={() => setDiagnosticsOpen(true)}
-                  title="Diagnostics, Inventory & 69 Commands"
+                  title="Diagnostics, Engine Inventory & 75 Commands"
                 >
                   <Info size={16} weight="regular" aria-hidden="true" />
                 </button>
@@ -4304,7 +5378,7 @@ export const App: React.FC = () => {
                           void handleAddAlphaChannel(banner.addAlphaLayerId!)
                         }
                       >
-                        Add Alpha Channel
+                        Enable Transparency
                       </button>
                     )}
                     {banner.offerSaveCopy && (
@@ -4338,8 +5412,8 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Floating Left Studio Tool Island (ALWAYS visible unless Focus Mode!) */}
-            {!focusMode && (
+            {/* Floating Left Studio Tool Island (ALWAYS visible unless Focus Mode or hidden!) */}
+            {!focusMode && panelVisibility.toolDock && (
               <nav
                 ref={(el) => {
                   regionRefs.current[1] = el;
@@ -4350,26 +5424,34 @@ export const App: React.FC = () => {
                 className="tool-rail floating-tool-island"
                 aria-label="Editing tools"
               >
-                <div className="tool-cluster" role="group" aria-label="Arrange and frame">
+                <div className="tool-cluster is-group-select" role="group" aria-label="Select, transform, and shapes">
                   <button
                     type="button"
                     className={`tool-btn ${tool === "move" ? "is-active" : ""}`}
-                    aria-label="Move tool (V)"
+                    aria-label="Select and Transform tool (V)"
                     aria-pressed={tool === "move"}
-                    data-tip="Move  V"
-                    title="Move Layer (V)"
                     onClick={() => setTool("move")}
+                    {...hoverToolProps("move")}
                   >
                     <Cursor size={18} weight={tool === "move" ? "fill" : "regular"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn ${tool === "shape" ? "is-active" : ""}`}
+                    aria-label="Shapes and Arrows tool (U)"
+                    aria-pressed={tool === "shape"}
+                    onClick={() => setTool("shape")}
+                    {...hoverToolProps("shape")}
+                  >
+                    <Shapes size={18} weight={tool === "shape" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
                   <button
                     type="button"
                     className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
                     aria-label="Crop tool (C)"
                     aria-pressed={tool === "crop"}
-                    data-tip="Crop  C"
-                    title="Crop Canvas (C)"
                     onClick={() => setTool("crop")}
+                    {...hoverToolProps("crop")}
                   >
                     <Crop size={18} weight={tool === "crop" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
@@ -4377,15 +5459,14 @@ export const App: React.FC = () => {
 
                 <span className="rail-divider" role="separator" aria-orientation="horizontal" />
 
-                <div className="tool-cluster" role="group" aria-label="Selections">
+                <div className="tool-cluster is-group-select" role="group" aria-label="Selections">
                   <button
                     type="button"
                     className={`tool-btn ${tool === "rect-select" ? "is-active" : ""}`}
                     aria-label="Rectangle Select tool (M)"
                     aria-pressed={tool === "rect-select"}
-                    data-tip="Marquee  M"
-                    title="Rectangle Select (M)"
                     onClick={() => setTool("rect-select")}
+                    {...hoverToolProps("rect-select")}
                   >
                     <Selection size={18} weight={tool === "rect-select" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
@@ -4394,9 +5475,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "wand" ? "is-active" : ""}`}
                     aria-label="Magic Wand selection tool (W)"
                     aria-pressed={tool === "wand"}
-                    data-tip="Magic Wand  W"
-                    title="Magic Wand / Contiguous Select (W)"
                     onClick={() => setTool("wand")}
+                    {...hoverToolProps("wand")}
                   >
                     <MagicWand size={18} weight={tool === "wand" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4404,15 +5484,14 @@ export const App: React.FC = () => {
 
                 <span className="rail-divider" role="separator" aria-orientation="horizontal" />
 
-                <div className="tool-cluster" role="group" aria-label="Paint and retouch">
+                <div className="tool-cluster is-group-paint" role="group" aria-label="Paint and retouch">
                   <button
                     type="button"
                     className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
                     aria-label="Paintbrush tool (B)"
                     aria-pressed={tool === "brush"}
-                    data-tip="Brush  B"
-                    title="Paintbrush (B)"
                     onClick={() => setTool("brush")}
+                    {...hoverToolProps("brush")}
                   >
                     <PaintBrush size={18} weight={tool === "brush" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4421,9 +5500,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "eraser" ? "is-active" : ""}`}
                     aria-label="Eraser tool (E)"
                     aria-pressed={tool === "eraser"}
-                    data-tip="Eraser  E"
-                    title="Eraser (E)"
                     onClick={() => setTool("eraser")}
+                    {...hoverToolProps("eraser")}
                   >
                     <Eraser size={18} weight={tool === "eraser" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4432,9 +5510,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "pencil" ? "is-active" : ""}`}
                     aria-label="Pencil tool (P)"
                     aria-pressed={tool === "pencil"}
-                    data-tip="Pencil  P"
-                    title="Pencil — crisp pixel edge (P)"
                     onClick={() => setTool("pencil")}
+                    {...hoverToolProps("pencil")}
                   >
                     <PencilSimple size={18} weight={tool === "pencil" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4443,9 +5520,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "clone" ? "is-active" : ""}`}
                     aria-label="Clone Stamp tool (S)"
                     aria-pressed={tool === "clone"}
-                    data-tip="Clone  S"
-                    title="Clone Stamp (S · ⌥Click sets source)"
                     onClick={() => setTool("clone")}
+                    {...hoverToolProps("clone")}
                   >
                     <Stamp size={18} weight={tool === "clone" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4454,9 +5530,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "heal" ? "is-active" : ""}`}
                     aria-label="Healing Brush tool (J)"
                     aria-pressed={tool === "heal"}
-                    data-tip="Heal  J"
-                    title="Healing Brush (J · ⌥Click sets source)"
                     onClick={() => setTool("heal")}
+                    {...hoverToolProps("heal")}
                   >
                     <Bandaids size={18} weight={tool === "heal" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4464,15 +5539,14 @@ export const App: React.FC = () => {
 
                 <span className="rail-divider" role="separator" aria-orientation="horizontal" />
 
-                <div className="tool-cluster" role="group" aria-label="Vector, type, and color">
+                <div className="tool-cluster is-group-vector" role="group" aria-label="Vector, type, and color">
                   <button
                     type="button"
                     className={`tool-btn ${tool === "pen" ? "is-active" : ""}`}
                     aria-label="Pen Vector Path tool (N)"
                     aria-pressed={tool === "pen"}
-                    data-tip="Pen Path  N"
-                    title="Pen / Vector Paths (N)"
                     onClick={() => setTool("pen")}
+                    {...hoverToolProps("pen")}
                   >
                     <PenNib size={18} weight={tool === "pen" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4481,9 +5555,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
                     aria-label="Live Type tool (T)"
                     aria-pressed={tool === "text"}
-                    data-tip="Type  T"
-                    title="Live Type (T)"
                     onClick={() => setTool("text")}
+                    {...hoverToolProps("text")}
                   >
                     <TextT size={18} weight={tool === "text" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
@@ -4492,9 +5565,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "eyedropper" ? "is-active" : ""}`}
                     aria-label="Eyedropper tool (I)"
                     aria-pressed={tool === "eyedropper"}
-                    data-tip="Eyedropper  I"
-                    title="Eyedropper — sample pixels (I)"
                     onClick={() => setTool("eyedropper")}
+                    {...hoverToolProps("eyedropper")}
                   >
                     <Eyedropper size={18} weight={tool === "eyedropper" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4502,15 +5574,14 @@ export const App: React.FC = () => {
 
                 <span className="rail-divider" role="separator" aria-orientation="horizontal" />
 
-                <div className="tool-cluster" role="group" aria-label="Viewport navigation">
+                <div className="tool-cluster is-group-view" role="group" aria-label="Viewport navigation">
                   <button
                     type="button"
                     className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
                     aria-label="Hand pan tool (H)"
                     aria-pressed={tool === "hand"}
-                    data-tip="Pan  H"
-                    title="Hand / Pan (H or Space)"
                     onClick={() => setTool("hand")}
+                    {...hoverToolProps("hand")}
                   >
                     <Hand size={18} weight={tool === "hand" ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -4519,9 +5590,8 @@ export const App: React.FC = () => {
                     className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
                     aria-label="Zoom tool (Z)"
                     aria-pressed={tool === "zoom"}
-                    data-tip="Zoom  Z"
-                    title="Zoom (Z · ⌥Click zooms out)"
                     onClick={() => setTool("zoom")}
+                    {...hoverToolProps("zoom")}
                   >
                     <MagnifyingGlass size={18} weight={tool === "zoom" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
@@ -4564,27 +5634,55 @@ export const App: React.FC = () => {
               </nav>
             )}
 
-            {/* Floating Mask Indicator Pill (top-center when painting mask) */}
-            {doc && isTargetMask && activeLayer && (
-              <div className="mask-mode-hud" role="status">
-                <span className="mask-hud-dot" aria-hidden="true" />
-                <span>
-                  Editing Mask on <strong>{activeLayer.name}</strong> · White reveals, Black conceals
-                </span>
-                <button
-                  type="button"
-                  className="mask-hud-switch"
-                  onClick={() =>
-                    handleSelectTarget({ layerId: activeLayer.id, component: "layer" })
-                  }
-                >
-                  Switch to Pixels
-                </button>
-              </div>
+            {/* Visual Demonstration Tooltip for Left Tool Dock */}
+            {!focusMode && panelVisibility.toolDock && !colorPickerOpen && (
+              <ToolDockTooltip
+                tool={hoveredTool?.tool ?? null}
+                topPx={hoveredTool?.topPx ?? 80}
+              />
             )}
 
-            {/* Floating Bottom-Center Active Tool HUD Pill (right below your artwork!) */}
+            {/* Actionable On-Canvas Unstuck Coach + Mask & Selection State Pills */}
             {doc && (
+              <CanvasUnstuckBanner
+                notice={unstuckNotice}
+                maskState={
+                  isTargetMask && activeLayer
+                    ? {
+                        layerName: activeLayer.name,
+                        showingMask: !!activeLayer.showMask,
+                        onSwitchToPixels: () =>
+                          handleSelectTarget({
+                            layerId: activeLayer.id,
+                            component: "layer",
+                          }),
+                        onTogglePreviewMask: () =>
+                          void handleToggleShowMask(
+                            activeLayer.id,
+                            !activeLayer.showMask
+                          ),
+                      }
+                    : null
+                }
+                selectionState={
+                  doc.selection && !doc.selection.empty
+                    ? {
+                        width: doc.selection.width,
+                        height: doc.selection.height,
+                        onDeselect: () => void handleSelectAction("select.clear"),
+                        onInvert: () => void handleSelectAction("select.invert"),
+                        onOutline: () => void handleStrokeSelection(),
+                        onLiftToLayer: () =>
+                          void handleMoveSelectionContent(0, 0, false, true),
+                      }
+                    : null
+                }
+                onDismissNotice={() => setUnstuckNotice(null)}
+              />
+            )}
+
+            {/* Floating Bottom-Center Active Tool HUD Pill */}
+            {doc && panelVisibility.toolHud && (
               <div className="bottom-tool-hud" role="region" aria-label="Active tool options">
                 {(tool === "brush" ||
                   tool === "eraser" ||
@@ -4661,17 +5759,241 @@ export const App: React.FC = () => {
 
                 {tool === "move" && (
                   <div className="glass-island context-pill">
-                    <span className="context-tool-name">Move</span>
-                    <button
-                      type="button"
-                      className="pill-toggle"
-                      disabled={!activeLayer || busyCmd}
-                      onClick={() => void handleAlignCenter()}
-                    >
-                      <AlignCenterHorizontalSimple size={14} weight="regular" aria-hidden="true" />
-                      <span>Center</span>
-                    </button>
-                    <span className="inline-label">Drag or Arrows · ⌥ disables snap</span>
+                    <span className="context-tool-name">Select</span>
+                    <div className="segmented-mini" role="group" aria-label="Targeting mode">
+                      <button
+                        type="button"
+                        className={moveTargetMode === "auto" ? "is-active" : ""}
+                        title="Click any layer to select and move (drag inside selection to move pixels)"
+                        onClick={() => setMoveTargetMode("auto")}
+                      >
+                        Auto
+                      </button>
+                      <button
+                        type="button"
+                        className={moveTargetMode === "active-layer" ? "is-active" : ""}
+                        title="Always move the currently active layer"
+                        onClick={() => setMoveTargetMode("active-layer")}
+                      >
+                        Layer
+                      </button>
+                      {doc.selection && !doc.selection.empty && (
+                        <>
+                          <button
+                            type="button"
+                            className={moveTargetMode === "selection-pixels" ? "is-active" : ""}
+                            title="Drag inside selection to move selected pixels"
+                            onClick={() => setMoveTargetMode("selection-pixels")}
+                          >
+                            Pixels
+                          </button>
+                          <button
+                            type="button"
+                            className={moveTargetMode === "selection-outline" ? "is-active" : ""}
+                            title="Move only the dashed selection outline"
+                            onClick={() => setMoveTargetMode("selection-outline")}
+                          >
+                            Outline
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <span className="island-sep" aria-hidden="true" />
+                    <div className="align-btn-bar" role="group" aria-label="Align and distribute">
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Left"
+                        aria-label="Align Left"
+                        onClick={() => void handleAlignLayers("left")}
+                      >
+                        <AlignLeftSimple size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Horizontal Center"
+                        aria-label="Align Horizontal Center"
+                        onClick={() => void handleAlignLayers("centerH")}
+                      >
+                        <AlignCenterHorizontalSimple size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Right"
+                        aria-label="Align Right"
+                        onClick={() => void handleAlignLayers("right")}
+                      >
+                        <AlignRightSimple size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Top"
+                        aria-label="Align Top"
+                        onClick={() => void handleAlignLayers("top")}
+                      >
+                        <AlignTopSimple size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Vertical Center"
+                        aria-label="Align Vertical Center"
+                        onClick={() => void handleAlignLayers("centerV")}
+                      >
+                        <AlignCenterVerticalSimple size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn mini-btn"
+                        disabled={!activeLayer || busyCmd}
+                        title="Align Bottom"
+                        aria-label="Align Bottom"
+                        onClick={() => void handleAlignLayers("bottom")}
+                      >
+                        <AlignBottomSimple size={14} aria-hidden="true" />
+                      </button>
+                      {selectedIds.length >= 3 && (
+                        <>
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            disabled={busyCmd}
+                            title="Distribute Horizontally"
+                            aria-label="Distribute Horizontally"
+                            onClick={() => void handleAlignLayers("distributeH")}
+                          >
+                            <ArrowsHorizontal size={14} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            disabled={busyCmd}
+                            title="Distribute Vertically"
+                            aria-label="Distribute Vertically"
+                            onClick={() => void handleAlignLayers("distributeV")}
+                          >
+                            <ArrowsVertical size={14} aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {tool === "shape" && (
+                  <div className="glass-island context-pill">
+                    <span className="context-tool-name">Shape</span>
+                    <div className="segmented-mini" role="group" aria-label="Shape type">
+                      {(
+                        [
+                          ["rect", "Rectangle", <Rectangle key="r" size={13} />],
+                          ["rounded-rect", "Rounded Rectangle", <SquareHalf key="rr" size={13} />],
+                          ["ellipse", "Ellipse", <Circle key="e" size={13} />],
+                          ["line", "Line", <LineSegment key="l" size={13} />],
+                          ["arrow", "Arrow", <ArrowUpRight key="a" size={13} />],
+                        ] as Array<[ShapeKind, string, React.ReactNode]>
+                      ).map(([k, title, icon]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={shapeConfig.kind === k ? "is-active" : ""}
+                          title={title}
+                          aria-label={title}
+                          onClick={() =>
+                            setShapeConfig((prev) => ({
+                              ...prev,
+                              kind: k,
+                              fillEnabled: k !== "line" && k !== "arrow",
+                              strokeEnabled: k === "line" || k === "arrow" ? true : prev.strokeEnabled,
+                            }))
+                          }
+                        >
+                          {icon}
+                        </button>
+                      ))}
+                    </div>
+                    {shapeConfig.kind !== "line" && shapeConfig.kind !== "arrow" && (
+                      <label className="shape-color-chip" title="Shape fill">
+                        <input
+                          type="checkbox"
+                          checked={shapeConfig.fillEnabled}
+                          onChange={(e) =>
+                            setShapeConfig((p) => ({ ...p, fillEnabled: e.target.checked }))
+                          }
+                        />
+                        <span>Fill</span>
+                        <input
+                          type="color"
+                          className="color-well"
+                          value={shapeConfig.fillHex}
+                          onChange={(e) =>
+                            setShapeConfig((p) => ({ ...p, fillHex: e.target.value }))
+                          }
+                        />
+                      </label>
+                    )}
+                    <label className="shape-color-chip" title="Shape outline stroke">
+                      <input
+                        type="checkbox"
+                        checked={shapeConfig.strokeEnabled}
+                        onChange={(e) =>
+                          setShapeConfig((p) => ({ ...p, strokeEnabled: e.target.checked }))
+                        }
+                      />
+                      <span>Stroke</span>
+                      <input
+                        type="color"
+                        className="color-well"
+                        value={shapeConfig.strokeHex}
+                        onChange={(e) =>
+                          setShapeConfig((p) => ({ ...p, strokeHex: e.target.value }))
+                        }
+                      />
+                    </label>
+                    {shapeConfig.strokeEnabled && (
+                      <div className="context-slider-slot is-narrow">
+                        <StudioSlider
+                          id="shape-stroke-w"
+                          label="Width"
+                          min={1}
+                          max={40}
+                          step={1}
+                          defaultValue={4}
+                          unit=" px"
+                          compact
+                          value={shapeConfig.strokeWidth}
+                          onChange={(v) =>
+                            setShapeConfig((p) => ({ ...p, strokeWidth: v }))
+                          }
+                        />
+                      </div>
+                    )}
+                    {shapeConfig.kind === "rounded-rect" && (
+                      <div className="context-slider-slot is-narrow">
+                        <StudioSlider
+                          id="shape-radius"
+                          label="Radius"
+                          min={0}
+                          max={120}
+                          step={1}
+                          defaultValue={18}
+                          unit=" px"
+                          compact
+                          value={shapeConfig.cornerRadius}
+                          onChange={(v) =>
+                            setShapeConfig((p) => ({ ...p, cornerRadius: v }))
+                          }
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -4867,7 +6189,7 @@ export const App: React.FC = () => {
             )}
 
             {/* Floating Bottom-Left Zoom & Specs Pill */}
-            {doc && (
+            {doc && panelVisibility.zoomPill && (
               <div className="canvas-zoom-hud" role="group" aria-label="Canvas zoom and specs">
                 <button
                   type="button"
@@ -4981,7 +6303,7 @@ export const App: React.FC = () => {
               )}
 
             {/* Floating Right Glass Inspector Island (when document open & not Focus Mode) */}
-            {!focusMode && doc && (
+            {!focusMode && doc && panelVisibility.inspector && (
               <div
                 className="floating-inspector-shell"
                 style={{ width: `${prefs.inspectorWidth}px` }}
@@ -5143,6 +6465,42 @@ export const App: React.FC = () => {
                             </span>
                           </div>
 
+                          {(activeLayerSmaller ||
+                            (activeLayer.kind === "layer" &&
+                              activeLayer.hasAlpha === false)) && (
+                            <div className="prop-helper-strip">
+                              {activeLayerSmaller && (
+                                <button
+                                  type="button"
+                                  className="pill-toggle"
+                                  disabled={busyCmd}
+                                  onClick={() =>
+                                    void handleExpandLayerToCanvas(activeLayer.id)
+                                  }
+                                  title="Expand layer boundaries to match the full canvas"
+                                >
+                                  <ArrowsOut size={12} aria-hidden="true" />
+                                  <span>Expand to Canvas</span>
+                                </button>
+                              )}
+                              {activeLayer.kind === "layer" &&
+                                activeLayer.hasAlpha === false && (
+                                  <button
+                                    type="button"
+                                    className="pill-toggle"
+                                    disabled={busyCmd}
+                                    onClick={() =>
+                                      void handleAddAlphaChannel(activeLayer.id)
+                                    }
+                                    title="Allow transparent pixels on this layer"
+                                  >
+                                    <Checkerboard size={12} aria-hidden="true" />
+                                    <span>Enable Transparency</span>
+                                  </button>
+                                )}
+                            </div>
+                          )}
+
                           {activeLayer.hasMask && (
                             <div className="mask-controls">
                               <button
@@ -5194,8 +6552,10 @@ export const App: React.FC = () => {
                     {activeLayer?.kind === "text" && (
                       <TextInspector
                         layer={activeLayer}
+                        availableFonts={availableFonts}
                         busy={busyCmd}
                         onUpdateText={(params) => void handleUpdateText(params)}
+                        onAddDropShadow={() => void handleAddDropShadow()}
                       />
                     )}
 
@@ -5306,6 +6666,8 @@ export const App: React.FC = () => {
                           documentId={doc?.document ?? null}
                           incarnation={doc?.incarnation ?? 0}
                           revision={doc?.revision ?? 0}
+                          docWidth={doc?.width}
+                          docHeight={doc?.height}
                           layers={doc?.layers ?? []}
                           target={activeTarget}
                           selectedIds={selectedIds}
@@ -5319,6 +6681,9 @@ export const App: React.FC = () => {
                           onReorderLayer={(id, dir) => void handleReorderLayer(id, dir)}
                           onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
                           onDeleteLayer={(id) => void handleDeleteLayer(id)}
+                          onExpandLayerToCanvas={(id) =>
+                            void handleExpandLayerToCanvas(id)
+                          }
                           onToggleFilterVisible={(layerId, filterId, vis) =>
                             void handleToggleFilterVisible(layerId, filterId, vis)
                           }
@@ -5456,9 +6821,91 @@ export const App: React.FC = () => {
 
       {showTelemetry && <TelemetryStrip stats={telemetry} worker={worker} />}
 
+      {doc && (
+        <CanvasContextMenu
+          menu={contextMenu}
+          hitLayer={
+            contextMenu?.hitLayerId
+              ? findLayerById(doc.layers, contextMenu.hitLayerId)
+              : null
+          }
+          activeLayer={activeLayer}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          hasSelection={!!doc.selection && !doc.selection.empty}
+          onClose={() => setContextMenu(null)}
+          onSelectLayer={(id) =>
+            handleSelectTarget({ layerId: id, component: "layer" })
+          }
+          onCenterLayer={() => void handleAlignCenter()}
+          onExpandLayerToCanvas={() =>
+            activeLayer && void handleExpandLayerToCanvas(activeLayer.id)
+          }
+          onEnableTransparency={() =>
+            activeLayer && void handleAddAlphaChannel(activeLayer.id)
+          }
+          onDuplicateLayer={() =>
+            activeLayer && void handleDuplicateLayer(activeLayer.id)
+          }
+          onAddMask={() => void handleAddMask("white")}
+          onAddDropShadow={() => void handleAddDropShadow()}
+          onToggleLock={() =>
+            activeLayer &&
+            void handleSetLockContent(
+              activeLayer.id,
+              isTargetMask ? "mask" : "layer",
+              !isActiveLocked
+            )
+          }
+          onDeleteLayer={() =>
+            activeLayer && void handleDeleteLayer(activeLayer.id)
+          }
+          onOutlineSelection={() => void handleStrokeSelection()}
+          onLiftSelectionToLayer={() =>
+            void handleMoveSelectionContent(0, 0, false, true)
+          }
+          onInvertSelection={() => void handleSelectAction("select.invert")}
+          onDeselect={() => void handleSelectAction("select.clear")}
+          onFitView={() => controllerRef.current?.fitToViewport()}
+          onActualSize={() => controllerRef.current?.setActualPixels()}
+        />
+      )}
+
+      <CloseDocumentDialog
+        open={pendingCloseTab !== null}
+        doc={pendingCloseTab?.snapshot ?? null}
+        exportRecord={
+          pendingCloseTab
+            ? exportRecords[pendingCloseTab.snapshot.document] ?? null
+            : null
+        }
+        onCancel={() => setPendingCloseDocId(null)}
+        onSaveProjectAndClose={() => {
+          const targetId = pendingCloseDocId;
+          setPendingCloseDocId(null);
+          if (!targetId) return;
+          void handleSaveProject().then(() => {
+            const current = tabs.find((x) => x.snapshot.document === targetId);
+            if (!current || !current.snapshot.dirty) {
+              void handleCloseDoc(targetId);
+            }
+          });
+        }}
+        onExportInstead={() => {
+          setPendingCloseDocId(null);
+          setExportOpen(true);
+        }}
+        onCloseWithoutSaving={() => {
+          const targetId = pendingCloseDocId;
+          setPendingCloseDocId(null);
+          if (targetId) void handleCloseDoc(targetId);
+        }}
+      />
+
       <CommandPalette
         open={paletteOpen}
         commands={paletteCommands}
+        suggestedIds={suggestedPaletteIds}
         onClose={() => setPaletteOpen(false)}
       />
 

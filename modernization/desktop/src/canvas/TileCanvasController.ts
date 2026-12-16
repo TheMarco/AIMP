@@ -1,12 +1,15 @@
 import {
   DirtyRect,
   DocumentSnapshot,
+  LayerNode,
   PaintCoord,
+  ShapeKind,
   readProjectionTile,
 } from "../protocol";
 
 export type ActiveTool =
   | "move"
+  | "shape"
   | "rect-select"
   | "wand"
   | "crop"
@@ -20,6 +23,34 @@ export type ActiveTool =
   | "text"
   | "hand"
   | "zoom";
+
+export type MoveTargetMode =
+  | "auto"
+  | "active-layer"
+  | "selection-pixels"
+  | "selection-outline";
+
+export interface CanvasLayerBox {
+  id: string;
+  name: string;
+  kind: LayerNode["kind"];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  locked: boolean;
+  visible: boolean;
+}
+
+export interface ShapeDraftConfig {
+  kind: ShapeKind;
+  fillEnabled: boolean;
+  fillHex: string;
+  strokeEnabled: boolean;
+  strokeHex: string;
+  strokeWidth: number;
+  cornerRadius: number;
+}
 
 export interface CropRect {
   x: number;
@@ -58,6 +89,41 @@ export interface CanvasCallbacks {
   onStrokeCommit: () => Promise<void>;
   onStrokeCancel: () => Promise<void>;
   onMoveCommit: (dx: number, dy: number) => Promise<void>;
+  onSelectLayerByHit?: (
+    layerId: string,
+    modifiers?: { shift?: boolean; toggle?: boolean }
+  ) => void;
+  onDoubleClickLayer?: (layerId: string) => void;
+  onResizeLayerCommit?: (
+    layerId: string,
+    scaleX: number,
+    scaleY: number,
+    dx: number,
+    dy: number
+  ) => Promise<void>;
+  onMoveSelectionCommit?: (
+    dx: number,
+    dy: number,
+    outlineOnly: boolean
+  ) => Promise<void>;
+  onShapeCommit?: (spec: {
+    kind: ShapeKind;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  }) => Promise<void>;
+  onContextMenu?: (info: {
+    clientX: number;
+    clientY: number;
+    docX: number;
+    docY: number;
+    hitLayerId: string | null;
+  }) => void;
   onRectSelect: (x: number, y: number, w: number, h: number) => Promise<void>;
   onWandSelect: (x: number, y: number) => Promise<void>;
   onPlaceText: (x: number, y: number) => Promise<void>;
@@ -199,8 +265,46 @@ export class TileCanvasController {
     width: number;
     height: number;
   } | null = null;
+  private activeLayerId: string | null = null;
+  private activeLayerResizable = false;
+  private layerBoxes: CanvasLayerBox[] = [];
+  private hoveredLayer: CanvasLayerBox | null = null;
+  private moveTargetMode: MoveTargetMode = "auto";
 
-  private tool: ActiveTool = "brush";
+  private shapeConfig: ShapeDraftConfig = {
+    kind: "rounded-rect",
+    fillEnabled: true,
+    fillHex: "#5ea3ff",
+    strokeEnabled: false,
+    strokeHex: "#ffffff",
+    strokeWidth: 4,
+    cornerRadius: 18,
+  };
+  private isDrawingShape = false;
+  private shapePointerId: number | null = null;
+  private shapeStartDocX = 0;
+  private shapeStartDocY = 0;
+  private shapeCurDocX = 0;
+  private shapeCurDocY = 0;
+  private shapeConstrained = false;
+
+  private isResizingLayer = false;
+  private resizePointerId: number | null = null;
+  private resizeHandle: "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null = null;
+  private resizeOriginBounds: { x: number; y: number; width: number; height: number } | null = null;
+  private resizePreviewBounds: { x: number; y: number; width: number; height: number } | null = null;
+  private resizeStartDocX = 0;
+  private resizeStartDocY = 0;
+
+  private isMovingSelection = false;
+  private moveSelectionOutlineOnly = false;
+  private moveSelectionPointerId: number | null = null;
+  private moveSelectionStartDocX = 0;
+  private moveSelectionStartDocY = 0;
+  private moveSelectionDeltaX = 0;
+  private moveSelectionDeltaY = 0;
+
+  private tool: ActiveTool = "move";
   private backdrop: InspectionBackdrop = "checker";
   private garmentHex = "#2d4a3e";
   private brushSize = 24;
@@ -341,6 +445,8 @@ export class TileCanvasController {
     this.glCanvas.addEventListener("lostpointercapture", this.onLostPointerCapture);
     this.glCanvas.addEventListener("pointerleave", this.onPointerLeave);
     this.glCanvas.addEventListener("wheel", this.onWheel, { passive: false });
+    this.glCanvas.addEventListener("dblclick", this.onDoubleClick);
+    this.glCanvas.addEventListener("contextmenu", this.onContextMenu);
   }
 
   public destroy(): void {
@@ -360,6 +466,8 @@ export class TileCanvasController {
     );
     this.glCanvas.removeEventListener("pointerleave", this.onPointerLeave);
     this.glCanvas.removeEventListener("wheel", this.onWheel);
+    this.glCanvas.removeEventListener("dblclick", this.onDoubleClick);
+    this.glCanvas.removeEventListener("contextmenu", this.onContextMenu);
     this.clearAllTiles();
     this.gl.deleteBuffer(this.quadVbo);
     this.gl.deleteVertexArray(this.quadVao);
@@ -406,6 +514,131 @@ export class TileCanvasController {
   ): void {
     this.activeLayerBounds = bounds;
     this.scheduleDraw();
+  }
+
+  public setActiveLayerMeta(
+    id: string | null,
+    bounds: { x: number; y: number; width: number; height: number } | null,
+    resizable: boolean
+  ): void {
+    this.activeLayerId = id;
+    this.activeLayerBounds = bounds;
+    this.activeLayerResizable = resizable;
+    this.scheduleDraw();
+  }
+
+  public setLayerBoxes(boxes: CanvasLayerBox[]): void {
+    this.layerBoxes = boxes;
+    if (this.hoveredLayer) {
+      this.hoveredLayer = boxes.find((b) => b.id === this.hoveredLayer?.id) ?? null;
+    }
+    this.scheduleDraw();
+  }
+
+  public setMoveTargetMode(mode: MoveTargetMode): void {
+    this.moveTargetMode = mode;
+    this.scheduleDraw();
+  }
+
+  public setShapeConfig(cfg: ShapeDraftConfig): void {
+    this.shapeConfig = cfg;
+    this.scheduleDraw();
+  }
+
+  public cancelActiveGesture(): boolean {
+    let canceled = false;
+    if (this.isResizingLayer) {
+      this.isResizingLayer = false;
+      this.resizePointerId = null;
+      this.resizeHandle = null;
+      this.resizeOriginBounds = null;
+      this.resizePreviewBounds = null;
+      canceled = true;
+    }
+    if (this.isMovingSelection) {
+      this.isMovingSelection = false;
+      this.moveSelectionPointerId = null;
+      this.moveSelectionDeltaX = 0;
+      this.moveSelectionDeltaY = 0;
+      canceled = true;
+    }
+    if (this.isDrawingShape) {
+      this.isDrawingShape = false;
+      this.shapePointerId = null;
+      canceled = true;
+    }
+    if (this.isMoving) {
+      this.isMoving = false;
+      this.movePointerId = null;
+      this.moveDeltaX = 0;
+      this.moveDeltaY = 0;
+      this.snapGuideX = null;
+      this.snapGuideY = null;
+      canceled = true;
+    }
+    if (canceled) {
+      this.updateCursorStyle();
+      this.scheduleDraw();
+    }
+    return canceled;
+  }
+
+  private pointInSelection(docX: number, docY: number): boolean {
+    if (!this.selectionRect || this.selectionRect.width <= 0 || this.selectionRect.height <= 0) {
+      return false;
+    }
+    return (
+      docX >= this.selectionRect.x &&
+      docX <= this.selectionRect.x + this.selectionRect.width &&
+      docY >= this.selectionRect.y &&
+      docY <= this.selectionRect.y + this.selectionRect.height
+    );
+  }
+
+  private hitTestLayerAt(docX: number, docY: number): CanvasLayerBox | null {
+    // Top-to-bottom visual stack; text layers always hit across their full bounding box
+    // so clicking between letters never accidentally grabs the photo underneath.
+    for (const box of this.layerBoxes) {
+      if (!box.visible || box.kind === "group") continue;
+      if (
+        docX >= box.x &&
+        docX <= box.x + box.width &&
+        docY >= box.y &&
+        docY <= box.y + box.height
+      ) {
+        return box;
+      }
+    }
+    return null;
+  }
+
+  private hitTestTransformHandle(
+    clientX: number,
+    clientY: number
+  ): "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null {
+    if (!this.activeLayerBounds || !this.activeLayerResizable || this.tool !== "move") {
+      return null;
+    }
+    const rect = this.glCanvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const bx = this.panX + this.activeLayerBounds.x * this.zoom;
+    const by = this.panY + this.activeLayerBounds.y * this.zoom;
+    const bw = this.activeLayerBounds.width * this.zoom;
+    const bh = this.activeLayerBounds.height * this.zoom;
+    const tol = 9;
+    const midX = bx + bw * 0.5;
+    const midY = by + bh * 0.5;
+
+    if (Math.hypot(sx - bx, sy - by) <= tol) return "nw";
+    if (Math.hypot(sx - (bx + bw), sy - by) <= tol) return "ne";
+    if (Math.hypot(sx - bx, sy - (by + bh)) <= tol) return "sw";
+    if (Math.hypot(sx - (bx + bw), sy - (by + bh)) <= tol) return "se";
+    if (bw > 28 && Math.hypot(sx - midX, sy - by) <= tol) return "n";
+    if (bw > 28 && Math.hypot(sx - midX, sy - (by + bh)) <= tol) return "s";
+    if (bh > 28 && Math.hypot(sx - bx, sy - midY) <= tol) return "w";
+    if (bh > 28 && Math.hypot(sx - (bx + bw), sy - midY) <= tol) return "e";
+    return null;
   }
 
   public setCropRect(rect: CropRect | null): void {
@@ -690,6 +923,69 @@ export class TileCanvasController {
     if (this.tool === "move" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
+
+      // 1. Transform resize handle takes priority when active layer is resizable
+      const handle = this.hitTestTransformHandle(ev.clientX, ev.clientY);
+      if (handle && this.activeLayerBounds && this.activeLayerId) {
+        this.isResizingLayer = true;
+        this.resizePointerId = ev.pointerId;
+        this.resizeHandle = handle;
+        this.resizeOriginBounds = { ...this.activeLayerBounds };
+        this.resizePreviewBounds = { ...this.activeLayerBounds };
+        this.resizeStartDocX = pt.x;
+        this.resizeStartDocY = pt.y;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.scheduleDraw();
+        return;
+      }
+
+      // 2. Direct manipulation of selected pixels or selection outline when clicking inside marquee
+      if (
+        this.selectionRect &&
+        this.pointInSelection(pt.x, pt.y) &&
+        this.moveTargetMode !== "active-layer"
+      ) {
+        this.isMovingSelection = true;
+        this.moveSelectionOutlineOnly =
+          this.moveTargetMode === "selection-outline" || ev.altKey;
+        this.moveSelectionPointerId = ev.pointerId;
+        this.moveSelectionStartDocX = pt.x;
+        this.moveSelectionStartDocY = pt.y;
+        this.moveSelectionDeltaX = 0;
+        this.moveSelectionDeltaY = 0;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.scheduleDraw();
+        return;
+      }
+
+      // 3. Auto-select layer under cursor (Figma-like predictability, text bbox never clicks through)
+      if (this.moveTargetMode === "auto") {
+        const hit = this.hitTestLayerAt(pt.x, pt.y);
+        if (hit) {
+          if (hit.id !== this.activeLayerId || ev.shiftKey || ev.metaKey || ev.ctrlKey) {
+            this.callbacks.onSelectLayerByHit?.(hit.id, {
+              shift: ev.shiftKey,
+              toggle: ev.metaKey || ev.ctrlKey,
+            });
+            this.activeLayerId = hit.id;
+            this.activeLayerBounds = {
+              x: hit.x,
+              y: hit.y,
+              width: hit.width,
+              height: hit.height,
+            };
+          }
+        }
+      }
+
       this.isMoving = true;
       this.movePointerId = ev.pointerId;
       this.moveStartDocX = pt.x;
@@ -707,9 +1003,45 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.tool === "shape" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.isDrawingShape = true;
+      this.shapePointerId = ev.pointerId;
+      this.shapeStartDocX = pt.x;
+      this.shapeStartDocY = pt.y;
+      this.shapeCurDocX = pt.x;
+      this.shapeCurDocY = pt.y;
+      this.shapeConstrained = ev.shiftKey;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.tool === "rect-select" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      // Clicking inside an active marquee drags the selected pixels directly (Alt drags outline only)
+      if (this.selectionRect && !ev.shiftKey && this.pointInSelection(pt.x, pt.y)) {
+        this.isMovingSelection = true;
+        this.moveSelectionOutlineOnly = ev.altKey;
+        this.moveSelectionPointerId = ev.pointerId;
+        this.moveSelectionStartDocX = pt.x;
+        this.moveSelectionStartDocY = pt.y;
+        this.moveSelectionDeltaX = 0;
+        this.moveSelectionDeltaY = 0;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.scheduleDraw();
+        return;
+      }
       this.isRectSelecting = true;
       this.rectSelectPointerId = ev.pointerId;
       this.rectStartDocX = pt.x;
@@ -872,37 +1204,114 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isResizingLayer && ev.pointerId === this.resizePointerId && this.resizeOriginBounds && this.resizeHandle) {
+      const o = this.resizeOriginBounds;
+      const ddx = pt.x - this.resizeStartDocX;
+      const ddy = pt.y - this.resizeStartDocY;
+      let x1 = o.x;
+      let y1 = o.y;
+      let x2 = o.x + o.width;
+      let y2 = o.y + o.height;
+      const h = this.resizeHandle;
+      if (h.includes("w")) x1 = Math.min(x2 - 4, o.x + ddx);
+      if (h.includes("e")) x2 = Math.max(x1 + 4, o.x + o.width + ddx);
+      if (h.includes("n")) y1 = Math.min(y2 - 4, o.y + ddy);
+      if (h.includes("s")) y2 = Math.max(y1 + 4, o.y + o.height + ddy);
+      if (ev.shiftKey && h.length === 2 && o.height > 0) {
+        const aspect = o.width / o.height;
+        const nextW = Math.max(4, x2 - x1);
+        const nextH = Math.max(4, nextW / aspect);
+        if (h.includes("n")) y1 = y2 - nextH;
+        else y2 = y1 + nextH;
+      }
+      this.resizePreviewBounds = {
+        x: Math.round(x1),
+        y: Math.round(y1),
+        width: Math.max(4, Math.round(x2 - x1)),
+        height: Math.max(4, Math.round(y2 - y1)),
+      };
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) {
+      let dx = Math.round(pt.x - this.moveSelectionStartDocX);
+      let dy = Math.round(pt.y - this.moveSelectionStartDocY);
+      if (ev.shiftKey) {
+        if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+        else dx = 0;
+      }
+      this.moveSelectionDeltaX = dx;
+      this.moveSelectionDeltaY = dy;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isDrawingShape && ev.pointerId === this.shapePointerId) {
+      this.shapeCurDocX = pt.x;
+      this.shapeCurDocY = pt.y;
+      this.shapeConstrained = ev.shiftKey;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.isMoving && ev.pointerId === this.movePointerId) {
       let dx = Math.round(pt.x - this.moveStartDocX);
       let dy = Math.round(pt.y - this.moveStartDocY);
+      if (ev.shiftKey) {
+        if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+        else dx = 0;
+      }
       this.snapGuideX = null;
       this.snapGuideY = null;
       if (!ev.altKey && this.doc && this.activeLayerBounds) {
         const snapDoc = Math.max(3, 6 / Math.max(this.zoom, 0.25));
         const b = this.activeLayerBounds;
-        const nextCx = b.x + dx + b.width * 0.5;
-        const nextCy = b.y + dy + b.height * 0.5;
-        const docCx = this.doc.width * 0.5;
-        const docCy = this.doc.height * 0.5;
-        if (Math.abs(nextCx - docCx) <= snapDoc) {
-          dx = Math.round(docCx - b.width * 0.5 - b.x);
-          this.snapGuideX = docCx;
-        } else if (Math.abs(b.x + dx) <= snapDoc) {
-          dx = -b.x;
-          this.snapGuideX = 0;
-        } else if (Math.abs(b.x + dx + b.width - this.doc.width) <= snapDoc) {
-          dx = this.doc.width - b.width - b.x;
-          this.snapGuideX = this.doc.width;
+        const candX: number[] = [0, this.doc.width * 0.5, this.doc.width];
+        const candY: number[] = [0, this.doc.height * 0.5, this.doc.height];
+        for (const other of this.layerBoxes) {
+          if (!other.visible || other.id === this.activeLayerId || other.kind === "group") continue;
+          candX.push(other.x, other.x + other.width * 0.5, other.x + other.width);
+          candY.push(other.y, other.y + other.height * 0.5, other.y + other.height);
         }
-        if (Math.abs(nextCy - docCy) <= snapDoc) {
-          dy = Math.round(docCy - b.height * 0.5 - b.y);
-          this.snapGuideY = docCy;
-        } else if (Math.abs(b.y + dy) <= snapDoc) {
-          dy = -b.y;
-          this.snapGuideY = 0;
-        } else if (Math.abs(b.y + dy + b.height - this.doc.height) <= snapDoc) {
-          dy = this.doc.height - b.height - b.y;
-          this.snapGuideY = this.doc.height;
+        const curLeft = b.x + dx;
+        const curMidX = b.x + dx + b.width * 0.5;
+        const curRight = b.x + dx + b.width;
+        let bestXDist = snapDoc + 1;
+        for (const target of candX) {
+          for (const [edge, offset] of [
+            [curMidX, b.width * 0.5],
+            [curLeft, 0],
+            [curRight, b.width],
+          ] as const) {
+            const dist = Math.abs(edge - target);
+            if (dist <= snapDoc && dist < bestXDist) {
+              bestXDist = dist;
+              dx = Math.round(target - offset - b.x);
+              this.snapGuideX = target;
+            }
+          }
+        }
+        const curTop = b.y + dy;
+        const curMidY = b.y + dy + b.height * 0.5;
+        const curBottom = b.y + dy + b.height;
+        let bestYDist = snapDoc + 1;
+        for (const target of candY) {
+          for (const [edge, offset] of [
+            [curMidY, b.height * 0.5],
+            [curTop, 0],
+            [curBottom, b.height],
+          ] as const) {
+            const dist = Math.abs(edge - target);
+            if (dist <= snapDoc && dist < bestYDist) {
+              bestYDist = dist;
+              dy = Math.round(target - offset - b.y);
+              this.snapGuideY = target;
+            }
+          }
         }
       }
       this.moveDeltaX = dx;
@@ -967,6 +1376,38 @@ export class TileCanvasController {
       this.emitViewport();
       this.scheduleDraw();
       return;
+    }
+
+    if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
+      const handleHit = this.hitTestTransformHandle(ev.clientX, ev.clientY);
+      if (handleHit) {
+        this.hoveredLayer = null;
+        this.glCanvas.style.cursor =
+          handleHit === "nw" || handleHit === "se"
+            ? "nwse-resize"
+            : handleHit === "ne" || handleHit === "sw"
+            ? "nesw-resize"
+            : handleHit === "n" || handleHit === "s"
+            ? "ns-resize"
+            : "ew-resize";
+      } else if (
+        this.selectionRect &&
+        this.pointInSelection(pt.x, pt.y) &&
+        this.moveTargetMode !== "active-layer"
+      ) {
+        this.hoveredLayer = null;
+        this.glCanvas.style.cursor = "move";
+      } else {
+        const hit = this.hitTestLayerAt(pt.x, pt.y);
+        this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
+        this.glCanvas.style.cursor = hit ? "move" : "default";
+      }
+    } else if (this.tool === "rect-select" && !this.spaceHeld && !this.isPanning) {
+      this.hoveredLayer = null;
+      this.glCanvas.style.cursor =
+        this.selectionRect && this.pointInSelection(pt.x, pt.y) ? "move" : "crosshair";
+    } else {
+      this.hoveredLayer = null;
     }
 
     if (this.tool === "crop" && this.cropRect && !this.spaceHeld && !this.isPanning) {
@@ -1040,6 +1481,74 @@ export class TileCanvasController {
         // ignore
       }
       this.updateCursorStyle();
+      return;
+    }
+
+    if (this.isResizingLayer && ev.pointerId === this.resizePointerId) {
+      const origin = this.resizeOriginBounds;
+      const preview = this.resizePreviewBounds;
+      const layerId = this.activeLayerId;
+      this.isResizingLayer = false;
+      this.resizePointerId = null;
+      this.resizeHandle = null;
+      this.resizeOriginBounds = null;
+      this.resizePreviewBounds = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      if (origin && preview && layerId && origin.width > 0 && origin.height > 0) {
+        const sx = Math.max(0.05, Math.min(10, preview.width / origin.width));
+        const sy = Math.max(0.05, Math.min(10, preview.height / origin.height));
+        const dx = preview.x - origin.x;
+        const dy = preview.y - origin.y;
+        if (Math.abs(sx - 1) > 0.005 || Math.abs(sy - 1) > 0.005 || dx !== 0 || dy !== 0) {
+          void this.callbacks.onResizeLayerCommit?.(layerId, sx, sy, dx, dy);
+        }
+      }
+      return;
+    }
+
+    if (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) {
+      const dx = this.moveSelectionDeltaX;
+      const dy = this.moveSelectionDeltaY;
+      const outlineOnly = this.moveSelectionOutlineOnly;
+      this.isMovingSelection = false;
+      this.moveSelectionPointerId = null;
+      this.moveSelectionDeltaX = 0;
+      this.moveSelectionDeltaY = 0;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      if (dx !== 0 || dy !== 0) {
+        void this.callbacks.onMoveSelectionCommit?.(dx, dy, outlineOnly);
+      }
+      return;
+    }
+
+    if (this.isDrawingShape && ev.pointerId === this.shapePointerId) {
+      const geom = this.computeShapeGeometry();
+      this.isDrawingShape = false;
+      this.shapePointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      const isLine = this.shapeConfig.kind === "line" || this.shapeConfig.kind === "arrow";
+      const dist = Math.hypot(geom.x2 - geom.x1, geom.y2 - geom.y1);
+      if ((isLine && dist >= 4) || (!isLine && geom.width >= 4 && geom.height >= 4)) {
+        void this.callbacks.onShapeCommit?.({
+          kind: this.shapeConfig.kind,
+          ...geom,
+        });
+      }
       return;
     }
 
@@ -1143,14 +1652,13 @@ export class TileCanvasController {
       this.updateCursorStyle();
       return;
     }
-    if (this.isMoving && ev.pointerId === this.movePointerId) {
-      this.isMoving = false;
-      this.movePointerId = null;
-      this.moveDeltaX = 0;
-      this.moveDeltaY = 0;
-      this.snapGuideX = null;
-      this.snapGuideY = null;
-      this.scheduleDraw();
+    if (
+      (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
+      (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
+      (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
+      (this.isMoving && ev.pointerId === this.movePointerId)
+    ) {
+      this.cancelActiveGesture();
       return;
     }
     if (ev.pointerId === this.paintPointerId) {
@@ -1164,16 +1672,14 @@ export class TileCanvasController {
       this.panPointerId = null;
       this.updateCursorStyle();
     }
-    if (this.isMoving && ev.pointerId === this.movePointerId) {
-      this.isMoving = false;
-      this.movePointerId = null;
-      this.moveDeltaX = 0;
-      this.moveDeltaY = 0;
-      this.snapGuideX = null;
-      this.snapGuideY = null;
-      this.scheduleDraw();
+    if (
+      (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
+      (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
+      (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
+      (this.isMoving && ev.pointerId === this.movePointerId)
+    ) {
+      this.cancelActiveGesture();
     }
-
     if (
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
@@ -1182,9 +1688,79 @@ export class TileCanvasController {
     }
   };
 
+  private computeShapeGeometry(): {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } {
+    const sx = this.shapeStartDocX;
+    const sy = this.shapeStartDocY;
+    let ex = this.shapeCurDocX;
+    let ey = this.shapeCurDocY;
+    const isLine = this.shapeConfig.kind === "line" || this.shapeConfig.kind === "arrow";
+
+    if (this.shapeConstrained) {
+      if (isLine) {
+        const angle = Math.atan2(ey - sy, ex - sx);
+        const snapped = Math.round(angle / (Math.PI / 4)) * (Math.PI / 4);
+        const len = Math.hypot(ex - sx, ey - sy);
+        ex = sx + Math.cos(snapped) * len;
+        ey = sy + Math.sin(snapped) * len;
+      } else {
+        const size = Math.max(Math.abs(ex - sx), Math.abs(ey - sy));
+        ex = sx + Math.sign(ex - sx || 1) * size;
+        ey = sy + Math.sign(ey - sy || 1) * size;
+      }
+    }
+
+    const x = Math.round(Math.min(sx, ex));
+    const y = Math.round(Math.min(sy, ey));
+    const width = Math.max(1, Math.round(Math.abs(ex - sx)));
+    const height = Math.max(1, Math.round(Math.abs(ey - sy)));
+    return {
+      x,
+      y,
+      width,
+      height,
+      x1: Math.round(sx),
+      y1: Math.round(sy),
+      x2: Math.round(ex),
+      y2: Math.round(ey),
+    };
+  }
+
+  private onDoubleClick = (ev: MouseEvent): void => {
+    if (!this.doc || this.tool !== "move") return;
+    const pt = this.screenToDoc(ev.clientX, ev.clientY);
+    const hit = this.hitTestLayerAt(pt.x, pt.y);
+    if (hit) {
+      this.callbacks.onDoubleClickLayer?.(hit.id);
+    }
+  };
+
+  private onContextMenu = (ev: MouseEvent): void => {
+    if (!this.doc) return;
+    ev.preventDefault();
+    const pt = this.screenToDoc(ev.clientX, ev.clientY);
+    const hit = this.hitTestLayerAt(pt.x, pt.y);
+    this.callbacks.onContextMenu?.({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      docX: Math.round(pt.x),
+      docY: Math.round(pt.y),
+      hitLayerId: hit?.id ?? null,
+    });
+  };
+
   private onPointerLeave = (): void => {
     this.cursorDocX = null;
     this.cursorDocY = null;
+    this.hoveredLayer = null;
     this.emitViewport();
     this.scheduleDraw();
   };
@@ -1649,32 +2225,253 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Active layer bounds dashed guide (shifts live during Move drag)
-    if (this.activeLayerBounds) {
-      const lx =
-        this.panX + (this.activeLayerBounds.x + this.moveDeltaX) * this.zoom;
-      const ly =
-        this.panY + (this.activeLayerBounds.y + this.moveDeltaY) * this.zoom;
-      const lw = this.activeLayerBounds.width * this.zoom;
-      const lh = this.activeLayerBounds.height * this.zoom;
+    // Hover layer outline + Figma-style identification pill in Select/Transform mode
+    if (
+      this.tool === "move" &&
+      this.hoveredLayer &&
+      !this.isMoving &&
+      !this.isResizingLayer &&
+      !this.isMovingSelection
+    ) {
+      const hx = this.panX + this.hoveredLayer.x * this.zoom;
+      const hy = this.panY + this.hoveredLayer.y * this.zoom;
+      const hw = this.hoveredLayer.width * this.zoom;
+      const hh = this.hoveredLayer.height * this.zoom;
       ctx.save();
-      ctx.setLineDash(this.isMoving ? [6, 3] : [4, 4]);
-      ctx.strokeStyle = this.isMoving
-        ? "rgba(145, 191, 255, 0.95)"
-        : "rgba(145, 191, 255, 0.55)";
-      ctx.lineWidth = this.isMoving ? 1.5 : 1;
-      ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
-      if (this.isMoving && (this.moveDeltaX !== 0 || this.moveDeltaY !== 0)) {
+      ctx.strokeStyle = "rgba(94, 163, 255, 0.78)";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hx + 0.5, hy + 0.5, hw, hh);
+      const kindTag =
+        this.hoveredLayer.kind === "text"
+          ? "Text"
+          : this.hoveredLayer.kind === "link"
+          ? "Linked"
+          : "Layer";
+      const label = `${kindTag} · ${this.hoveredLayer.name}`;
+      ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(label).width + 14;
+      const py = Math.max(8, hy - 22);
+      ctx.fillStyle = "rgba(20, 24, 32, 0.9)";
+      ctx.beginPath();
+      ctx.roundRect(hx, py, tw, 18, 5);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(94, 163, 255, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#DCEBFF";
+      ctx.fillText(label, hx + 7, py + 12.5);
+      ctx.restore();
+    }
+
+    // Active layer transform bounding box + 8 handles (Select/Transform) or subtle dashed bounds
+    const displayBounds =
+      this.isResizingLayer && this.resizePreviewBounds
+        ? this.resizePreviewBounds
+        : this.activeLayerBounds
+        ? {
+            x: this.activeLayerBounds.x + this.moveDeltaX,
+            y: this.activeLayerBounds.y + this.moveDeltaY,
+            width: this.activeLayerBounds.width,
+            height: this.activeLayerBounds.height,
+          }
+        : null;
+
+    if (displayBounds) {
+      const lx = this.panX + displayBounds.x * this.zoom;
+      const ly = this.panY + displayBounds.y * this.zoom;
+      const lw = displayBounds.width * this.zoom;
+      const lh = displayBounds.height * this.zoom;
+      const isSelectTool = this.tool === "move";
+      ctx.save();
+      if (isSelectTool) {
+        ctx.strokeStyle =
+          this.isMoving || this.isResizingLayer
+            ? "#5EA3FF"
+            : "rgba(94, 163, 255, 0.88)";
+        ctx.lineWidth = this.isMoving || this.isResizingLayer ? 1.5 : 1.25;
+        ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
+
+        // Draw 8 transform handles when layer can be resized
+        if (this.activeLayerResizable && !this.isMoving) {
+          const pts: Array<[number, number]> = [
+            [lx, ly],
+            [lx + lw, ly],
+            [lx, ly + lh],
+            [lx + lw, ly + lh],
+          ];
+          if (lw > 28) {
+            pts.push([lx + lw * 0.5, ly], [lx + lw * 0.5, ly + lh]);
+          }
+          if (lh > 28) {
+            pts.push([lx, ly + lh * 0.5], [lx + lw, ly + lh * 0.5]);
+          }
+          const hs = 8;
+          for (const [px, py] of pts) {
+            ctx.fillStyle = "#FFFFFF";
+            ctx.strokeStyle = "#2E7CF6";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.roundRect(px - hs * 0.5, py - hs * 0.5, hs, hs, 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      } else {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = "rgba(145, 191, 255, 0.35)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
+      }
+
+      if (this.isResizingLayer && this.resizeOriginBounds) {
+        const pctW = Math.round(
+          (displayBounds.width / Math.max(1, this.resizeOriginBounds.width)) * 100
+        );
+        const badge = `${displayBounds.width} × ${displayBounds.height} px (${pctW}%)`;
+        ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(badge).width + 16;
+        const by = Math.max(6, ly - 28);
+        ctx.fillStyle = "rgba(18, 22, 30, 0.94)";
+        ctx.beginPath();
+        ctx.roundRect(lx, by, tw, 22, 6);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(94, 163, 255, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#F1F3F5";
+        ctx.fillText(badge, lx + 8, by + 15);
+      } else if (this.isMoving && (this.moveDeltaX !== 0 || this.moveDeltaY !== 0)) {
         const badge = `${this.moveDeltaX >= 0 ? "+" : ""}${this.moveDeltaX}, ${
           this.moveDeltaY >= 0 ? "+" : ""
         }${this.moveDeltaY} px`;
-        ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
-        const tw = ctx.measureText(badge).width + 12;
-        ctx.fillStyle = "rgba(24, 25, 27, 0.88)";
-        ctx.fillRect(lx, Math.max(4, ly - 24), tw, 20);
+        ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(badge).width + 16;
+        const by = Math.max(6, ly - 28);
+        ctx.fillStyle = "rgba(18, 22, 30, 0.92)";
+        ctx.beginPath();
+        ctx.roundRect(lx, by, tw, 22, 6);
+        ctx.fill();
         ctx.fillStyle = "#F1F3F5";
-        ctx.fillText(badge, lx + 6, Math.max(18, ly - 10));
+        ctx.fillText(badge, lx + 8, by + 15);
       }
+      ctx.restore();
+    }
+
+    // Live interactive first-class Shape preview
+    if (this.isDrawingShape) {
+      const g = this.computeShapeGeometry();
+      const sx = this.panX + g.x * this.zoom;
+      const sy = this.panY + g.y * this.zoom;
+      const sw = g.width * this.zoom;
+      const sh = g.height * this.zoom;
+      const sx1 = this.panX + g.x1 * this.zoom;
+      const sy1 = this.panY + g.y1 * this.zoom;
+      const sx2 = this.panX + g.x2 * this.zoom;
+      const sy2 = this.panY + g.y2 * this.zoom;
+      const cfg = this.shapeConfig;
+      ctx.save();
+      if (cfg.kind === "rect" || cfg.kind === "rounded-rect") {
+        const r =
+          cfg.kind === "rounded-rect"
+            ? Math.min(cfg.cornerRadius * this.zoom, Math.min(sw, sh) * 0.5)
+            : 0;
+        ctx.beginPath();
+        ctx.roundRect(sx, sy, sw, sh, r);
+        if (cfg.fillEnabled) {
+          ctx.fillStyle = cfg.fillHex;
+          ctx.globalAlpha = 0.72;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        if (cfg.strokeEnabled) {
+          ctx.strokeStyle = cfg.strokeHex;
+          ctx.lineWidth = Math.max(1, cfg.strokeWidth * this.zoom);
+          ctx.stroke();
+        }
+      } else if (cfg.kind === "ellipse") {
+        ctx.beginPath();
+        ctx.ellipse(
+          sx + sw * 0.5,
+          sy + sh * 0.5,
+          Math.max(1, sw * 0.5),
+          Math.max(1, sh * 0.5),
+          0,
+          0,
+          Math.PI * 2
+        );
+        if (cfg.fillEnabled) {
+          ctx.fillStyle = cfg.fillHex;
+          ctx.globalAlpha = 0.72;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        if (cfg.strokeEnabled) {
+          ctx.strokeStyle = cfg.strokeHex;
+          ctx.lineWidth = Math.max(1, cfg.strokeWidth * this.zoom);
+          ctx.stroke();
+        }
+      } else {
+        const angle = Math.atan2(sy2 - sy1, sx2 - sx1);
+        const lw = Math.max(1.5, cfg.strokeWidth * this.zoom);
+        const head = Math.max(10, lw * 3.4);
+        ctx.strokeStyle = cfg.strokeEnabled ? cfg.strokeHex : cfg.fillHex;
+        ctx.fillStyle = cfg.strokeEnabled ? cfg.strokeHex : cfg.fillHex;
+        ctx.lineWidth = lw;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(
+          cfg.kind === "arrow" ? sx2 - Math.cos(angle) * head * 0.65 : sx2,
+          cfg.kind === "arrow" ? sy2 - Math.sin(angle) * head * 0.65 : sy2
+        );
+        ctx.stroke();
+        if (cfg.kind === "arrow") {
+          ctx.beginPath();
+          ctx.moveTo(sx2, sy2);
+          ctx.lineTo(sx2 - head * Math.cos(angle - 0.44), sy2 - head * Math.sin(angle - 0.44));
+          ctx.lineTo(sx2 - head * Math.cos(angle + 0.44), sy2 - head * Math.sin(angle + 0.44));
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      const badge = `${g.width} × ${g.height} px`;
+      ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(badge).width + 16;
+      const by = Math.max(6, sy - 28);
+      ctx.fillStyle = "rgba(18, 22, 30, 0.92)";
+      ctx.beginPath();
+      ctx.roundRect(sx, by, tw, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = "#F1F3F5";
+      ctx.fillText(badge, sx + 8, by + 15);
+      ctx.restore();
+    }
+
+    // Live direct-manipulation preview when moving selected pixels / selection outline
+    if (this.isMovingSelection && this.selectionRect) {
+      const mx = this.panX + (this.selectionRect.x + this.moveSelectionDeltaX) * this.zoom;
+      const my = this.panY + (this.selectionRect.y + this.moveSelectionDeltaY) * this.zoom;
+      const mw = this.selectionRect.width * this.zoom;
+      const mh = this.selectionRect.height * this.zoom;
+      ctx.save();
+      ctx.strokeStyle = this.moveSelectionOutlineOnly ? "#FFD086" : "#4ADE80";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(mx + 0.5, my + 0.5, mw, mh);
+      const badge = `${this.moveSelectionOutlineOnly ? "Move Outline" : "Move Pixels"} (${
+        this.moveSelectionDeltaX >= 0 ? "+" : ""
+      }${this.moveSelectionDeltaX}, ${this.moveSelectionDeltaY >= 0 ? "+" : ""}${
+        this.moveSelectionDeltaY
+      } px)`;
+      ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(badge).width + 16;
+      const by = Math.max(6, my - 28);
+      ctx.fillStyle = "rgba(18, 22, 30, 0.94)";
+      ctx.beginPath();
+      ctx.roundRect(mx, by, tw, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = this.moveSelectionOutlineOnly ? "#FFD086" : "#86EFAC";
+      ctx.fillText(badge, mx + 8, by + 15);
       ctx.restore();
     }
 

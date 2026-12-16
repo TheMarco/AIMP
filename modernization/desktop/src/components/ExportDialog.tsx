@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { DocumentSnapshot } from "../protocol";
+import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
   format: "png" | "jpeg" | "webp" | "tiff";
@@ -106,21 +107,19 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
             {(format === "jpeg" || format === "webp") && (
               <>
-                <label htmlFor="exp-quality" className="field-label">
-                  Quality
-                </label>
-                <div className="inline-pair">
-                  <input
-                    id="exp-quality"
-                    type="range"
-                    min={10}
-                    max={100}
-                    step={1}
-                    value={quality}
-                    onChange={(e) => setQuality(parseInt(e.target.value, 10))}
-                  />
-                  <span className="tabular">{quality}%</span>
-                </div>
+                <span className="field-label">Quality</span>
+                <StudioSlider
+                  id="exp-quality"
+                  label="Compression Quality"
+                  min={10}
+                  max={100}
+                  step={1}
+                  defaultValue={90}
+                  unit="%"
+                  compact
+                  value={quality}
+                  onChange={(v) => setQuality(Math.round(v))}
+                />
               </>
             )}
 
@@ -159,8 +158,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 : "Transparent alpha preserved (inspection backdrops excluded)"}
             </div>
             <div className="meta-dim" style={{ marginTop: 4 }}>
-              Export writes a derived file and does not overwrite or mark your
-              project saved.
+              Export creates a shareable {format.toUpperCase()} file. When closing
+              after exporting, you can skip saving a separate .xcf project if you
+              don&apos;t need layers.
             </div>
           </div>
         </div>
