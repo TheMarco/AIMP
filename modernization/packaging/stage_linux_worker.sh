@@ -27,15 +27,16 @@ mkdir -p "${STAGE_DIR}/lib" "${STAGE_DIR}/gegl-0.4" "${STAGE_DIR}/babl-0.1"
 cp "${WORKER_SRC}" "${STAGE_DIR}/gimp-next-worker"
 chmod 755 "${STAGE_DIR}/gimp-next-worker"
 
-# Copy GEGL and Babl plugin modules from DEPS_PREFIX (or system pkg-config)
-GEGL_MODS="$(find "${DEPS_PREFIX}" -type d -name 'gegl-0.4' 2>/dev/null | head -n 1 || true)"
-BABL_MODS="$(find "${DEPS_PREFIX}" -type d -name 'babl-0.1' 2>/dev/null | head -n 1 || true)"
+# Copy GEGL and Babl plugin modules from DEPS_PREFIX/lib (avoid matching include/babl-0.1 headers!)
+GEGL_MODS="$(find "${DEPS_PREFIX}/lib" -type d -name 'gegl-0.4' 2>/dev/null | head -n 1 || true)"
+BABL_MODS="$(find "${DEPS_PREFIX}/lib" -type d -name 'babl-0.1' 2>/dev/null | head -n 1 || true)"
 if [[ -n "${GEGL_MODS}" && -d "${GEGL_MODS}" ]]; then
   cp -a "${GEGL_MODS}/"*.so "${STAGE_DIR}/gegl-0.4/" 2>/dev/null || true
 fi
 if [[ -n "${BABL_MODS}" && -d "${BABL_MODS}" ]]; then
   cp -a "${BABL_MODS}/"*.so "${STAGE_DIR}/babl-0.1/" 2>/dev/null || true
 fi
+echo "Copied $(ls "${STAGE_DIR}/babl-0.1"/*.so 2>/dev/null | wc -l) babl plugins and $(ls "${STAGE_DIR}/gegl-0.4"/*.so 2>/dev/null | wc -l) gegl plugins"
 
 # Explicitly copy built libgimp*.so* from BUILD_DIR first (their Meson relative RPATH breaks after copying worker)
 for so in "${BUILD_DIR}"/libgimp*/libgimp*-3.0.so*; do

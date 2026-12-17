@@ -63,6 +63,7 @@ jobs:
       - name: Configure isolated Meson build with modernization harness
         run: |
           export PATH="/opt/homebrew/opt/gettext/bin:$PATH"
+          export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           meson setup _build-ci \
             -Dmodernization-harness=true \
             -Denable-console-bin=true \

@@ -40,6 +40,7 @@ jobs:
       - name: Configure & build zero-GTK gimp-next-worker
         run: |
           export PATH="/opt/homebrew/opt/gettext/bin:$PATH"
+          export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           meson setup _build-ref \
             -Dmodernization-harness=true \
             -Denable-console-bin=true \

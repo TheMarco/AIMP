@@ -16,7 +16,7 @@ if [[ ! -f "${WORKER_SRC}" ]]; then
   exit 1
 fi
 
-if ldd "${WORKER_SRC}" | grep -iE 'lib(gtk|gdk)-'; then
+if objdump -p "${WORKER_SRC}" | grep -iE 'DLL Name:.*lib(gtk|gdk)-'; then
   echo "ERROR: Windows gimp-next-worker.exe unexpectedly links GTK/GDK3!" >&2
   exit 1
 fi
@@ -26,47 +26,40 @@ mkdir -p "${STAGE_DIR}/gegl-0.4" "${STAGE_DIR}/babl-0.1"
 
 cp "${WORKER_SRC}" "${STAGE_DIR}/gimp-next-worker.exe"
 
-# Copy GEGL and Babl plugin DLL modules
+# Copy GEGL and Babl plugin DLL modules from UCRT64
 if [[ -d /ucrt64/lib/gegl-0.4 ]]; then
   cp /ucrt64/lib/gegl-0.4/*.dll "${STAGE_DIR}/gegl-0.4/" 2>/dev/null || true
 fi
 if [[ -d /ucrt64/lib/babl-0.1 ]]; then
   cp /ucrt64/lib/babl-0.1/*.dll "${STAGE_DIR}/babl-0.1/" 2>/dev/null || true
 fi
+echo "Copied $(ls "${STAGE_DIR}/babl-0.1"/*.dll 2>/dev/null | wc -l) babl DLLs and $(ls "${STAGE_DIR}/gegl-0.4"/*.dll 2>/dev/null | wc -l) gegl DLLs"
 
-# Recursively copy every non-Windows DLL required by worker + GEGL/Babl plugins
-python3 - "${STAGE_DIR}" "${BUILD_DIR}" <<'PY'
+# Recursively parse PE import tables via objdump -p to collect EVERY non-Windows DLL
+# from BUILD_DIR and UCRT64/bin (immune to ldd PATH separator issues on Windows).
+STAGE_WIN="$(cygpath -w "${STAGE_DIR}")"
+BUILD_WIN="$(cygpath -w "${BUILD_DIR}")"
+UCRT_BIN_WIN="$(cygpath -w /ucrt64/bin)"
+
+python3 - "${STAGE_WIN}" "${BUILD_WIN}" "${UCRT_BIN_WIN}" <<'PY'
 import os, re, shutil, subprocess, sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
 build_dir = Path(sys.argv[2])
+ucrt_bin = Path(sys.argv[3])
 
-# Index all build-tree DLLs (libgimp*-3.0-0.dll etc.)
-build_dlls = {}
+# Index all build-tree DLLs (libgimp*-3.0-0.dll, etc.) and UCRT64 runtime DLLs
+dll_index = {}
+if ucrt_bin.is_dir():
+    for p in ucrt_bin.glob("*.dll"):
+        dll_index[p.name.lower()] = p
 for p in build_dir.rglob("*.dll"):
-    build_dlls[p.name.lower()] = p
+    dll_index[p.name.lower()] = p
 
-ucrt_bin = Path("/ucrt64/bin")
-
-def find_dll(name: str, resolved: str):
-    if resolved and resolved != "not" and os.path.isfile(resolved):
-        low = resolved.lower()
-        if low.startswith(("/c/windows/", "c:/windows/", "c:\\windows\\")):
-            return None
-        return Path(resolved)
-    hit = build_dlls.get(name.lower())
-    if hit and hit.is_file():
-        return hit
-    cand = ucrt_bin / name
-    if cand.is_file():
-        return cand
-    return None
-
-# Seed search with build-tree paths in PATH so ldd resolves libgimp*.dll cleanly
-env = os.environ.copy()
-extra_dirs = sorted({str(p.parent) for p in build_dlls.values()})
-env["PATH"] = ":".join([str(stage)] + extra_dirs + ["/ucrt64/bin", env.get("PATH", "")])
+def parse_imports(pe_path: Path):
+    out = subprocess.check_output(["objdump", "-p", str(pe_path)], text=True, stderr=subprocess.DEVNULL)
+    return re.findall(r"DLL Name:\s*(\S+)", out, re.IGNORECASE)
 
 queue = [stage / "gimp-next-worker.exe"]
 queue.extend(sorted((stage / "gegl-0.4").glob("*.dll")))
@@ -82,21 +75,18 @@ while queue:
         continue
     seen.add(k)
     try:
-        out = subprocess.check_output(["ldd", str(bin_path)], env=env, text=True, stderr=subprocess.DEVNULL)
+        imports = parse_imports(bin_path)
     except Exception:
         continue
-    for line in out.splitlines():
-        m = re.match(r"\s*(\S+\.dll)\s*=>\s*(\S+)", line, re.IGNORECASE)
-        if not m:
-            continue
-        dll_name, resolved = m.group(1), m.group(2)
+    for dll_name in imports:
         low_name = dll_name.lower()
         if low_name.startswith(("libgtk-", "libgdk-3")):
             raise SystemExit(f"ERROR: Unexpected GTK/GDK DLL in staged worker: {dll_name}")
         if low_name in copied:
             continue
-        src = find_dll(dll_name, resolved)
-        if not src:
+        src = dll_index.get(low_name)
+        if not src or not src.is_file():
+            # System Windows DLL (kernel32.dll, ucrtbase.dll, user32.dll, etc.)
             continue
         dst = stage / src.name
         shutil.copy2(src, dst)
@@ -106,9 +96,8 @@ while queue:
 print(f"Staged {len(copied)} standalone Windows DLLs into {stage}")
 PY
 
-# Clean-PATH smoke test (strip /ucrt64/bin from PATH so ONLY staged DLLs are visible!)
+# Clean-PATH smoke test (strip UCRT64 from PATH so ONLY staged DLLs are visible!)
 echo "==> Smoke-testing staged Windows worker with clean Windows PATH"
-STAGE_WIN="$(cygpath -w "${STAGE_DIR}")"
 WORKER_WIN="$(cygpath -w "${STAGE_DIR}/gimp-next-worker.exe")"
 GEGL_WIN="$(cygpath -w "${STAGE_DIR}/gegl-0.4")"
 BABL_WIN="$(cygpath -w "${STAGE_DIR}/babl-0.1")"
@@ -131,7 +120,10 @@ payload = json.dumps({"v": 1, "id": "smoke-win-1", "cmd": "session.ping", "args"
 proc.stdin.write(struct.pack(">II", len(payload), 0) + payload)
 proc.stdin.flush()
 hdr = proc.stdout.read(8)
-assert len(hdr) == 8, f"Windows worker exited early: {proc.stderr.read().decode(errors='replace')}"
+if len(hdr) != 8:
+    err = proc.stderr.read().decode(errors="replace")
+    rc = proc.wait(timeout=5)
+    raise AssertionError(f"Windows worker exited early (rc={rc:#x}): {err}")
 jlen, blen = struct.unpack(">II", hdr)
 resp = json.loads(proc.stdout.read(jlen).decode("utf-8"))
 if blen:
