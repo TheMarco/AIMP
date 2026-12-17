@@ -42,7 +42,7 @@ const DEFAULT_CURVE: Array<[number, number]> = [
   [1, 1],
 ];
 
-type EffectCategory = "color" | "optics";
+type EffectCategory = "color" | "optics" | "stylize";
 
 const OP_META: Record<
   SupportedFilterOp,
@@ -54,17 +54,29 @@ const OP_META: Record<
     category: "color",
     defaults: { exposure: 0.4, blackLevel: 0.0 },
   },
+  "gegl:brightness-contrast": {
+    label: "Brightness & Contrast",
+    shortLabel: "Bright",
+    category: "color",
+    defaults: { brightness: 0.1, contrast: 1.15 },
+  },
   "gegl:color-temperature": {
     label: "White Balance",
     shortLabel: "Temp",
     category: "color",
-    defaults: { originalTemp: 6500, intendedTemp: 7600 },
+    defaults: { originalTemperature: 6500, intendedTemperature: 7600 },
   },
   "gegl:hue-chroma": {
     label: "Hue & Chroma",
     shortLabel: "HSL",
     category: "color",
     defaults: { hue: 0, chroma: 18, lightness: 0 },
+  },
+  "gegl:saturation": {
+    label: "Vibrance / Desaturate",
+    shortLabel: "Sat",
+    category: "color",
+    defaults: { scale: 1.25 },
   },
   "gegl:shadows-highlights": {
     label: "Shadows & Highlights",
@@ -84,17 +96,41 @@ const OP_META: Record<
     category: "color",
     defaults: { inLow: 0.0, inHigh: 1.0, outLow: 0.0, outHigh: 1.0 },
   },
+  "gegl:mono-mixer": {
+    label: "Black & White",
+    shortLabel: "B&W",
+    category: "color",
+    defaults: { red: 0.35, green: 0.5, blue: 0.15 },
+  },
+  "gegl:invert-gamma": {
+    label: "Invert Colors",
+    shortLabel: "Invert",
+    category: "color",
+    defaults: {},
+  },
+  "gimp:posterize": {
+    label: "Posterize",
+    shortLabel: "Poster",
+    category: "stylize",
+    defaults: { levels: 6 },
+  },
+  "gimp:threshold": {
+    label: "Threshold",
+    shortLabel: "Thresh",
+    category: "stylize",
+    defaults: { low: 0.5, high: 1.0 },
+  },
   "gegl:gaussian-blur": {
     label: "Gaussian Blur",
     shortLabel: "Blur",
     category: "optics",
     defaults: { stdDevX: 4.5, stdDevY: 4.5 },
   },
-  "gegl:dropshadow": {
-    label: "Drop Shadow",
-    shortLabel: "Shadow",
+  "gegl:motion-blur-linear": {
+    label: "Motion Blur",
+    shortLabel: "Motion",
     category: "optics",
-    defaults: { x: 8, y: 10, radius: 16, opacity: 0.55 },
+    defaults: { length: 16, angle: 0 },
   },
   "gegl:unsharp-mask": {
     label: "Sharpen",
@@ -102,28 +138,79 @@ const OP_META: Record<
     category: "optics",
     defaults: { stdDev: 3.0, scale: 0.8, threshold: 0.0 },
   },
+  "gegl:high-pass": {
+    label: "High Pass",
+    shortLabel: "Hi-Pass",
+    category: "optics",
+    defaults: { stdDev: 4.0, contrast: 1.2 },
+  },
+  "gegl:median-blur": {
+    label: "Denoise / Median",
+    shortLabel: "Denoise",
+    category: "optics",
+    defaults: { radius: 2, percentile: 50 },
+  },
+  "gegl:lens-distortion": {
+    label: "Lens Distortion",
+    shortLabel: "Lens",
+    category: "optics",
+    defaults: { main: 12, edge: 0, zoom: 0, brighten: 0 },
+  },
+  "gegl:dropshadow": {
+    label: "Drop Shadow",
+    shortLabel: "Shadow",
+    category: "stylize",
+    defaults: { x: 8, y: 10, radius: 16, opacity: 0.55 },
+  },
   "gegl:vignette": {
     label: "Lens Vignette",
     shortLabel: "Vignette",
-    category: "optics",
+    category: "stylize",
     defaults: { radius: 1.05, softness: 0.72, gamma: 2.0, proportion: 1.0 },
+  },
+  "gegl:noise-rgb": {
+    label: "Film Grain / Noise",
+    shortLabel: "Grain",
+    category: "stylize",
+    defaults: { red: 0.08, green: 0.08, blue: 0.08, alpha: 0.0 },
+  },
+  "gegl:pixelize": {
+    label: "Pixelate / Mosaic",
+    shortLabel: "Pixel",
+    category: "stylize",
+    defaults: { sizeX: 12, sizeY: 12 },
   },
 };
 
 const COLOR_OPS: SupportedFilterOp[] = [
   "gegl:exposure",
+  "gegl:brightness-contrast",
   "gegl:color-temperature",
   "gegl:hue-chroma",
+  "gegl:saturation",
   "gegl:shadows-highlights",
   "gimp:curves",
   "gegl:levels",
+  "gegl:mono-mixer",
+  "gegl:invert-gamma",
 ];
 
 const OPTICS_OPS: SupportedFilterOp[] = [
   "gegl:gaussian-blur",
-  "gegl:dropshadow",
+  "gegl:motion-blur-linear",
   "gegl:unsharp-mask",
+  "gegl:high-pass",
+  "gegl:median-blur",
+  "gegl:lens-distortion",
+];
+
+const STYLIZE_OPS: SupportedFilterOp[] = [
+  "gegl:dropshadow",
   "gegl:vignette",
+  "gegl:noise-rgb",
+  "gegl:pixelize",
+  "gimp:posterize",
+  "gimp:threshold",
 ];
 
 function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
@@ -245,6 +332,112 @@ function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
           <rect x="2" y="2" width="32" height="18" rx="4" fill="url(#fxVigG)" />
         </svg>
       );
+    case "gegl:brightness-contrast":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#181C24" />
+          <circle cx="18" cy="11" r="6" fill="none" stroke="#E2E8F0" strokeWidth="1.4" />
+          <path d="M18 5 A6 6 0 0 1 18 17 Z" fill="#E2E8F0" />
+        </svg>
+      );
+    case "gegl:invert-gamma":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="16" height="18" rx="3" fill="#0F172A" />
+          <rect x="18" y="2" width="16" height="18" rx="3" fill="#F1F5F9" />
+          <circle cx="18" cy="11" r="4" fill="#60A5FA" />
+        </svg>
+      );
+    case "gegl:saturation":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="fxSatG" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#64748B" />
+              <stop offset="100%" stopColor="#EC4899" />
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="url(#fxSatG)" />
+        </svg>
+      );
+    case "gegl:mono-mixer":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="10.6" height="18" rx="2" fill="#1E293B" />
+          <rect x="12.6" y="2" width="10.8" height="18" fill="#64748B" />
+          <rect x="23.4" y="2" width="10.6" height="18" rx="2" fill="#E2E8F0" />
+        </svg>
+      );
+    case "gimp:posterize":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="8" height="18" rx="2" fill="#312E81" />
+          <rect x="10" y="2" width="8" height="18" fill="#6D28D9" />
+          <rect x="18" y="2" width="8" height="18" fill="#EC4899" />
+          <rect x="26" y="2" width="8" height="18" rx="2" fill="#FBBF24" />
+        </svg>
+      );
+    case "gimp:threshold":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#090D16" />
+          <polygon points="10,18 19,5 28,18" fill="#FFFFFF" />
+        </svg>
+      );
+    case "gegl:motion-blur-linear":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#18202E" />
+          <line x1="6" y1="8" x2="24" y2="8" stroke="#60A5FA" strokeWidth="1.6" strokeLinecap="round" opacity="0.55" />
+          <line x1="10" y1="11" x2="30" y2="11" stroke="#93C5FD" strokeWidth="2" strokeLinecap="round" />
+          <line x1="7" y1="14" x2="26" y2="14" stroke="#60A5FA" strokeWidth="1.6" strokeLinecap="round" opacity="0.55" />
+        </svg>
+      );
+    case "gegl:noise-rgb":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#181C24" />
+          {[[7,7],[12,14],[16,8],[21,15],[26,7],[29,12],[10,10],[24,11],[18,13]].map(([cx,cy], idx) => (
+            <circle key={idx} cx={cx} cy={cy} r="1.3" fill={idx % 3 === 0 ? "#F87171" : idx % 3 === 1 ? "#34D399" : "#60A5FA"} />
+          ))}
+        </svg>
+      );
+    case "gegl:median-blur":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#1E293B" />
+          <circle cx="14" cy="11" r="5" fill="#38BDF8" opacity="0.65" />
+          <circle cx="22" cy="11" r="5" fill="#A78BFA" opacity="0.65" />
+        </svg>
+      );
+    case "gegl:high-pass":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#6B7280" />
+          <path d="M8 15 L15 7 L21 13 L28 6" fill="none" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
+    case "gegl:pixelize":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="4" y="4" width="7" height="7" fill="#3B82F6" />
+          <rect x="11" y="4" width="7" height="7" fill="#8B5CF6" />
+          <rect x="18" y="4" width="7" height="7" fill="#EC4899" />
+          <rect x="25" y="4" width="7" height="7" fill="#F59E0B" />
+          <rect x="4" y="11" width="7" height="7" fill="#10B981" />
+          <rect x="11" y="11" width="7" height="7" fill="#60A5FA" />
+          <rect x="18" y="11" width="7" height="7" fill="#A78BFA" />
+          <rect x="25" y="11" width="7" height="7" fill="#F472B6" />
+        </svg>
+      );
+    case "gegl:lens-distortion":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#18202E" />
+          <ellipse cx="18" cy="11" rx="11" ry="7" fill="none" stroke="#60A5FA" strokeWidth="1.4" />
+          <ellipse cx="18" cy="11" rx="5.5" ry="7" fill="none" stroke="#93C5FD" strokeWidth="1" opacity="0.65" />
+        </svg>
+      );
   }
 }
 
@@ -350,6 +543,30 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         return { shadows: 0, highlights: 0, whitepoint: 0, radius: 100 };
       case "gegl:vignette":
         return { radius: 3.0, softness: 1.0, gamma: 2.0, proportion: 1.0 };
+      case "gegl:brightness-contrast":
+        return { brightness: 0, contrast: 1 };
+      case "gegl:invert-gamma":
+        return {};
+      case "gegl:saturation":
+        return { scale: 1 };
+      case "gegl:mono-mixer":
+        return { red: 0.333, green: 0.334, blue: 0.333 };
+      case "gimp:posterize":
+        return { levels: 64 };
+      case "gimp:threshold":
+        return { low: 0, high: 1 };
+      case "gegl:motion-blur-linear":
+        return { length: 0, angle: 0 };
+      case "gegl:noise-rgb":
+        return { red: 0, green: 0, blue: 0, alpha: 0 };
+      case "gegl:median-blur":
+        return { radius: 0, percentile: 50 };
+      case "gegl:high-pass":
+        return { stdDev: 4, contrast: 0 };
+      case "gegl:pixelize":
+        return { sizeX: 1, sizeY: 1 };
+      case "gegl:lens-distortion":
+        return { main: 0, edge: 0, zoom: 0, brighten: 0 };
       case "gimp:curves":
         return {
           channel: props.channel ?? "value",
@@ -373,7 +590,12 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
     if (isPreviewing) onUpdatePreview(props);
   };
 
-  const visibleOps = category === "color" ? COLOR_OPS : OPTICS_OPS;
+  const visibleOps =
+    category === "color"
+      ? COLOR_OPS
+      : category === "optics"
+      ? OPTICS_OPS
+      : STYLIZE_OPS;
 
   return (
     <section className="inspector-section" aria-label="Effects and Filters">
@@ -405,6 +627,19 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             }}
           >
             Optics
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={category === "stylize"}
+            className={`fx-cat-btn ${category === "stylize" ? "is-active" : ""}`}
+            disabled={isPreviewing}
+            onClick={() => {
+              setCategory("stylize");
+              if (!STYLIZE_OPS.includes(op)) handleOpSelect("gegl:dropshadow");
+            }}
+          >
+            Stylize
           </button>
         </div>
       </div>
@@ -488,6 +723,302 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             </div>
           )}
 
+          {op === "gegl:brightness-contrast" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="bc-bright"
+                label="Brightness"
+                min={-1}
+                max={1}
+                step={0.02}
+                defaultValue={0}
+                value={Number(props.brightness ?? 0)}
+                formatValue={(v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`}
+                disabled={busy}
+                onChange={(v) => updateProp({ brightness: v })}
+              />
+              <StudioSlider
+                id="bc-contrast"
+                label="Contrast"
+                min={0}
+                max={2}
+                step={0.02}
+                defaultValue={1}
+                value={Number(props.contrast ?? 1)}
+                formatValue={(v) => `${Math.round((v - 1) * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ contrast: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:saturation" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="sat-scale"
+                label="Saturation"
+                min={0}
+                max={2}
+                step={0.02}
+                defaultValue={1}
+                trackGradient={GRADIENT_CHROMA}
+                value={Number(props.scale ?? 1)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ scale: v })}
+              />
+              <div style={{ display: "flex", gap: 6 }}>
+                <button type="button" className="pill-toggle" onClick={() => updateProp({ scale: 0 })}>
+                  Desaturate (0%)
+                </button>
+                <button type="button" className="pill-toggle" onClick={() => updateProp({ scale: 1.35 })}>
+                  Vivid (135%)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {op === "gegl:mono-mixer" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="bw-red"
+                label="Red Channel"
+                min={-1}
+                max={2}
+                step={0.02}
+                defaultValue={0.35}
+                value={Number(props.red ?? 0.35)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ red: v })}
+              />
+              <StudioSlider
+                id="bw-green"
+                label="Green Channel"
+                min={-1}
+                max={2}
+                step={0.02}
+                defaultValue={0.5}
+                value={Number(props.green ?? 0.5)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ green: v })}
+              />
+              <StudioSlider
+                id="bw-blue"
+                label="Blue Channel"
+                min={-1}
+                max={2}
+                step={0.02}
+                defaultValue={0.15}
+                value={Number(props.blue ?? 0.15)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ blue: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:invert-gamma" && (
+            <p className="field-hint">
+              Non-destructively inverts all RGB tones on this layer (⌘I).
+            </p>
+          )}
+
+          {op === "gimp:posterize" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="post-levels"
+                label="Posterize Levels"
+                min={2}
+                max={32}
+                step={1}
+                defaultValue={6}
+                value={Number(props.levels ?? 6)}
+                formatValue={(v) => `${Math.round(v)}`}
+                disabled={busy}
+                onChange={(v) => updateProp({ levels: Math.round(v) })}
+              />
+            </div>
+          )}
+
+          {op === "gimp:threshold" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="thr-low"
+                label="Black Cutoff"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={0.5}
+                value={Number(props.low ?? 0.5)}
+                formatValue={(v) => `${Math.round(v * 255)}`}
+                disabled={busy}
+                onChange={(v) => updateProp({ low: v })}
+              />
+              <StudioSlider
+                id="thr-high"
+                label="White Cutoff"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={1}
+                value={Number(props.high ?? 1)}
+                formatValue={(v) => `${Math.round(v * 255)}`}
+                disabled={busy}
+                onChange={(v) => updateProp({ high: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:motion-blur-linear" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="mb-len"
+                label="Distance"
+                min={0}
+                max={200}
+                step={1}
+                defaultValue={16}
+                unit=" px"
+                value={Number(props.length ?? 16)}
+                disabled={busy}
+                onChange={(v) => updateProp({ length: v })}
+              />
+              <StudioSlider
+                id="mb-angle"
+                label="Angle"
+                min={-180}
+                max={180}
+                step={1}
+                defaultValue={0}
+                unit="°"
+                value={Number(props.angle ?? 0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ angle: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:high-pass" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="hp-std"
+                label="Radius"
+                min={0.5}
+                max={60}
+                step={0.5}
+                defaultValue={4}
+                unit=" px"
+                value={Number(props.stdDev ?? 4)}
+                disabled={busy}
+                onChange={(v) => updateProp({ stdDev: v })}
+              />
+              <StudioSlider
+                id="hp-contrast"
+                label="Contrast"
+                min={0}
+                max={4}
+                step={0.1}
+                defaultValue={1.2}
+                value={Number(props.contrast ?? 1.2)}
+                formatValue={(v) => `${v.toFixed(1)}×`}
+                disabled={busy}
+                onChange={(v) => updateProp({ contrast: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:median-blur" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="med-rad"
+                label="Denoise Radius"
+                min={1}
+                max={24}
+                step={1}
+                defaultValue={2}
+                unit=" px"
+                value={Number(props.radius ?? 2)}
+                disabled={busy}
+                onChange={(v) => updateProp({ radius: Math.round(v) })}
+              />
+              <StudioSlider
+                id="med-pct"
+                label="Percentile"
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={50}
+                unit="%"
+                value={Number(props.percentile ?? 50)}
+                disabled={busy}
+                onChange={(v) => updateProp({ percentile: v })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:noise-rgb" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="noise-amt"
+                label="Grain Amount"
+                min={0}
+                max={0.6}
+                step={0.01}
+                defaultValue={0.08}
+                value={Number(props.red ?? 0.08)}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+                disabled={busy}
+                onChange={(v) => updateProp({ red: v, green: v, blue: v, alpha: 0 })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:pixelize" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="pix-size"
+                label="Cell Size"
+                min={2}
+                max={128}
+                step={1}
+                defaultValue={12}
+                unit=" px"
+                value={Number(props.sizeX ?? 12)}
+                disabled={busy}
+                onChange={(v) => updateProp({ sizeX: Math.round(v), sizeY: Math.round(v) })}
+              />
+            </div>
+          )}
+
+          {op === "gegl:lens-distortion" && (
+            <div className="slider-stack">
+              <StudioSlider
+                id="lens-main"
+                label="Distortion"
+                min={-60}
+                max={60}
+                step={1}
+                defaultValue={12}
+                value={Number(props.main ?? 12)}
+                disabled={busy}
+                onChange={(v) => updateProp({ main: v })}
+              />
+              <StudioSlider
+                id="lens-zoom"
+                label="Zoom"
+                min={-40}
+                max={40}
+                step={1}
+                defaultValue={0}
+                value={Number(props.zoom ?? 0)}
+                disabled={busy}
+                onChange={(v) => updateProp({ zoom: v })}
+              />
+            </div>
+          )}
+
           {op === "gegl:color-temperature" && (
             <div className="slider-stack">
               <StudioSlider
@@ -498,10 +1029,10 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                 step={50}
                 defaultValue={6500}
                 trackGradient={GRADIENT_TEMP}
-                value={Number(props.intendedTemp ?? 6500)}
+                value={Number(props.intendedTemperature ?? props.intendedTemp ?? 6500)}
                 formatValue={(v) => `${Math.round(v)}K`}
                 disabled={busy}
-                onChange={(v) => updateProp({ intendedTemp: v })}
+                onChange={(v) => updateProp({ intendedTemperature: v })}
               />
               <StudioSlider
                 id="wb-original"
@@ -511,10 +1042,10 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                 step={50}
                 defaultValue={6500}
                 compact
-                value={Number(props.originalTemp ?? 6500)}
+                value={Number(props.originalTemperature ?? props.originalTemp ?? 6500)}
                 formatValue={(v) => `${Math.round(v)}K`}
                 disabled={busy}
-                onChange={(v) => updateProp({ originalTemp: v })}
+                onChange={(v) => updateProp({ originalTemperature: v })}
               />
             </div>
           )}

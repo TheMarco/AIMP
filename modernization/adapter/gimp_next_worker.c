@@ -432,6 +432,43 @@ static const FilterSpec filter_specs[] =
     { "softness",   "softness",   0.0, 1.0, 0.75 },
     { "gamma",      "gamma",      0.5, 5.0, 2.0 },
     { "proportion", "proportion", 0.0, 1.0, 1.0 } } },
+  { "gegl:brightness-contrast", "Brightness & Contrast", {
+    { "brightness", "brightness", -1.0, 1.0, 0.0 },
+    { "contrast",   "contrast",    0.0, 2.0, 1.0 } } },
+  { "gegl:invert-gamma", "Invert Colors", { { NULL } } },
+  { "gegl:saturation", "Vibrance & Saturation", {
+    { "scale", "scale", 0.0, 2.0, 1.0 } } },
+  { "gegl:mono-mixer", "Black & White", {
+    { "red",   "red",   -2.0, 2.0, 0.333 },
+    { "green", "green", -2.0, 2.0, 0.334 },
+    { "blue",  "blue",  -2.0, 2.0, 0.333 } } },
+  { "gimp:posterize", "Posterize", {
+    { "levels", "levels", 2.0, 64.0, 8.0 } } },
+  { "gimp:threshold", "Threshold", {
+    { "low",  "low",  0.0, 1.0, 0.5 },
+    { "high", "high", 0.0, 1.0, 1.0 } } },
+  { "gegl:motion-blur-linear", "Motion Blur", {
+    { "length", "length",   0.0, 300.0, 14.0 },
+    { "angle",  "angle", -180.0, 180.0,  0.0 } } },
+  { "gegl:noise-rgb", "Film Grain / Noise", {
+    { "red",   "red",   0.0, 1.0, 0.08 },
+    { "green", "green", 0.0, 1.0, 0.08 },
+    { "blue",  "blue",  0.0, 1.0, 0.08 },
+    { "alpha", "alpha", 0.0, 1.0, 0.0 } } },
+  { "gegl:median-blur", "Denoise / Median", {
+    { "radius",     "radius",     0.0, 50.0,  3.0 },
+    { "percentile", "percentile", 0.0, 100.0, 50.0 } } },
+  { "gegl:high-pass", "High Pass", {
+    { "stdDev",   "std-dev",  0.1, 100.0, 4.0 },
+    { "contrast", "contrast", 0.0,   5.0, 1.0 } } },
+  { "gegl:pixelize", "Pixelate / Mosaic", {
+    { "sizeX", "size-x", 1.0, 256.0, 16.0 },
+    { "sizeY", "size-y", 1.0, 256.0, 16.0 } } },
+  { "gegl:lens-distortion", "Lens Distortion", {
+    { "main",     "main",     -100.0, 100.0, 0.0 },
+    { "edge",     "edge",     -100.0, 100.0, 0.0 },
+    { "zoom",     "zoom",     -100.0, 100.0, 0.0 },
+    { "brighten", "brighten", -100.0, 100.0, 0.0 } } },
   { "gimp:curves", "Curves", { { NULL } } }
 };
 
@@ -609,9 +646,23 @@ snapshot_filters (GimpDrawable *drawable)
       for (j = 0; spec && j < MAX_FILTER_PROPERTIES && spec->properties[j].key; j++)
         {
           const FilterProperty *prop = &spec->properties[j];
-          gdouble               value;
+          GParamSpec           *pspec = gegl_node_find_property (node, prop->name);
+          gdouble               value = 0.0;
 
-          gegl_node_get (node, prop->name, &value, NULL);
+          if (pspec && G_IS_PARAM_SPEC_INT (pspec))
+            {
+              gint iv = 0;
+              gegl_node_get (node, prop->name, &iv, NULL);
+              value = (gdouble) iv;
+            }
+          else if (pspec && G_IS_PARAM_SPEC_UINT (pspec))
+            {
+              guint uv = 0;
+              gegl_node_get (node, prop->name, &uv, NULL);
+              value = (gdouble) uv;
+            }
+          else
+            gegl_node_get (node, prop->name, &value, NULL);
           json_object_set_double_member (props, prop->key, value);
         }
       json_object_set_object_member (entry, "properties", props);
@@ -2556,6 +2607,12 @@ paint_begin (Request   *r,
                      "layerId");
       tool = GIMP_NEXT_ERASER;
     }
+  else if (g_strcmp0 (name, "dodge") == 0)
+    tool = GIMP_NEXT_DODGE;
+  else if (g_strcmp0 (name, "burn") == 0)
+    tool = GIMP_NEXT_BURN;
+  else if (g_strcmp0 (name, "smudge") == 0)
+    tool = GIMP_NEXT_SMUDGE;
   else if (g_strcmp0 (name, "clone") == 0 || g_strcmp0 (name, "heal") == 0)
     {
       GimpLayer *src = layer;
@@ -2696,7 +2753,8 @@ filter_values (Request          *r,
       values->names[values->count] = prop->name;
       values->values[values->count++] = value;
     }
-  if (! values->count || (node && supplied != json_object_get_size (props)))
+  if ((spec->properties[0].key != NULL && ! values->count) ||
+      (node && supplied != json_object_get_size (props)))
     return invalid (r, "properties");
   return TRUE;
 }

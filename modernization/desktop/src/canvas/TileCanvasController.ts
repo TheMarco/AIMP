@@ -353,6 +353,11 @@ export class TileCanvasController {
   private gradientPointerId: number | null = null;
   private gradientStart: { x: number; y: number } | null = null;
   private gradientEnd: { x: number; y: number } | null = null;
+  private showRulers = false;
+  private guides: Array<{ id: string; axis: "h" | "v"; pos: number }> = [];
+  private draggingGuideId: string | null = null;
+  private draggingGuideAxis: "h" | "v" | null = null;
+  private guidePointerId: number | null = null;
 
   private splitCompareActive = false;
   private splitRatio = 0.5;
@@ -606,6 +611,25 @@ export class TileCanvasController {
 
   public setSelectionMode(mode: SelectionMode): void {
     this.selectionMode = mode;
+  }
+
+  public setShowRulers(show: boolean): void {
+    this.showRulers = show;
+    this.scheduleDraw();
+  }
+
+  public addGuide(axis: "h" | "v", pos: number): void {
+    this.guides.push({
+      id: `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      axis,
+      pos: Math.round(pos),
+    });
+    this.scheduleDraw();
+  }
+
+  public clearGuides(): void {
+    this.guides = [];
+    this.scheduleDraw();
   }
 
   public hasDraftPolyLasso(): boolean {
@@ -1126,6 +1150,67 @@ export class TileCanvasController {
 
   private onPointerDown = (ev: PointerEvent): void => {
     if (!this.doc) return;
+    if (ev.button === 0 && this.showRulers) {
+      const rect = this.glCanvas.getBoundingClientRect();
+      const lx = ev.clientX - rect.left;
+      const ly = ev.clientY - rect.top;
+      const R = 22;
+      if (ly <= R && lx > R) {
+        ev.preventDefault();
+        const pt = this.screenToDoc(ev.clientX, ev.clientY);
+        const id = `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        this.guides.push({ id, axis: "h", pos: Math.round(pt.y) });
+        this.draggingGuideId = id;
+        this.draggingGuideAxis = "h";
+        this.guidePointerId = ev.pointerId;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.glCanvas.style.cursor = "ns-resize";
+        this.scheduleDraw();
+        return;
+      }
+      if (lx <= R && ly > R) {
+        ev.preventDefault();
+        const pt = this.screenToDoc(ev.clientX, ev.clientY);
+        const id = `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        this.guides.push({ id, axis: "v", pos: Math.round(pt.x) });
+        this.draggingGuideId = id;
+        this.draggingGuideAxis = "v";
+        this.guidePointerId = ev.pointerId;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.glCanvas.style.cursor = "ew-resize";
+        this.scheduleDraw();
+        return;
+      }
+      // Allow Move tool to drag existing guides
+      if (this.tool === "move") {
+        for (const g of this.guides) {
+          const gScr = g.axis === "h" ? this.panY + g.pos * this.zoom : this.panX + g.pos * this.zoom;
+          if ((g.axis === "h" && Math.abs(ly - gScr) <= 5) || (g.axis === "v" && Math.abs(lx - gScr) <= 5)) {
+            ev.preventDefault();
+            this.draggingGuideId = g.id;
+            this.draggingGuideAxis = g.axis;
+            this.guidePointerId = ev.pointerId;
+            try {
+              this.glCanvas.setPointerCapture(ev.pointerId);
+            } catch {
+              // ignore
+            }
+            this.glCanvas.style.cursor = g.axis === "h" ? "ns-resize" : "ew-resize";
+            this.scheduleDraw();
+            return;
+          }
+        }
+      }
+    }
+
     if (ev.button === 0 && this.splitCompareActive && this.hitTestSplitDivider(ev.clientX)) {
       ev.preventDefault();
       this.isDraggingSplit = true;
@@ -1485,7 +1570,10 @@ export class TileCanvasController {
         this.tool === "eraser" ||
         this.tool === "pencil" ||
         this.tool === "clone" ||
-        this.tool === "heal") &&
+        this.tool === "heal" ||
+        this.tool === "dodge" ||
+        this.tool === "burn" ||
+        this.tool === "smudge") &&
       ev.button === 0
     ) {
       ev.preventDefault();
@@ -1663,6 +1751,10 @@ export class TileCanvasController {
         const b = this.activeLayerBounds;
         const candX: number[] = [0, this.doc.width * 0.5, this.doc.width];
         const candY: number[] = [0, this.doc.height * 0.5, this.doc.height];
+        for (const g of this.guides) {
+          if (g.axis === "v") candX.push(g.pos);
+          else candY.push(g.pos);
+        }
         for (const other of this.layerBoxes) {
           if (!other.visible || other.id === this.activeLayerId || other.kind === "group") continue;
           candX.push(other.x, other.x + other.width * 0.5, other.x + other.width);
@@ -1707,6 +1799,16 @@ export class TileCanvasController {
       }
       this.moveDeltaX = dx;
       this.moveDeltaY = dy;
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.draggingGuideId && ev.pointerId === this.guidePointerId) {
+      const g = this.guides.find((item) => item.id === this.draggingGuideId);
+      if (g) {
+        g.pos = Math.round(g.axis === "h" ? pt.y : pt.x);
+      }
       this.emitViewport();
       this.scheduleDraw();
       return;
@@ -1945,6 +2047,29 @@ export class TileCanvasController {
       if (layerId && Math.abs(deg) >= 0.25) {
         void this.callbacks.onRotateLayerCommit?.(layerId, deg);
       }
+      return;
+    }
+
+    if (this.draggingGuideId && ev.pointerId === this.guidePointerId) {
+      const rect = this.glCanvas.getBoundingClientRect();
+      const lx = ev.clientX - rect.left;
+      const ly = ev.clientY - rect.top;
+      const gid = this.draggingGuideId;
+      const axis = this.draggingGuideAxis;
+      this.draggingGuideId = null;
+      this.draggingGuideAxis = null;
+      this.guidePointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      // Dropping back onto the ruler bar deletes the guide cleanly!
+      if ((axis === "h" && ly <= 22) || (axis === "v" && lx <= 22)) {
+        this.guides = this.guides.filter((g) => g.id !== gid);
+      }
+      this.updateCursorStyle();
+      this.scheduleDraw();
       return;
     }
 
@@ -3429,13 +3554,16 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Brush / Eraser / Pencil / Clone / Heal size outline + center indicator
+    // Brush / Eraser / Pencil / Clone / Heal / Dodge / Burn / Smudge size outline + center indicator
     if (
       (this.tool === "brush" ||
         this.tool === "eraser" ||
         this.tool === "pencil" ||
         this.tool === "clone" ||
-        this.tool === "heal") &&
+        this.tool === "heal" ||
+        this.tool === "dodge" ||
+        this.tool === "burn" ||
+        this.tool === "smudge") &&
       !this.spaceHeld &&
       !this.isPanning &&
       this.cursorDocX !== null &&
@@ -3461,6 +3589,118 @@ export class TileCanvasController {
       // Center dot
       ctx.fillStyle = "#91BFFF";
       ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      ctx.restore();
+    }
+
+    // User cyan alignment guides
+    if (this.guides.length > 0) {
+      ctx.save();
+      for (const g of this.guides) {
+        const isDrag = g.id === this.draggingGuideId;
+        ctx.strokeStyle = isDrag ? "#38BDF8" : "rgba(56, 189, 248, 0.78)";
+        ctx.lineWidth = isDrag ? 1.5 : 1;
+        ctx.beginPath();
+        if (g.axis === "h") {
+          const y = Math.round(this.panY + g.pos * this.zoom) + 0.5;
+          ctx.moveTo(0, y);
+          ctx.lineTo(this.cssWidth, y);
+        } else {
+          const x = Math.round(this.panX + g.pos * this.zoom) + 0.5;
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, this.cssHeight);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Photoshop-grade Interactive Pixel Rulers (⌘R)
+    if (this.showRulers && this.doc) {
+      const R = 22;
+      ctx.save();
+      ctx.fillStyle = "rgba(18, 20, 26, 0.92)";
+      ctx.fillRect(0, 0, this.cssWidth, R);
+      ctx.fillRect(0, 0, R, this.cssHeight);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, R + 0.5);
+      ctx.lineTo(this.cssWidth, R + 0.5);
+      ctx.moveTo(R + 0.5, 0);
+      ctx.lineTo(R + 0.5, this.cssHeight);
+      ctx.stroke();
+
+      // Choose clean adaptive major step based on zoom
+      const targetScreenStep = 72;
+      const rawStep = targetScreenStep / Math.max(this.zoom, 0.05);
+      const niceSteps = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000];
+      const majorStep = niceSteps.find((s) => s >= rawStep) ?? 2000;
+      const minorStep = majorStep / 5;
+
+      ctx.font = "500 9.5px -apple-system, BlinkMacSystemFont, monospace";
+      ctx.fillStyle = "rgba(226, 232, 240, 0.72)";
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.34)";
+
+      // Top horizontal ruler ticks
+      const minDocX = Math.floor((R - this.panX) / this.zoom / minorStep) * minorStep;
+      const maxDocX = Math.ceil((this.cssWidth - this.panX) / this.zoom / minorStep) * minorStep;
+      ctx.beginPath();
+      for (let d = minDocX; d <= maxDocX; d += minorStep) {
+        const sx = Math.round(this.panX + d * this.zoom) + 0.5;
+        if (sx <= R) continue;
+        const isMajor = Math.abs(d % majorStep) < 0.001;
+        ctx.moveTo(sx, isMajor ? 5 : 14);
+        ctx.lineTo(sx, R);
+        if (isMajor) {
+          ctx.fillText(String(Math.round(d)), sx + 3, 12);
+        }
+      }
+      // Left vertical ruler ticks
+      const minDocY = Math.floor((R - this.panY) / this.zoom / minorStep) * minorStep;
+      const maxDocY = Math.ceil((this.cssHeight - this.panY) / this.zoom / minorStep) * minorStep;
+      for (let d = minDocY; d <= maxDocY; d += minorStep) {
+        const sy = Math.round(this.panY + d * this.zoom) + 0.5;
+        if (sy <= R) continue;
+        const isMajor = Math.abs(d % majorStep) < 0.001;
+        ctx.moveTo(isMajor ? 5 : 14, sy);
+        ctx.lineTo(R, sy);
+      }
+      ctx.stroke();
+
+      // Rotated vertical labels
+      for (let d = minDocY; d <= maxDocY; d += majorStep) {
+        const sy = Math.round(this.panY + d * this.zoom) + 0.5;
+        if (sy <= R + 6 || sy > this.cssHeight) continue;
+        ctx.save();
+        ctx.translate(11, sy + 3);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText(String(Math.round(d)), 0, 0);
+        ctx.restore();
+      }
+
+      // Live cyan cursor ticks on both rulers
+      if (this.cursorDocX !== null && this.cursorDocY !== null) {
+        const cx = Math.round(this.panX + this.cursorDocX * this.zoom) + 0.5;
+        const cy = Math.round(this.panY + this.cursorDocY * this.zoom) + 0.5;
+        ctx.strokeStyle = "#38BDF8";
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        if (cx > R) {
+          ctx.moveTo(cx, 0);
+          ctx.lineTo(cx, R);
+        }
+        if (cy > R) {
+          ctx.moveTo(0, cy);
+          ctx.lineTo(R, cy);
+        }
+        ctx.stroke();
+      }
+
+      // Corner origin square
+      ctx.fillStyle = "rgba(24, 27, 36, 0.98)";
+      ctx.fillRect(0, 0, R, R);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+      ctx.fillText("px", 4, 14);
       ctx.restore();
     }
   }

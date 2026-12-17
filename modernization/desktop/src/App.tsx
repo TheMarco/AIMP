@@ -25,11 +25,13 @@ import {
   Cursor,
   Desktop,
   DotsThree,
+  Drop,
   Eraser,
   Export,
   Eye,
   EyeSlash,
   Eyedropper,
+  Fingerprint,
   FloppyDisk,
   FolderSimplePlus,
   GitMerge,
@@ -448,6 +450,7 @@ export const App: React.FC = () => {
   const [gradientShape, setGradientShape] = useState<"linear" | "radial" | "bilinear" | "conical">("linear");
   const [gradientMode, setGradientMode] = useState<"fg-bg" | "fg-transparent">("fg-bg");
   const [gradientReverse, setGradientReverse] = useState(false);
+  const [showRulers, setShowRulers] = useState(false);
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -1653,6 +1656,12 @@ export const App: React.FC = () => {
             ? "clone"
             : st.tool === "heal"
             ? "heal"
+            : st.tool === "dodge"
+            ? "dodge"
+            : st.tool === "burn"
+            ? "burn"
+            : st.tool === "smudge"
+            ? "smudge"
             : "brush";
 
         // Actionable On-Canvas Unstuck Coach — ZERO silent failures!
@@ -4850,6 +4859,74 @@ export const App: React.FC = () => {
     }
   }, [recordCommandTiming]);
 
+  const handleQuickLayerOpacity = useCallback(
+    async (layer: LayerNode, opacity: number) => {
+      if (!doc || opacityGestureRef.current) return;
+      const clamped = Math.max(0.05, Math.min(1.0, opacity));
+      const beg = await docCommand<{ gestureId: string }>("opacity.begin", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { layerId: layer.id },
+      });
+      if (!beg.ok || !beg.data?.gestureId) return;
+      const gid = beg.data.gestureId;
+      await docCommand("opacity.update", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { gestureId: gid, opacity: clamped },
+      });
+      const com = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("opacity.commit", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { gestureId: gid },
+      });
+      if (com.ok && com.data?.snapshot) {
+        applySnapshot(com.data.snapshot, com.data.dirtyRegions);
+        announce(`Layer opacity ${Math.round(clamped * 100)}%`);
+      }
+    },
+    [announce, applySnapshot, doc]
+  );
+
+  const handleApplyInstantEffect = useCallback(
+    async (
+      layerId: string,
+      operation: SupportedFilterOp,
+      name: string,
+      properties: FilterProperties
+    ) => {
+      if (!doc || blurPreviewRef.current) return;
+      const beg = await docCommand<{ previewId: string }>("filter.previewBegin", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { layerId, operation, name, properties },
+      });
+      if (!beg.ok || !beg.data?.previewId) {
+        handleProtocolFailure("filter.previewBegin", beg);
+        return;
+      }
+      const com = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("filter.commitLive", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { previewId: beg.data.previewId },
+      });
+      recordCommandTiming("filter.commitLive", com);
+      if (com.ok && com.data?.snapshot) {
+        applySnapshot(com.data.snapshot, com.data.dirtyRegions);
+        announce(`Applied live ${name}`);
+      } else {
+        handleProtocolFailure("filter.commitLive", com);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
   const handleStartEffectPreview = useCallback(
     async (
       layerId: string,
@@ -6026,6 +6103,155 @@ export const App: React.FC = () => {
         run: () => activeLayer && void handleSelectLayerAlpha(activeLayer.id, "replace"),
       },
       {
+        id: "tool.dodge",
+        label: "Dodge Tool — Lighten Highlights / Midtones",
+        category: "Tools",
+        synonyms: ["dodge", "lighten", "brighten brush", "retouch"],
+        shortcut: "O",
+        enabled: true,
+        run: () => setTool("dodge"),
+      },
+      {
+        id: "tool.burn",
+        label: "Burn Tool — Darken Shadows / Midtones",
+        category: "Tools",
+        synonyms: ["burn", "darken", "shadow brush", "retouch"],
+        shortcut: "⇧O",
+        enabled: true,
+        run: () => setTool("burn"),
+      },
+      {
+        id: "tool.smudge",
+        label: "Smudge Tool — Blend & Push Paint",
+        category: "Tools",
+        synonyms: ["smudge", "blur brush", "blend", "finger"],
+        shortcut: "R",
+        enabled: true,
+        run: () => setTool("smudge"),
+      },
+      {
+        id: "view.rulers",
+        label: showRulers ? "Hide Pixel Rulers & Guides" : "Show Pixel Rulers & Drag Guides",
+        category: "View",
+        synonyms: ["rulers", "guides", "grid", "snap", "measure"],
+        shortcut: "⌘R",
+        enabled: !!doc,
+        run: () => setShowRulers((v) => !v),
+      },
+      {
+        id: "view.clearGuides",
+        label: "Clear All Canvas Guides",
+        category: "View",
+        synonyms: ["guides", "clear guides", "remove guides"],
+        enabled: !!doc,
+        run: () => {
+          controllerRef.current?.clearGuides();
+          announce("Cleared all canvas guides");
+        },
+      },
+      {
+        id: "fx.brightnessContrast",
+        label: "Brightness & Contrast (Live Adjustment)",
+        category: "Effects",
+        synonyms: ["brightness", "contrast", "tone"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:brightness-contrast", "Brightness & Contrast", { brightness: 0.1, contrast: 1.15 }),
+      },
+      {
+        id: "fx.invert",
+        label: "Invert Colors (Non-Destructive)",
+        category: "Effects",
+        synonyms: ["invert", "negative", "flip colors"],
+        shortcut: "⌘I",
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleApplyInstantEffect(activeLayer.id, "gegl:invert-gamma", "Invert Colors", {}),
+      },
+      {
+        id: "fx.desaturate",
+        label: "Desaturate / Black & White (Non-Destructive)",
+        category: "Effects",
+        synonyms: ["desaturate", "black and white", "grayscale", "monochrome", "b&w"],
+        shortcut: "⇧⌘U",
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleApplyInstantEffect(activeLayer.id, "gegl:saturation", "Desaturate", { scale: 0 }),
+      },
+      {
+        id: "fx.highPass",
+        label: "High Pass Filter (Retouching / Sharpen)",
+        category: "Effects",
+        synonyms: ["high pass", "frequency separation", "detail", "sharpen"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:high-pass", "High Pass", { stdDev: 4, contrast: 1.2 }),
+      },
+      {
+        id: "fx.motionBlur",
+        label: "Motion Blur (Directional Linear)",
+        category: "Effects",
+        synonyms: ["motion blur", "speed blur", "directional"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:motion-blur-linear", "Motion Blur", { length: 16, angle: 0 }),
+      },
+      {
+        id: "fx.filmGrain",
+        label: "Film Grain / Add RGB Noise",
+        category: "Effects",
+        synonyms: ["noise", "grain", "film grain", "texture"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:noise-rgb", "Film Grain", { red: 0.08, green: 0.08, blue: 0.08, alpha: 0 }),
+      },
+      {
+        id: "fx.denoise",
+        label: "Denoise / Median Blur",
+        category: "Effects",
+        synonyms: ["denoise", "median", "smooth", "noise reduction"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:median-blur", "Denoise", { radius: 2, percentile: 50 }),
+      },
+      {
+        id: "fx.pixelate",
+        label: "Pixelate / Mosaic",
+        category: "Effects",
+        synonyms: ["pixelate", "mosaic", "censor", "8bit"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gegl:pixelize", "Pixelate", { sizeX: 12, sizeY: 12 }),
+      },
+      {
+        id: "fx.posterize",
+        label: "Posterize",
+        category: "Effects",
+        synonyms: ["posterize", "levels", "flat colors"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gimp:posterize", "Posterize", { levels: 6 }),
+      },
+      {
+        id: "fx.threshold",
+        label: "Threshold (High-Contrast Black & White)",
+        category: "Effects",
+        synonyms: ["threshold", "stencil", "ink", "b&w"],
+        enabled: !!activeLayer && activeLayer.kind === "layer" && !blurPreview,
+        run: () =>
+          activeLayer &&
+          void handleStartEffectPreview(activeLayer.id, "gimp:threshold", "Threshold", { low: 0.5, high: 1.0 }),
+      },
+      {
         id: "tool.clone",
         label: "Clone Tool (Alt+click sets source)",
         category: "Tools",
@@ -6687,6 +6913,43 @@ export const App: React.FC = () => {
         if (doc) void handlePastePixels();
         return;
       }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        if (doc) setShowRulers((v) => !v);
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
+          void handleStartEffectPreview(activeLayer.id, "gegl:levels", "Levels", { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 });
+        }
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
+          void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });
+        }
+        return;
+      }
+      if (mod && !e.altKey && e.key.toLowerCase() === "u") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
+          if (e.shiftKey) {
+            void handleApplyInstantEffect(activeLayer.id, "gegl:saturation", "Desaturate", { scale: 0 });
+          } else {
+            void handleStartEffectPreview(activeLayer.id, "gegl:hue-chroma", "Hue & Saturation", { hue: 0, chroma: 18, lightness: 0 });
+          }
+        }
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
+          void handleApplyInstantEffect(activeLayer.id, "gegl:invert-gamma", "Invert Colors", {});
+        }
+        return;
+      }
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
         if (doc && activeLayer) {
@@ -6820,6 +7083,8 @@ export const App: React.FC = () => {
         else if (k === "p") setTool("pencil");
         else if (k === "s") setTool("clone");
         else if (k === "j") setTool("heal");
+        else if (k === "o") setTool(e.shiftKey ? "burn" : tool === "dodge" ? "burn" : "dodge");
+        else if (k === "r") setTool("smudge");
         else if (k === "n") setTool("pen");
         else if (k === "i") setTool("eyedropper");
         else if (k === "t") setTool("text");
@@ -6831,6 +7096,10 @@ export const App: React.FC = () => {
         else if (e.key === "]") setBrushSize((s) => Math.min(200, s + 4));
         else if (e.key === "{") setBrushHardness((h) => Math.max(0.05, Number((h - 0.1).toFixed(2))));
         else if (e.key === "}") setBrushHardness((h) => Math.min(1.0, Number((h + 0.1).toFixed(2))));
+        else if (/^[0-9]$/.test(e.key) && activeLayer && !e.shiftKey) {
+          const pct = e.key === "0" ? 1.0 : Number(e.key) / 10;
+          void handleQuickLayerOpacity(activeLayer, pct);
+        }
       }
     };
 
@@ -6857,6 +7126,7 @@ export const App: React.FC = () => {
     activeLayer,
     activeTarget,
     announce,
+    blurPreview,
     brushColor,
     cancelOpacityGesture,
     canvasSizeOpen,
@@ -6866,6 +7136,7 @@ export const App: React.FC = () => {
     draftPathPoints,
     exportOpen,
     handleAbortBlurPreview,
+    handleApplyInstantEffect,
     handleBrowseOpen,
     handleCancelCrop,
     handleClearLayerSelection,
@@ -6881,9 +7152,11 @@ export const App: React.FC = () => {
     handleMergeSelected,
     handleMergeVisible,
     handlePastePixels,
+    handleQuickLayerOpacity,
     handleRedo,
     handleSaveCopy,
     handleStampVisible,
+    handleStartEffectPreview,
     handleUngroupLayer,
     mcpOpen,
     handleSaveProject,
@@ -6906,6 +7179,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     controllerRef.current?.setSelectionMode(selectionMode);
   }, [selectionMode]);
+
+  // Keep canvas pixel rulers synchronized
+  useEffect(() => {
+    controllerRef.current?.setShowRulers(showRulers);
+  }, [showRulers]);
 
   // Keep canvas controller crop aspect synchronized
   useEffect(() => {
@@ -7004,6 +7282,26 @@ export const App: React.FC = () => {
         void handleStartEffectPreview(activeLayer.id, "gegl:unsharp-mask", "Sharpen", { stdDev: 3.0, scale: 0.8, threshold: 0 });
       } else if (id === "effect.curves" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });
+      } else if (id === "effect.hueSat" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:hue-chroma", "Hue & Saturation", { hue: 0, chroma: 18, lightness: 0 });
+      } else if (id === "effect.brightness" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:brightness-contrast", "Brightness & Contrast", { brightness: 0.1, contrast: 1.15 });
+      } else if (id === "effect.invert" && activeLayer) {
+        void handleApplyInstantEffect(activeLayer.id, "gegl:invert-gamma", "Invert Colors", {});
+      } else if (id === "effect.desaturate" && activeLayer) {
+        void handleApplyInstantEffect(activeLayer.id, "gegl:saturation", "Desaturate", { scale: 0 });
+      } else if (id === "effect.bw" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:mono-mixer", "Black & White", { red: 0.35, green: 0.5, blue: 0.15 });
+      } else if (id === "effect.motionBlur" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:motion-blur-linear", "Motion Blur", { length: 16, angle: 0 });
+      } else if (id === "effect.highPass" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:high-pass", "High Pass", { stdDev: 4, contrast: 1.2 });
+      } else if (id === "effect.grain" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:noise-rgb", "Film Grain", { red: 0.08, green: 0.08, blue: 0.08, alpha: 0 });
+      } else if (id === "effect.denoise" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:median-blur", "Denoise", { radius: 2, percentile: 50 });
+      } else if (id === "effect.pixelate" && activeLayer) {
+        void handleStartEffectPreview(activeLayer.id, "gegl:pixelize", "Pixelate", { sizeX: 12, sizeY: 12 });
       } else if (id === "effect.assist") setAssistOpen(true);
       else if (id === "effect.mcp") {
         setMcpInitialTarget(null);
@@ -7011,6 +7309,11 @@ export const App: React.FC = () => {
       }
       else if (id === "view.fit") controllerRef.current?.fitToViewport();
       else if (id === "view.actual") controllerRef.current?.setActualPixels();
+      else if (id === "view.rulers") setShowRulers((v) => !v);
+      else if (id === "view.clearGuides") {
+        controllerRef.current?.clearGuides();
+        announce("Cleared all canvas guides");
+      }
       else if (id === "view.resetWorkspace") handleResetWorkspace();
       else if (id === "view.toggleDensity") {
         updatePrefs((p) => ({
@@ -7068,25 +7371,47 @@ export const App: React.FC = () => {
   }, [
     aboutOpen,
     activeLayer,
+    announce,
+    brushColor,
     doc,
     handleAddAlphaChannel,
     handleAddMask,
     handleAlignCenter,
+    handleApplyInstantEffect,
+    handleApplyMask,
     handleBrowseOpen,
+    handleClearSelectedPixels,
     handleCloseDoc,
+    handleCopyPixels,
     handleCreateLayer,
     handleDeleteLayer,
     handleDuplicateLayer,
+    handleFillLayer,
+    handleFlattenImage,
+    handleFlipImage,
+    handleFlipLayer,
+    handleGroupSelected,
+    handleInvertMask,
+    handleLayerViaCopy,
     handleMaskBackground,
+    handleMergeSelected,
+    handleMergeVisible,
     handlePlaceLinked,
+    handleRasterizeLayer,
     handleRedo,
+    handleRotateImage90,
+    handleRotateLayer90,
     handleSaveCopy,
+    handleSelectLayerAlpha,
+    handleStampVisible,
+    handleUngroupLayer,
     mcpOpen,
     handleSaveProject,
     handleSelectAction,
     handleStartEffectPreview,
     handleUndo,
     openAnyPath,
+    secondaryColor,
     updatePrefs,
   ]);
 
@@ -7869,6 +8194,28 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    className={`tool-btn ${tool === "dodge" || tool === "burn" ? "is-active" : ""}`}
+                    aria-label="Dodge & Burn tool (O)"
+                    aria-pressed={tool === "dodge" || tool === "burn"}
+                    onClick={() =>
+                      setTool((cur) => (cur === "dodge" ? "burn" : "dodge"))
+                    }
+                    {...hoverToolProps(tool === "burn" ? "burn" : "dodge")}
+                  >
+                    <Drop size={18} weight={tool === "dodge" || tool === "burn" ? "fill" : "regular"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn ${tool === "smudge" ? "is-active" : ""}`}
+                    aria-label="Smudge tool (R)"
+                    aria-pressed={tool === "smudge"}
+                    onClick={() => setTool("smudge")}
+                    {...hoverToolProps("smudge")}
+                  >
+                    <Fingerprint size={18} weight={tool === "smudge" ? "fill" : "regular"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
                     className={`tool-btn ${tool === "bucket" || tool === "gradient" ? "is-active" : ""}`}
                     aria-label="Paint Bucket & Gradient tool (G)"
                     aria-pressed={tool === "bucket" || tool === "gradient"}
@@ -8044,23 +8391,47 @@ export const App: React.FC = () => {
                   tool === "eraser" ||
                   tool === "pencil" ||
                   tool === "clone" ||
-                  tool === "heal") && (
+                  tool === "heal" ||
+                  tool === "dodge" ||
+                  tool === "burn" ||
+                  tool === "smudge") && (
                   <div className="glass-island context-pill">
-                    <span className="context-tool-name">
-                      {tool === "eraser"
-                        ? "Eraser"
-                        : tool === "pencil"
-                        ? "Pencil"
-                        : tool === "clone"
-                        ? cloneSource
-                          ? `Clone (${cloneSource.x}, ${cloneSource.y})`
-                          : "Clone · ⌥Click"
-                        : tool === "heal"
-                        ? cloneSource
-                          ? `Heal (${cloneSource.x}, ${cloneSource.y})`
-                          : "Heal · ⌥Click"
-                        : "Brush"}
-                    </span>
+                    {tool === "dodge" || tool === "burn" ? (
+                      <div className="segmented-mini" role="group" aria-label="Dodge or Burn mode">
+                        <button
+                          type="button"
+                          className={tool === "dodge" ? "is-active" : ""}
+                          onClick={() => setTool("dodge")}
+                        >
+                          Dodge
+                        </button>
+                        <button
+                          type="button"
+                          className={tool === "burn" ? "is-active" : ""}
+                          onClick={() => setTool("burn")}
+                        >
+                          Burn
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="context-tool-name">
+                        {tool === "eraser"
+                          ? "Eraser"
+                          : tool === "pencil"
+                          ? "Pencil"
+                          : tool === "smudge"
+                          ? "Smudge"
+                          : tool === "clone"
+                          ? cloneSource
+                            ? `Clone (${cloneSource.x}, ${cloneSource.y})`
+                            : "Clone · ⌥Click"
+                          : tool === "heal"
+                          ? cloneSource
+                            ? `Heal (${cloneSource.x}, ${cloneSource.y})`
+                            : "Heal · ⌥Click"
+                          : "Brush"}
+                      </span>
+                    )}
                     <div className="context-slider-slot">
                       <StudioSlider
                         id="opt-brush-size"

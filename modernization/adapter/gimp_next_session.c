@@ -46,11 +46,15 @@
 #include "gegl/gimp-gegl-utils.h"
 #include "paint/gimpclone.h"
 #include "paint/gimpcloneoptions.h"
+#include "paint/gimpdodgeburn.h"
+#include "paint/gimpdodgeburnoptions.h"
 #include "paint/gimperaser.h"
 #include "paint/gimpheal.h"
 #include "paint/gimppaintbrush.h"
 #include "paint/gimppaintoptions.h"
 #include "paint/gimppencil.h"
+#include "paint/gimpsmudge.h"
+#include "paint/gimpsmudgeoptions.h"
 #include "pdb/gimppdb.h"
 #include "plug-in/gimppluginmanager.h"
 #include "plug-in/gimppluginprocedure.h"
@@ -1287,6 +1291,16 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
       identifier = "gimp-eraser";
       label = "Eraser";
     }
+  else if (tool == GIMP_NEXT_DODGE || tool == GIMP_NEXT_BURN)
+    {
+      identifier = "gimp-dodge-burn";
+      label = tool == GIMP_NEXT_DODGE ? "Dodge" : "Burn";
+    }
+  else if (tool == GIMP_NEXT_SMUDGE)
+    {
+      identifier = "gimp-smudge";
+      label = "Smudge";
+    }
   else if (tool == GIMP_NEXT_CLONE || tool == GIMP_NEXT_HEAL)
     {
       if (! source || ! source->drawable ||
@@ -1351,6 +1365,21 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
   g_object_unref (brush);
   g_object_unref (dynamics);
 
+  if (GIMP_IS_DODGE_BURN (tx->core))
+    {
+      g_object_set (tx->options,
+                    "type",     tool == GIMP_NEXT_DODGE ? GIMP_DODGE_BURN_TYPE_DODGE : GIMP_DODGE_BURN_TYPE_BURN,
+                    "mode",     GIMP_TRANSFER_MIDTONES,
+                    "exposure", 50.0,
+                    NULL);
+    }
+  else if (GIMP_IS_SMUDGE (tx->core))
+    {
+      g_object_set (tx->options,
+                    "rate", 50.0,
+                    "flow", 0.0,
+                    NULL);
+    }
   if (GIMP_IS_SOURCE_CORE (tx->core))
     {
       GList sources = { source->drawable, NULL, NULL };
@@ -1448,15 +1477,24 @@ validate_doubles (GeglNode            *node,
   for (i = 0; i < count; i++)
     {
       GParamSpec *pspec = names && names[i] ? gegl_node_find_property (node, names[i]) : NULL;
+      gboolean    ok = FALSE;
 
-      if (! pspec || ! G_IS_PARAM_SPEC_DOUBLE (pspec) ||
-          ! (pspec->flags & G_PARAM_WRITABLE) || ! values ||
-          ! isfinite (values[i]) ||
-          values[i] < G_PARAM_SPEC_DOUBLE (pspec)->minimum ||
-          values[i] > G_PARAM_SPEC_DOUBLE (pspec)->maximum)
+      if (pspec && (pspec->flags & G_PARAM_WRITABLE) && values && isfinite (values[i]))
+        {
+          if (G_IS_PARAM_SPEC_DOUBLE (pspec))
+            ok = values[i] >= G_PARAM_SPEC_DOUBLE (pspec)->minimum &&
+                 values[i] <= G_PARAM_SPEC_DOUBLE (pspec)->maximum;
+          else if (G_IS_PARAM_SPEC_INT (pspec))
+            ok = values[i] >= G_PARAM_SPEC_INT (pspec)->minimum &&
+                 values[i] <= G_PARAM_SPEC_INT (pspec)->maximum;
+          else if (G_IS_PARAM_SPEC_UINT (pspec))
+            ok = values[i] >= G_PARAM_SPEC_UINT (pspec)->minimum &&
+                 values[i] <= G_PARAM_SPEC_UINT (pspec)->maximum;
+        }
+      if (! ok)
         {
           g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                       "Invalid double property %s on %s",
+                       "Invalid numeric property %s on %s",
                        names && names[i] ? names[i] : "(null)",
                        gegl_node_get_operation (node));
           return FALSE;
@@ -1471,16 +1509,31 @@ set_doubles (GeglNode            *node,
              const gdouble       *values,
              guint                count)
 {
-  GValue value = G_VALUE_INIT;
-  guint  i;
+  guint i;
 
-  g_value_init (&value, G_TYPE_DOUBLE);
   for (i = 0; i < count; i++)
     {
-      g_value_set_double (&value, values[i]);
+      GParamSpec *pspec = gegl_node_find_property (node, names[i]);
+      GValue      value = G_VALUE_INIT;
+
+      if (pspec && G_IS_PARAM_SPEC_INT (pspec))
+        {
+          g_value_init (&value, G_TYPE_INT);
+          g_value_set_int (&value, (gint) llround (values[i]));
+        }
+      else if (pspec && G_IS_PARAM_SPEC_UINT (pspec))
+        {
+          g_value_init (&value, G_TYPE_UINT);
+          g_value_set_uint (&value, (guint) MAX (0, llround (values[i])));
+        }
+      else
+        {
+          g_value_init (&value, G_TYPE_DOUBLE);
+          g_value_set_double (&value, values[i]);
+        }
       gegl_node_set_property (node, names[i], &value);
+      g_value_unset (&value);
     }
-  g_value_unset (&value);
 }
 
 static GimpDrawableFilter *

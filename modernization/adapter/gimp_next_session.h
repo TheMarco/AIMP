@@ -18,7 +18,10 @@ typedef enum
   GIMP_NEXT_PENCIL,
   GIMP_NEXT_ERASER,
   GIMP_NEXT_CLONE,
-  GIMP_NEXT_HEAL
+  GIMP_NEXT_HEAL,
+  GIMP_NEXT_DODGE,
+  GIMP_NEXT_BURN,
+  GIMP_NEXT_SMUDGE
 } GimpNextPaintTool;
 
 typedef struct

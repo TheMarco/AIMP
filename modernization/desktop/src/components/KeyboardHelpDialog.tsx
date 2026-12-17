@@ -19,7 +19,8 @@ const CANVAS_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste (macOS clipboard)" },
   { keys: "⌥⌘I / ⌥⌘C", action: "Image Size (Resample) / Canvas Size" },
   { keys: "⌘T / ⌘K / ⌥⌘G", action: "Free Transform / Command Palette / Inline AI Bar" },
-  { keys: "Space (hold) / ⌘0 / ⌘1", action: "Pan Canvas / Fit to Window / 100%" },
+  { keys: "Space (hold) / ⌘0 / ⌘1 / ⌘R", action: "Pan / Fit / 100% / Toggle Rulers & Drag Guides" },
+  { keys: "⌘L / ⌘M / ⌘U / ⌘I / ⇧⌘U", action: "Levels / Curves / Hue-Sat / Invert / Desaturate" },
 ];
 
 const TOOL_SHORTCUTS: ShortcutRow[] = [
@@ -28,9 +29,9 @@ const TOOL_SHORTCUTS: ShortcutRow[] = [
   { keys: "L / ⇧L / W", action: "Freehand Lasso / Polygonal Lasso / Magic Wand" },
   { keys: "G / ⇧G", action: "Paint Bucket / Gradient Tool (Linear, Radial, Conical)" },
   { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil · Size & Hardness" },
-  { keys: "S / J (+⌥Click)", action: "Clone Stamp / Healing Brush" },
+  { keys: "S / J / O / ⇧O / R", action: "Clone / Heal / Dodge / Burn / Smudge" },
   { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shapes" },
-  { keys: "X / D / ⌥⌫ / ⌘⌫", action: "Swap FG-BG / Reset B&W / Fill FG / Fill BG" },
+  { keys: "X / D / ⌥⌫ / ⌘⌫ / 1–9,0", action: "Swap FG-BG / Reset B&W / Fill FG-BG / Layer Opacity" },
 ];
 
 const LAYER_SHORTCUTS: ShortcutRow[] = [

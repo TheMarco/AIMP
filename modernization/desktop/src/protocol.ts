@@ -49,6 +49,18 @@ export type SupportedFilterOp =
   | "gegl:color-temperature"
   | "gegl:shadows-highlights"
   | "gegl:vignette"
+  | "gegl:brightness-contrast"
+  | "gegl:invert-gamma"
+  | "gegl:saturation"
+  | "gegl:mono-mixer"
+  | "gimp:posterize"
+  | "gimp:threshold"
+  | "gegl:motion-blur-linear"
+  | "gegl:noise-rgb"
+  | "gegl:median-blur"
+  | "gegl:high-pass"
+  | "gegl:pixelize"
+  | "gegl:lens-distortion"
   | "gimp:curves";
 
 export interface LayerShapeInfo {
