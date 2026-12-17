@@ -306,10 +306,36 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> [4/6] Ad-hoc signing relocated macOS arm64 bundle"
-find "${APP_DIR}/Contents/Frameworks" "${APP_DIR}/Contents/Resources/gegl-modules" "${APP_DIR}/Contents/Resources/babl-modules" -type f -name '*.dylib' 2>/dev/null \
-  -exec codesign --force --sign - {} +
-codesign --force --deep --sign - "${APP_DIR}"
+SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+ENTITLEMENTS="${REPO_ROOT}/modernization/packaging/entitlements.plist"
+NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
+
+sign_macho() {
+  local target="$1"
+  if [[ "${SIGNING_IDENTITY}" == "-" ]]; then
+    codesign --force --sign - "${target}"
+  else
+    codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${SIGNING_IDENTITY}" "${target}"
+  fi
+}
+
+echo "==> [4/6] Signing macOS arm64 bundle (identity: ${SIGNING_IDENTITY})"
+while IFS= read -r -d '' dylib; do
+  sign_macho "${dylib}"
+done < <(find "${APP_DIR}/Contents/Frameworks" "${APP_DIR}/Contents/Resources/gegl-modules" "${APP_DIR}/Contents/Resources/babl-modules" -type f -name '*.dylib' -print0 2>/dev/null)
+
+sign_macho "${APP_DIR}/Contents/MacOS/gimp-next-worker"
+if [[ -f "${APP_DIR}/Contents/MacOS/aimp-macos-helper" ]]; then
+  sign_macho "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
+fi
+sign_macho "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
+
+if [[ "${SIGNING_IDENTITY}" == "-" ]]; then
+  codesign --force --sign - "${APP_DIR}"
+else
+  codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${SIGNING_IDENTITY}" "${APP_DIR}"
+  codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+fi
 
 echo "==> [5/6] Verifying standalone bundle (DYLD_LIBRARY_PATH unset) via A15 offline W1+W3 smoke"
 if otool -L "${APP_DIR}/Contents/MacOS/gimp-next-worker" | grep -iE 'lib(gtk|gdk)-'; then
@@ -324,6 +350,18 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
   "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
 
 echo "==> [6/6] Archiving tarball, drag-to-Applications .dmg, SHA256SUMS.txt, and RELEASE_BOM.json"
+if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
+  echo "==> Notarizing AIMP.app via Apple notarytool (profile: ${NOTARY_PROFILE})"
+  NOTARY_ZIP="${BUILD_DIR}/release/${DIST_NAME}-notary.zip"
+  rm -f "${NOTARY_ZIP}"
+  ditto -c -k --keepParent "${APP_DIR}" "${NOTARY_ZIP}"
+  xcrun notarytool submit "${NOTARY_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  rm -f "${NOTARY_ZIP}"
+  xcrun stapler staple "${APP_DIR}"
+  xcrun stapler validate "${APP_DIR}"
+  spctl --assess --type execute --verbose=4 "${APP_DIR}"
+fi
+
 TARBALL="${BUILD_DIR}/release/${DIST_NAME}.tar.gz"
 tar -C "${OUT_DIR}" -czf "${TARBALL}" AIMP.app
 
@@ -335,6 +373,16 @@ cp -R "${APP_DIR}" "${DMG_STAGE}/AIMP.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 hdiutil create -volname "AIMP ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
 rm -rf "${DMG_STAGE}"
+
+if [[ "${SIGNING_IDENTITY}" != "-" ]]; then
+  codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
+  if [[ -n "${NOTARY_PROFILE}" ]]; then
+    echo "==> Notarizing and stapling ${DMG_PATH}"
+    xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    xcrun stapler staple "${DMG_PATH}"
+    xcrun stapler validate "${DMG_PATH}"
+  fi
+fi
 
 (
   cd "${BUILD_DIR}/release"

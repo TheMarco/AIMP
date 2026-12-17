@@ -23,7 +23,7 @@ jobs:
 
       - name: Install macOS build dependencies
         run: |
-          brew install meson ninja pkg-config gettext babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler poppler-data librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+          brew install meson ninja pkg-config gettext babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
       - uses: pnpm/action-setup@v4
         with:
@@ -107,9 +107,7 @@ jobs:
           export LD_LIBRARY_PATH="/opt/aimp-deps/lib/x86_64-linux-gnu:/opt/aimp-deps/lib:${LD_LIBRARY_PATH:-}"
           git clone --depth 1 --branch GEGL_0_4_72 https://gitlab.gnome.org/GNOME/gegl.git /tmp/gegl
           meson setup /tmp/gegl/_build /tmp/gegl --prefix=/opt/aimp-deps \
-            -Ddocs=false -Dintrospection=false -Dvapigen=disabled -Dworkshop=false \
-            -Djasper=disabled -Dlibav=disabled -Dlensfun=disabled -Dlua=disabled \
-            -Dmrg=disabled -Dopenexr=disabled -Dsdl2=disabled -Dspiro=disabled -Dumfpack=disabled
+            -Ddocs=false -Dintrospection=false -Dvapigen=disabled -Dworkshop=false
           ninja -C /tmp/gegl/_build install
 
       - uses: pnpm/action-setup@v4
@@ -182,7 +180,7 @@ jobs:
             json-glib:p
             lcms2:p
             libmypaint:p
-            mypaint-brushes:p
+            mypaint-brushes2:p
             poppler:p
             poppler-data:p
             librsvg:p
