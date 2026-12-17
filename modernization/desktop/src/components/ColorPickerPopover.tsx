@@ -9,7 +9,9 @@ import {
   Trash,
   X,
 } from "@phosphor-icons/react";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { StudioSlider } from "./StudioSlider";
+import { exportAdobeSwatches, importAdobeSwatches } from "../protocol";
 import {
   HarmonyMode,
   clamp,
@@ -105,6 +107,67 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   const [harmonyMode, setHarmonyMode] = useState<HarmonyMode>("analogous");
   const [paletteKey, setPaletteKey] = useState<PaletteKey>("cinema");
   const [savedSwatches, setSavedSwatches] = useState<string[]>(loadSavedSwatches);
+  const [swatchNote, setSwatchNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setSavedSwatches(loadSavedSwatches());
+    }
+  }, [open]);
+
+  const handleImportSwatchFile = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "Adobe / GIMP Swatches (.aco, .ase, .gpl)", extensions: ["aco", "ase", "gpl"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const pal = await importAdobeSwatches(picked);
+      const merged = Array.from(
+        new Set([...pal.swatches.map((s) => s.hex.toLowerCase()), ...savedSwatches])
+      ).slice(0, 64);
+      setSavedSwatches(merged);
+      try {
+        localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // ignore storage quota
+      }
+      setPaletteKey("saved");
+      setSwatchNote(`Imported ${pal.swatches.length} (${pal.format.toUpperCase()})`);
+    } catch (e) {
+      setSwatchNote(String(e));
+    }
+  };
+
+  const handleExportSwatchFile = async () => {
+    try {
+      const dest = await saveDialog({
+        defaultPath: "NeuralChroma-Swatches.ase",
+        filters: [
+          { name: "Adobe Swatch Exchange (.ase)", extensions: ["ase"] },
+          { name: "Photoshop Swatches (.aco)", extensions: ["aco"] },
+          { name: "GIMP Palette (.gpl)", extensions: ["gpl"] },
+        ],
+      });
+      if (!dest) return;
+      const ext = dest.split(".").pop()?.toLowerCase();
+      const format = ext === "aco" ? "aco" : ext === "gpl" ? "gpl" : "ase";
+      const colors = paletteKey === "saved" ? savedSwatches : PALETTE_LIBRARIES[paletteKey].colors;
+      await exportAdobeSwatches({
+        destPath: dest,
+        name: `NeuralChroma ${paletteKey}`,
+        format,
+        swatches: colors.map((hex, i) => ({
+          name: `Swatch ${i + 1} (${hex.toUpperCase()})`,
+          hex,
+          space: "RGB",
+        })),
+      });
+      setSwatchNote(`Exported .${format}`);
+    } catch (e) {
+      setSwatchNote(String(e));
+    }
+  };
   const [originalColor, setOriginalColor] = useState(color);
   const [copiedHex, setCopiedHex] = useState(false);
 
@@ -908,16 +971,39 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="color-save-swatch-btn"
-            title="Save current color to Saved Swatches"
-            onClick={saveCurrentSwatch}
-          >
-            <Plus size={11} weight="bold" aria-hidden="true" />
-            Save
-          </button>
+          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+            <button
+              type="button"
+              className="color-save-swatch-btn"
+              title="Import Adobe .aco, .ase, or GIMP .gpl swatches"
+              onClick={() => void handleImportSwatchFile()}
+            >
+              Import .aco/.ase
+            </button>
+            <button
+              type="button"
+              className="color-save-swatch-btn"
+              title="Export active palette as .ase, .aco, or .gpl"
+              onClick={() => void handleExportSwatchFile()}
+            >
+              Export
+            </button>
+            <button
+              type="button"
+              className="color-save-swatch-btn"
+              title="Save current color to Saved Swatches"
+              onClick={saveCurrentSwatch}
+            >
+              <Plus size={11} weight="bold" aria-hidden="true" />
+              Save
+            </button>
+          </div>
         </div>
+        {swatchNote && (
+          <div style={{ fontSize: 10.5, color: "var(--ink-secondary)", marginBottom: 4 }}>
+            {swatchNote}
+          </div>
+        )}
 
         <div className="color-swatch-grid" role="group" aria-label="Color palette">
           {activePaletteColors.map((sw) => (

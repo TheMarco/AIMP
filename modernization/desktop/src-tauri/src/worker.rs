@@ -224,6 +224,10 @@ pub fn is_allowed_json_command(command: &str) -> bool {
     ALLOWED_JSON_COMMANDS.contains(&command)
 }
 
+pub fn allowed_json_commands() -> &'static [&'static str] {
+    ALLOWED_JSON_COMMANDS
+}
+
 pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<(), HostError> {
     if !arguments.is_object() {
         return Err(HostError::new(

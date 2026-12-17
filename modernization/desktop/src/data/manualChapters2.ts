@@ -247,24 +247,26 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       },
       {
         id: "built-in-local-mcp-server",
-        title: "Built-In Local MCP Server (127.0.0.1:47321/mcp), Macro Skills & C2PA Provenance",
-        summary: "Expose NeuralChroma itself as an authenticated local MCP server for Claude, Codex, Cursor, or Python scripts, record reusable Skills, and audit C2PA provenance.",
+        title: "Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance",
+        summary: "Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio or persistent Keychain HTTP, with 19 semantic tools, live Resources, and Prompts.",
         menuPath: "Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…",
-        keywords: ["local mcp", "mcp server", "agent hub", "json-rpc", "claude", "codex", "cursor", "macro", "skill recorder", "c2pa", "provenance", "audit"],
+        keywords: ["local mcp", "mcp server", "agent dx", "mcp-stdio", "agent hub", "json-rpc", "claude", "claude code", "codex", "cursor", "windsurf", "antigravity", "resources", "prompts", "atomic", "macro", "skill recorder", "c2pa", "provenance", "audit"],
         paragraphs: [
-          "Open Filter → Agent Hub, Local MCP Server & Skills… to start NeuralChroma's built-in loopback HTTP MCP Server (`http://127.0.0.1:47321/mcp`) protected by a per-session Bearer Auth Token. External coding and multimodal agents can call `neuralchroma_scene_graph`, `neuralchroma_render_annotated` (returns Set-of-Mark PNG + legend), `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_semantic_mask`, and saved `skill_*` macros.",
-          "Switch to the Macro Skills tab to record any sequence of manual edits (`REC Skill`) and save it as a named, replayable Skill that also appears inside the AI Batch Folder Studio and MCP Server tool catalog.",
-          "Switch to the C2PA Provenance tab to review an immutable edit ledger recording every human, Apple Vision, Vision-LLM, and external MCP action on your document, and export it as a structured JSON manifest for client transparency."
+          "Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your 256-bit Bearer token is persisted securely in your OS Keychain (and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.",
+          "Zero-Token `--mcp-stdio` Bridge & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag automatically discovers your active port and persisted OS Keychain token, forwarding MCP JSON-RPC 2.0 over stdio without pasting secrets into config files.",
+          "19 Semantic & Power Tools + Resources & Prompts: Agents receive an automatic `initialize.instructions` quickstart cheat sheet, 11 high-level typed tools (`neuralchroma_create_document`, `neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_describe_command`, `neuralchroma_export_preview`), 8 inspection/batch/vision power tools (`neuralchroma_scene_graph`, `neuralchroma_render_annotated`, `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_vision_action`, `neuralchroma_semantic_mask`, `neuralchroma_list_commands`, `neuralchroma_provenance_report`), 4 live MCP Resources (`neuralchroma://canvas/scene-graph.json`, `preview.png`, `reference/commands.json`, `provenance.json`), and 5 workflow Prompts.",
+          "Human-Friendly Layer Targeting, Single-Turn Previews & Atomic Rollback: Every layer tool accepts exact `layerId`, case-insensitive layer names (e.g. `\"Background\"`), `\"active\"`, `\"top\"`, or `\"bottom\"`. Pass `\"returnPreview\": true` on any edit tool to inspect the resulting PNG in the same turn, or `\"atomic\": true` on `neuralchroma_batch_execute` to automatically roll back earlier steps if a later step fails. Arbitrary host filesystem read/write paths remain strictly sandboxed (images transfer safely via base64).",
+          "Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest."
         ],
         figure: {
           image: "13-agent-hub-mcp-server",
-          caption: "Agent Hub — Built-in Local MCP Server (127.0.0.1:47321/mcp), copyable Claude/Cursor/Codex JSON snippet, Macro Skill Recorder, and C2PA Provenance Ledger.",
-          alt: "NeuralChroma Agent Hub dialog displaying running Local MCP Server status, endpoint URL, auth token, and built-in MCP tools."
+          caption: "Agent Hub (Agent DX 2.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, 19 semantic & power MCP tools, Resources, Prompts, Macro Skills, and C2PA Provenance.",
+          alt: "NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools."
         },
         codeBlock: {
-          title: "Connect Claude Desktop, Cursor, or Codex to NeuralChroma's Local MCP Server",
+          title: "Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)",
           lang: "json",
-          code: "{\n  \"mcpServers\": {\n    \"neuralchroma\": {\n      \"url\": \"http://127.0.0.1:47321/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <COPY_TOKEN_FROM_AGENT_HUB>\"\n      }\n    }\n  }\n}"
+          code: "{\n  \"mcpServers\": {\n    \"neuralchroma\": {\n      \"command\": \"/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop\",\n      \"args\": [\"--mcp-stdio\"]\n    }\n  }\n}"
         }
       },
       {

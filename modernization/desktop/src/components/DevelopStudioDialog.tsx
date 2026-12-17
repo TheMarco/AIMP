@@ -1,6 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowsClockwise, Eye, Sliders, Sparkle, X } from "@phosphor-icons/react";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { ArrowsClockwise, DownloadSimple, Eye, FolderOpen, Sliders, Sparkle, X } from "@phosphor-icons/react";
+import {
+  ImportedXmpPreset,
+  LayerNode,
+  exportXmpPreset,
+  importAdobeGradients,
+  importXmpPresets,
+  layerExportPngBytes,
+} from "../protocol";
 
 type DevelopTab = "basic" | "hsl" | "gradmap" | "hdr";
 type HslBand = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
@@ -67,6 +75,7 @@ interface DevelopStudioDialogProps {
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
+  initialXmpPreset?: ImportedXmpPreset | null;
   busy: boolean;
   onClose: () => void;
   onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
@@ -77,6 +86,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  initialXmpPreset,
   busy,
   onClose,
   onCommit,
@@ -118,6 +128,128 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const [gradMapEnabled, setGradMapEnabled] = useState(false);
   const [gradShadowHex, setGradShadowHex] = useState("#061830");
   const [gradMidHex, setGradMidHex] = useState("#2b6cb0");
+  const [xmpLibrary, setXmpLibrary] = useState<ImportedXmpPreset[]>([]);
+  const [xmpStatus, setXmpStatus] = useState<string | null>(null);
+
+  const applyXmpPresetValues = (pr: ImportedXmpPreset) => {
+    setExposure(Math.max(-2, Math.min(2, pr.exposure)));
+    setContrast(Math.max(-0.7, Math.min(1, pr.contrast / 100)));
+    setDehaze(Math.max(-0.5, Math.min(1, pr.dehaze / 100)));
+    setClarity(Math.max(-0.5, Math.min(1, pr.clarity / 100)));
+    setVibrance(Math.max(-1, Math.min(1, (pr.vibrance + pr.saturation * 0.6) / 100)));
+    setTemp(Math.max(-1, Math.min(1, pr.temperature / 100)));
+    setTint(Math.max(-1, Math.min(1, pr.tint / 100)));
+    setHslAdj((prev) => {
+      const next = { ...prev };
+      for (const b of HSL_BANDS) {
+        const src = pr.hsl?.[b.id];
+        if (src) {
+          next[b.id] = {
+            h: Math.max(-60, Math.min(60, src.h * 0.6)),
+            s: Math.max(-1, Math.min(1, src.s / 100)),
+            l: Math.max(-1, Math.min(1, src.l / 100)),
+          };
+        }
+      }
+      return next;
+    });
+    if (pr.splitStrength > 0.01) {
+      setSplitShadowHex(pr.splitShadowHex);
+      setSplitHighHex(pr.splitHighHex);
+      setSplitStrength(Math.max(0, Math.min(1, pr.splitStrength)));
+    }
+    setXmpStatus(`Applied Lightroom preset "${pr.name}" (${pr.matchedFields} fields)`);
+  };
+
+  useEffect(() => {
+    if (open && initialXmpPreset) {
+      setXmpLibrary((prev) =>
+        prev.some((p) => p.name === initialXmpPreset.name) ? prev : [initialXmpPreset, ...prev]
+      );
+      applyXmpPresetValues(initialXmpPreset);
+    }
+  }, [open, initialXmpPreset]);
+
+  const handleImportXmp = async (folder: boolean) => {
+    try {
+      const picked = await openDialog({
+        directory: folder,
+        multiple: false,
+        ...(folder ? {} : { filters: [{ name: "Lightroom / ACR Preset (.xmp)", extensions: ["xmp"] }] }),
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const list = await importXmpPresets(picked);
+      setXmpLibrary((prev) => [...list, ...prev]);
+      if (list[0]) applyXmpPresetValues(list[0]);
+    } catch (err) {
+      setXmpStatus(String(err));
+    }
+  };
+
+  const handleExportXmp = async () => {
+    try {
+      const dest = await saveDialog({
+        defaultPath: "NeuralChroma-Look.xmp",
+        filters: [{ name: "Lightroom / ACR Preset (.xmp)", extensions: ["xmp"] }],
+      });
+      if (!dest) return;
+      const hslOut: Record<string, { h: number; s: number; l: number }> = {};
+      for (const b of HSL_BANDS) {
+        hslOut[b.id] = {
+          h: Math.round(hslAdj[b.id].h / 0.6),
+          s: Math.round(hslAdj[b.id].s * 100),
+          l: Math.round(hslAdj[b.id].l * 100),
+        };
+      }
+      const presetName = dest.split(/[/\\]/).pop()?.replace(/\.xmp$/i, "") || "NeuralChroma Look";
+      await exportXmpPreset(dest, {
+        name: presetName,
+        exposure,
+        contrast: Math.round(contrast * 100),
+        highlights: 0,
+        shadows: 0,
+        whites: 0,
+        blacks: 0,
+        clarity: Math.round(clarity * 100),
+        dehaze: Math.round(dehaze * 100),
+        vibrance: Math.round(vibrance * 100),
+        saturation: 0,
+        temperature: Math.round(temp * 100),
+        tint: Math.round(tint * 100),
+        hsl: hslOut,
+        splitShadowHex,
+        splitHighHex,
+        splitStrength,
+        toneCurve: [],
+        matchedFields: 10,
+      });
+      setXmpStatus(`Exported Lightroom .xmp preset "${presetName}"`);
+    } catch (err) {
+      setXmpStatus(String(err));
+    }
+  };
+
+  const handleImportGrdMap = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "Photoshop Gradients (.grd)", extensions: ["grd"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const grads = await importAdobeGradients(picked);
+      const first = grads[0];
+      if (first && first.stops.length >= 2) {
+        const midIdx = Math.floor(first.stops.length / 2);
+        setGradMapEnabled(true);
+        setGradShadowHex(first.stops[0].hex);
+        setGradMidHex(first.stops[midIdx].hex);
+        setGradHighHex(first.stops[first.stops.length - 1].hex);
+        setXmpStatus(`Loaded Photoshop .grd gradient "${first.name}" into Gradient Map`);
+      }
+    } catch (err) {
+      setXmpStatus(String(err));
+    }
+  };
   const [gradHighHex, setGradHighHex] = useState("#f0f9ff");
   const [gradMix, setGradMix] = useState(0.85);
 
@@ -451,6 +583,39 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {/* Lightroom .xmp Preset Bar */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "7px 9px", borderRadius: 8, background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-secondary)" }}>Lightroom / ACR .xmp Presets</span>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleImportXmp(false)}>
+                  <FolderOpen size={11} /> Import .xmp
+                </button>
+                <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleImportXmp(true)}>
+                  Folder…
+                </button>
+                <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleExportXmp()}>
+                  <DownloadSimple size={11} /> Export .xmp
+                </button>
+              </div>
+            </div>
+            {xmpLibrary.length > 0 && (
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                {xmpLibrary.slice(0, 12).map((pr, idx) => (
+                  <button
+                    key={`${pr.name}-${idx}`}
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => applyXmpPresetValues(pr)}
+                  >
+                    {pr.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            {xmpStatus && <div style={{ fontSize: 10.5, color: "var(--accent-blue)" }}>{xmpStatus}</div>}
+          </div>
+
           <div className="agent-tab-bar" role="tablist" aria-label="Develop panels" style={{ flexWrap: "nowrap" }}>
             {[
               { id: "basic", label: "Basic" },
@@ -572,8 +737,13 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
                 <input type="range" min={0} max={1} step={0.02} value={splitStrength} onChange={(e) => setSplitStrength(Number(e.target.value))} />
               </label>
 
-              <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-secondary)", textTransform: "uppercase", marginTop: 4 }}>
-                Gradient Map (Duotone / Poster Look)
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+                <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-secondary)", textTransform: "uppercase" }}>
+                  Gradient Map (Duotone / Poster Look)
+                </div>
+                <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleImportGrdMap()}>
+                  Import .grd…
+                </button>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
                 {GRAD_MAP_PRESETS.map((p) => (

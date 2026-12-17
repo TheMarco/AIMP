@@ -94,6 +94,9 @@ import {
   FilterProperties,
   HistogramResult,
   HistoryTimeline as HistoryTimelineData,
+  ImportedGradient,
+  ImportedPattern,
+  ImportedXmpPreset,
   LayerNode,
   LayerShapeInfo,
   LayerStylesConfig,
@@ -106,6 +109,7 @@ import {
   RecordedSkillStep,
   RecoveryEntry,
   SafeModeStatus,
+  SavedAgentSkill,
   ShapeKind,
   SupportedFilterOp,
   TelemetryStats,
@@ -113,6 +117,9 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
+  agentRunSkill,
+  agentSaveSkill,
+  agentServerStart,
   agentSetActiveDoc,
   captureMacosLayeredWindows,
   clipboardReadPng,
@@ -204,6 +211,7 @@ import {
 import { ArtboardsDialog } from "./components/ArtboardsDialog";
 import { DepthStudioDialog } from "./components/DepthStudioDialog";
 import { DevelopStudioDialog } from "./components/DevelopStudioDialog";
+import { AdobeEcosystemDialog } from "./components/AdobeEcosystemDialog";
 import { ChannelsStudioDialog } from "./components/ChannelsStudioDialog";
 import { PortraitRetouchDialog } from "./components/PortraitAndAiToolsDialog";
 import { ProceduralStudioDialog } from "./components/ProceduralStudioDialog";
@@ -593,6 +601,8 @@ export const App: React.FC = () => {
   const [depthStudioOpen, setDepthStudioOpen] = useState(false);
   const [platformCaps, setPlatformCaps] = useState<PlatformCapabilities | null>(null);
   const [developStudioOpen, setDevelopStudioOpen] = useState(false);
+  const [adobeAssetsOpen, setAdobeAssetsOpen] = useState(false);
+  const [pendingXmpPreset, setPendingXmpPreset] = useState<ImportedXmpPreset | null>(null);
   const [channelsStudioOpen, setChannelsStudioOpen] = useState<false | "channels" | "blendif">(false);
   const [portraitRetouchOpen, setPortraitRetouchOpen] = useState(false);
   const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
@@ -6380,10 +6390,23 @@ export const App: React.FC = () => {
     controllerRef.current?.setAgentMode(agentMode);
   }, [agentMode]);
 
-  // Keep Rust Local MCP Server synced with the active document pointer
+  // Keep Rust Local MCP Server synced with the active document & active layer pointer
   useEffect(() => {
-    void agentSetActiveDoc(doc?.document ?? null, doc?.incarnation ?? null).catch(() => {});
-  }, [doc?.document, doc?.incarnation]);
+    void agentSetActiveDoc(
+      doc?.document ?? null,
+      doc?.incarnation ?? null,
+      activeLayer?.id ?? null
+    ).catch(() => {});
+  }, [doc?.document, doc?.incarnation, activeLayer?.id]);
+
+  // Auto-start Local MCP Server on launch when user enabled autoStartAgentMcp
+  const autoStartMcpTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (prefs.autoStartAgentMcp && !autoStartMcpTriggeredRef.current) {
+      autoStartMcpTriggeredRef.current = true;
+      void agentServerStart().catch(() => {});
+    }
+  }, [prefs.autoStartAgentMcp]);
 
   // Hook Macro Skill Recorder directly into protocol docCommand pipeline
   useEffect(() => {
@@ -6397,10 +6420,11 @@ export const App: React.FC = () => {
     return () => setSkillRecorderHook(null);
   }, [isRecordingSkill]);
 
-  // Live co-editing sync: when an external MCP agent or Vision-LLM mutates the document, update canvas instantly!
+  // Live co-editing sync: when an external MCP agent creates or mutates a document, update canvas & tabs instantly!
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenUpdate: (() => void) | null = null;
+    let unlistenOpened: (() => void) | null = null;
     void listen<{
       document: string;
       incarnation: number;
@@ -6421,15 +6445,44 @@ export const App: React.FC = () => {
         announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
       }
     }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (disposed) fn();
+      else unlistenUpdate = fn;
+    });
+    void listen<{
+      document: string;
+      incarnation: number;
+      snapshot: DocumentSnapshot;
+      actor?: string;
+    }>("agent-doc-opened", (event) => {
+      if (disposed) return;
+      const snap = event.payload?.snapshot;
+      if (!snap) return;
+      const def = pickDefaultLayer(snap.layers);
+      const target = def ? { layerId: def.id, component: "layer" as const } : null;
+      setTabs((prev) => {
+        if (prev.some((t) => t.snapshot.document === snap.document)) {
+          return prev.map((t) => (t.snapshot.document === snap.document ? { ...t, snapshot: snap } : t));
+        }
+        return [
+          ...prev,
+          {
+            snapshot: snap,
+            target,
+            selectedIds: target ? [target.layerId] : [],
+            selectedFilterId: null,
+          },
+        ];
+      });
+      setActiveDocId(snap.document);
+      announce(`Agent created "${snap.name}" (${snap.width}×${snap.height})`);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenOpened = fn;
     });
     return () => {
       disposed = true;
-      if (unlisten) unlisten();
+      if (unlistenUpdate) unlistenUpdate();
+      if (unlistenOpened) unlistenOpened();
     };
   }, [announce, applySnapshot]);
 
@@ -8581,6 +8634,14 @@ export const App: React.FC = () => {
         run: () => void handlePlaceLinked(),
       },
       {
+        id: "file.adobeAssets",
+        label: "Import Adobe Assets (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)…",
+        category: "File",
+        synonyms: ["photoshop", "lightroom", "swatches", "brushes", "actions", "styles", "gradients", "patterns", "adobe", "aco", "ase", "xmp", "abr", "grd", "pat", "asl", "atn"],
+        enabled: true,
+        run: () => setAdobeAssetsOpen(true),
+      },
+      {
         id: "image.modeCmyk",
         label: "Mode: CMYK Print (Live ICC Press Proofing)",
         category: "Image",
@@ -10667,6 +10728,7 @@ export const App: React.FC = () => {
       else if (id === "file.animation" && doc) setAnimationOpen(true);
       else if (id === "file.open") void handleBrowseOpen();
       else if (id === "file.placeLinked") void handlePlaceLinked();
+      else if (id === "file.adobeAssets") setAdobeAssetsOpen(true);
       else if (id === "file.save") void handleSaveProject();
       else if (id === "file.saveCopy") void handleSaveCopy();
       else if (id === "file.export") {
@@ -11222,7 +11284,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.2 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.3.0 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -14156,13 +14218,105 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          initialXmpPreset={pendingXmpPreset}
           busy={busyCmd}
-          onClose={() => setDevelopStudioOpen(false)}
+          onClose={() => {
+            setDevelopStudioOpen(false);
+            setPendingXmpPreset(null);
+          }}
           onCommit={(rgba, w, h, asNewLayerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, "Develop Studio", asNewLayerName)
           }
         />
       )}
+
+      <AdobeEcosystemDialog
+        open={adobeAssetsOpen}
+        activeLayer={activeLayer}
+        busy={busyCmd}
+        onClose={() => setAdobeAssetsOpen(false)}
+        onAnnounce={announce}
+        onAddSwatchesToPicker={(hexes, label) => {
+          try {
+            const raw = localStorage.getItem("neuralchroma-saved-swatches-v1");
+            const prev: string[] = raw ? JSON.parse(raw) : [];
+            const merged = Array.from(new Set([...hexes.map((h) => h.toLowerCase()), ...prev])).slice(0, 64);
+            localStorage.setItem("neuralchroma-saved-swatches-v1", JSON.stringify(merged));
+          } catch {
+            // ignore storage errors
+          }
+          announce(`Added ${hexes.length} swatch colors from "${label}" to Color Studio`);
+        }}
+        onApplyXmpInDevelop={(preset) => {
+          setPendingXmpPreset(preset);
+          setDevelopStudioOpen(true);
+        }}
+        onAddBrushes={(tips) => {
+          setAbrTips((prev) => [...tips, ...prev].slice(0, 48));
+          announce(`Imported ${tips.length} Photoshop brush preset(s) into Brush Library`);
+        }}
+        onApplyStyleToActiveLayer={async (st, label) => {
+          if (!activeLayer) return;
+          await handleApplyLayerStyles(activeLayer.id, st);
+          announce(`Applied Photoshop Layer Style "${label}"`);
+        }}
+        onApplyPatternLayer={async (pat: ImportedPattern) => {
+          if (!doc) return;
+          const img = new Image();
+          await new Promise<void>((res, rej) => {
+            img.onload = () => res();
+            img.onerror = () => rej(new Error("Failed decoding pattern image"));
+            img.src = pat.dataUrl;
+          });
+          const c = document.createElement("canvas");
+          c.width = doc.width;
+          c.height = doc.height;
+          const ctx = c.getContext("2d");
+          if (!ctx) return;
+          const ptn = ctx.createPattern(img, "repeat");
+          if (ptn) {
+            ctx.fillStyle = ptn;
+            ctx.fillRect(0, 0, doc.width, doc.height);
+          }
+          const rgba = new Uint8Array(ctx.getImageData(0, 0, doc.width, doc.height).data);
+          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Pattern Fill", `Pattern: ${pat.name}`);
+        }}
+        onApplyGradientFill={async (grad: ImportedGradient) => {
+          if (!doc) return;
+          const c = document.createElement("canvas");
+          c.width = doc.width;
+          c.height = doc.height;
+          const ctx = c.getContext("2d");
+          if (!ctx) return;
+          const lg = ctx.createLinearGradient(0, 0, doc.width, 0);
+          for (const st of grad.stops) {
+            lg.addColorStop(Math.max(0, Math.min(1, st.position)), st.hex);
+          }
+          ctx.fillStyle = lg;
+          ctx.fillRect(0, 0, doc.width, doc.height);
+          const rgba = new Uint8Array(ctx.getImageData(0, 0, doc.width, doc.height).data);
+          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Gradient Fill", `Gradient: ${grad.name}`);
+        }}
+        onRunCompiledSkill={async (skill: SavedAgentSkill) => {
+          if (!doc || !activeLayer) return;
+          const boundSkill: SavedAgentSkill = {
+            ...skill,
+            steps: skill.steps.map((st) => ({
+              ...st,
+              arguments: Object.fromEntries(
+                Object.entries(st.arguments ?? {}).map(([k, v]) => [
+                  k,
+                  v === "$activeLayer" ? activeLayer.id : v,
+                ])
+              ),
+            })),
+          };
+          await agentSaveSkill(boundSkill);
+          const out = await agentRunSkill(doc.document, doc.incarnation, boundSkill.id);
+          if (out?.snapshot) applySnapshot(out.snapshot);
+          announce(`Executed Photoshop Action "${skill.name}" (${boundSkill.steps.length} native steps)`);
+        }}
+      />
 
       {doc && (
         <ChannelsStudioDialog
@@ -14353,6 +14507,28 @@ export const App: React.FC = () => {
           onCommit={(rgba, w, h, asNewLayerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName)
           }
+          onRunPipelineSteps={async (name, steps) => {
+            if (!doc || !activeLayer) return;
+            const boundSkill: SavedAgentSkill = {
+              id: `plugin-pipeline-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}`,
+              name,
+              description: `NeuralChroma Plugin SDK 2.0 Pipeline (${steps.length} steps)`,
+              createdAtMs: Date.now(),
+              steps: steps.map((st) => ({
+                ...st,
+                arguments: Object.fromEntries(
+                  Object.entries(st.arguments ?? {}).map(([k, v]) => [
+                    k,
+                    v === "$activeLayer" ? activeLayer.id : v,
+                  ])
+                ),
+              })),
+            };
+            await agentSaveSkill(boundSkill);
+            const out = await agentRunSkill(doc.document, doc.incarnation, boundSkill.id);
+            if (out?.snapshot) applySnapshot(out.snapshot);
+            announce(`Executed Plugin Pipeline "${name}" (${boundSkill.steps.length} non-destructive steps)`);
+          }}
         />
       )}
 
@@ -14580,6 +14756,11 @@ export const App: React.FC = () => {
         initialTab={agentHubTab}
         documentId={doc?.document ?? null}
         incarnation={doc?.incarnation ?? null}
+        autoStartMcp={prefs.autoStartAgentMcp ?? false}
+        onToggleAutoStartMcp={(enabled) => {
+          updatePrefs((p) => ({ ...p, autoStartAgentMcp: enabled }));
+          if (enabled) void agentServerStart().catch(() => {});
+        }}
         isRecordingSkill={isRecordingSkill}
         recordedSteps={recordedSteps}
         onToggleRecording={() => setIsRecordingSkill((v) => !v)}

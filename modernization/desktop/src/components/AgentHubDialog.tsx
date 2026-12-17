@@ -1,14 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  ArrowsClockwise,
   Check,
   Copy,
   DownloadSimple,
   Eye,
+  Key,
+  Lightning,
   Play,
   PlugsConnected,
   Record as RecordIcon,
   ShieldCheck,
   StopCircle,
+  Terminal,
   Trash,
   Wrench,
   X,
@@ -22,11 +26,13 @@ import {
   SavedAgentSkill,
   agentDeleteSkill,
   agentExportProvenance,
+  agentInstallMcpClient,
   agentListProvenance,
   agentListSkills,
   agentRenderAnnotatedPreview,
   agentRunSkill,
   agentSaveSkill,
+  agentServerRotateToken,
   agentServerStart,
   agentServerStatus,
   agentServerStop,
@@ -39,6 +45,8 @@ interface AgentHubDialogProps {
   initialTab?: AgentHubTab;
   documentId: string | null;
   incarnation: number | null;
+  autoStartMcp?: boolean;
+  onToggleAutoStartMcp?: (enabled: boolean) => void;
   isRecordingSkill: boolean;
   recordedSteps: RecordedSkillStep[];
   onToggleRecording: () => void;
@@ -48,14 +56,40 @@ interface AgentHubDialogProps {
 }
 
 const CORE_MCP_TOOLS = [
+  { name: "neuralchroma_create_document", desc: "Create & open a new live canvas tab (width, height, bg, precision)" },
+  { name: "neuralchroma_add_text", desc: "Add live editable vector text layer (font, size, hex, justify)" },
+  { name: "neuralchroma_add_shape", desc: "Draw parametric shape (rect, rounded-rect, ellipse, line, arrow)" },
+  { name: "neuralchroma_add_image_layer", desc: "Paste base64 PNG/JPEG/WebP as layer (sandboxed, zero FS read)" },
+  { name: "neuralchroma_apply_filter", desc: "Attach live GEGL/GIMP filter by layer name or 'active'" },
+  { name: "neuralchroma_adjust_layer", desc: "Opacity, blend mode, visibility, clip, move, rename, merge, delete" },
+  { name: "neuralchroma_select_and_mask", desc: "Rect/ellipse/all/clear/invert selections + subject/sky/bg masks" },
+  { name: "neuralchroma_undo_redo", desc: "Undo or redo 1–20 steps with live GUI sync" },
+  { name: "neuralchroma_sample_and_histogram", desc: "Sample pixel RGBA/hex + compute RGB/luminance histogram" },
+  { name: "neuralchroma_describe_command", desc: "Inspect exact schemas & examples for all 118 engine commands" },
+  { name: "neuralchroma_export_preview", desc: "Return inline PNG/JPEG preview (sandboxed, zero FS write)" },
   { name: "neuralchroma_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
   { name: "neuralchroma_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
-  { name: "neuralchroma_batch_execute", desc: "Execute multi-step native GIMP 3.2.8 commands live with GUI sync" },
+  { name: "neuralchroma_batch_execute", desc: "Multi-step GIMP commands with atomic rollback & returnPreview" },
   { name: "neuralchroma_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
-  { name: "neuralchroma_vision_action", desc: "Run local Apple Neural Engine (lift-subject, select-sky, super-res)" },
-  { name: "neuralchroma_semantic_mask", desc: "Ground a normalized [x,y,w,h] object box onto foreground matting" },
-  { name: "neuralchroma_list_commands", desc: "List all 118 supported GIMP protocol v1 engine commands" },
-  { name: "neuralchroma_provenance_report", desc: "Fetch C2PA-style edit & AI provenance ledger" },
+  { name: "neuralchroma_vision_action", desc: "Apple Neural Engine / Metal (lift-subject, select-sky, super-res)" },
+  { name: "neuralchroma_semantic_mask", desc: "Ground normalized [x,y,w,h] object box onto foreground matte" },
+  { name: "neuralchroma_list_commands", desc: "Full 118-command engine inventory" },
+  { name: "neuralchroma_provenance_report", desc: "C2PA-style edit & AI provenance ledger" },
+];
+
+const MCP_RESOURCES = [
+  "neuralchroma://canvas/scene-graph.json",
+  "neuralchroma://canvas/preview.png",
+  "neuralchroma://reference/commands.json",
+  "neuralchroma://provenance.json",
+];
+
+const MCP_PROMPTS = [
+  "design_youtube_thumbnail",
+  "retouch_portrait",
+  "cinematic_color_grade",
+  "clean_product_shot",
+  "social_promo_banner",
 ];
 
 export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
@@ -63,6 +97,8 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   initialTab = "mcp",
   documentId,
   incarnation,
+  autoStartMcp = false,
+  onToggleAutoStartMcp,
   isRecordingSkill,
   recordedSteps,
   onToggleRecording,
@@ -74,6 +110,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   const [tab, setTab] = useState<AgentHubTab>(initialTab);
   const [status, setStatus] = useState<AgentServerStatus | null>(null);
   const [portInput, setPortInput] = useState("47321");
+  const [transportMode, setTransportMode] = useState<"stdio" | "http">("stdio");
   const [skills, setSkills] = useState<SavedAgentSkill[]>([]);
   const [provenance, setProvenance] = useState<ProvenanceEntry[]>([]);
   const [actorFilter, setActorFilter] = useState<"all" | "human" | "ai">("all");
@@ -123,8 +160,22 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
 
   const endpoint = status?.endpoint ?? `http://127.0.0.1:${portInput || "47321"}/mcp`;
   const authToken = status?.authToken ?? "<start-server-to-reveal-token>";
+  const binaryPath = status?.binaryPath || "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop";
 
-  const claudeConfig = JSON.stringify(
+  const stdioConfig = JSON.stringify(
+    {
+      mcpServers: {
+        neuralchroma: {
+          command: binaryPath,
+          args: ["--mcp-stdio"],
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const httpConfig = JSON.stringify(
     {
       mcpServers: {
         neuralchroma: {
@@ -140,26 +191,50 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
     2
   );
 
-  const cursorCodexConfig = JSON.stringify(
-    {
-      mcpServers: {
-        "neuralchroma-studio": {
-          url: endpoint,
-          transport: "streamable-http",
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-          },
-        },
-      },
-    },
-    null,
-    2
-  );
+  const claudeCodeCli =
+    transportMode === "stdio"
+      ? `claude mcp add neuralchroma -- "${binaryPath}" --mcp-stdio`
+      : `claude mcp add --transport http neuralchroma "${endpoint}" --header "Authorization: Bearer ${authToken}"`;
+
+  const codexCli =
+    transportMode === "stdio"
+      ? `codex mcp add neuralchroma -- "${binaryPath}" --mcp-stdio`
+      : `codex mcp add neuralchroma --url "${endpoint}"`;
 
   const copyText = (id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  const handleRotateToken = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const next = await agentServerRotateToken();
+      setStatus(next);
+      setBanner({
+        kind: "ok",
+        text: "Rotated persistent Keychain bearer token live! Clients using --mcp-stdio pick up the new token automatically.",
+      });
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallClient = async (client: "claude-desktop" | "cursor" | "windsurf" | "antigravity") => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await agentInstallMcpClient(client, transportMode);
+      setBanner({ kind: "ok", text: res.message });
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleToggleServer = async () => {
@@ -394,47 +469,110 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
               </div>
 
               <div className="agent-stats-row">
-                <div><strong>Requests Served:</strong> {status?.requestCount ?? 0}</div>
-                <div><strong>Exposed Tools:</strong> {CORE_MCP_TOOLS.length + skills.length} ({skills.length} custom skills)</div>
-                <div><strong>Active Canvas:</strong> {documentId ? "Synced Live" : "None Open"}</div>
+                <div><strong>Requests:</strong> {status?.requestCount ?? 0}</div>
+                <div><strong>Tools:</strong> {CORE_MCP_TOOLS.length + skills.length} ({skills.length} skills)</div>
+                <div><strong>Resources / Prompts:</strong> {MCP_RESOURCES.length} / {MCP_PROMPTS.length}</div>
+                <div><strong>Active Canvas:</strong> {documentId ? "Synced Live" : "Ready (agent can create)"}</div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={autoStartMcp}
+                    onChange={(e) => onToggleAutoStartMcp?.(e.target.checked)}
+                  />
+                  <span>Auto-start Local MCP Server when NeuralChroma launches</span>
+                </label>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 11, color: status?.tokenPersisted ? "#6ee7b7" : "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <Key size={12} aria-hidden="true" />
+                    {status?.tokenPersisted ? "Token persisted in OS Keychain" : "Token initialized on start"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy}
+                    onClick={() => void handleRotateToken()}
+                    title="Generate a fresh 256-bit bearer token in OS Keychain immediately"
+                  >
+                    <ArrowsClockwise size={12} aria-hidden="true" /> Rotate Token
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <div className="enhance-card" style={{ gap: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: 12 }}>Claude Code / Desktop Config</strong>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    onClick={() => copyText("claude", claudeConfig)}
-                  >
-                    {copiedId === "claude" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                    {copiedId === "claude" ? "Copied" : "Copy JSON"}
+            <div className="enhance-card" style={{ gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <strong style={{ fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Lightning size={13} weight="fill" color="#facc15" aria-hidden="true" />
+                    1-Click Client Setup (Zero-Config Agent DX 2.0)
+                  </strong>
+                  <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                    <code>--mcp-stdio</code> reads your persisted Keychain token &amp; active port automatically — configs never break on restart or token rotation!
+                  </div>
+                </div>
+                <div className="segmented-control" role="radiogroup" aria-label="MCP transport mode">
+                  <button type="button" className={transportMode === "stdio" ? "is-active" : ""} onClick={() => setTransportMode("stdio")}>
+                    --mcp-stdio (Recommended)
+                  </button>
+                  <button type="button" className={transportMode === "http" ? "is-active" : ""} onClick={() => setTransportMode("http")}>
+                    Streamable HTTP
                   </button>
                 </div>
-                <pre className="agent-code-pre">{claudeConfig}</pre>
               </div>
-              <div className="enhance-card" style={{ gap: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: 12 }}>Codex / Cursor / Antigravity Config</strong>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    onClick={() => copyText("cursor", cursorCodexConfig)}
-                  >
-                    {copiedId === "cursor" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                    {copiedId === "cursor" ? "Copied" : "Copy JSON"}
-                  </button>
-                </div>
-                <pre className="agent-code-pre">{cursorCodexConfig}</pre>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
+                <button type="button" className="btn btn-primary btn-xs" disabled={busy} onClick={() => void handleInstallClient("claude-desktop")}>
+                  Install Claude Desktop
+                </button>
+                <button type="button" className="btn btn-primary btn-xs" disabled={busy} onClick={() => void handleInstallClient("cursor")}>
+                  Install Cursor
+                </button>
+                <button type="button" className="btn btn-secondary btn-xs" disabled={busy} onClick={() => void handleInstallClient("windsurf")}>
+                  Install Windsurf
+                </button>
+                <button type="button" className="btn btn-secondary btn-xs" disabled={busy} onClick={() => void handleInstallClient("antigravity")}>
+                  Install Antigravity
+                </button>
               </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <button type="button" className="btn btn-secondary btn-xs" style={{ justifyContent: "space-between" }} onClick={() => copyText("claude-cli", claudeCodeCli)}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <Terminal size={12} aria-hidden="true" /> Copy Claude Code CLI
+                  </span>
+                  <span>{copiedId === "claude-cli" ? "Copied!" : "claude mcp add"}</span>
+                </button>
+                <button type="button" className="btn btn-secondary btn-xs" style={{ justifyContent: "space-between" }} onClick={() => copyText("codex-cli", codexCli)}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <Terminal size={12} aria-hidden="true" /> Copy Codex CLI
+                  </span>
+                  <span>{copiedId === "codex-cli" ? "Copied!" : "codex mcp add"}</span>
+                </button>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  Manual JSON snippet ({transportMode === "stdio" ? "Native --mcp-stdio bridge" : "Direct HTTP + Persistent Keychain Bearer Token"}):
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => copyText("manual-json", transportMode === "stdio" ? stdioConfig : httpConfig)}
+                >
+                  {copiedId === "manual-json" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                  {copiedId === "manual-json" ? "Copied" : "Copy JSON"}
+                </button>
+              </div>
+              <pre className="agent-code-pre">{transportMode === "stdio" ? stdioConfig : httpConfig}</pre>
             </div>
 
             <div className="enhance-card" style={{ gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <strong style={{ fontSize: 11.5, textTransform: "uppercase", color: "var(--ink-secondary)" }}>
-                  Built-In Agent MCP Tools
+                  {CORE_MCP_TOOLS.length} Built-In Semantic &amp; Power Tools · {MCP_RESOURCES.length} Live Resources · {MCP_PROMPTS.length} Prompts
                 </strong>
                 <button
                   type="button"
@@ -445,12 +583,24 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                   <Eye size={12} aria-hidden="true" /> Preview Set-of-Mark View
                 </button>
               </div>
-              <div className="agent-tools-grid">
+              <div className="agent-tools-grid" style={{ maxHeight: 205, overflowY: "auto" }}>
                 {CORE_MCP_TOOLS.map((t) => (
                   <div key={t.name} className="agent-tool-chip">
                     <code>{t.name}</code>
                     <span>{t.desc}</span>
                   </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 5, fontSize: 10.5, color: "var(--ink-secondary)", paddingTop: 4 }}>
+                <strong>Resources:</strong>
+                {MCP_RESOURCES.map((r) => (
+                  <code key={r} style={{ fontSize: 10, padding: "1px 5px", borderRadius: 4, background: "rgba(255,255,255,0.05)" }}>{r}</code>
+                ))}
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 5, fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                <strong>Prompts:</strong>
+                {MCP_PROMPTS.map((p) => (
+                  <code key={p} style={{ fontSize: 10, padding: "1px 5px", borderRadius: 4, background: "rgba(56,189,248,0.12)", color: "#7dd3fc" }}>{p}</code>
                 ))}
               </div>
               {somPreviewB64 && (

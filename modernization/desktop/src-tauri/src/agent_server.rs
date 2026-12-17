@@ -47,9 +47,12 @@ pub struct AgentServerStatus {
     pub endpoint: String,
     pub port: u16,
     pub auth_token: String,
+    pub token_persisted: bool,
+    pub binary_path: String,
     pub request_count: u64,
     pub skill_count: usize,
     pub active_document: Option<String>,
+    pub active_layer_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,41 +61,116 @@ pub struct ActiveDocPointer {
     pub incarnation: u64,
 }
 
+const KEYCHAIN_AGENT_TOKEN_ACCOUNT: &str = "local-mcp-bearer-token";
+const CONNECTION_META_FILE: &str = "agent-mcp-connection.json";
+const FALLBACK_TOKEN_FILE: &str = "agent-mcp-token.txt";
+
+pub fn generate_mcp_bearer_token() -> String {
+    let mut raw = [0u8; 32];
+    if getrandom::getrandom(&mut raw).is_err() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((ts >> ((i % 16) * 8)) as u8)
+                ^ (std::process::id() as u8).wrapping_mul((i as u8).wrapping_add(17));
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("nc_{hex}")
+}
+
+fn persist_token_to_storage(config_dir: &Path, token: &str) -> bool {
+    if crate::mcp::os_keychain_write(KEYCHAIN_AGENT_TOKEN_ACCOUNT, token) {
+        let _ = std::fs::remove_file(config_dir.join(FALLBACK_TOKEN_FILE));
+        return true;
+    }
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = config_dir.join(FALLBACK_TOKEN_FILE);
+    if std::fs::write(&path, token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        return true;
+    }
+    false
+}
+
+pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
+    if let crate::mcp::KeychainRead::Found(tok) =
+        crate::mcp::os_keychain_read(KEYCHAIN_AGENT_TOKEN_ACCOUNT)
+    {
+        let t = tok.trim().to_string();
+        if t.starts_with("nc_") && t.len() >= 16 {
+            return Some(t);
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(config_dir.join(FALLBACK_TOKEN_FILE)) {
+        let t = raw.trim().to_string();
+        if t.starts_with("nc_") && t.len() >= 16 {
+            return Some(t);
+        }
+    }
+    None
+}
+
+pub fn resolve_default_config_dir_no_tauri() -> PathBuf {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join("Library/Application Support/org.neuralchroma.studio"))
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|a| a.join("org.neuralchroma.studio"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|c| c.join("org.neuralchroma.studio"))
+    }
+    .unwrap_or_else(|| std::env::temp_dir().join("gimp-next-config"));
+
+    let channel_env = std::env::var("GIMP_NEXT_CHANNEL").ok();
+    let dir_env = std::env::var("GIMP_NEXT_CONFIG_DIR")
+        .or_else(|_| std::env::var("NEURALCHROMA_CONFIG_DIR"))
+        .ok();
+    crate::prefs::resolve_channel_config_dir(base, channel_env.as_deref(), dir_env.as_deref()).0
+}
+
 pub struct AgentServerManager {
     pub config_dir: Mutex<PathBuf>,
     pub port: Mutex<u16>,
-    pub token: Mutex<String>,
+    pub token: Arc<Mutex<String>>,
+    pub token_loaded: AtomicBool,
+    pub token_persisted: AtomicBool,
     pub running: Arc<AtomicBool>,
     pub request_count: Arc<Mutex<u64>>,
     pub active_doc: Arc<Mutex<Option<ActiveDocPointer>>>,
+    pub active_layer_id: Arc<Mutex<Option<String>>>,
     pub provenance: Arc<Mutex<Vec<ProvenanceEntry>>>,
 }
 
 impl AgentServerManager {
     pub fn new() -> Self {
-        let mut raw = [0u8; 32];
-        if getrandom::getrandom(&mut raw).is_err() {
-            // Fallback should never happen on supported OSes, still avoid predictable 48-bit timestamp
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            for (i, b) in raw.iter_mut().enumerate() {
-                *b = ((ts >> ((i % 16) * 8)) as u8) ^ (std::process::id() as u8).wrapping_mul((i as u8).wrapping_add(17));
-            }
-        }
-        let mut hex = String::with_capacity(64);
-        for b in raw {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        let tok = format!("nc_{hex}");
+        let tok = generate_mcp_bearer_token();
         Self {
             config_dir: Mutex::new(std::env::temp_dir().join("neuralchroma-agent")),
             port: Mutex::new(47321),
-            token: Mutex::new(tok),
+            token: Arc::new(Mutex::new(tok)),
+            token_loaded: AtomicBool::new(false),
+            token_persisted: AtomicBool::new(false),
             running: Arc::new(AtomicBool::new(false)),
             request_count: Arc::new(Mutex::new(0)),
             active_doc: Arc::new(Mutex::new(None)),
+            active_layer_id: Arc::new(Mutex::new(None)),
             provenance: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -101,13 +179,65 @@ impl AgentServerManager {
         self.token.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn set_config_dir(&self, dir: PathBuf) {
-        if let Ok(mut g) = self.config_dir.lock() {
-            *g = dir;
+    pub fn ensure_persistent_token(&self, config_dir: &Path) -> String {
+        if self.token_loaded.load(Ordering::SeqCst) {
+            return self.auth_token();
         }
+        if let Some(existing) = load_persisted_token(config_dir) {
+            if let Ok(mut g) = self.token.lock() {
+                *g = existing.clone();
+            }
+            self.token_persisted.store(true, Ordering::SeqCst);
+            self.token_loaded.store(true, Ordering::SeqCst);
+            return existing;
+        }
+        let current = self.auth_token();
+        let saved = persist_token_to_storage(config_dir, &current);
+        self.token_persisted.store(saved, Ordering::SeqCst);
+        self.token_loaded.store(true, Ordering::SeqCst);
+        current
     }
 
-    pub fn set_active_doc(&self, document: Option<String>, incarnation: Option<u64>) {
+    pub fn rotate_token(&self, config_dir: &Path) -> String {
+        let fresh = generate_mcp_bearer_token();
+        if let Ok(mut g) = self.token.lock() {
+            *g = fresh.clone();
+        }
+        let saved = persist_token_to_storage(config_dir, &fresh);
+        self.token_persisted.store(saved, Ordering::SeqCst);
+        self.token_loaded.store(true, Ordering::SeqCst);
+        fresh
+    }
+
+    pub fn write_connection_meta(&self, config_dir: &Path, port: u16, running: bool) {
+        let _ = std::fs::create_dir_all(config_dir);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = json!({
+            "running": running,
+            "port": port,
+            "endpoint": format!("http://127.0.0.1:{port}/mcp"),
+            "pid": std::process::id(),
+            "updatedAtMs": now
+        });
+        let _ = save_json_file(&config_dir.join(CONNECTION_META_FILE), &payload);
+    }
+
+    pub fn set_config_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.config_dir.lock() {
+            *g = dir.clone();
+        }
+        let _ = self.ensure_persistent_token(&dir);
+    }
+
+    pub fn set_active_doc(
+        &self,
+        document: Option<String>,
+        incarnation: Option<u64>,
+        layer_id: Option<String>,
+    ) {
         if let Ok(mut g) = self.active_doc.lock() {
             *g = match (document, incarnation) {
                 (Some(d), Some(inc)) => Some(ActiveDocPointer {
@@ -117,6 +247,13 @@ impl AgentServerManager {
                 _ => None,
             };
         }
+        if let Ok(mut lg) = self.active_layer_id.lock() {
+            *lg = layer_id;
+        }
+    }
+
+    pub fn active_layer(&self) -> Option<String> {
+        self.active_layer_id.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn record_provenance(&self, entry: ProvenanceEntry) {
@@ -199,14 +336,21 @@ impl AgentServerManager {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.document.clone()));
+        let active_layer_id = self.active_layer();
+        let binary_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "NeuralChroma".to_string());
         AgentServerStatus {
             running: self.running.load(Ordering::SeqCst),
             endpoint: format!("http://127.0.0.1:{port}/mcp"),
             port,
             auth_token: token,
+            token_persisted: self.token_persisted.load(Ordering::SeqCst),
+            binary_path,
             request_count: count,
             skill_count: self.list_skills().len(),
             active_document: doc,
+            active_layer_id,
         }
     }
 }
@@ -531,8 +675,792 @@ pub fn encode_base64_str(input: &[u8]) -> String {
     out
 }
 
+pub fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let payload = if let Some(idx) = trimmed.find("base64,") {
+        &trimmed[idx + 7..]
+    } else {
+        trimmed
+    };
+    let mut vals: Vec<u8> = Vec::with_capacity(payload.len());
+    for b in payload.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' => vals.push(64),
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("Invalid base64 byte 0x{b:02x}")),
+        }
+    }
+    if vals.is_empty() {
+        return Err("Empty base64 image payload".into());
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 || chunk[0] == 64 || chunk[1] == 64 {
+            break;
+        }
+        let b0 = chunk[0] as u32;
+        let b1 = chunk[1] as u32;
+        out.push(((b0 << 2) | (b1 >> 4)) as u8);
+        if chunk.len() > 2 && chunk[2] != 64 {
+            let b2 = chunk[2] as u32;
+            out.push((((b1 & 0x0f) << 4) | (b2 >> 2)) as u8);
+            if chunk.len() > 3 && chunk[3] != 64 {
+                let b3 = chunk[3] as u32;
+                out.push((((b2 & 0x03) << 6) | b3) as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (m, n) = (ac.len(), bc.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+pub fn suggest_closest_match(needle: &str, candidates: &[&str]) -> Option<String> {
+    let n_low = needle.to_ascii_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for &cand in candidates {
+        let c_low = cand.to_ascii_lowercase();
+        let dist = levenshtein_distance(&n_low, &c_low);
+        let threshold = (needle.len() / 2).clamp(2, 4);
+        if dist <= threshold {
+            if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                best = Some((dist, cand));
+            }
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct FlatLayerRef {
+    id: String,
+    name: String,
+    visible: bool,
+}
+
+fn collect_flat_layer_refs(nodes: &[Value], out: &mut Vec<FlatLayerRef>) {
+    for n in nodes {
+        let id = n.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = n.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let visible = n.get("visible").and_then(Value::as_bool).unwrap_or(true);
+        if !id.is_empty() {
+            out.push(FlatLayerRef { id, name, visible });
+        }
+        if let Some(ch) = n.get("children").and_then(Value::as_array) {
+            collect_flat_layer_refs(ch, out);
+        }
+    }
+}
+
+/// Resolves a human/agent layer specifier (`layerId`, case-insensitive `layerName`, `"active"`, `"$activeLayer"`,
+/// `"top"`, `"bottom"`, `"background"`, or omitted/None) into an exact worker `layerId`.
+pub fn resolve_target_layer_id(
+    snapshot: &Value,
+    target: Option<&str>,
+    active_layer_id: Option<&str>,
+) -> Result<String, String> {
+    let mut flat = Vec::new();
+    if let Some(arr) = snapshot.get("layers").and_then(Value::as_array) {
+        collect_flat_layer_refs(arr, &mut flat);
+    }
+    if flat.is_empty() {
+        return Err("Active document has no layers.".into());
+    }
+
+    let raw = target.map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("active") || raw == "$activeLayer" {
+        if let Some(aid) = active_layer_id {
+            if flat.iter().any(|l| l.id == aid) {
+                return Ok(aid.to_string());
+            }
+        }
+        if let Some(vis) = flat.iter().find(|l| l.visible) {
+            return Ok(vis.id.clone());
+        }
+        return Ok(flat[0].id.clone());
+    }
+    if raw.eq_ignore_ascii_case("top") || raw.eq_ignore_ascii_case("first") {
+        return Ok(flat[0].id.clone());
+    }
+    if raw.eq_ignore_ascii_case("bottom") || raw.eq_ignore_ascii_case("last") {
+        return Ok(flat[flat.len() - 1].id.clone());
+    }
+    if let Some(exact_id) = flat.iter().find(|l| l.id == raw) {
+        return Ok(exact_id.id.clone());
+    }
+    if let Some(exact_name) = flat.iter().find(|l| l.name.eq_ignore_ascii_case(raw)) {
+        return Ok(exact_name.id.clone());
+    }
+    if raw.eq_ignore_ascii_case("background") {
+        return Ok(flat[flat.len() - 1].id.clone());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let partial: Vec<&FlatLayerRef> = flat
+        .iter()
+        .filter(|l| l.name.to_ascii_lowercase().contains(&lower))
+        .collect();
+    if partial.len() == 1 {
+        return Ok(partial[0].id.clone());
+    }
+    let names: Vec<&str> = flat.iter().map(|l| l.name.as_str()).collect();
+    let hint = suggest_closest_match(raw, &names)
+        .map(|s| format!(" Did you mean '{s}'?"))
+        .unwrap_or_default();
+    let avail: Vec<String> = flat.iter().map(|l| format!("'{}' ({})", l.name, l.id)).collect();
+    Err(format!(
+        "Layer '{raw}' not found.{hint} Available layers: {}",
+        avail.join(", ")
+    ))
+}
+
+pub fn mcp_server_instructions() -> &'static str {
+    "NeuralChroma Local MCP Server controls the live NeuralChroma image editor (GNU GIMP 3.2.8 engine, live GUI sync, full undo).\n\
+     QUICKSTART FOR AGENTS:\n\
+     1. Start with `neuralchroma_scene_graph` (fast JSON) or `neuralchroma_render_annotated` (Set-of-Mark PNG with layer numbers), OR call `neuralchroma_create_document` if no canvas is open.\n\
+     2. Prefer the high-level semantic tools (`neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_export_preview`).\n\
+     3. Every layer tool accepts `layer` as an exact layerId, a case-insensitive layer name (e.g. \"Background\"), \"active\", \"top\", \"bottom\", or omitted (targets the active layer).\n\
+     4. Pass `\"returnPreview\": true` on any editing tool to receive the updated scene graph AND an inline PNG preview in the same turn.\n\
+     5. For advanced multi-step engine ops, call `neuralchroma_describe_command` to inspect exact parameters, then use `neuralchroma_batch_execute` with `\"atomic\": true` (auto-rolls back on error).\n\
+     6. Security sandbox: direct host filesystem paths are blocked for external agents; transfer images cleanly via base64 (`neuralchroma_add_image_layer` / `neuralchroma_export_preview`)."
+}
+
+pub fn build_mcp_resources_list() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "neuralchroma://canvas/scene-graph.json",
+            "name": "Active Canvas Scene Graph",
+            "description": "Compact live JSON hierarchy of layers, bounds, visibility, opacity, blend modes, filters, text, shapes, masks, and active selection.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "neuralchroma://canvas/preview.png",
+            "name": "Active Canvas Live Preview (PNG)",
+            "description": "Rendered preview image (max 1024px edge) of the active NeuralChroma canvas.",
+            "mimeType": "image/png"
+        }),
+        json!({
+            "uri": "neuralchroma://reference/commands.json",
+            "name": "NeuralChroma Protocol v1 Command Reference",
+            "description": "Complete categorized parameter reference and JSON examples for all 118 native GIMP 3.2.8 engine commands.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "neuralchroma://provenance.json",
+            "name": "Document C2PA Edit & AI Provenance Ledger",
+            "description": "Chronological non-destructive provenance log of human, Apple Vision, MCP, and external agent actions.",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+pub fn build_mcp_prompts_list() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "design_youtube_thumbnail",
+            "description": "Design a punchy 1280x720 YouTube thumbnail with high-contrast subject isolation, accent shape badge, and bold headline text.",
+            "arguments": [
+                { "name": "title", "description": "Short 2-4 word headline text", "required": true },
+                { "name": "accentColor", "description": "Accent hex color (e.g. #ff3b30 or #facc15)", "required": false }
+            ]
+        }),
+        json!({
+            "name": "retouch_portrait",
+            "description": "Non-destructive portrait polish: subtle exposure lift, gentle color balance warmth, crisp micro-sharpening, and optical vignette.",
+            "arguments": [
+                { "name": "intensity", "description": "subtle | balanced | editorial", "required": false }
+            ]
+        }),
+        json!({
+            "name": "cinematic_color_grade",
+            "description": "Apply a filmic color grade using non-destructive GEGL exposure, color-balance, levels, and vignette filters.",
+            "arguments": [
+                { "name": "mood", "description": "teal-orange | noir | golden-hour | moody-blue", "required": false }
+            ]
+        }),
+        json!({
+            "name": "clean_product_shot",
+            "description": "Lift the main product subject onto a clean studio backdrop with subtle drop shadow and crisp edge detail.",
+            "arguments": [
+                { "name": "backgroundHex", "description": "Studio backdrop hex color (default #f5f5f7)", "required": false }
+            ]
+        }),
+        json!({
+            "name": "social_promo_banner",
+            "description": "Create a crisp social media promo graphic with headline, subheadline, accent pill shape, and live visual verification.",
+            "arguments": [
+                { "name": "headline", "description": "Primary announcement headline", "required": true },
+                { "name": "subheadline", "description": "Supporting tagline", "required": false },
+                { "name": "aspectRatio", "description": "16:9 | 1:1 | 9:16 (default 16:9)", "required": false }
+            ]
+        }),
+    ]
+}
+
+pub fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    let arg_str = |k: &str, def: &str| -> String {
+        args.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(def)
+            .to_string()
+    };
+    let (desc, text) = match name {
+        "design_youtube_thumbnail" => {
+            let title = arg_str("title", "BIG LAUNCH");
+            let accent = arg_str("accentColor", "#facc15");
+            (
+                "YouTube Thumbnail Designer",
+                format!(
+                    "Design a bold 1280x720 YouTube thumbnail in NeuralChroma for title \"{title}\" using accent color {accent}.\n\
+                     Steps:\n\
+                     1. Inspect the active canvas via `neuralchroma_scene_graph` (or call `neuralchroma_create_document` at 1280x720 if none is open).\n\
+                     2. Enhance contrast and saturation slightly on the photo layer via `neuralchroma_apply_filter` (`gegl:exposure`, `gegl:saturation`).\n\
+                     3. Add a bold rounded badge via `neuralchroma_add_shape` (kind `rounded-rect`, fillHex `{accent}`) and crisp bold headline text via `neuralchroma_add_text` (`{title}`, fontSize 96+).\n\
+                     4. Add a subtle `gegl:dropshadow` filter on the headline layer for instant readability.\n\
+                     5. Pass `returnPreview: true` on the final step and verify layout balance visually."
+                ),
+            )
+        }
+        "retouch_portrait" => {
+            let intensity = arg_str("intensity", "balanced");
+            (
+                "Non-Destructive Portrait Retouch",
+                format!(
+                    "Retouch the portrait on the active NeuralChroma canvas with `{intensity}` intensity (100% non-destructive).\n\
+                     Steps:\n\
+                     1. Call `neuralchroma_scene_graph` and `neuralchroma_sample_and_histogram` (`includeHistogram: true`) to check exposure.\n\
+                     2. Apply gentle `gegl:exposure`, warm midtone `gimp:color-balance`, subtle `gegl:unsharp-mask` (std-dev 1.4, scale 0.45), and soft `gegl:vignette` via `neuralchroma_apply_filter`.\n\
+                     3. Return a visual preview (`returnPreview: true`) and confirm natural skin tones."
+                ),
+            )
+        }
+        "cinematic_color_grade" => {
+            let mood = arg_str("mood", "teal-orange");
+            (
+                "Cinematic Color Grade",
+                format!(
+                    "Apply a non-destructive `{mood}` cinematic film color grade to the active canvas in NeuralChroma.\n\
+                     Steps:\n\
+                     1. Inspect the canvas with `neuralchroma_render_annotated`.\n\
+                     2. Stack `gimp:color-balance` (cool shadows, warm highlights for teal-orange, or tailored to `{mood}`), `gegl:levels` for filmic black lift, and `gegl:vignette` via `neuralchroma_apply_filter`.\n\
+                     3. Verify the result with `returnPreview: true`."
+                ),
+            )
+        }
+        "clean_product_shot" => {
+            let bg = arg_str("backgroundHex", "#f5f5f7");
+            (
+                "Clean Studio Product Shot",
+                format!(
+                    "Transform the active photo into a clean studio product shot on backdrop {bg}.\n\
+                     Steps:\n\
+                     1. Run `neuralchroma_select_and_mask` (`mode: \"subject\"`) to isolate the hero product non-destructively.\n\
+                     2. Add a clean backdrop shape layer (`neuralchroma_add_shape` with fillHex `{bg}`) and arrange it below the product layer if needed.\n\
+                     3. Apply a soft `gegl:dropshadow` and crisp `gegl:unsharp-mask` to the product layer, returning a preview (`returnPreview: true`)."
+                ),
+            )
+        }
+        "social_promo_banner" => {
+            let headline = arg_str("headline", "Introducing v1.3");
+            let sub = arg_str("subheadline", "Built for creators & AI agents");
+            let aspect = arg_str("aspectRatio", "16:9");
+            let (w, h) = match aspect.as_str() {
+                "1:1" => (1080, 1080),
+                "9:16" => (1080, 1920),
+                _ => (1600, 900),
+            };
+            (
+                "Social Promo Banner",
+                format!(
+                    "Create a {w}x{h} ({aspect}) promo banner in NeuralChroma.\n\
+                     1. Call `neuralchroma_create_document` ({w}x{h}, background `#0b0f19`, name `Promo Banner`).\n\
+                     2. Add layered geometric accent shapes (`neuralchroma_add_shape`), bold headline \"{headline}\" (`neuralchroma_add_text`), and subheadline \"{sub}\".\n\
+                     3. Request `returnPreview: true` on the final call and refine spacing if anything overlaps."
+                ),
+            )
+        }
+        other => {
+            let names = [
+                "design_youtube_thumbnail",
+                "retouch_portrait",
+                "cinematic_color_grade",
+                "clean_product_shot",
+                "social_promo_banner",
+            ];
+            let hint = suggest_closest_match(other, &names)
+                .map(|s| format!(" Did you mean '{s}'?"))
+                .unwrap_or_default();
+            return Err(format!("Unknown prompt '{other}'.{hint}"));
+        }
+    };
+    Ok(json!({
+        "description": desc,
+        "messages": [
+            {
+                "role": "user",
+                "content": { "type": "text", "text": text }
+            }
+        ]
+    }))
+}
+
+pub fn describe_protocol_commands(query: Option<&str>) -> Value {
+    let catalog = vec![
+        json!({
+            "command": "document.create",
+            "category": "document",
+            "summary": "Create a new empty canvas document",
+            "arguments": { "name": "string?", "width": "int (1..32768)", "height": "int (1..32768)", "background": "'transparent'|'white'|'black'|'#rrggbb'", "precision": "'u8-non-linear'|'u16-non-linear'|'u16-linear'|'half-linear'|'float-linear'" },
+            "example": { "command": "document.create", "arguments": { "name": "Poster", "width": 1920, "height": 1080, "background": "#0f172a" } }
+        }),
+        json!({
+            "command": "text.create",
+            "category": "text",
+            "summary": "Create a live editable vector text layer",
+            "arguments": { "content": "string (required)", "x": "int?", "y": "int?", "font": "string?", "fontSize": "number (4..1000)", "colorHex": "'#rrggbb'", "justify": "'left'|'center'|'right'|'fill'", "lineSpacing": "number?", "letterSpacing": "number?", "name": "string?" },
+            "example": { "command": "text.create", "arguments": { "content": "NEURALCHROMA", "x": 120, "y": 140, "fontSize": 96, "colorHex": "#ffffff" } }
+        }),
+        json!({
+            "command": "text.update",
+            "category": "text",
+            "summary": "Edit an existing text layer without losing editability",
+            "arguments": { "layerId": "string (required)", "content": "string?", "font": "string?", "fontSize": "number?", "colorHex": "'#rrggbb'?", "justify": "string?" },
+            "example": { "command": "text.update", "arguments": { "layerId": "$activeLayer", "content": "Updated Title", "colorHex": "#38bdf8" } }
+        }),
+        json!({
+            "command": "shape.create",
+            "category": "shape",
+            "summary": "Create a crisp parametric vector shape layer",
+            "arguments": { "kind": "'rect'|'rounded-rect'|'ellipse'|'line'|'arrow'", "x": "number", "y": "number", "width": "number", "height": "number", "fillHex": "'#rrggbb'", "strokeHex": "'#rrggbb'", "fillEnabled": "bool?", "strokeEnabled": "bool?", "strokeWidth": "number?", "cornerRadius": "number?", "name": "string?" },
+            "example": { "command": "shape.create", "arguments": { "kind": "rounded-rect", "x": 80, "y": 80, "width": 420, "height": 120, "cornerRadius": 24, "fillHex": "#6366f1" } }
+        }),
+        json!({
+            "command": "filter.commitLive",
+            "category": "filter",
+            "summary": "Attach a non-destructive GEGL/GIMP live filter directly onto a layer",
+            "arguments": { "layerId": "string", "operation": "'gegl:gaussian-blur'|'gegl:exposure'|'gegl:levels'|'gegl:hue-chroma'|'gegl:unsharp-mask'|'gegl:dropshadow'|'gegl:vignette'|'gegl:brightness-contrast'|'gegl:saturation'|'gimp:color-balance'|'gimp:curves'", "name": "string?", "properties": "object" },
+            "example": { "command": "filter.commitLive", "arguments": { "layerId": "$activeLayer", "operation": "gegl:exposure", "name": "Exposure Lift", "properties": { "exposure": 0.45, "black-level": 0.0 } } }
+        }),
+        json!({
+            "command": "opacity.commit",
+            "category": "layer",
+            "summary": "Set layer opacity in one atomic step (0.0..1.0)",
+            "arguments": { "layerId": "string", "opacity": "number (0.0..1.0)" },
+            "example": { "command": "opacity.commit", "arguments": { "layerId": "$activeLayer", "opacity": 0.75 } }
+        }),
+        json!({
+            "command": "layer.setMode",
+            "category": "layer",
+            "summary": "Change layer blend mode",
+            "arguments": { "layerId": "string", "mode": "'normal'|'multiply'|'screen'|'overlay'|'softlight'|'hardlight'|'addition'|'difference'|'darken-only'|'lighten-only'|'hsl-color'|'lch-hue'" },
+            "example": { "command": "layer.setMode", "arguments": { "layerId": "$activeLayer", "mode": "multiply" } }
+        }),
+        json!({
+            "command": "layer.setVisibility",
+            "category": "layer",
+            "summary": "Show or hide a layer",
+            "arguments": { "layerId": "string", "visible": "bool" },
+            "example": { "command": "layer.setVisibility", "arguments": { "layerId": "$activeLayer", "visible": false } }
+        }),
+        json!({
+            "command": "layer.setClipping",
+            "category": "layer",
+            "summary": "Clip a layer to the alpha of the layer beneath it",
+            "arguments": { "layerId": "string", "clipped": "bool" },
+            "example": { "command": "layer.setClipping", "arguments": { "layerId": "$activeLayer", "clipped": true } }
+        }),
+        json!({
+            "command": "layer.translate",
+            "category": "layer",
+            "summary": "Move a layer by delta pixels (dx, dy)",
+            "arguments": { "layerId": "string", "dx": "int", "dy": "int" },
+            "example": { "command": "layer.translate", "arguments": { "layerId": "$activeLayer", "dx": 40, "dy": -20 } }
+        }),
+        json!({
+            "command": "layer.rename",
+            "category": "layer",
+            "summary": "Rename a layer",
+            "arguments": { "layerId": "string", "name": "string" },
+            "example": { "command": "layer.rename", "arguments": { "layerId": "$activeLayer", "name": "Hero Subject" } }
+        }),
+        json!({
+            "command": "layer.duplicate",
+            "category": "layer",
+            "summary": "Duplicate a layer",
+            "arguments": { "layerId": "string" },
+            "example": { "command": "layer.duplicate", "arguments": { "layerId": "$activeLayer" } }
+        }),
+        json!({
+            "command": "layer.mergeDown",
+            "category": "layer",
+            "summary": "Merge a layer down into the visible layer directly below it",
+            "arguments": { "layerId": "string" },
+            "example": { "command": "layer.mergeDown", "arguments": { "layerId": "$activeLayer" } }
+        }),
+        json!({
+            "command": "layer.delete",
+            "category": "layer",
+            "summary": "Delete a layer (undoable)",
+            "arguments": { "layerId": "string" },
+            "example": { "command": "layer.delete", "arguments": { "layerId": "$activeLayer" } }
+        }),
+        json!({
+            "command": "layer.alignCenter",
+            "category": "layer",
+            "summary": "Center a layer horizontally and vertically inside the canvas",
+            "arguments": { "layerId": "string" },
+            "example": { "command": "layer.alignCenter", "arguments": { "layerId": "$activeLayer" } }
+        }),
+        json!({
+            "command": "layer.addAdjustment",
+            "category": "filter",
+            "summary": "Attach a named adjustment layer (color-balance, curves, levels, hue-saturation, exposure, vibrance)",
+            "arguments": { "layerId": "string", "kind": "string", "name": "string?", "properties": "object?" },
+            "example": { "command": "layer.addAdjustment", "arguments": { "layerId": "$activeLayer", "kind": "color-balance", "properties": { "midtones-cyan-red": 0.15 } } }
+        }),
+        json!({
+            "command": "select.rect",
+            "category": "selection",
+            "summary": "Create a rectangular selection (optional feather)",
+            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" },
+            "example": { "command": "select.rect", "arguments": { "x": 100, "y": 100, "width": 500, "height": 300, "feather": 8 } }
+        }),
+        json!({
+            "command": "select.ellipse",
+            "category": "selection",
+            "summary": "Create an elliptical selection",
+            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" },
+            "example": { "command": "select.ellipse", "arguments": { "x": 200, "y": 150, "width": 400, "height": 400 } }
+        }),
+        json!({
+            "command": "select.all",
+            "category": "selection",
+            "summary": "Select the entire canvas",
+            "arguments": {},
+            "example": { "command": "select.all", "arguments": {} }
+        }),
+        json!({
+            "command": "select.clear",
+            "category": "selection",
+            "summary": "Clear / deselect the current selection",
+            "arguments": {},
+            "example": { "command": "select.clear", "arguments": {} }
+        }),
+        json!({
+            "command": "select.invert",
+            "category": "selection",
+            "summary": "Invert the active selection",
+            "arguments": {},
+            "example": { "command": "select.invert", "arguments": {} }
+        }),
+        json!({
+            "command": "mask.add",
+            "category": "mask",
+            "summary": "Add a layer mask initialized to white, black, or alpha",
+            "arguments": { "layerId": "string", "init": "'white'|'black'|'alpha'" },
+            "example": { "command": "mask.add", "arguments": { "layerId": "$activeLayer", "init": "white" } }
+        }),
+        json!({
+            "command": "mask.invert",
+            "category": "mask",
+            "summary": "Invert a layer's mask",
+            "arguments": { "layerId": "string" },
+            "example": { "command": "mask.invert", "arguments": { "layerId": "$activeLayer" } }
+        }),
+        json!({
+            "command": "image.crop",
+            "category": "image",
+            "summary": "Crop the entire canvas to a rectangle",
+            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int" },
+            "example": { "command": "image.crop", "arguments": { "x": 0, "y": 0, "width": 1080, "height": 1080 } }
+        }),
+        json!({
+            "command": "image.scale",
+            "category": "image",
+            "summary": "Resize the entire image",
+            "arguments": { "width": "int", "height": "int" },
+            "example": { "command": "image.scale", "arguments": { "width": 1280, "height": 720 } }
+        }),
+        json!({
+            "command": "image.histogram",
+            "category": "query",
+            "summary": "Compute RGB + Value luminance histogram",
+            "arguments": { "scope": "'merged'|'layer'", "layerId": "string?", "bins": "int (16..256)" },
+            "example": { "command": "image.histogram", "arguments": { "scope": "merged", "bins": 64 } }
+        }),
+        json!({
+            "command": "color.sample",
+            "category": "query",
+            "summary": "Sample pixel color (RGBA + hex) at (x, y)",
+            "arguments": { "x": "int", "y": "int", "radius": "int?", "scope": "'merged'|'layer'" },
+            "example": { "command": "color.sample", "arguments": { "x": 320, "y": 240, "radius": 3 } }
+        }),
+        json!({
+            "command": "history.undo",
+            "category": "history",
+            "summary": "Undo the most recent step",
+            "arguments": {},
+            "example": { "command": "history.undo", "arguments": {} }
+        }),
+        json!({
+            "command": "history.redo",
+            "category": "history",
+            "summary": "Redo the most recently undone step",
+            "arguments": {},
+            "example": { "command": "history.redo", "arguments": {} }
+        }),
+    ];
+
+    let q = query.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let matches: Vec<Value> = if q.is_empty() {
+        catalog
+    } else {
+        catalog
+            .into_iter()
+            .filter(|entry| {
+                let hay = format!(
+                    "{} {} {}",
+                    entry.get("command").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("category").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("summary").and_then(Value::as_str).unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                hay.contains(&q)
+            })
+            .collect()
+    };
+
+    json!({
+        "query": query.unwrap_or(""),
+        "matchCount": matches.len(),
+        "tip": "You can pass layer names, 'active', '$activeLayer', 'top', or 'bottom' in layerId fields inside neuralchroma_batch_execute!",
+        "commands": matches
+    })
+}
+
 pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
     let mut tools = vec![
+        // --- High-Level Typed Semantic Tools (Agent DX 2.0) ---
+        json!({
+            "name": "neuralchroma_create_document",
+            "description": "Creates a new canvas document in NeuralChroma and opens it live in the desktop UI (no pre-existing open document needed).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["width", "height"],
+                "properties": {
+                    "width": { "type": "integer", "minimum": 1, "maximum": 32768 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 32768 },
+                    "name": { "type": "string", "default": "Untitled.xcf" },
+                    "background": { "type": "string", "default": "transparent", "description": "'transparent', 'white', 'black', or '#rrggbb'" },
+                    "precision": { "type": "string", "enum": ["u8-non-linear", "u16-non-linear", "u16-linear", "half-linear", "float-linear"], "default": "u8-non-linear" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_add_text",
+            "description": "Adds a live, editable vector text layer to the active canvas.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string", "description": "Text string to render" },
+                    "x": { "type": "integer", "default": 64 },
+                    "y": { "type": "integer", "default": 64 },
+                    "font": { "type": "string", "description": "Font family (e.g. 'Sans-serif Bold', 'Helvetica Neue')" },
+                    "fontSize": { "type": "number", "default": 64 },
+                    "colorHex": { "type": "string", "default": "#ffffff" },
+                    "justify": { "type": "string", "enum": ["left", "center", "right", "fill"], "default": "left" },
+                    "name": { "type": "string" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_add_shape",
+            "description": "Draws a crisp parametric vector shape layer (rect, rounded-rect, ellipse, line, arrow) with fill and/or stroke.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "x", "y", "width", "height"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["rect", "rounded-rect", "ellipse", "line", "arrow"] },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" },
+                    "fillHex": { "type": "string", "default": "#5ea3ff" },
+                    "strokeHex": { "type": "string", "default": "#ffffff" },
+                    "fillEnabled": { "type": "boolean" },
+                    "strokeEnabled": { "type": "boolean" },
+                    "strokeWidth": { "type": "number", "default": 4 },
+                    "cornerRadius": { "type": "number", "default": 18 },
+                    "name": { "type": "string" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_add_image_layer",
+            "description": "Adds a new image layer from a base64-encoded PNG/JPEG/WebP payload (sandboxed — zero arbitrary host filesystem reads).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["imageBase64"],
+                "properties": {
+                    "imageBase64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP bytes (data URI prefix allowed)" },
+                    "name": { "type": "string", "default": "Agent Image Layer" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_apply_filter",
+            "description": "Attaches a non-destructive GEGL/GIMP live filter (blur, exposure, levels, color-balance, unsharp-mask, dropshadow, vignette, saturation, etc.) to a layer by name, ID, or 'active'.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["operation"],
+                "properties": {
+                    "layer": { "type": "string", "description": "Layer name, layerId, 'active', 'top', or 'bottom' (defaults to active layer)" },
+                    "operation": {
+                        "type": "string",
+                        "enum": [
+                            "gegl:gaussian-blur",
+                            "gegl:exposure",
+                            "gegl:levels",
+                            "gegl:hue-chroma",
+                            "gegl:unsharp-mask",
+                            "gegl:dropshadow",
+                            "gegl:vignette",
+                            "gegl:brightness-contrast",
+                            "gegl:saturation",
+                            "gimp:color-balance",
+                            "gimp:curves"
+                        ]
+                    },
+                    "name": { "type": "string", "description": "Human-readable filter label" },
+                    "properties": { "type": "object", "description": "GEGL operation parameters (e.g. { \"std-dev-x\": 6, \"std-dev-y\": 6 } or { \"exposure\": 0.5 })" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_adjust_layer",
+            "description": "Modifies a layer in one call: opacity, blendMode, visible, clipped, move (dx/dy), alignCenter, rename, duplicate, mergeDown, or delete. Accepts layer name, ID, or 'active'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "string", "description": "Layer name, layerId, 'active', 'top', or 'bottom' (defaults to active layer)" },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "blendMode": { "type": "string", "description": "e.g. 'normal', 'multiply', 'screen', 'overlay', 'softlight', 'hardlight'" },
+                    "visible": { "type": "boolean" },
+                    "clipped": { "type": "boolean" },
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" },
+                    "alignCenter": { "type": "boolean" },
+                    "rename": { "type": "string" },
+                    "duplicate": { "type": "boolean" },
+                    "mergeDown": { "type": "boolean" },
+                    "delete": { "type": "boolean" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_select_and_mask",
+            "description": "Creates selections (rect, ellipse, all, clear, invert) or AI neural masks (subject, sky, background) in one ergonomic call.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mode"],
+                "properties": {
+                    "mode": { "type": "string", "enum": ["rect", "ellipse", "all", "clear", "invert", "subject", "sky", "background"] },
+                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active' (for subject/sky/background masks)" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "feather": { "type": "number", "default": 0 },
+                    "invertMask": { "type": "boolean", "default": false },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_undo_redo",
+            "description": "Undoes or redoes 1..20 history steps cleanly on the active document.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["undo", "redo"] },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_sample_and_histogram",
+            "description": "Samples exact pixel color at (x, y) and/or fetches the RGB + Value histogram of the canvas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "radius": { "type": "integer", "default": 1 },
+                    "includeHistogram": { "type": "boolean", "default": true },
+                    "bins": { "type": "integer", "default": 64 }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_describe_command",
+            "description": "Returns exact parameter schemas, types, defaults, and copy-paste JSON examples for NeuralChroma's native GIMP 3.2.8 commands (filterable by keyword).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional search filter (e.g. 'text', 'filter', 'layer', 'select', 'crop')" }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_export_preview",
+            "description": "Renders and returns the active canvas as an inline PNG or JPEG image (sandboxed — zero arbitrary host filesystem writes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                    "maxEdge": { "type": "integer", "minimum": 128, "maximum": 2048, "default": 1280 },
+                    "quality": { "type": "integer", "minimum": 40, "maximum": 100, "default": 90 }
+                }
+            }
+        }),
+        // --- Core Inspection, Batch, Visual Diff & Vision Power Tools ---
         json!({
             "name": "neuralchroma_scene_graph",
             "description": "Returns a compact JSON scene graph of the active NeuralChroma document (layers, bounds, text, filters, masks, selection, precision, color profile).",
@@ -551,7 +1479,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_batch_execute",
-            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, syncing the GUI immediately and preserving full undo.",
+            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, syncing the GUI immediately and preserving full undo. Supports layer names/'active' in layerId, atomic rollback, and optional single-turn preview.",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -563,10 +1491,13 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
                             "required": ["command"],
                             "properties": {
                                 "command": { "type": "string" },
-                                "arguments": { "type": "object" }
+                                "arguments": { "type": "object" },
+                                "label": { "type": "string" }
                             }
                         }
-                    }
+                    },
+                    "atomic": { "type": "boolean", "default": false, "description": "If true, automatically rolls back earlier steps if any step fails" },
+                    "returnPreview": { "type": "boolean", "default": false, "description": "If true, attaches a rendered preview PNG of the resulting canvas" }
                 }
             }
         }),
@@ -586,15 +1517,17 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_vision_action",
-            "description": "Runs local Apple Neural Engine / Metal CoreImage operations on the active layer (lift-subject, select-sky, auto-enhance, super-res).",
+            "description": "Runs local Apple Neural Engine / Metal CoreImage operations on a layer (lift-subject, select-sky, auto-enhance, super-res). Accepts layer name, layerId, or 'active'.",
             "inputSchema": {
                 "type": "object",
-                "required": ["layerId", "action"],
+                "required": ["action"],
                 "properties": {
-                    "layerId": { "type": "string" },
+                    "layer": { "type": "string", "description": "Layer name, layerId, or 'active' (defaults to active layer)" },
+                    "layerId": { "type": "string", "description": "Alias for 'layer'" },
                     "action": { "type": "string", "enum": ["lift-subject", "select-sky", "auto-enhance", "super-res"] },
                     "scale": { "type": "number" },
-                    "invertMask": { "type": "boolean" }
+                    "invertMask": { "type": "boolean" },
+                    "returnPreview": { "type": "boolean", "default": false }
                 }
             }
         }),
@@ -603,11 +1536,13 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             "description": "Creates a crisp foreground matte restricted to a Vision-LLM normalized bounding box [x, y, width, height] in 0..1 coordinates to isolate a specific named object.",
             "inputSchema": {
                 "type": "object",
-                "required": ["layerId", "box"],
+                "required": ["box"],
                 "properties": {
-                    "layerId": { "type": "string" },
+                    "layer": { "type": "string", "description": "Layer name, layerId, or 'active' (defaults to active layer)" },
+                    "layerId": { "type": "string", "description": "Alias for 'layer'" },
                     "box": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-                    "feather": { "type": "number", "default": 2.0 }
+                    "feather": { "type": "number", "default": 2.0 },
+                    "returnPreview": { "type": "boolean", "default": false }
                 }
             }
         }),
@@ -623,7 +1558,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         tools.push(json!({
             "name": format!("skill_{}", sk.id),
             "description": format!("Reusable NeuralChroma Skill '{}': {} ({} steps)", sk.name, sk.description, sk.steps.len()),
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": { "returnPreview": { "type": "boolean", "default": false } } }
         }));
     }
     tools
@@ -708,11 +1643,11 @@ pub fn validate_external_agent_path(path: &str) -> Result<PathBuf, String> {
 }
 
 /// Minimal, zero-dependency HTTP/1.1 Streamable MCP transport bound strictly to 127.0.0.1
-/// with mandatory Bearer token authentication, Host validation, and strict Origin rejection.
+/// with mandatory Bearer token authentication (supporting live token rotation!), Host validation, and strict Origin rejection.
 pub fn spawn_mcp_http_server<F>(
     port: u16,
     running: Arc<AtomicBool>,
-    expected_token: String,
+    expected_token: Arc<Mutex<String>>,
     handler: Arc<F>,
 ) -> Result<(), String>
 where
@@ -724,16 +1659,16 @@ where
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
     running.store(true, Ordering::SeqCst);
-    let token_arc = Arc::new(expected_token);
 
     std::thread::spawn(move || {
         while running.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let h = Arc::clone(&handler);
-                    let tok = Arc::clone(&token_arc);
+                    let tok = Arc::clone(&expected_token);
                     std::thread::spawn(move || {
-                        let _ = handle_http_conn(stream, &tok, &*h);
+                        let current_tok = tok.lock().map(|g| g.clone()).unwrap_or_default();
+                        let _ = handle_http_conn(stream, &current_tok, &*h);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -916,6 +1851,238 @@ pub fn save_json_file(path: &Path, val: &Value) -> Result<(), String> {
     std::fs::write(path, txt).map_err(|e| e.to_string())
 }
 
+/// Discovers the active NeuralChroma Local MCP endpoint from `agent-mcp-connection.json`.
+pub fn discover_local_mcp_endpoint(config_dir: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(config_dir.join(CONNECTION_META_FILE)) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(ep) = val.get("endpoint").and_then(Value::as_str) {
+                if ep.starts_with("http://127.0.0.1:") || ep.starts_with("http://localhost:") {
+                    return ep.to_string();
+                }
+            }
+        }
+    }
+    "http://127.0.0.1:47321/mcp".to_string()
+}
+
+/// Native `--mcp-stdio` bridge: runs before Tauri GUI startup, reading newline-delimited JSON-RPC 2.0
+/// requests from stdin, forwarding them with the persisted OS Keychain bearer token to the running
+/// NeuralChroma desktop Local MCP Server, and writing JSON-RPC responses back to stdout.
+/// Eliminates all manual token copy-pasting for Claude Desktop, Cursor, Claude Code, Codex, Windsurf, & Antigravity!
+pub fn run_stdio_mcp_bridge() {
+    let config_dir = resolve_default_config_dir_no_tauri();
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(180))
+        .build();
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req_val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Invalid JSON-RPC input: {e}") }
+                });
+                let _ = writeln!(out, "{err_resp}");
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let has_id = req_val.get("id").is_some();
+        let req_id = req_val.get("id").cloned().unwrap_or(Value::Null);
+        let endpoint = discover_local_mcp_endpoint(&config_dir);
+        let token = load_persisted_token(&config_dir).unwrap_or_default();
+
+        if token.is_empty() {
+            if has_id {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "NeuralChroma Local MCP token not found. Open NeuralChroma → Agent Hub → Start Local MCP Server once to initialize credentials."
+                    }
+                });
+                let _ = writeln!(out, "{err_resp}");
+                let _ = out.flush();
+            }
+            continue;
+        }
+
+        let resp_res = agent
+            .post(&endpoint)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(trimmed);
+
+        if !has_id {
+            // JSON-RPC 2.0 notifications must NOT emit a response frame on stdout
+            continue;
+        }
+
+        match resp_res {
+            Ok(resp) => match resp.into_string() {
+                Ok(body) => {
+                    let single_line = body.trim().replace(['\r', '\n'], " ");
+                    let _ = writeln!(out, "{single_line}");
+                    let _ = out.flush();
+                }
+                Err(e) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32002, "message": format!("Failed reading NeuralChroma MCP response: {e}") }
+                    });
+                    let _ = writeln!(out, "{err_resp}");
+                    let _ = out.flush();
+                }
+            },
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!("NeuralChroma Local MCP Server is not reachable at {endpoint} ({e}). Open NeuralChroma and enable Agent Hub → Local MCP Server (or enable Auto-Start).")
+                    }
+                });
+                let _ = writeln!(out, "{err_resp}");
+                let _ = out.flush();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientInstallResult {
+    pub client: String,
+    pub transport: String,
+    pub config_path: String,
+    pub message: String,
+}
+
+pub fn resolve_mcp_client_config_path(client: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "Could not determine user home directory".to_string())?;
+    match client {
+        "claude-desktop" => {
+            if cfg!(target_os = "macos") {
+                Ok(home.join("Library/Application Support/Claude/claude_desktop_config.json"))
+            } else if cfg!(target_os = "windows") {
+                let appdata = std::env::var_os("APPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join("AppData/Roaming"));
+                Ok(appdata.join("Claude/claude_desktop_config.json"))
+            } else {
+                Ok(home.join(".config/Claude/claude_desktop_config.json"))
+            }
+        }
+        "cursor" => Ok(home.join(".cursor/mcp.json")),
+        "windsurf" => Ok(home.join(".codeium/windsurf/mcp_config.json")),
+        "antigravity" => Ok(home.join(".gemini/antigravity/mcp_config.json")),
+        other => Err(format!(
+            "Unsupported MCP client target '{other}' (expected claude-desktop, cursor, windsurf, or antigravity)"
+        )),
+    }
+}
+
+/// Safely merges NeuralChroma into an external MCP client's JSON config without disturbing existing servers.
+pub fn install_mcp_client_config_at(
+    config_path: &Path,
+    client: &str,
+    transport: &str,
+    binary_path: &str,
+    endpoint: &str,
+    auth_token: &str,
+) -> Result<McpClientInstallResult, String> {
+    let mut root: Value = if config_path.exists() {
+        let raw = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed reading {}: {e}", config_path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("Existing config {} is not valid JSON: {e}", config_path.display()))?
+        }
+    } else {
+        json!({})
+    };
+
+    if !root.is_object() {
+        return Err(format!("Existing config {} must be a JSON object", config_path.display()));
+    }
+
+    let entry = if transport == "http" {
+        if client == "cursor" || client == "windsurf" {
+            json!({
+                "url": endpoint,
+                "transport": "streamable-http",
+                "headers": {
+                    "Authorization": format!("Bearer {auth_token}")
+                }
+            })
+        } else {
+            json!({
+                "type": "http",
+                "url": endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {auth_token}")
+                }
+            })
+        }
+    } else {
+        json!({
+            "command": binary_path,
+            "args": ["--mcp-stdio"]
+        })
+    };
+
+    let map = root.as_object_mut().unwrap();
+    if !map.get("mcpServers").map(Value::is_object).unwrap_or(false) {
+        map.insert("mcpServers".to_string(), json!({}));
+    }
+    map.get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .insert("neuralchroma".to_string(), entry);
+
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let tmp_path = config_path.with_extension("json.nc-tmp");
+    let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp_path, body)
+        .map_err(|e| format!("Failed writing temp config: {e}"))?;
+    std::fs::rename(&tmp_path, config_path)
+        .map_err(|e| format!("Failed saving {}: {e}", config_path.display()))?;
+
+    Ok(McpClientInstallResult {
+        client: client.to_string(),
+        transport: transport.to_string(),
+        config_path: config_path.display().to_string(),
+        message: format!(
+            "Installed NeuralChroma ({transport}) into {} — restart {client} if already open.",
+            config_path.display()
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,14 +2127,19 @@ mod tests {
             let id = req.get("id").cloned().unwrap_or(json!(1));
             let m = req.get("method").and_then(Value::as_str).unwrap_or("");
             let res = match m {
-                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"neuralchroma-mcp","version":"1.2.2"},"capabilities":{"tools":{}}}}),
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"neuralchroma-mcp","version":"1.3.0"},"capabilities":{"tools":{}}}}),
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools": build_mcp_tools_list(&[])}}),
                 _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"not found"}}),
             };
             (200, "application/json".into(), res.to_string())
         });
-        spawn_mcp_http_server(port, Arc::clone(&running), expected_token.clone(), handler)
-            .expect("spawn mcp server");
+        spawn_mcp_http_server(
+            port,
+            Arc::clone(&running),
+            Arc::new(Mutex::new(expected_token.clone())),
+            handler,
+        )
+        .expect("spawn mcp server");
         std::thread::sleep(std::time::Duration::from_millis(60));
 
         let send_raw = |raw_req: &str| -> String {
@@ -1039,5 +2211,157 @@ mod tests {
         assert!(validate_external_agent_path("/Users/test/.ssh/authorized_keys").is_err());
         assert!(validate_external_agent_path("/tmp/../../etc/passwd").is_err());
         assert!(validate_external_agent_path("/tmp/render.png").is_ok());
+    }
+
+    #[test]
+    fn agent_dx_2_layer_resolution_resources_prompts_describe_and_base64() {
+        let snap = json!({
+            "layers": [
+                { "id": "layer-10", "name": "Headline Text", "visible": true },
+                {
+                    "id": "layer-20",
+                    "name": "Hero Group",
+                    "visible": true,
+                    "children": [
+                        { "id": "layer-21", "name": "Portrait Subject", "visible": true }
+                    ]
+                },
+                { "id": "layer-30", "name": "Background", "visible": true }
+            ]
+        });
+
+        assert_eq!(resolve_target_layer_id(&snap, None, Some("layer-21")).unwrap(), "layer-21");
+        assert_eq!(resolve_target_layer_id(&snap, Some("active"), Some("layer-21")).unwrap(), "layer-21");
+        assert_eq!(resolve_target_layer_id(&snap, Some("$activeLayer"), Some("layer-21")).unwrap(), "layer-21");
+        assert_eq!(resolve_target_layer_id(&snap, Some("top"), None).unwrap(), "layer-10");
+        assert_eq!(resolve_target_layer_id(&snap, Some("bottom"), None).unwrap(), "layer-30");
+        assert_eq!(resolve_target_layer_id(&snap, Some("headline text"), None).unwrap(), "layer-10");
+        assert_eq!(resolve_target_layer_id(&snap, Some("portrait"), None).unwrap(), "layer-21");
+        assert_eq!(resolve_target_layer_id(&snap, Some("layer-30"), None).unwrap(), "layer-30");
+        let err = resolve_target_layer_id(&snap, Some("Headlin Text"), None).unwrap_err();
+        assert!(err.contains("Did you mean 'Headline Text'?"), "err={err}");
+
+        // Base64 roundtrip + data URI strip
+        let sample = b"NeuralChroma v1.3.0 PNG payload!";
+        let b64 = encode_base64_str(sample);
+        assert_eq!(decode_base64_str(&b64).unwrap(), sample);
+        assert_eq!(
+            decode_base64_str(&format!("data:image/png;base64,{b64}\n")).unwrap(),
+            sample
+        );
+
+        // Tools, instructions, resources, prompts, describe_command
+        assert!(mcp_server_instructions().contains("neuralchroma_create_document"));
+        let tools = build_mcp_tools_list(&[]);
+        assert!(tools.len() >= 19, "expected >=19 tools, got {}", tools.len());
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "neuralchroma_create_document",
+            "neuralchroma_add_text",
+            "neuralchroma_add_shape",
+            "neuralchroma_add_image_layer",
+            "neuralchroma_apply_filter",
+            "neuralchroma_adjust_layer",
+            "neuralchroma_select_and_mask",
+            "neuralchroma_undo_redo",
+            "neuralchroma_sample_and_histogram",
+            "neuralchroma_describe_command",
+            "neuralchroma_export_preview",
+        ] {
+            assert!(tool_names.contains(&expected), "missing tool {expected}");
+        }
+
+        let resources = build_mcp_resources_list();
+        assert_eq!(resources.len(), 4);
+        let prompts = build_mcp_prompts_list();
+        assert_eq!(prompts.len(), 5);
+        let yt = get_mcp_prompt("design_youtube_thumbnail", &json!({ "title": "HELLO" })).unwrap();
+        assert!(yt.to_string().contains("HELLO"));
+        let bad_prompt = get_mcp_prompt("design_youtube_thumbnal", &json!({})).unwrap_err();
+        assert!(bad_prompt.contains("Did you mean 'design_youtube_thumbnail'?"));
+
+        let desc = describe_protocol_commands(Some("filter"));
+        assert!(desc["matchCount"].as_u64().unwrap() >= 2);
+    }
+
+    #[test]
+    fn persistent_token_rotation_and_mcp_client_config_installer_preserve_existing_servers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nc-v130-agent-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mgr = AgentServerManager::new();
+        mgr.set_config_dir(tmp.clone());
+        let first_tok = mgr.auth_token();
+        assert!(first_tok.starts_with("nc_"));
+
+        // Second manager pointing to same config/keychain loads the EXACT persisted token!
+        let mgr2 = AgentServerManager::new();
+        mgr2.set_config_dir(tmp.clone());
+        assert_eq!(mgr2.auth_token(), first_tok);
+
+        // Rotate token updates live and persists new token
+        let rotated = mgr.rotate_token(&tmp);
+        assert_ne!(rotated, first_tok);
+        assert!(rotated.starts_with("nc_"));
+        let mgr3 = AgentServerManager::new();
+        mgr3.set_config_dir(tmp.clone());
+        assert_eq!(mgr3.auth_token(), rotated);
+
+        // Live HTTP server respects token rotation without restart
+        let running = Arc::new(AtomicBool::new(false));
+        let port = 47493u16;
+        let tok_arc = Arc::new(Mutex::new(first_tok.clone()));
+        let handler = Arc::new(|_m: &str, _p: &str, _b: &str| {
+            (200, "application/json".into(), r#"{"ok":true}"#.into())
+        });
+        spawn_mcp_http_server(port, Arc::clone(&running), Arc::clone(&tok_arc), handler)
+            .expect("spawn server");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let probe = |tok: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        assert!(probe(&first_tok).starts_with("HTTP/1.1 200"));
+        *tok_arc.lock().unwrap() = rotated.clone();
+        assert!(probe(&first_tok).starts_with("HTTP/1.1 401"));
+        assert!(probe(&rotated).starts_with("HTTP/1.1 200"));
+        running.store(false, Ordering::SeqCst);
+
+        // 1-click client config installer preserves existing unrelated MCP servers
+        let cfg_file = tmp.join("claude_desktop_config.json");
+        std::fs::write(
+            &cfg_file,
+            r#"{"mcpServers":{"existing":{"command":"npx","args":["demo"]}},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let res = install_mcp_client_config_at(
+            &cfg_file,
+            "claude-desktop",
+            "stdio",
+            "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop",
+            "http://127.0.0.1:47321/mcp",
+            &rotated,
+        )
+        .unwrap();
+        assert_eq!(res.transport, "stdio");
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["existing"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["neuralchroma"]["args"][0], "--mcp-stdio");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

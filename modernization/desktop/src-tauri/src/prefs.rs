@@ -70,6 +70,8 @@ pub struct WorkspacePrefs {
     pub layout_locked: bool,
     #[serde(default = "default_auto_expand_layer")]
     pub auto_expand_layer: bool,
+    #[serde(default)]
+    pub auto_start_agent_mcp: bool,
     pub inspector_width: u32,
     pub properties_split_pct: u32,
     pub recent_enabled: bool,
@@ -87,6 +89,7 @@ impl Default for WorkspacePrefs {
             density: "comfortable".to_string(),
             layout_locked: false,
             auto_expand_layer: true,
+            auto_start_agent_mcp: false,
             inspector_width: 320,
             properties_split_pct: 58,
             recent_enabled: true,

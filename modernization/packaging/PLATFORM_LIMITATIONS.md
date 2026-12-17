@@ -1,12 +1,12 @@
-# NeuralChroma 1.2.2 — Platform Support, Feature Matrix & Published Limitations
+# NeuralChroma 1.3.0 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.2.2`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.3.0`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
 
 ## 1. Platform & WebView Support Matrix
 
 | Platform | Architecture & Minimum OS | WebView Runtime | Native C Worker | Desktop Shell & Verification Status |
 |---|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (Meson modernization suite, 57+ Rust tests, Vitest unit tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
+| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (Meson modernization suite, 68 Rust tests, 14 Vitest tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
 | **Linux** | `x86_64` (Ubuntu 24.04+ / Debian 13+ / glibc 2.39+) | WebKitGTK 4.1 | Built in CI on `ubuntu-24.04` with staged `babl`/`gegl`/`libgimp*` & zero-GTK check | **CI `.AppImage` + `.deb` built & smoke-tested · interactive Wayland/X11 & stylus QA ongoing** |
 | **Windows** | `x86_64` (Windows 10/11) | Microsoft Edge WebView2 | Built in CI via MSYS2 UCRT64 with staged standalone DLLs & zero-GTK check | **CI NSIS `.exe` + `.msi` built & Rust unit-tested · interactive tablet QA ongoing** |
 
@@ -36,8 +36,9 @@ All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` 
 
 ## 4. Published Limitations & Honest Algorithm Notes
 
-1. **Legacy Script-Fu / third-party GIMP 2.x/3.x plugins:** Not executed inside the zero-GTK worker; open projects requiring legacy plugins in stock GIMP 3.2.8 (side-by-side coexistence verified by A15).
-2. **Offline Content-Aware Fill & Generative Expand:** Uses a pure-Rust multi-scale harmonic / border-diffusion infill engine (fast and 100% offline, best for smooth backgrounds and small-to-medium object removal; for photorealistic textured synthesis, connect any external MCP model or local ComfyUI).
-3. **Edit & AI Provenance Ledger:** Exports an unsigned local JSON edit & AI action ledger (`provenance.json`) — it is **not** a cryptographically signed C2PA/JUMBF X.509 manifest.
-4. **External MCP Job Cancellation:** Clicking **Cancel** immediately stops local waiting/layer insertion and sends a remote `job_cancel` request on providers that expose an asynchronous job-cancel MCP tool (such as Scenario). For providers that execute synchronous HTTP/stdio tool calls without a remote cancel endpoint, the remote generation may still finish and be billed by that provider.
-5. **Interactive hardware & assistive QA:** Physical pressure/tilt stylus calibration across macOS/Linux/Windows, VoiceOver/NVDA/Orca screen-reader walkthroughs, and live third-party hardware tests remain ongoing QA items.
+1. **Legacy native binary plugins (GIMP 2.x/3.x Script-Fu & 1990s Photoshop `.8bf` DLLs):** Not executed inside the zero-GTK worker or desktop process by design for security and portability. Use **Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`)** for custom multi-parameter pixel kernels and declarative Protocol v1 action pipelines, or open legacy GIMP-plugin projects in stock GIMP 3.2.8 (side-by-side coexistence verified by A15).
+2. **Photoshop `.atn` Action Compiler & `.asl` Layer Styles:** NeuralChroma compiles common Photoshop `.atn` adjustments, blurs, sharpens, fills, and layer actions into replayable Macro Skills and prints an honest step-by-step compatibility report flagging any proprietary Photoshop-only steps (`unsupportedSteps`). `.asl` maps Drop Shadow, Outer Glow, Stroke, and Color Overlay directly into NeuralChroma's Layer Styles dialog.
+3. **Offline Content-Aware Fill & Generative Expand:** Uses a pure-Rust multi-scale harmonic / border-diffusion infill engine (fast and 100% offline, best for smooth backgrounds and small-to-medium object removal; for photorealistic textured synthesis, connect any external MCP model or local ComfyUI).
+4. **Edit & AI Provenance Ledger:** Exports an unsigned local JSON edit & AI action ledger (`provenance.json`) — it is **not** a cryptographically signed C2PA/JUMBF X.509 manifest.
+5. **External MCP Job Cancellation:** Clicking **Cancel** immediately stops local waiting/layer insertion and sends a remote `job_cancel` request on providers that expose an asynchronous job-cancel MCP tool (such as Scenario). For providers that execute synchronous HTTP/stdio tool calls without a remote cancel endpoint, the remote generation may still finish and be billed by that provider.
+6. **Interactive hardware & assistive QA:** Physical pressure/tilt stylus calibration across macOS/Linux/Windows, VoiceOver/NVDA/Orca screen-reader walkthroughs, and live third-party hardware tests remain ongoing QA items.

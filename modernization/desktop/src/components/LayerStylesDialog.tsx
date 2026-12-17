@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Sparkle, Trash, X } from "@phosphor-icons/react";
-import { LayerNode, LayerStylesConfig } from "../protocol";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, Sparkle, Trash, X } from "@phosphor-icons/react";
+import { ImportedLayerStyle, LayerNode, LayerStylesConfig, importAdobeStyles } from "../protocol";
 
 interface LayerStylesDialogProps {
   open: boolean;
@@ -53,6 +54,37 @@ export const LayerStylesDialog: React.FC<LayerStylesDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<StyleTab>("dropShadow");
   const [draft, setDraft] = useState<Required<LayerStylesConfig>>(DEFAULT_STYLES);
+  const [importedAsl, setImportedAsl] = useState<ImportedLayerStyle[]>([]);
+  const [aslNote, setAslNote] = useState<string | null>(null);
+
+  const handleImportAsl = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "Photoshop Layer Styles (.asl)", extensions: ["asl"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const list = await importAdobeStyles(picked);
+      setImportedAsl(list);
+      if (list[0]) {
+        const s = list[0].styles;
+        setDraft({
+          globalLightAngle: s.globalLightAngle ?? 135,
+          dropShadow: { ...DEFAULT_STYLES.dropShadow, ...s.dropShadow },
+          outerGlow: { ...DEFAULT_STYLES.outerGlow, ...s.outerGlow },
+          stroke: { ...DEFAULT_STYLES.stroke, ...s.stroke },
+          innerShadow: { ...DEFAULT_STYLES.innerShadow, ...s.innerShadow },
+          innerGlow: { ...DEFAULT_STYLES.innerGlow, ...s.innerGlow },
+          bevel: { ...DEFAULT_STYLES.bevel, ...s.bevel },
+          colorOverlay: { ...DEFAULT_STYLES.colorOverlay, ...s.colorOverlay },
+          gradientOverlay: { ...DEFAULT_STYLES.gradientOverlay, ...s.gradientOverlay },
+        });
+        setAslNote(`Loaded ${list.length} .asl style(s)`);
+      }
+    } catch (e) {
+      setAslNote(String(e));
+    }
+  };
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -163,6 +195,41 @@ export const LayerStylesDialog: React.FC<LayerStylesDialogProps> = ({
               onChange={(e) => setDraft((p) => ({ ...p, globalLightAngle: Number(e.target.value) }))}
               style={{ width: "100%" }}
             />
+          </div>
+
+          <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border-subtle)", display: "flex", flexDirection: "column", gap: 6 }}>
+            <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleImportAsl()}>
+              <FolderOpen size={11} /> Import .asl Styles…
+            </button>
+            {aslNote && <span style={{ fontSize: 10.5, color: "var(--accent-blue)" }}>{aslNote}</span>}
+            {importedAsl.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: 110, overflowY: "auto" }}>
+                {importedAsl.map((st, idx) => (
+                  <button
+                    key={`${st.name}-${idx}`}
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    style={{ textAlign: "left", justifyContent: "flex-start" }}
+                    onClick={() => {
+                      const s = st.styles;
+                      setDraft({
+                        globalLightAngle: s.globalLightAngle ?? 135,
+                        dropShadow: { ...DEFAULT_STYLES.dropShadow, ...s.dropShadow },
+                        outerGlow: { ...DEFAULT_STYLES.outerGlow, ...s.outerGlow },
+                        stroke: { ...DEFAULT_STYLES.stroke, ...s.stroke },
+                        innerShadow: { ...DEFAULT_STYLES.innerShadow, ...s.innerShadow },
+                        innerGlow: { ...DEFAULT_STYLES.innerGlow, ...s.innerGlow },
+                        bevel: { ...DEFAULT_STYLES.bevel, ...s.bevel },
+                        colorOverlay: { ...DEFAULT_STYLES.colorOverlay, ...s.colorOverlay },
+                        gradientOverlay: { ...DEFAULT_STYLES.gradientOverlay, ...s.gradientOverlay },
+                      });
+                    }}
+                  >
+                    {st.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

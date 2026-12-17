@@ -1,3 +1,4 @@
+mod adobe_assets;
 mod agent_server;
 mod assist;
 mod automation;
@@ -112,18 +113,149 @@ fn percent_decode_file_url(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-#[derive(Serialize, serde::Deserialize, Clone)]
+fn default_plugin_sdk_version() -> u32 {
+    2
+}
+fn default_plugin_kind() -> String {
+    "pixel-kernel".to_string()
+}
+fn default_plugin_version() -> String {
+    "1.0.0".to_string()
+}
+fn default_plugin_category() -> String {
+    "Effects".to_string()
+}
+fn default_plugin_param_type() -> String {
+    "slider".to_string()
+}
+fn default_param_label() -> String {
+    "Intensity".to_string()
+}
+fn default_param_max() -> f64 {
+    1.0
+}
+fn default_param_default() -> f64 {
+    0.5
+}
+
+#[derive(Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-struct UserPluginSpec {
-    id: String,
-    name: String,
-    description: String,
-    author: String,
-    param_label: String,
-    param_min: f64,
-    param_max: f64,
-    param_default: f64,
-    kernel_js: String,
+pub(crate) struct PluginParamSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_plugin_param_type")]
+    pub param_type: String,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    pub default_value: serde_json::Value,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UserPluginSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default = "default_plugin_sdk_version")]
+    pub sdk_version: u32,
+    #[serde(default = "default_plugin_kind")]
+    pub kind: String,
+    #[serde(default = "default_plugin_version")]
+    pub version: String,
+    #[serde(default = "default_plugin_category")]
+    pub category: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub params: Vec<PluginParamSpec>,
+    #[serde(default = "default_param_label")]
+    pub param_label: String,
+    #[serde(default)]
+    pub param_min: f64,
+    #[serde(default = "default_param_max")]
+    pub param_max: f64,
+    #[serde(default = "default_param_default")]
+    pub param_default: f64,
+    #[serde(default)]
+    pub kernel_js: String,
+    #[serde(default)]
+    pub steps: Vec<agent_server::RecordedSkillStep>,
+    #[serde(default)]
+    pub presets: serde_json::Value,
+}
+
+fn sanitize_plugin_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom-plugin".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn validate_and_normalize_plugin(mut plugin: UserPluginSpec) -> Result<UserPluginSpec, String> {
+    plugin.name = plugin.name.trim().to_string();
+    if plugin.name.is_empty() {
+        return Err("Plugin manifest must have a non-empty 'name'".into());
+    }
+    if plugin.id.trim().is_empty() {
+        plugin.id = sanitize_plugin_id(&plugin.name);
+    } else {
+        plugin.id = sanitize_plugin_id(&plugin.id);
+    }
+    if plugin.sdk_version == 0 || plugin.sdk_version > 2 {
+        return Err(format!(
+            "Unsupported NeuralChroma Plugin SDK version {} (supported: 1 or 2)",
+            plugin.sdk_version
+        ));
+    }
+    match plugin.kind.as_str() {
+        "pixel-kernel" | "action-pipeline" | "preset-pack" => {}
+        other => {
+            return Err(format!(
+                "Unsupported plugin kind '{other}' (expected 'pixel-kernel', 'action-pipeline', or 'preset-pack')"
+            ));
+        }
+    }
+    if plugin.kind == "pixel-kernel" && plugin.kernel_js.trim().is_empty() {
+        return Err("Pixel-kernel plugin must include non-empty 'kernelJs'".into());
+    }
+    if plugin.kind == "action-pipeline" && plugin.steps.is_empty() {
+        return Err("Action-pipeline plugin must include at least one step in 'steps'".into());
+    }
+    for param in &plugin.params {
+        let pid = param.id.trim();
+        if pid.is_empty()
+            || matches!(
+                pid,
+                "__proto__" | "constructor" | "prototype" | "toString" | "valueOf"
+            )
+        {
+            return Err(format!("Invalid plugin parameter id '{}'", param.id));
+        }
+    }
+    Ok(plugin)
 }
 
 #[derive(Clone)]
@@ -548,27 +680,46 @@ fn plugins_list(app: AppHandle) -> Vec<UserPluginSpec> {
 
 #[tauri::command]
 fn plugins_save(app: AppHandle, plugin: UserPluginSpec) -> Result<Vec<UserPluginSpec>, String> {
+    let plugin = validate_and_normalize_plugin(plugin)?;
     let dir = resolve_config_dir(&app).join("plugins");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir plugins failed: {e}"))?;
-    let safe_id: String = plugin
-        .id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    let dest = dir.join(format!("{safe_id}.neuralchroma-plugin.json"));
+    let safe_id = sanitize_plugin_id(&plugin.id);
+    let dest = dir.join(format!("{safe_id}.ncplugin.json"));
+    let legacy = dir.join(format!("{safe_id}.neuralchroma-plugin.json"));
     let body = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
     std::fs::write(&dest, body).map_err(|e| format!("Failed saving plugin: {e}"))?;
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+    }
     Ok(plugins_list(app))
+}
+
+#[tauri::command]
+fn plugins_import_file(app: AppHandle, path: String) -> Result<Vec<UserPluginSpec>, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot read plugin file: {e}"))?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("Plugin manifest exceeds maximum size of 2 MB".into());
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("Failed reading plugin JSON: {e}"))?;
+    let spec: UserPluginSpec =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid NeuralChroma plugin JSON: {e}"))?;
+    plugins_save(app, spec)
+}
+
+#[tauri::command]
+fn plugins_export_file(dest_path: String, plugin: UserPluginSpec) -> Result<String, String> {
+    let plugin = validate_and_normalize_plugin(plugin)?;
+    let body = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
+    std::fs::write(&dest_path, body).map_err(|e| format!("Failed exporting plugin: {e}"))?;
+    Ok(dest_path)
 }
 
 #[tauri::command]
 fn plugins_delete(app: AppHandle, id: String) -> Vec<UserPluginSpec> {
     let dir = resolve_config_dir(&app).join("plugins");
-    let safe_id: String = id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
+    let safe_id = sanitize_plugin_id(&id);
     let _ = std::fs::remove_file(dir.join(format!("{safe_id}.neuralchroma-plugin.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{safe_id}.ncplugin.json")));
     plugins_list(app)
 }
 
@@ -2203,13 +2354,17 @@ fn doc_command(
 
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
         if command == "document.close" {
-            state.agent.set_active_doc(None, None);
+            state.agent.set_active_doc(None, None, None);
         } else if let Some(snap) = result.pointer("/data/snapshot") {
             if let (Some(d), Some(inc)) = (
                 snap.get("document").and_then(Value::as_str),
                 snap.get("incarnation").and_then(Value::as_u64),
             ) {
-                state.agent.set_active_doc(Some(d.to_string()), Some(inc));
+                let keep_lid = state
+                    .agent
+                    .active_layer()
+                    .or_else(|| snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from));
+                state.agent.set_active_doc(Some(d.to_string()), Some(inc), keep_lid);
                 let quiet = matches!(
                     command.as_str(),
                     "session.ping"
@@ -4039,8 +4194,87 @@ fn layer_commit_rgba_bytes(
 }
 
 #[tauri::command]
-fn import_abr_brushes(path: String) -> Result<Vec<vision::AbrBrushTip>, String> {
-    vision::parse_abr_brushes(std::path::Path::new(&path))
+fn import_abr_brushes(path: String) -> Result<Vec<adobe_assets::ImportedBrushPreset>, String> {
+    adobe_assets::parse_abr_presets_full(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn import_adobe_swatches(path: String) -> Result<adobe_assets::ImportedSwatchPalette, String> {
+    adobe_assets::import_swatches_from_path(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn export_adobe_swatches(
+    dest_path: String,
+    name: String,
+    format: String,
+    swatches: Vec<adobe_assets::ImportedSwatch>,
+) -> Result<u64, String> {
+    let dest = Path::new(&dest_path);
+    if !dest.is_absolute() {
+        return Err("Export destination path must be absolute".into());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let bytes = match format.to_ascii_lowercase().as_str() {
+        "ase" => adobe_assets::encode_ase_bytes(&name, &swatches),
+        "gpl" => adobe_assets::encode_gpl_text(&name, &swatches).into_bytes(),
+        _ => adobe_assets::encode_aco_bytes(&swatches),
+    };
+    std::fs::write(dest, &bytes).map_err(|e| format!("Failed writing swatches: {e}"))?;
+    Ok(bytes.len() as u64)
+}
+
+#[tauri::command]
+fn import_xmp_presets(path: String) -> Result<Vec<adobe_assets::ImportedXmpPreset>, String> {
+    adobe_assets::import_xmp_presets_from_path(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpPreset) -> Result<u64, String> {
+    let dest = Path::new(&dest_path);
+    if !dest.is_absolute() {
+        return Err("Export destination path must be absolute".into());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let xml = adobe_assets::encode_xmp_preset(&preset);
+    std::fs::write(dest, xml.as_bytes()).map_err(|e| format!("Failed writing .xmp preset: {e}"))?;
+    Ok(xml.len() as u64)
+}
+
+#[tauri::command]
+fn import_adobe_gradients(path: String) -> Result<Vec<adobe_assets::ImportedGradient>, String> {
+    let p = Path::new(&path);
+    let data = std::fs::read(p).map_err(|e| format!("Failed reading .grd file: {e}"))?;
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Gradient");
+    adobe_assets::parse_grd_bytes(&data, stem)
+}
+
+#[tauri::command]
+fn import_adobe_patterns(path: String) -> Result<Vec<adobe_assets::ImportedPattern>, String> {
+    let p = Path::new(&path);
+    let data = std::fs::read(p).map_err(|e| format!("Failed reading .pat file: {e}"))?;
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Pattern");
+    adobe_assets::parse_pat_bytes(&data, stem)
+}
+
+#[tauri::command]
+fn import_adobe_styles(path: String) -> Result<Vec<adobe_assets::ImportedLayerStyle>, String> {
+    let p = Path::new(&path);
+    let data = std::fs::read(p).map_err(|e| format!("Failed reading .asl file: {e}"))?;
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Layer Style");
+    adobe_assets::parse_asl_bytes(&data, stem)
+}
+
+#[tauri::command]
+fn import_adobe_actions(path: String) -> Result<Vec<adobe_assets::CompiledPhotoshopAction>, String> {
+    let p = Path::new(&path);
+    let data = std::fs::read(p).map_err(|e| format!("Failed reading .atn file: {e}"))?;
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Action Set");
+    adobe_assets::parse_atn_bytes(&data, stem)
 }
 
 #[tauri::command]
@@ -4587,16 +4821,113 @@ fn execute_agent_steps_impl(
     steps: &[Value],
     actor: &str,
 ) -> Result<Value, String> {
+    execute_agent_steps_opts(app, worker, agent, work_dir, document, incarnation, steps, actor, false)
+}
+
+fn is_undoable_agent_step(cmd: &str) -> bool {
+    !matches!(
+        cmd,
+        "document.snapshot"
+            | "session.ping"
+            | "session.inventory"
+            | "session.commands"
+            | "color.sample"
+            | "image.histogram"
+            | "history.list"
+            | "history.undo"
+            | "history.redo"
+            | "text.listFonts"
+            | "layer.pickAt"
+    )
+}
+
+fn resolve_step_layer_args(
+    args: &Value,
+    snapshot: Option<&Value>,
+    active_layer_id: Option<&str>,
+) -> Result<Value, String> {
+    let Some(map) = args.as_object() else {
+        return Ok(args.clone());
+    };
+    let mut cloned = map.clone();
+    // Support friendly `layer` alias in addition to `layerId`
+    if !cloned.contains_key("layerId") {
+        if let Some(layer_val) = cloned.remove("layer") {
+            cloned.insert("layerId".to_string(), layer_val);
+        }
+    }
+    if let Some(raw_target) = cloned.get("layerId").and_then(Value::as_str).map(String::from) {
+        if let Some(snap) = snapshot {
+            let resolved = agent_server::resolve_target_layer_id(
+                snap,
+                Some(raw_target.as_str()),
+                active_layer_id,
+            )?;
+            cloned.insert("layerId".to_string(), Value::String(resolved));
+        }
+    }
+    Ok(Value::Object(cloned))
+}
+
+fn rollback_agent_steps(
+    worker: &Arc<Mutex<WorkerHost>>,
+    document: &str,
+    incarnation: u64,
+    count: usize,
+) -> usize {
+    let mut rolled = 0;
+    if let Ok(mut host) = worker.lock() {
+        for _ in 0..count {
+            if let Ok((env, _, _)) = host.request(
+                "history.undo",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({}),
+            ) {
+                if env.get("ok").and_then(Value::as_bool) == Some(true) {
+                    rolled += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    rolled
+}
+
+fn execute_agent_steps_opts(
+    app: &AppHandle,
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    steps: &[Value],
+    actor: &str,
+    atomic: bool,
+) -> Result<Value, String> {
     let mut results = Vec::new();
-    let mut latest_snapshot: Option<Value> = None;
+    let mut latest_snapshot: Option<Value> = fetch_document_snapshot(worker, document, incarnation).ok();
     let mut all_dirty: Vec<Value> = Vec::new();
+    let mut completed_undoable = 0usize;
+    let active_layer_hint = agent.active_layer();
 
     for (idx, step) in steps.iter().enumerate() {
-        let cmd = step
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("Step {} missing 'command'", idx + 1))?;
-        let args = step
+        let cmd = match step.get("command").and_then(Value::as_str) {
+            Some(c) => c,
+            None => {
+                let err = format!("Step {} missing 'command'", idx + 1);
+                if atomic && completed_undoable > 0 {
+                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
+                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
+                }
+                return Err(err);
+            }
+        };
+        let raw_args = step
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
@@ -4607,37 +4938,62 @@ fn execute_agent_steps_impl(
             .to_string();
 
         if actor == "external-agent" {
-            enforce_external_agent_command_policy(cmd, &args)?;
+            if let Err(err) = enforce_external_agent_command_policy(cmd, &raw_args) {
+                if atomic && completed_undoable > 0 {
+                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
+                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
+                }
+                return Err(err);
+            }
         }
 
-        let env = match cmd {
+        let args = match resolve_step_layer_args(
+            &raw_args,
+            latest_snapshot.as_ref(),
+            active_layer_hint.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                if atomic && completed_undoable > 0 {
+                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
+                    if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+                    }
+                    return Err(format!("Step {} ({cmd}): {err} (atomic rollback undid {rb} prior step(s))", idx + 1));
+                }
+                return Err(format!("Step {} ({cmd}): {err}", idx + 1));
+            }
+        };
+
+        let env_res: Result<Value, String> = match cmd {
             "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes" => {
                 let lid = args
                     .get("layerId")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("Step '{}' requires layerId", cmd))?;
-                let action = match cmd {
-                    "vision.liftSubject" => "lift-subject",
-                    "vision.selectSky" => "select-sky",
-                    "vision.autoEnhance" => "auto-enhance",
-                    _ => "super-res",
-                };
-                let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
-                let inv = args.get("invertMask").and_then(Value::as_bool);
-                run_vision_action_impl(
-                    worker,
-                    work_dir,
-                    document,
-                    incarnation,
-                    lid,
-                    action,
-                    scale,
-                    None,
-                    inv,
-                )?
+                    .ok_or_else(|| format!("Step '{}' requires layerId", cmd));
+                lid.and_then(|lid| {
+                    let action = match cmd {
+                        "vision.liftSubject" => "lift-subject",
+                        "vision.selectSky" => "select-sky",
+                        "vision.autoEnhance" => "auto-enhance",
+                        _ => "super-res",
+                    };
+                    let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
+                    let inv = args.get("invertMask").and_then(Value::as_bool);
+                    run_vision_action_impl(
+                        worker,
+                        work_dir,
+                        document,
+                        incarnation,
+                        lid,
+                        action,
+                        scale,
+                        None,
+                        inv,
+                    )
+                })
             }
             "filter.commitLive" if args.get("previewId").is_none() => {
-                // Allow MCP agents & Vision-LLM to call filter.commitLive directly with { layerId, operation, name, properties }
                 let mut host = worker
                     .lock()
                     .map_err(|_| "Worker lock poisoned".to_string())?;
@@ -4645,18 +5001,17 @@ fn execute_agent_steps_impl(
                     .request("filter.previewBegin", Some(document), Some(incarnation), None, args.clone())
                     .map_err(|e| e.message)?;
                 if p_env.get("ok").and_then(Value::as_bool) != Some(true) {
-                    p_env
+                    Ok(p_env)
                 } else if let Some(pid) = p_env.pointer("/data/previewId").and_then(Value::as_str) {
                     let (c_env, _, _) = host
                         .request("filter.commitLive", Some(document), Some(incarnation), None, json!({ "previewId": pid }))
                         .map_err(|e| e.message)?;
-                    c_env
+                    Ok(c_env)
                 } else {
-                    p_env
+                    Ok(p_env)
                 }
             }
             "opacity.commit" if args.get("layerId").is_some() && args.get("opacity").is_some() => {
-                // Allow MCP agents & Vision-LLM to set layer opacity in a single atomic step with proper gestureId
                 let lid = args.get("layerId").and_then(Value::as_str).unwrap_or("");
                 let op = args.get("opacity").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0);
                 let mut host = worker
@@ -4666,7 +5021,7 @@ fn execute_agent_steps_impl(
                     .request("opacity.begin", Some(document), Some(incarnation), None, json!({ "layerId": lid }))
                     .map_err(|e| e.message)?;
                 if b_env.get("ok").and_then(Value::as_bool) != Some(true) {
-                    b_env
+                    Ok(b_env)
                 } else if let Some(gid) = b_env.pointer("/data/gestureId").and_then(Value::as_str).map(String::from) {
                     let upd = host.request(
                         "opacity.update",
@@ -4681,31 +5036,73 @@ fn execute_agent_steps_impl(
                     let (c_env, _, _) = host
                         .request("opacity.commit", Some(document), Some(incarnation), None, json!({ "gestureId": gid }))
                         .map_err(|e| e.message)?;
-                    c_env
+                    Ok(c_env)
                 } else {
-                    b_env
+                    Ok(b_env)
                 }
             }
             _ => {
                 if !is_allowed_json_command(cmd) {
-                    return Err(format!("Disallowed command '{cmd}' in step {}", idx + 1));
+                    let hint = agent_server::suggest_closest_match(cmd, worker::allowed_json_commands())
+                        .map(|s| format!(" Did you mean '{s}'? Call neuralchroma_describe_command to inspect supported commands."))
+                        .unwrap_or_else(|| " Call neuralchroma_describe_command to inspect supported commands.".into());
+                    Err(format!("Disallowed or unknown command '{cmd}' in step {}.{}", idx + 1, hint))
+                } else if let Err(err) = validate_command_arguments(cmd, &args) {
+                    Err(format!("Step {} ({cmd}) invalid args: {}", idx + 1, err.message))
+                } else {
+                    let mut host = worker
+                        .lock()
+                        .map_err(|_| "Worker lock poisoned".to_string())?;
+                    host.request(cmd, Some(document), Some(incarnation), None, args.clone())
+                        .map(|(env, _, _)| env)
+                        .map_err(|e| e.message)
                 }
-                if let Err(err) = validate_command_arguments(cmd, &args) {
-                    return Err(format!("Step {} ({cmd}) invalid args: {}", idx + 1, err.message));
+            }
+        };
+
+        let env = match env_res {
+            Ok(e) => e,
+            Err(err) => {
+                if atomic && completed_undoable > 0 {
+                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
+                    if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+                    }
+                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
                 }
-                let mut host = worker
-                    .lock()
-                    .map_err(|_| "Worker lock poisoned".to_string())?;
-                let (env, _, _) = host
-                    .request(cmd, Some(document), Some(incarnation), None, args.clone())
-                    .map_err(|e| e.message)?;
-                env
+                return Err(err);
             }
         };
 
         let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok && atomic {
+            let err_msg = env
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Worker rejected step");
+            let rb = if completed_undoable > 0 {
+                rollback_agent_steps(worker, document, incarnation, completed_undoable)
+            } else {
+                0
+            };
+            if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+            }
+            return Err(format!(
+                "Step {} ({cmd}) failed: {err_msg} (atomic rollback undid {rb} prior step(s))",
+                idx + 1
+            ));
+        }
+
+        if ok && is_undoable_agent_step(cmd) {
+            completed_undoable += 1;
+        }
         if let Some(snap) = env.pointer("/data/snapshot") {
             latest_snapshot = Some(snap.clone());
+        } else if ok {
+            if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                latest_snapshot = Some(snap);
+            }
         }
         if let Some(dirty) = env.pointer("/data/dirtyRegions").and_then(Value::as_array) {
             all_dirty.extend(dirty.iter().cloned());
@@ -4753,6 +5150,29 @@ fn execute_agent_steps_impl(
     }))
 }
 
+fn attach_optional_preview(
+    mut content: Vec<Value>,
+    args: &Value,
+    worker: &Arc<Mutex<WorkerHost>>,
+    work_dir: &Path,
+    doc: &str,
+    inc: u64,
+) -> Vec<Value> {
+    if args.get("returnPreview").and_then(Value::as_bool) != Some(true) {
+        return content;
+    }
+    if let Ok((w, h, rgba)) = capture_document_rgba(worker, work_dir, doc, inc) {
+        let (_ow, _oh, png, _legend) =
+            agent_server::render_annotated_som_png(w, h, &rgba, &[], 768, false);
+        let b64 = agent_server::encode_base64_str(&png);
+        content.insert(
+            0,
+            json!({ "type": "image", "mimeType": "image/png", "data": b64 }),
+        );
+    }
+    content
+}
+
 fn handle_neuralchroma_mcp_rpc(
     app: &AppHandle,
     worker: &Arc<Mutex<WorkerHost>>,
@@ -4770,8 +5190,9 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.2.2",
+                "version": "1.3.0",
                 "activeDocument": st.active_document,
+                "activeLayerId": st.active_layer_id,
                 "skillCount": st.skill_count
             })
             .to_string(),
@@ -4802,6 +5223,15 @@ fn handle_neuralchroma_mcp_rpc(
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let rpc_method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let work_dir = config_dir.join("agent-work");
+
+    let resolve_doc = || -> Result<(String, u64), String> {
+        let active = agent.active_doc.lock().ok().and_then(|g| g.clone());
+        match active {
+            Some(ptr) => Ok((ptr.document, ptr.incarnation)),
+            None => Err("No open document in NeuralChroma. Call `neuralchroma_create_document` to create a canvas, or open one in the desktop app.".into()),
+        }
+    };
 
     let result_json = match rpc_method {
         "initialize" => json!({
@@ -4809,11 +5239,89 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.2" },
-                "capabilities": { "tools": { "listChanged": true } }
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.3.0" },
+                "instructions": agent_server::mcp_server_instructions(),
+                "capabilities": {
+                    "tools": { "listChanged": true },
+                    "resources": {},
+                    "prompts": {}
+                }
             }
         }),
         "notifications/initialized" | "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resources": agent_server::build_mcp_resources_list() }
+        }),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let read_res: Result<Value, String> = match uri {
+                "neuralchroma://canvas/scene-graph.json" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let graph = agent_server::compact_scene_graph(&snap);
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&graph).unwrap_or_default()
+                        }]
+                    }))
+                }),
+                "neuralchroma://canvas/preview.png" => resolve_doc().and_then(|(doc, inc)| {
+                    let (w, h, rgba) = capture_document_rgba(worker, &work_dir, &doc, inc)?;
+                    let (_ow, _oh, png, _legend) =
+                        agent_server::render_annotated_som_png(w, h, &rgba, &[], 1024, false);
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "image/png",
+                            "blob": agent_server::encode_base64_str(&png)
+                        }]
+                    }))
+                }),
+                "neuralchroma://reference/commands.json" => Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&agent_server::describe_protocol_commands(None)).unwrap_or_default()
+                    }]
+                })),
+                "neuralchroma://provenance.json" => {
+                    let doc_filter = agent
+                        .active_doc
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|p| p.document.clone()));
+                    let log = agent.list_provenance(doc_filter.as_deref());
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&log).unwrap_or_default()
+                        }]
+                    }))
+                }
+                _ => Err(format!("Unknown MCP resource URI '{uri}'")),
+            };
+            match read_res {
+                Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": msg } }),
+            }
+        }
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "prompts": agent_server::build_mcp_prompts_list() }
+        }),
+        "prompts/get" => {
+            let pname = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let pargs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match agent_server::get_mcp_prompt(pname, &pargs) {
+                Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": msg } }),
+            }
+        }
         "tools/list" => {
             let skills = agent.list_skills();
             json!({
@@ -4825,21 +5333,385 @@ fn handle_neuralchroma_mcp_rpc(
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let work_dir = config_dir.join("agent-work");
 
-            let resolve_doc = || -> Result<(String, u64), String> {
-                let active = agent
-                    .active_doc
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-                match active {
-                    Some(ptr) => Ok((ptr.document, ptr.incarnation)),
-                    None => Err("No open document in NeuralChroma. Open or create a canvas first.".into()),
-                }
+            let resolve_layer_for_tool = |snap: &Value, args: &Value| -> Result<String, String> {
+                let target = args
+                    .get("layer")
+                    .or_else(|| args.get("layerId"))
+                    .and_then(Value::as_str);
+                let active_lid = agent.active_layer();
+                agent_server::resolve_target_layer_id(snap, target, active_lid.as_deref())
             };
 
             let tool_res: Result<Vec<Value>, String> = match tool_name {
+                // --- 11 New High-Level Typed Semantic Tools (Agent DX 2.0) ---
+                "neuralchroma_create_document" => (|| -> Result<Vec<Value>, String> {
+                    let width = args.get("width").and_then(Value::as_i64).ok_or("Missing integer 'width'")?;
+                    let height = args.get("height").and_then(Value::as_i64).ok_or("Missing integer 'height'")?;
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or("Untitled.xcf");
+                    let background = args.get("background").and_then(Value::as_str).unwrap_or("transparent");
+                    let precision = args.get("precision").and_then(Value::as_str).unwrap_or("u8-non-linear");
+                    let create_args = json!({
+                        "name": name,
+                        "width": width,
+                        "height": height,
+                        "background": background,
+                        "precision": precision
+                    });
+                    let env = {
+                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                        let (env, _, _) = host
+                            .request("document.create", None, None, None, create_args)
+                            .map_err(|e| e.message)?;
+                        env
+                    };
+                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                        Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed creating document").to_string())
+                    } else {
+                        let snap = env.pointer("/data/snapshot").cloned().unwrap_or(Value::Null);
+                        let doc_id = snap.get("document").and_then(Value::as_str).unwrap_or("").to_string();
+                        let inc = snap.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
+                        let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
+                        if !doc_id.is_empty() {
+                            agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
+                            agent.record_provenance(agent_server::ProvenanceEntry {
+                                timestamp_ms: now_millis(),
+                                document_id: doc_id.clone(),
+                                actor: "external-agent".into(),
+                                action: "document.create".into(),
+                                detail: format!("Created {width}x{height} '{name}'"),
+                                layer_id: None,
+                            });
+                            let _ = app.emit(
+                                "agent-doc-opened",
+                                json!({ "document": doc_id, "incarnation": inc, "snapshot": snap, "actor": "external-agent" }),
+                            );
+                        }
+                        let graph = agent_server::compact_scene_graph(&snap);
+                        let base = vec![json!({
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&json!({ "ok": true, "sceneGraph": graph })).unwrap_or_default()
+                        })];
+                        Ok(if !doc_id.is_empty() {
+                            attach_optional_preview(base, &args, worker, &work_dir, &doc_id, inc)
+                        } else {
+                            base
+                        })
+                    }
+                })(),
+                "neuralchroma_add_text" => resolve_doc().and_then(|(doc, inc)| {
+                    let content = args
+                        .get("text")
+                        .or_else(|| args.get("content"))
+                        .and_then(Value::as_str)
+                        .ok_or("Missing required string 'text'")?;
+                    let mut cmd_args = json!({
+                        "content": content,
+                        "x": args.get("x").and_then(Value::as_i64).unwrap_or(64),
+                        "y": args.get("y").and_then(Value::as_i64).unwrap_or(64),
+                        "fontSize": args.get("fontSize").and_then(Value::as_f64).unwrap_or(64.0),
+                        "colorHex": args.get("colorHex").and_then(Value::as_str).unwrap_or("#ffffff"),
+                        "justify": args.get("justify").and_then(Value::as_str).unwrap_or("left")
+                    });
+                    if let Some(font) = args.get("font").and_then(Value::as_str) {
+                        cmd_args["font"] = json!(font);
+                    }
+                    if let Some(name) = args.get("name").and_then(Value::as_str) {
+                        cmd_args["name"] = json!(name);
+                    }
+                    let steps = vec![json!({ "command": "text.create", "arguments": cmd_args, "label": format!("Add Text: {content}") })];
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_add_shape" => resolve_doc().and_then(|(doc, inc)| {
+                    let kind = args.get("kind").and_then(Value::as_str).ok_or("Missing required 'kind' (rect|rounded-rect|ellipse|line|arrow)")?;
+                    let x = args.get("x").and_then(Value::as_f64).ok_or("Missing numeric 'x'")?;
+                    let y = args.get("y").and_then(Value::as_f64).ok_or("Missing numeric 'y'")?;
+                    let width = args.get("width").and_then(Value::as_f64).ok_or("Missing numeric 'width'")?;
+                    let height = args.get("height").and_then(Value::as_f64).ok_or("Missing numeric 'height'")?;
+                    let mut cmd_args = json!({
+                        "kind": kind,
+                        "x": x,
+                        "y": y,
+                        "width": width,
+                        "height": height,
+                        "fillHex": args.get("fillHex").and_then(Value::as_str).unwrap_or("#5ea3ff"),
+                        "strokeHex": args.get("strokeHex").and_then(Value::as_str).unwrap_or("#ffffff"),
+                        "strokeWidth": args.get("strokeWidth").and_then(Value::as_f64).unwrap_or(4.0),
+                        "cornerRadius": args.get("cornerRadius").and_then(Value::as_f64).unwrap_or(18.0)
+                    });
+                    if let Some(fe) = args.get("fillEnabled").and_then(Value::as_bool) {
+                        cmd_args["fillEnabled"] = json!(fe);
+                    }
+                    if let Some(se) = args.get("strokeEnabled").and_then(Value::as_bool) {
+                        cmd_args["strokeEnabled"] = json!(se);
+                    }
+                    if let Some(name) = args.get("name").and_then(Value::as_str) {
+                        cmd_args["name"] = json!(name);
+                    }
+                    let steps = vec![json!({ "command": "shape.create", "arguments": cmd_args, "label": format!("Add Shape ({kind})") })];
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_add_image_layer" => resolve_doc().and_then(|(doc, inc)| {
+                    let b64 = args.get("imageBase64").and_then(Value::as_str).ok_or("Missing required string 'imageBase64'")?;
+                    let raw_bytes = agent_server::decode_base64_str(b64)?;
+                    if raw_bytes.len() > 25 * 1024 * 1024 {
+                        return Err("imageBase64 payload exceeds 25 MB safety limit".into());
+                    }
+                    let decoded = image::load_from_memory(&raw_bytes)
+                        .map_err(|e| format!("Invalid PNG/JPEG/WebP/GIF image bytes in imageBase64: {e}"))?;
+                    let rgba = decoded.to_rgba8();
+                    let (iw, ih) = rgba.dimensions();
+                    let clean_png = formats::encode_rgba_png(iw, ih, rgba.as_raw());
+                    std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir work_dir failed: {e}"))?;
+                    let tmp_path = work_dir.join(format!("agent-img-{}-{}.png", now_millis(), std::process::id()));
+                    std::fs::write(&tmp_path, &clean_png).map_err(|e| format!("Failed writing temp layer image: {e}"))?;
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or("Agent Image Layer");
+                    let mut paste_args = json!({
+                        "path": tmp_path.display().to_string(),
+                        "name": name
+                    });
+                    if let Some(x) = args.get("x").and_then(Value::as_i64) {
+                        paste_args["x"] = json!(x);
+                    }
+                    if let Some(y) = args.get("y").and_then(Value::as_i64) {
+                        paste_args["y"] = json!(y);
+                    }
+                    let paste_res = {
+                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                        host.request("layer.pastePng", Some(&doc), Some(inc), None, paste_args)
+                            .map(|(env, _, _)| env)
+                            .map_err(|e| e.message)
+                    };
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let env = paste_res?;
+                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed pasting image layer").to_string());
+                    }
+                    let snap = env
+                        .pointer("/data/snapshot")
+                        .cloned()
+                        .or_else(|| fetch_document_snapshot(worker, &doc, inc).ok())
+                        .unwrap_or(Value::Null);
+                    let new_lid = env.pointer("/data/layerId").and_then(Value::as_str).map(String::from);
+                    agent.record_provenance(agent_server::ProvenanceEntry {
+                        timestamp_ms: now_millis(),
+                        document_id: doc.clone(),
+                        actor: "external-agent".into(),
+                        action: "neuralchroma_add_image_layer".into(),
+                        detail: format!("Pasted {iw}x{ih} base64 image as '{name}'"),
+                        layer_id: new_lid.clone(),
+                    });
+                    let _ = app.emit(
+                        "agent-doc-updated",
+                        json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }),
+                    );
+                    let compact = json!({
+                        "ok": true,
+                        "layerId": new_lid,
+                        "imageDimensions": [iw, ih],
+                        "sceneGraph": agent_server::compact_scene_graph(&snap)
+                    });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_apply_filter" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
+                    let op = args.get("operation").and_then(Value::as_str).ok_or("Missing required 'operation'")?;
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or(op);
+                    let props = args.get("properties").cloned().unwrap_or_else(|| json!({}));
+                    let steps = vec![json!({
+                        "command": "filter.commitLive",
+                        "label": format!("Filter: {name}"),
+                        "arguments": {
+                            "layerId": lid,
+                            "operation": op,
+                            "name": name,
+                            "properties": props
+                        }
+                    })];
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "layerId": lid, "operation": op, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_adjust_layer" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
+                    let mut steps: Vec<Value> = Vec::new();
+                    if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                        steps.push(json!({ "command": "opacity.commit", "label": "Set Opacity", "arguments": { "layerId": lid, "opacity": op.clamp(0.0, 1.0) } }));
+                    }
+                    if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                        steps.push(json!({ "command": "layer.setMode", "label": format!("Blend Mode: {mode}"), "arguments": { "layerId": lid, "mode": mode } }));
+                    }
+                    if let Some(vis) = args.get("visible").and_then(Value::as_bool) {
+                        steps.push(json!({ "command": "layer.setVisibility", "label": "Set Visibility", "arguments": { "layerId": lid, "visible": vis } }));
+                    }
+                    if let Some(clipped) = args.get("clipped").and_then(Value::as_bool) {
+                        steps.push(json!({ "command": "layer.setClipping", "label": "Set Clipping Mask", "arguments": { "layerId": lid, "clipped": clipped } }));
+                    }
+                    let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
+                    let dy = args.get("dy").and_then(Value::as_i64).unwrap_or(0);
+                    if dx != 0 || dy != 0 {
+                        steps.push(json!({ "command": "layer.translate", "label": format!("Move ({dx}, {dy})"), "arguments": { "layerId": lid, "dx": dx, "dy": dy } }));
+                    }
+                    if args.get("alignCenter").and_then(Value::as_bool) == Some(true) {
+                        steps.push(json!({ "command": "layer.alignCenter", "label": "Center Layer", "arguments": { "layerId": lid } }));
+                    }
+                    if let Some(new_name) = args.get("rename").and_then(Value::as_str) {
+                        steps.push(json!({ "command": "layer.rename", "label": format!("Rename to {new_name}"), "arguments": { "layerId": lid, "name": new_name } }));
+                    }
+                    if args.get("duplicate").and_then(Value::as_bool) == Some(true) {
+                        steps.push(json!({ "command": "layer.duplicate", "label": "Duplicate Layer", "arguments": { "layerId": lid } }));
+                    }
+                    if args.get("mergeDown").and_then(Value::as_bool) == Some(true) {
+                        steps.push(json!({ "command": "layer.mergeDown", "label": "Merge Down", "arguments": { "layerId": lid } }));
+                    }
+                    if args.get("delete").and_then(Value::as_bool) == Some(true) {
+                        steps.push(json!({ "command": "layer.delete", "label": "Delete Layer", "arguments": { "layerId": lid } }));
+                    }
+                    if steps.is_empty() {
+                        return Err("Specify at least one adjustment (opacity, blendMode, visible, clipped, dx/dy, alignCenter, rename, duplicate, mergeDown, delete).".into());
+                    }
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "layerId": lid, "executed": out.get("executed"), "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_select_and_mask" => resolve_doc().and_then(|(doc, inc)| {
+                    let mode = args.get("mode").and_then(Value::as_str).ok_or("Missing required 'mode'")?;
+                    let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0);
+                    let inv = args.get("invertMask").and_then(Value::as_bool).unwrap_or(false);
+                    let steps: Vec<Value> = match mode {
+                        "rect" => vec![json!({
+                            "command": "select.rect",
+                            "label": "Select Rectangle",
+                            "arguments": {
+                                "x": args.get("x").and_then(Value::as_i64).unwrap_or(0),
+                                "y": args.get("y").and_then(Value::as_i64).unwrap_or(0),
+                                "width": args.get("width").and_then(Value::as_i64).ok_or("rect mode requires 'width'")?,
+                                "height": args.get("height").and_then(Value::as_i64).ok_or("rect mode requires 'height'")?,
+                                "feather": feather
+                            }
+                        })],
+                        "ellipse" => vec![json!({
+                            "command": "select.ellipse",
+                            "label": "Select Ellipse",
+                            "arguments": {
+                                "x": args.get("x").and_then(Value::as_i64).unwrap_or(0),
+                                "y": args.get("y").and_then(Value::as_i64).unwrap_or(0),
+                                "width": args.get("width").and_then(Value::as_i64).ok_or("ellipse mode requires 'width'")?,
+                                "height": args.get("height").and_then(Value::as_i64).ok_or("ellipse mode requires 'height'")?,
+                                "feather": feather
+                            }
+                        })],
+                        "all" => vec![json!({ "command": "select.all", "label": "Select All", "arguments": {} })],
+                        "clear" => vec![json!({ "command": "select.clear", "label": "Deselect", "arguments": {} })],
+                        "invert" => vec![json!({ "command": "select.invert", "label": "Invert Selection", "arguments": {} })],
+                        "subject" | "background" => {
+                            let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                            let lid = resolve_layer_for_tool(&snap, &args)?;
+                            let invert_flag = if mode == "background" { !inv } else { inv };
+                            vec![json!({
+                                "command": "vision.liftSubject",
+                                "label": if mode == "background" { "Mask Background" } else { "Lift Subject Mask" },
+                                "arguments": { "layerId": lid, "invertMask": invert_flag }
+                            })]
+                        }
+                        "sky" => {
+                            let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                            let lid = resolve_layer_for_tool(&snap, &args)?;
+                            vec![json!({
+                                "command": "vision.selectSky",
+                                "label": "Select Sky Mask",
+                                "arguments": { "layerId": lid, "invertMask": inv }
+                            })]
+                        }
+                        other => return Err(format!("Unsupported select/mask mode '{other}' (expected rect|ellipse|all|clear|invert|subject|sky|background)")),
+                    };
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "mode": mode, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_undo_redo" => resolve_doc().and_then(|(doc, inc)| {
+                    let action = args.get("action").and_then(Value::as_str).ok_or("Missing 'action' ('undo' or 'redo')")?;
+                    let cmd = match action {
+                        "undo" => "history.undo",
+                        "redo" => "history.redo",
+                        other => return Err(format!("Invalid action '{other}' (expected 'undo' or 'redo')")),
+                    };
+                    let count = args.get("steps").and_then(Value::as_u64).unwrap_or(1).clamp(1, 20) as usize;
+                    let steps: Vec<Value> = (0..count)
+                        .map(|_| json!({ "command": cmd, "label": action, "arguments": {} }))
+                        .collect();
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", false)?;
+                    let compact = json!({ "ok": true, "action": action, "steps": count, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_sample_and_histogram" => resolve_doc().and_then(|(doc, inc)| {
+                    let mut report = serde_json::Map::new();
+                    let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                    if let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
+                        let radius = args.get("radius").and_then(Value::as_i64).unwrap_or(1).clamp(0, 64);
+                        let (env, _, _) = host
+                            .request("color.sample", Some(&doc), Some(inc), None, json!({ "x": x, "y": y, "radius": radius, "scope": "merged" }))
+                            .map_err(|e| e.message)?;
+                        report.insert("sample".into(), env.get("data").cloned().unwrap_or(Value::Null));
+                    }
+                    if args.get("includeHistogram").and_then(Value::as_bool).unwrap_or(true) {
+                        let bins = args.get("bins").and_then(Value::as_i64).unwrap_or(64).clamp(16, 256);
+                        let (env, _, _) = host
+                            .request("image.histogram", Some(&doc), Some(inc), None, json!({ "scope": "merged", "bins": bins }))
+                            .map_err(|e| e.message)?;
+                        report.insert("histogram".into(), env.get("data").cloned().unwrap_or(Value::Null));
+                    }
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&Value::Object(report)).unwrap_or_default() })])
+                }),
+                "neuralchroma_describe_command" => {
+                    let query = args.get("query").and_then(Value::as_str);
+                    let desc = agent_server::describe_protocol_commands(query);
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&desc).unwrap_or_default() })])
+                }
+                "neuralchroma_export_preview" => resolve_doc().and_then(|(doc, inc)| {
+                    let fmt = args.get("format").and_then(Value::as_str).unwrap_or("png");
+                    let max_edge = args.get("maxEdge").and_then(Value::as_u64).unwrap_or(1280).clamp(128, 2048) as u32;
+                    let quality = args.get("quality").and_then(Value::as_u64).unwrap_or(90).clamp(40, 100) as u8;
+                    let (w, h, rgba) = capture_document_rgba(worker, &work_dir, &doc, inc)?;
+                    let scale = (max_edge as f32 / w.max(h).max(1) as f32).min(1.0);
+                    let ow = ((w as f32 * scale).round() as u32).max(1);
+                    let oh = ((h as f32 * scale).round() as u32).max(1);
+                    let img = image::RgbaImage::from_raw(w, h, rgba)
+                        .ok_or_else(|| "Failed building preview image buffer".to_string())?;
+                    let resized = if (ow, oh) != (w, h) {
+                        image::imageops::resize(&img, ow, oh, image::imageops::FilterType::Triangle)
+                    } else {
+                        img
+                    };
+                    let (mime, bytes) = if fmt.eq_ignore_ascii_case("jpeg") || fmt.eq_ignore_ascii_case("jpg") {
+                        let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+                        let mut buf = Vec::new();
+                        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+                        enc.encode_image(&rgb).map_err(|e| format!("JPEG encode failed: {e}"))?;
+                        ("image/jpeg", buf)
+                    } else {
+                        ("image/png", formats::encode_rgba_png(ow, oh, resized.as_raw()))
+                    };
+                    let b64 = agent_server::encode_base64_str(&bytes);
+                    Ok(vec![
+                        json!({ "type": "image", "mimeType": mime, "data": b64 }),
+                        json!({ "type": "text", "text": json!({ "format": fmt, "mimeType": mime, "width": ow, "height": oh, "sourceWidth": w, "sourceHeight": h, "byteLength": bytes.len() }).to_string() }),
+                    ])
+                }),
+                // --- Core Inspection, Batch, Visual Diff & Vision Power Tools ---
                 "neuralchroma_scene_graph" | "aimp_scene_graph" => resolve_doc().and_then(|(doc, inc)| {
                     let snap = fetch_document_snapshot(worker, &doc, inc)?;
                     let graph = agent_server::compact_scene_graph(&snap);
@@ -4863,8 +5735,10 @@ fn handle_neuralchroma_mcp_rpc(
                         .get("steps")
                         .and_then(Value::as_array)
                         .ok_or_else(|| "Missing 'steps' array".to_string())?;
-                    let out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, steps, "external-agent")?;
-                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                    let atomic = args.get("atomic").and_then(Value::as_bool).unwrap_or(false);
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, steps, "external-agent", atomic)?;
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                 }),
                 "neuralchroma_visual_diff" | "aimp_visual_diff" => resolve_doc().and_then(|(doc, inc)| {
                     let steps = args
@@ -4905,26 +5779,29 @@ fn handle_neuralchroma_mcp_rpc(
                     })
                 }
                 "neuralchroma_vision_action" | "aimp_vision_action" => resolve_doc().and_then(|(doc, inc)| {
-                    let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
                     let action = args.get("action").and_then(Value::as_str).ok_or("Missing action")?;
                     let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
                     let inv = args.get("invertMask").and_then(Value::as_bool);
-                    let env = run_vision_action_impl(worker, &work_dir, &doc, inc, lid, action, scale, None, inv)?;
+                    let env = run_vision_action_impl(worker, &work_dir, &doc, inc, &lid, action, scale, None, inv)?;
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
                         actor: "apple-vision".into(),
                         action: format!("vision.{action}"),
                         detail: format!("External agent triggered {action}"),
-                        layer_id: Some(lid.into()),
+                        layer_id: Some(lid.clone()),
                     });
-                    if let Some(snap) = env.pointer("/data/snapshot") {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }));
+                    if let Some(snap2) = env.pointer("/data/snapshot") {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap2, "actor": "external-agent", "stepCount": 1 }));
                     }
-                    Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "action": action }).to_string() })])
+                    let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "action": action }).to_string() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                 }),
                 "neuralchroma_semantic_mask" | "aimp_semantic_mask" => resolve_doc().and_then(|(doc, inc)| {
-                    let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
                     let box_arr = args.get("box").and_then(Value::as_array).ok_or("Missing box [x,y,w,h]")?;
                     if box_arr.len() != 4 {
                         return Err("box must be [x, y, width, height] in 0..1 normalized coords".into());
@@ -4936,19 +5813,20 @@ fn handle_neuralchroma_mcp_rpc(
                         box_arr[3].as_f64().unwrap_or(1.0) as f32,
                     ];
                     let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(2.0) as f32;
-                    let env = run_semantic_mask_impl(worker, &work_dir, &doc, inc, lid, b, feather)?;
+                    let env = run_semantic_mask_impl(worker, &work_dir, &doc, inc, &lid, b, feather)?;
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
                         actor: "external-agent".into(),
                         action: "neuralchroma_semantic_mask".into(),
                         detail: format!("Box [{:.2},{:.2},{:.2},{:.2}]", b[0], b[1], b[2], b[3]),
-                        layer_id: Some(lid.into()),
+                        layer_id: Some(lid.clone()),
                     });
-                    if let Some(snap) = env.pointer("/data/snapshot") {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }));
+                    if let Some(snap2) = env.pointer("/data/snapshot") {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap2, "actor": "external-agent", "stepCount": 1 }));
                     }
-                    Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "box": b }).to_string() })])
+                    let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "box": b }).to_string() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                 }),
                 "neuralchroma_provenance_report" | "aimp_provenance_report" => {
                     let doc_filter = agent
@@ -4980,11 +5858,22 @@ fn handle_neuralchroma_mcp_rpc(
                                     })
                                     .collect();
                                 let out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, &step_vals, "external-agent")?;
-                                Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                                let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })];
+                                Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                             })
                         })
                 }
-                _ => Err(format!("Unknown NeuralChroma MCP tool '{tool_name}'")),
+                _ => {
+                    let known: Vec<String> = agent_server::build_mcp_tools_list(&agent.list_skills())
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+                        .collect();
+                    let refs: Vec<&str> = known.iter().map(String::as_str).collect();
+                    let hint = agent_server::suggest_closest_match(tool_name, &refs)
+                        .map(|s| format!(" Did you mean '{s}'?"))
+                        .unwrap_or_default();
+                    Err(format!("Unknown NeuralChroma MCP tool '{tool_name}'.{hint}"))
+                }
             };
 
             match tool_res {
@@ -5021,21 +5910,58 @@ fn agent_server_start(
     let worker_clone = Arc::clone(&state.worker);
     let agent_clone = Arc::clone(&state.agent);
     let running_flag = Arc::clone(&state.agent.running);
-    let expected_token = state.agent.auth_token();
+    let token_arc = Arc::clone(&state.agent.token);
+    let cfg_for_handler = cfg_dir.clone();
     let handler = Arc::new(move |method: &str, path: &str, body: &str| {
-        handle_neuralchroma_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_dir, method, path, body)
+        handle_neuralchroma_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_for_handler, method, path, body)
     });
-    agent_server::spawn_mcp_http_server(listen_port, running_flag, expected_token, handler)?;
+    agent_server::spawn_mcp_http_server(listen_port, running_flag, token_arc, handler)?;
+    state.agent.write_connection_meta(&cfg_dir, listen_port, true);
     Ok(state.agent.status())
 }
 
 #[tauri::command]
-fn agent_server_stop(state: State<'_, AppState>) -> agent_server::AgentServerStatus {
+fn agent_server_stop(app: AppHandle, state: State<'_, AppState>) -> agent_server::AgentServerStatus {
     state
         .agent
         .running
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    let port = state.agent.port.lock().map(|g| *g).unwrap_or(47321);
+    state.agent.write_connection_meta(&resolve_config_dir(&app), port, false);
     state.agent.status()
+}
+
+#[tauri::command]
+fn agent_server_rotate_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> agent_server::AgentServerStatus {
+    let cfg_dir = resolve_config_dir(&app);
+    state.agent.set_config_dir(cfg_dir.clone());
+    let _ = state.agent.rotate_token(&cfg_dir);
+    state.agent.status()
+}
+
+#[tauri::command]
+fn agent_install_mcp_client(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client: String,
+    transport: Option<String>,
+) -> Result<agent_server::McpClientInstallResult, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    state.agent.set_config_dir(cfg_dir);
+    let st = state.agent.status();
+    let target_path = agent_server::resolve_mcp_client_config_path(&client)?;
+    let mode = transport.unwrap_or_else(|| "stdio".to_string());
+    agent_server::install_mcp_client_config_at(
+        &target_path,
+        &client,
+        &mode,
+        &st.binary_path,
+        &st.endpoint,
+        &st.auth_token,
+    )
 }
 
 #[tauri::command]
@@ -5049,8 +5975,9 @@ fn agent_set_active_doc(
     state: State<'_, AppState>,
     document: Option<String>,
     incarnation: Option<u64>,
+    layer_id: Option<String>,
 ) {
-    state.agent.set_active_doc(document, incarnation);
+    state.agent.set_active_doc(document, incarnation, layer_id);
 }
 
 #[tauri::command]
@@ -5140,7 +6067,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.2.2 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.3.0 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -5613,6 +6540,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("file.newFromClipboard", "New Document from Clipboard", Some("CmdOrCtrl+Alt+V"))?)
         .item(&item("file.open", "Open Project or Image…", Some("CmdOrCtrl+O"))?)
         .item(&item("file.placeLinked", "Place Linked Asset…", None)?)
+        .item(&item("file.adobeAssets", "Import Adobe Assets (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)…", None)?)
         .separator()
         .item(&item("file.photoMerge", "Photo Merge Studio (HDR Bracket, Focus Stack, Panorama)…", None)?)
         .item(&item("file.tether", "Tethered Camera Watch Folder…", None)?)
@@ -5839,6 +6767,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()
 }
 
+pub fn run_mcp_stdio_bridge() {
+    agent_server::run_stdio_mcp_bridge();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cli_paths: Vec<String> = std::env::args()
@@ -5937,6 +6869,8 @@ pub fn run() {
             tether_poll_folder,
             plugins_list,
             plugins_save,
+            plugins_import_file,
+            plugins_export_file,
             plugins_delete,
             get_workspace_prefs,
             save_workspace_prefs,
@@ -5987,6 +6921,14 @@ pub fn run() {
             layer_export_png_bytes,
             layer_commit_rgba_bytes,
             import_abr_brushes,
+            import_adobe_swatches,
+            export_adobe_swatches,
+            import_xmp_presets,
+            export_xmp_preset,
+            import_adobe_gradients,
+            import_adobe_patterns,
+            import_adobe_styles,
+            import_adobe_actions,
             capture_macos_layered_windows,
             export_artboards_batch,
             clipboard_temp_png_path,
@@ -6007,6 +6949,8 @@ pub fn run() {
             layer_thumbnail,
             agent_server_start,
             agent_server_stop,
+            agent_server_rotate_token,
+            agent_install_mcp_client,
             agent_server_status,
             agent_set_active_doc,
             agent_list_skills,
@@ -7171,5 +8115,62 @@ mod m3_recovery_rehearsal {
         assert_eq!(worker::request_timeout_secs("document.exportImage"), None);
         assert_eq!(worker::request_timeout_secs("filter.commitLive"), None);
         assert_eq!(worker::request_timeout_secs("filter.revise"), None);
+    }
+
+    #[test]
+    fn plugin_sdk_v2_validates_v1_compat_multi_param_kernels_and_action_pipelines() {
+        // v1 plugin JSON (missing v2 fields) deserializes & validates cleanly
+        let v1_json = r#"{
+            "id": "Legacy Neon",
+            "name": "Legacy Neon",
+            "description": "v1 plugin",
+            "author": "Marco",
+            "paramLabel": "Strength",
+            "paramMin": 0.0,
+            "paramMax": 1.0,
+            "paramDefault": 0.5,
+            "kernelJs": "return [r, g, b, a];"
+        }"#;
+        let v1: UserPluginSpec = serde_json::from_str(v1_json).expect("v1 deserialize");
+        let norm_v1 = validate_and_normalize_plugin(v1).expect("v1 validate");
+        assert_eq!(norm_v1.id, "legacy-neon");
+        assert_eq!(norm_v1.kind, "pixel-kernel");
+        assert_eq!(norm_v1.sdk_version, 2);
+
+        // v2 Action Pipeline plugin validates cleanly
+        let v2_pipe_json = r#"{
+            "id": "editorial-glow",
+            "name": "Editorial Glow",
+            "sdkVersion": 2,
+            "kind": "action-pipeline",
+            "params": [
+                { "id": "exposure", "label": "Exposure", "paramType": "slider", "min": -2, "max": 2, "defaultValue": 0.3 }
+            ],
+            "steps": [
+                { "command": "layer.addFilter", "arguments": { "layerId": "$activeLayer", "operation": "gegl:exposure" } }
+            ]
+        }"#;
+        let v2_pipe: UserPluginSpec = serde_json::from_str(v2_pipe_json).expect("v2 deserialize");
+        assert!(validate_and_normalize_plugin(v2_pipe).is_ok());
+
+        // Rejects empty pipeline, unsupported SDK version, and prototype-pollution param IDs
+        let bad_param_json = r#"{
+            "id": "evil",
+            "name": "Evil",
+            "kind": "pixel-kernel",
+            "kernelJs": "return [r, g, b, a];",
+            "params": [{ "id": "__proto__", "label": "Bad", "paramType": "slider", "defaultValue": 1 }]
+        }"#;
+        let bad: UserPluginSpec = serde_json::from_str(bad_param_json).unwrap();
+        assert!(validate_and_normalize_plugin(bad).is_err());
+
+        let empty_pipe_json = r#"{
+            "id": "empty-pipe",
+            "name": "Empty",
+            "kind": "action-pipeline",
+            "steps": []
+        }"#;
+        let empty_pipe: UserPluginSpec = serde_json::from_str(empty_pipe_json).unwrap();
+        assert!(validate_and_normalize_plugin(empty_pipe).is_err());
     }
 }

@@ -7,7 +7,7 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 > [!WARNING]
 > **Super Experimental — Work in Progress:** NeuralChroma is still **very early and super experimental**. There will almost certainly be rough edges and bugs — keep backups of important files, report issues you hit, and expect frequent updates as I keep actively working on and refining it.
 
-> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 195-Entry A–Z Index):**
+> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 203-Entry A–Z Index):**
 > - **Live Website:** [https://themarco.github.io/NeuralChroma/](https://themarco.github.io/NeuralChroma/) (source in [`website/`](website/), auto-deployed via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml))
 > - **Live Web Manual:** [https://themarco.github.io/NeuralChroma/manual/](https://themarco.github.io/NeuralChroma/manual/)
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → NeuralChroma Complete Manual…`** inside NeuralChroma
@@ -43,7 +43,10 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Unified Studio Controls, Cost Transparency & Cancellation**: Consistent prompt/seed controls, upfront estimated/provider-stated cost badges + session spend readout, live progress bars, and 1-click local cancellation (plus remote cancellation on async job providers such as Scenario; synchronous remote requests without a provider cancel API may still finish or bill remotely).
   - **Multi-Provider Workflow Chaining**: Combine multiple cloud MCP providers and free local AI steps into reusable `.neuralchroma-chain.json` pipelines with automatic step-to-step image handoff.
   - **Non-Destructive Editable AI Layers (`✦ AI`)**: Every generated or inline-filled layer stores its reproducible recipe (provider, tool, prompt, seed, parameters, cost) so you can edit prompts, re-roll seeds, flip between reversible takes (`v1`/`v2`/`v3`), or copy the JSON recipe right from the Layer Inspector.
-- **Built-In Local MCP Server (`http://127.0.0.1:47321/mcp`)**: Let external AI agents (Claude, Codex, Cursor, custom scripts) inspect live scene graphs, take Set-of-Mark annotated screenshots, run GEGL filters, and compose layers programmatically with bearer token auth.
+- **Built-In Local MCP Server — Agent DX 2.0 (`--mcp-stdio` + `http://127.0.0.1:47321/mcp`)**:
+  - **Zero-Config 1-Click Client Setup**: Install into **Claude Desktop, Cursor, Windsurf, or Antigravity** with 1 click (or copy `claude mcp add` / `codex mcp add` commands). NeuralChroma's native `--mcp-stdio` bridge automatically discovers your active port and OS Keychain bearer token so configs never break across restarts or token rotations!
+  - **Persistent OS Keychain Token, Live Rotation & Auto-Start**: 256-bit bearer token persisted in your OS Keychain with 1-click live rotation and optional Auto-Start on Launch.
+  - **19 Typed Semantic & Power Tools + Live Resources + Workflow Prompts**: High-level tools (`neuralchroma_create_document`, `neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_describe_command`, `neuralchroma_export_preview`), human-friendly layer names/`"active"`/`"top"`/`"bottom"` targeting, single-turn `returnPreview: true`, `atomic: true` rollback on multi-step batches, 4 live MCP Resources (`neuralchroma://canvas/...`), and 5 built-in Prompts — all while strictly blocking arbitrary host filesystem reads/writes.
 - **Set-of-Mark Computer-Use Mode (`⇧⌘A`)**: High-contrast numbered bounding boxes over every canvas layer + `⌘K >` CLI Script Bar for deterministic agentic operation.
 - **Vision-LLM Art Director & Copilot (`⇧⌘P`)**: Supports OpenAI, Anthropic, Google Gemini, and local Ollama — sees your canvas, critiques lighting/composition, executes non-destructive GEGL plans, verifies pixel diffs, auto-names layers, and reverse-engineers color looks from reference photos.
 - **Local AI Superpowers (with Cross-Platform Graceful Degradation)**:
@@ -83,7 +86,12 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Live Smart-Object Perspective & Packaging Mockup Studio** + **Brand Kit & AI Style-Lock Drawer**.
   - **Animation & Motion Timeline** (Onion Skinning + Keyframe Motion → pure-Rust looping **GIF89a**).
   - **Photo Merge Studio** (32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, Auto Panorama Stitch) + **New from Clipboard (`⌥⌘V`)** + **Live Tether Watch Folder**.
-  - **Pro Creative FX Suite (10 Effects)** (Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Pixel Dither, CRT, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, Aerochrome) + **Custom JS Pixel-Kernel Plugin Sandbox**.
+  - **Adobe Creative Assets & Migration Hub (Pure Rust)**:
+  - **Swatches (`.aco`, `.ase`, `.gpl` — Read & Write)**: Import/export Photoshop, Adobe Swatch Exchange, and GIMP palettes (RGB, HSB, CMYK, CIE Lab, Grayscale) directly in the Color Picker and Migration Hub.
+  - **Lightroom / Camera Raw Presets (`.xmp` — Read & Write)**: Import single `.xmp` presets or entire preset folders (Exposure, Tone, Clarity, Dehaze, Vibrance, Temp/Tint, 24-slider HSL, Split Toning, Tone Curve) right inside Develop Studio, or export your grade as `.xmp`.
+  - **Full `.abr` v6+ Brushes (`8BIMsamp` + `8BIMdesc`)**, **`.grd` Gradients**, **`.pat` Seamless Patterns**, **`.asl` Layer Styles**, and **`.atn` Photoshop Actions → Macro Skills Compiler** (with step-by-step mapped/unsupported compatibility report).
+- **Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`)**:
+  - 10 built-in optical, retro, 3D, and artistic effects plus modern zero-compile, CSP-safe plugins (no unsafe 1990s `.8bf` native DLLs): multi-parameter **Pixel Kernel** AST shaders (`slider`/`toggle`/`color`/`select` → `params.<id>`) and declarative **Action Pipeline** automation plugins with 3 starter templates and `.ncplugin.json` import/export.
   - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Tap & Cask** (`Casks/neuralchroma.rb` — `brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma && brew install --cask themarco/neuralchroma/neuralchroma`).
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
@@ -142,7 +150,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.2.2-macos-arm64.dmg`, `NeuralChroma-1.2.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.3.0-macos-arm64.dmg`, `NeuralChroma-1.3.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 ---
 

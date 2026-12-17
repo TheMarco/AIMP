@@ -1,8 +1,8 @@
-# NeuralChroma — The Complete Manual (v1.2.2)
+# NeuralChroma — The Complete Manual (v1.3.0)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **18 Chapters · 27 Real High-Resolution Screenshots · 195 A–Z Master Index Entries**  
+> **18 Chapters · 27 Real High-Resolution Screenshots · 203 A–Z Master Index Entries**  
 > Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.
 
 ## Table of Contents
@@ -49,7 +49,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (127.0.0.1:47321/mcp), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -67,14 +67,15 @@
    - [Animation & Motion Timeline Studio (Onion Skinning + Pure-Rust GIF89a)](#animation-and-motion-timeline)
    - [Photo Merge Studio: 32-Bit HDR Bracket, Focus Stack & Auto Panorama](#photo-merge-hdr-focus-panorama)
    - [Instant New Document from Clipboard (⌥⌘V) & Tethered Camera Watch Folder](#clipboard-new-doc-and-tether) (`⌥⌘V`)
-17. **[Pro Creative FX Suite, Plugin Sandbox & Cross-Platform Releases](#plugins-creative-fx-and-ci)** — *10 built-in optical/retro/artistic effects, live custom JS pixel-kernel plugin sandbox, GitHub Actions multi-OS CI, and Homebrew Cask*
-   - [Pro Creative FX Suite (10 Effects) & Zero-Friction Plugin Sandbox](#pro-creative-fx-and-plugin-sandbox)
+17. **[Adobe Asset Migration, Plugin SDK 2.0, Creative FX & Releases](#plugins-creative-fx-and-ci)** — *Pure-Rust Photoshop/Lightroom asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern sandboxed Plugin SDK 2.0, 10 Pro FX, and multi-OS releases*
+   - [Adobe Creative Assets & Migration Hub (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)](#adobe-creative-assets-migration-hub)
+   - [Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0](#pro-creative-fx-and-plugin-sandbox)
    - [Cross-Platform GitHub Releases (macOS, Linux, Windows) & Homebrew Cask](#cross-platform-ci-and-homebrew)
 18. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-19. **[A–Z Master Index (195 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (203 Entries)](#a-z-master-index)**
 
 ---
 
@@ -649,30 +650,32 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (127.0.0.1:47321/mcp), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
-**Expose NeuralChroma itself as an authenticated local MCP server for Claude, Codex, Cursor, or Python scripts, record reusable Skills, and audit C2PA provenance.**
+**Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio or persistent Keychain HTTP, with 19 semantic tools, live Resources, and Prompts.**
 
-Open Filter → Agent Hub, Local MCP Server & Skills… to start NeuralChroma's built-in loopback HTTP MCP Server (`http://127.0.0.1:47321/mcp`) protected by a per-session Bearer Auth Token. External coding and multimodal agents can call `neuralchroma_scene_graph`, `neuralchroma_render_annotated` (returns Set-of-Mark PNG + legend), `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_semantic_mask`, and saved `skill_*` macros.
+Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your 256-bit Bearer token is persisted securely in your OS Keychain (and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.
 
-Switch to the Macro Skills tab to record any sequence of manual edits (`REC Skill`) and save it as a named, replayable Skill that also appears inside the AI Batch Folder Studio and MCP Server tool catalog.
+Zero-Token `--mcp-stdio` Bridge & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag automatically discovers your active port and persisted OS Keychain token, forwarding MCP JSON-RPC 2.0 over stdio without pasting secrets into config files.
 
-Switch to the C2PA Provenance tab to review an immutable edit ledger recording every human, Apple Vision, Vision-LLM, and external MCP action on your document, and export it as a structured JSON manifest for client transparency.
+19 Semantic & Power Tools + Resources & Prompts: Agents receive an automatic `initialize.instructions` quickstart cheat sheet, 11 high-level typed tools (`neuralchroma_create_document`, `neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_describe_command`, `neuralchroma_export_preview`), 8 inspection/batch/vision power tools (`neuralchroma_scene_graph`, `neuralchroma_render_annotated`, `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_vision_action`, `neuralchroma_semantic_mask`, `neuralchroma_list_commands`, `neuralchroma_provenance_report`), 4 live MCP Resources (`neuralchroma://canvas/scene-graph.json`, `preview.png`, `reference/commands.json`, `provenance.json`), and 5 workflow Prompts.
 
-![NeuralChroma Agent Hub dialog displaying running Local MCP Server status, endpoint URL, auth token, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub — Built-in Local MCP Server (127.0.0.1:47321/mcp), copyable Claude/Cursor/Codex JSON snippet, Macro Skill Recorder, and C2PA Provenance Ledger.*
+Human-Friendly Layer Targeting, Single-Turn Previews & Atomic Rollback: Every layer tool accepts exact `layerId`, case-insensitive layer names (e.g. `"Background"`), `"active"`, `"top"`, or `"bottom"`. Pass `"returnPreview": true` on any edit tool to inspect the resulting PNG in the same turn, or `"atomic": true` on `neuralchroma_batch_execute` to automatically roll back earlier steps if a later step fails. Arbitrary host filesystem read/write paths remain strictly sandboxed (images transfer safely via base64).
 
-**Connect Claude Desktop, Cursor, or Codex to NeuralChroma's Local MCP Server**
+Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
+
+![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
+*Agent Hub (Agent DX 2.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, 19 semantic & power MCP tools, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+
+**Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
 {
   "mcpServers": {
     "neuralchroma": {
-      "url": "http://127.0.0.1:47321/mcp",
-      "headers": {
-        "Authorization": "Bearer <COPY_TOKEN_FROM_AGENT_HUB>"
-      }
+      "command": "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop",
+      "args": ["--mcp-stdio"]
     }
   }
 }
@@ -923,34 +926,54 @@ Shooting tethered in a studio or generating assets into a local ComfyUI/Midjourn
 ---
 
 <a id="plugins-creative-fx-and-ci"></a>
-## Chapter 17: Pro Creative FX Suite, Plugin Sandbox & Cross-Platform Releases
+## Chapter 17: Adobe Asset Migration, Plugin SDK 2.0, Creative FX & Releases
 
-*10 built-in optical/retro/artistic effects, live custom JS pixel-kernel plugin sandbox, GitHub Actions multi-OS CI, and Homebrew Cask*
+*Pure-Rust Photoshop/Lightroom asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern sandboxed Plugin SDK 2.0, 10 Pro FX, and multi-OS releases*
+
+<a id="adobe-creative-assets-migration-hub"></a>
+### Adobe Creative Assets & Migration Hub (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)
+
+**Menu:** `File → Import Adobe Assets (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)…`
+
+**Bring your existing Photoshop & Lightroom creative library straight into NeuralChroma via pure-Rust parsers — zero Creative Cloud required.**
+
+Open File → Import Adobe Assets… (or search `Adobe` in `⌘K`) to open the 7-tab Adobe Creative Assets & Migration Hub powered by pure-Rust binary parsers with bounded depth and size limits:
+
+• Swatches (`.aco` v1/v2, `.ase`, `.gpl` — Read & Write): Import palettes across RGB, HSB, CMYK, CIE Lab, and Grayscale straight into the Color Picker, or export your saved NeuralChroma swatches as `.ase`, `.aco`, or `.gpl` directly from the Color Picker popover.
+
+• Lightroom / Camera Raw Presets (`.xmp` — Read & Write): Import individual `.xmp` presets or entire preset folders (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Clarity, Dehaze, Vibrance, Saturation, Temp/Tint, all 24 8-channel HSL sliders, Split Toning, and Tone Curve) directly inside Develop Studio — or export your current Develop Studio grade as a standard `.xmp` preset.
+
+• Photoshop Brushes (`.abr` v6+): Decodes both `8BIMsamp` raster brush tips and `8BIMdesc` brush dynamics metadata (diameter, spacing, hardness, angle, roundness, scatter, size/opacity jitter, plus synthesized round tips for computed brushes).
+
+• Gradients (`.grd`), Seamless Patterns (`.pat`), Layer Styles (`.asl`) & Actions (`.atn`): Import `.grd` stops directly into Gradient Fill or Develop Studio Gradient Map; stamp `.pat` seamless tiles onto canvas; map `.asl` Drop Shadow / Outer Glow / Stroke / Color Overlay into NeuralChroma's Layer Styles dialog; and compile `.atn` Photoshop Actions into replayable NeuralChroma Macro Skills with an honest step-by-step mapped vs. unsupported compatibility report.
 
 <a id="pro-creative-fx-and-plugin-sandbox"></a>
-### Pro Creative FX Suite (10 Effects) & Zero-Friction Plugin Sandbox
+### Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0
 
-**Menu:** `Filter → Pro Creative FX Suite & Custom Plugin Sandbox…`
+**Menu:** `Filter → Pro Creative FX Suite & Modern Plugin SDK 2.0…`
 
-**Apply cinema flares, chromatic aberration, VHS glitch, pixel dithering, CRT tubes, isometric 3D, watercolor, blueprints — or author custom plugins live.**
+**10 built-in optical/retro/artistic effects plus a modern CSP-safe .ncplugin.json SDK with typed UI parameters and declarative Action Pipelines (no risky legacy .8bf DLLs).**
 
-Open Filter → Pro Creative FX Suite & Custom Plugin Sandbox… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.
+Open Filter → Pro Creative FX Suite & Modern Plugin SDK 2.0… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.
 
-Switch to the Plugin Sandbox tab to write, preview live, save, and share custom `.neuralchroma-plugin.json` pixel-kernel filters (`(r, g, b, a, u, v, p) => [r, g, b, a]`) stored persistently in your NeuralChroma config directory — zero C compilation or restart required.
+Instead of executing unsafe 1990s native `.8bf` DLLs inside your editor process, NeuralChroma ships Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`) with two portable, zero-compile plugin kinds that run identically on macOS, Linux, and Windows:
 
-![NeuralChroma Pro Creative FX Suite dialog displaying all 10 built-in effects with Anamorphic Cinema Flare previewed live over the Iceland Pavilion.](images/27-creative-fx-plugins.jpg)
-*Pro Creative FX Suite & Custom Plugin Sandbox — Live preview of 10 built-in creative effects plus a live-reloading custom JS pixel-kernel plugin studio.*
+1. Pixel Kernel Plugins (CSP-Safe Pure-Math AST): Author live pixel shaders with multiple auto-generated typed UI controls (`slider`, `toggle`, `color`, `select`) exposed as `params.<id>` (plus `_r/_g/_b/_luma` channels for color pickers) alongside `r, g, b, a, u, v, p` and safe math helpers (`clamp`, `clamp01`, `mix`, `lerp`, `smoothstep`) — evaluated without `eval` or `new Function`.
 
-**Example Custom .neuralchroma-plugin.json Pixel Kernel**
+2. Action Pipeline Plugins (Declarative Protocol v1 Steps): Bundle reusable multi-step GEGL filter and layer automation pipelines with `{{paramId}}` live parameter bindings and `$activeLayer` targeting. Use Install `.ncplugin.json` / Export `.ncplugin.json` or start from the 3 built-in SDK 2.0 starter templates (Cinema Colorist, Duotone Print Lab, Editorial Glow Pipeline).
+
+![NeuralChroma Pro Creative FX Suite dialog displaying all 10 built-in effects and Plugin SDK 2.0.](images/27-creative-fx-plugins.jpg)
+*Pro Creative FX Suite & Modern Plugin SDK 2.0 — 10 built-in creative effects plus typed multi-parameter Pixel Kernel and Action Pipeline plugins (.ncplugin.json).*
+
+**Example Modern Plugin SDK 2.0 Multi-Param Kernel (params.<id>)**
 ```javascript
-// Inputs: r, g, b, a (0..255), u, v (0..1), p (slider 0..1)
-const boost = 1 + p * 0.85;
-return [
-  Math.min(255, r * boost + (1 - u) * p * 40),
-  Math.min(255, g * (1 + p * 0.2)),
-  Math.min(255, b * boost + u * p * 55),
-  a
-];
+// Two-ink Duotone Mapper (SDK 2.0 — CSP-safe pure-math AST, zero eval)
+const lum = clamp01((0.299 * r + 0.587 * g + 0.114 * b) / 255);
+const t = Math.pow(lum, 1 / Math.max(0.2, params.gamma));
+const dr = mix(params.darkInk_r, params.lightInk_r, t);
+const dg = mix(params.darkInk_g, params.lightInk_g, t);
+const db = mix(params.darkInk_b, params.lightInk_b, t);
+return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.mixAmt), a];
 ```
 
 <a id="cross-platform-ci-and-homebrew"></a>
@@ -965,7 +988,7 @@ macOS users can also install via the bundled Homebrew Tap & Cask definition (`Ca
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.2.2 && git push origin v1.2.2
+git tag v1.3.0 && git push origin v1.3.0
 
 # Install on macOS via Homebrew Tap & Cask
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
@@ -1045,7 +1068,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (195 Entries)
+## A–Z Master Index (203 Entries)
 
 ### #
 
@@ -1064,6 +1087,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[ACEScg / ACES Filmic Tone Mapping](#develop-studio-panels)** — Cinema wide-gamut ICC profile and HDR filmic compression
 - **[Add Alpha Channel (Enable Transparency)](#layer-types-and-photoshop-operations)** — Enable transparency on opaque raster layers
 - **[Adjustment Layers](#adjustment-layers-styles-and-live-filters)** — Non-destructive Curves, Levels, Hue/Sat, B&W, and Color Balance layers
+- **[Adobe Creative Assets & Migration Hub](#adobe-creative-assets-migration-hub)** — Pure-Rust importer for .aco, .ase, .gpl, .xmp, .abr v6+, .grd, .pat, .asl & .atn
 - **[Adobe RGB (1998) Profile](#color-modes-bit-depths-and-profiles)** — Wide-gamut print & photography working color space
 - **[Aerochrome Infrared Film FX](#pro-creative-fx-and-plugin-sandbox)** — Infrared false-color crimson foliage & deep cobalt sky look
 - **[Agent Hub (Local MCP Server & Skills)](#built-in-local-mcp-server)** — Start 127.0.0.1:47321/mcp, manage Macro Skills & C2PA Provenance
@@ -1197,11 +1221,13 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Layer Styles (fx)](#adjustment-layers-styles-and-live-filters)** — Stroke, Drop Shadow, Glow, Bevel, Color & Gradient Overlay
 - **[Layer via Copy / Cut](#layer-types-and-photoshop-operations)** (`⌘J / ⇧⌘J`) — Duplicate layer or lift active selection onto a new layer
 - **[Lift Subject / Remove Background](#neural-select-and-refine-edge)** — One-click local neural foreground subject cutout mask
+- **[Lightroom & Camera Raw .xmp Presets](#adobe-creative-assets-migration-hub)** — Import single .xmp or preset folders & export grades from Develop Studio
 - **[Linked Smart Assets (Retained Transform)](#drag-and-drop-and-recovery)** — Place external files retaining non-destructive original resolution
 - **[Linux & Windows Compatibility](#portrait-retouch-and-cross-platform-matrix)** — Pure-Rust, Tesseract, and Vision-LLM automatic fallbacks
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
 - **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
+- **[Local MCP Server — Agent DX 2.0 (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, 19 semantic tools, Resources & Prompts
 - **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive NeuralChroma
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
@@ -1215,6 +1241,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Mesh Gradient Studio (Organic Aura Orbs)](#mesh-gradient-and-halftone-studio)** — Interactive draggable color orbs with anti-banding film grain
 - **[Mesh Warp & Perspective Transform](#liquify-mesh-warp-and-depth-studio)** — 4-corner perspective pinning and multi-node Bézier surface warping
 - **[ML Auto-Enhance](#portrait-retouch-and-cross-platform-matrix)** — One-click tonal & white-balance enhancement (CoreImage / Rust)
+- **[Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json)](#pro-creative-fx-and-plugin-sandbox)** — Multi-parameter typed pixel kernels (CSP-safe AST) & declarative Action Pipelines
 - **[Move & Direct Transform Tool](#universal-move-and-smart-guides)** (`V`) — Hover outlines, resize/rotate handles, and explicit targeting modes
 ### N
 
@@ -1233,8 +1260,11 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 
 - **[PatchMatch Offline Inpainting](#content-aware-fill-offline)** (`⇧⌫`) — Multi-scale pure-Rust texture synthesis for Content-Aware Fill
 - **[Pen / Vector Path Tool](#brush-retouch-and-vector-tools)** (`P`) — Place anchor paths and convert paths cleanly into selections
+- **[Persistent Keychain MCP Token & Live Rotation](#built-in-local-mcp-server)** — Survives app restarts with instant Rotate Token and Auto-Start toggle
 - **[Photo Merge Studio](#photo-merge-hdr-focus-panorama)** — Unified HDR Bracket Fusion, Macro Focus Stack & Panorama Stitch
 - **[Photoshop → NeuralChroma Migration Table](#photoshop-and-gimp-rosetta-stone)** — Exact mapping of Photoshop features and shortcuts inside NeuralChroma
+- **[Photoshop Actions (.atn) → Macro Skills Compiler](#adobe-creative-assets-migration-hub)** — Compile .atn actions into native Macro Skills with step compatibility report
+- **[Photoshop Brushes (.abr v6+ Dynamics)](#adobe-creative-assets-migration-hub)** — Decode 8BIMsamp tips and 8BIMdesc spacing/hardness/angle/scatter metadata
 - **[Portrait Retouch Studio](#portrait-retouch-and-cross-platform-matrix)** — Edge-preserving skin smoothing, eye catchlights, and lip vibrance
 - **[Print & PDF Export](#save-vs-export-and-pro-formats)** (`⌘P`) — Native print sheet rendering and PDF output
 - **[Pro Creative FX Suite (10 Effects)](#pro-creative-fx-and-plugin-sandbox)** — 10 built-in optical, retro, 3D, and artistic creative effects
@@ -1262,6 +1292,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Stabilizer (Brush Ink Smoothing)](#krita-engine-symmetry-and-abr)** — 0%–92% weighted stroke smoothing for clean linework
 - **[Super Resolution (2× / 4× Upscale)](#portrait-retouch-and-cross-platform-matrix)** — Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen
 - **[SVG True Vector Export](#bezier-vector-pathfinder-svg)** — Download clean standalone .svg vector paths from Boolean Pathfinder
+- **[Swatches (.aco / .ase / .gpl Read & Write)](#adobe-creative-assets-migration-hub)** — Import and export Photoshop/Adobe/GIMP color swatch palettes
 ### T
 
 - **[TAC % (Total Area Coverage Heatmap)](#cmyk-plates-and-tac-heatmap)** — Prepress ink density checker preventing muddy offset prints

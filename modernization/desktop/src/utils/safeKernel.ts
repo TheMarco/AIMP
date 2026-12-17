@@ -10,6 +10,7 @@ export interface KernelVars {
   u: number;
   v: number;
   p: number;
+  params?: Record<string, number>;
 }
 
 type TokenKind =
@@ -27,6 +28,7 @@ interface Token {
 type Expr =
   | { type: "num"; value: number }
   | { type: "var"; name: string }
+  | { type: "param"; name: string }
   | { type: "unary"; op: string; arg: Expr }
   | { type: "binary"; op: string; left: Expr; right: Expr }
   | { type: "ternary"; cond: Expr; whenTrue: Expr; whenFalse: Expr }
@@ -65,12 +67,23 @@ const MATH_FNS: Record<string, (...args: number[]) => number> = {
   trunc: Math.trunc,
   hypot: Math.hypot,
   clamp: (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x)),
+  clamp01: (x: number) => Math.max(0, Math.min(1, x)),
   mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  lerp: (a: number, b: number, t: number) => a + (b - a) * t,
   smoothstep: (e0: number, e1: number, x: number) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0 || 1)));
     return t * t * (3 - 2 * t);
   },
 };
+
+const FORBIDDEN_PARAM_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+]);
 
 const MATH_CONSTS: Record<string, number> = {
   PI: Math.PI,
@@ -177,6 +190,9 @@ class Parser {
       if (this.peek().kind === "id" && (this.peek().value === "const" || this.peek().value === "let" || this.peek().value === "var")) {
         this.next();
         const id = this.expect("id").value;
+        if (FORBIDDEN_PARAM_KEYS.has(id)) {
+          throw new Error(`Disallowed variable name '${id}'`);
+        }
         this.expect("op", "=");
         const expr = this.parseTernary();
         if (this.peek().kind === "punct" && this.peek().value === ";") this.next();
@@ -192,6 +208,9 @@ class Parser {
       }
       if (this.peek().kind === "id" && this.peek(1).kind === "op" && this.peek(1).value === "=") {
         const id = this.next().value;
+        if (FORBIDDEN_PARAM_KEYS.has(id)) {
+          throw new Error(`Disallowed variable name '${id}'`);
+        }
         this.next();
         const expr = this.parseTernary();
         if (this.peek().kind === "punct" && this.peek().value === ";") this.next();
@@ -321,6 +340,14 @@ class Parser {
     }
     if (t.kind === "id") {
       this.next();
+      if (t.value === "params" && this.peek().kind === "punct" && this.peek().value === ".") {
+        this.next();
+        const prop = this.expect("id").value;
+        if (FORBIDDEN_PARAM_KEYS.has(prop)) {
+          throw new Error(`Disallowed parameter identifier '${prop}'`);
+        }
+        return { type: "param", name: prop };
+      }
       if (t.value === "Math" && this.peek().kind === "punct" && this.peek().value === ".") {
         this.next();
         const prop = this.expect("id").value;
@@ -361,7 +388,11 @@ class Parser {
   }
 }
 
-function evalExpr(expr: Expr, env: Record<string, number>): number | number[] {
+function evalExpr(
+  expr: Expr,
+  env: Record<string, number>,
+  params: Record<string, number>
+): number | number[] {
   switch (expr.type) {
     case "num":
       return expr.value;
@@ -371,23 +402,33 @@ function evalExpr(expr: Expr, env: Record<string, number>): number | number[] {
       }
       return env[expr.name];
     }
+    case "param": {
+      if (FORBIDDEN_PARAM_KEYS.has(expr.name)) {
+        throw new Error(`Disallowed parameter identifier '${expr.name}'`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(params, expr.name)) {
+        return 0;
+      }
+      const v = Number(params[expr.name]);
+      return Number.isFinite(v) ? v : 0;
+    }
     case "unary": {
-      const v = Number(evalExpr(expr.arg, env));
+      const v = Number(evalExpr(expr.arg, env, params));
       if (expr.op === "-") return -v;
       if (expr.op === "+") return +v;
       return v ? 0 : 1;
     }
     case "binary": {
       if (expr.op === "&&") {
-        const l = Number(evalExpr(expr.left, env));
-        return l ? Number(evalExpr(expr.right, env)) : 0;
+        const l = Number(evalExpr(expr.left, env, params));
+        return l ? Number(evalExpr(expr.right, env, params)) : 0;
       }
       if (expr.op === "||") {
-        const l = Number(evalExpr(expr.left, env));
-        return l ? l : Number(evalExpr(expr.right, env));
+        const l = Number(evalExpr(expr.left, env, params));
+        return l ? l : Number(evalExpr(expr.right, env, params));
       }
-      const l = Number(evalExpr(expr.left, env));
-      const r = Number(evalExpr(expr.right, env));
+      const l = Number(evalExpr(expr.left, env, params));
+      const r = Number(evalExpr(expr.right, env, params));
       switch (expr.op) {
         case "+": return l + r;
         case "-": return l - r;
@@ -407,16 +448,16 @@ function evalExpr(expr: Expr, env: Record<string, number>): number | number[] {
       }
     }
     case "ternary": {
-      const c = Number(evalExpr(expr.cond, env));
-      return c ? evalExpr(expr.whenTrue, env) : evalExpr(expr.whenFalse, env);
+      const c = Number(evalExpr(expr.cond, env, params));
+      return c ? evalExpr(expr.whenTrue, env, params) : evalExpr(expr.whenFalse, env, params);
     }
     case "call": {
       const fn = MATH_FNS[expr.fn];
-      const args = expr.args.map((a) => Number(evalExpr(a, env)));
+      const args = expr.args.map((a) => Number(evalExpr(a, env, params)));
       return fn(...args);
     }
     case "array":
-      return expr.items.map((item) => Number(evalExpr(item, env)));
+      return expr.items.map((item) => Number(evalExpr(item, env, params)));
   }
 }
 
@@ -434,12 +475,16 @@ export function compilePixelKernel(source: string): CompiledPixelKernel {
         v: vars.v,
         p: vars.p,
       };
+      const params = vars.params ?? {};
       for (const stmt of stmts) {
         if (stmt.kind === "assign" && stmt.name) {
-          const val = evalExpr(stmt.expr, env);
+          if (FORBIDDEN_PARAM_KEYS.has(stmt.name)) {
+            throw new Error(`Disallowed variable name '${stmt.name}'`);
+          }
+          const val = evalExpr(stmt.expr, env, params);
           env[stmt.name] = Array.isArray(val) ? (val[0] ?? 0) : val;
         } else if (stmt.kind === "return") {
-          const out = evalExpr(stmt.expr, env);
+          const out = evalExpr(stmt.expr, env, params);
           if (!Array.isArray(out) || out.length < 3) {
             throw new Error("Kernel must return an array [r, g, b, a]");
           }

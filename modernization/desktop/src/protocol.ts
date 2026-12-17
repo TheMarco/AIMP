@@ -531,6 +531,7 @@ export interface WorkspacePrefs {
   density?: UiDensity;
   layoutLocked?: boolean;
   autoExpandLayer?: boolean;
+  autoStartAgentMcp?: boolean;
   inspectorWidth: number;
   propertiesSplitPct: number;
   recentEnabled: boolean;
@@ -1390,7 +1391,14 @@ export interface AbrBrushTip {
   name: string;
   width: number;
   height: number;
+  diameter?: number;
   spacing: number;
+  hardness?: number;
+  angle?: number;
+  roundness?: number;
+  scatter?: number;
+  sizeJitter?: number;
+  opacityJitter?: number;
   dataUrl: string;
 }
 
@@ -1561,9 +1569,19 @@ export interface AgentServerStatus {
   endpoint: string;
   port: number;
   authToken: string;
+  tokenPersisted?: boolean;
+  binaryPath?: string;
   requestCount: number;
   skillCount: number;
   activeDocument?: string | null;
+  activeLayerId?: string | null;
+}
+
+export interface McpClientInstallResult {
+  client: string;
+  transport: string;
+  configPath: string;
+  message: string;
 }
 
 export async function agentServerStart(port?: number): Promise<AgentServerStatus> {
@@ -1574,15 +1592,27 @@ export async function agentServerStop(): Promise<AgentServerStatus> {
   return invoke<AgentServerStatus>("agent_server_stop");
 }
 
+export async function agentServerRotateToken(): Promise<AgentServerStatus> {
+  return invoke<AgentServerStatus>("agent_server_rotate_token");
+}
+
+export async function agentInstallMcpClient(
+  client: "claude-desktop" | "cursor" | "windsurf" | "antigravity",
+  transport: "stdio" | "http" = "stdio"
+): Promise<McpClientInstallResult> {
+  return invoke<McpClientInstallResult>("agent_install_mcp_client", { client, transport });
+}
+
 export async function agentServerStatus(): Promise<AgentServerStatus> {
   return invoke<AgentServerStatus>("agent_server_status");
 }
 
 export async function agentSetActiveDoc(
   document: string | null,
-  incarnation: number | null
+  incarnation: number | null,
+  layerId?: string | null
 ): Promise<void> {
-  return invoke("agent_set_active_doc", { document, incarnation });
+  return invoke("agent_set_active_doc", { document, incarnation, layerId: layerId ?? null });
 }
 
 export async function agentListSkills(): Promise<SavedAgentSkill[]> {
@@ -1912,16 +1942,38 @@ export async function tetherPollFolder(
   return invoke<string[]>("tether_poll_folder", { folderPath, knownFiles });
 }
 
+export type PluginKind = "pixel-kernel" | "action-pipeline" | "preset-pack";
+export type PluginParamType = "slider" | "toggle" | "color" | "select";
+
+export interface PluginParamSpec {
+  id: string;
+  label: string;
+  paramType: PluginParamType;
+  min?: number;
+  max?: number;
+  step?: number;
+  defaultValue: number | boolean | string;
+  options?: string[];
+}
+
 export interface UserPluginSpec {
   id: string;
   name: string;
   description: string;
   author: string;
+  sdkVersion?: number;
+  kind?: PluginKind;
+  version?: string;
+  category?: string;
+  permissions?: string[];
+  params?: PluginParamSpec[];
   paramLabel: string;
   paramMin: number;
   paramMax: number;
   paramDefault: number;
   kernelJs: string;
+  steps?: RecordedSkillStep[];
+  presets?: unknown;
 }
 
 export async function pluginsList(): Promise<UserPluginSpec[]> {
@@ -1932,6 +1984,152 @@ export async function pluginsSave(plugin: UserPluginSpec): Promise<UserPluginSpe
   return invoke<UserPluginSpec[]>("plugins_save", { plugin });
 }
 
+export async function pluginsImportFile(path: string): Promise<UserPluginSpec[]> {
+  return invoke<UserPluginSpec[]>("plugins_import_file", { path });
+}
+
+export async function pluginsExportFile(
+  destPath: string,
+  plugin: UserPluginSpec
+): Promise<string> {
+  return invoke<string>("plugins_export_file", { destPath, plugin });
+}
+
 export async function pluginsDelete(id: string): Promise<UserPluginSpec[]> {
   return invoke<UserPluginSpec[]>("plugins_delete", { id });
+}
+
+// --- v1.3.0 Adobe Ecosystem & Migration Parsers (.aco/.ase/.gpl/.xmp/.abr/.grd/.pat/.asl/.atn) ---
+
+export interface ImportedSwatch {
+  name: string;
+  hex: string;
+  group?: string | null;
+  space: string;
+}
+
+export interface ImportedSwatchPalette {
+  name: string;
+  format: string;
+  swatches: ImportedSwatch[];
+}
+
+export interface XmpHslBand {
+  h: number;
+  s: number;
+  l: number;
+}
+
+export interface ImportedXmpPreset {
+  name: string;
+  sourcePath?: string | null;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  clarity: number;
+  dehaze: number;
+  vibrance: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  hsl: Record<string, XmpHslBand>;
+  splitShadowHex: string;
+  splitHighHex: string;
+  splitStrength: number;
+  toneCurve: Array<[number, number]>;
+  matchedFields: number;
+}
+
+export interface ImportedGradientStop {
+  hex: string;
+  position: number;
+  midpoint: number;
+}
+
+export interface ImportedGradientOpacityStop {
+  opacity: number;
+  position: number;
+  midpoint: number;
+}
+
+export interface ImportedGradient {
+  name: string;
+  stops: ImportedGradientStop[];
+  opacityStops: ImportedGradientOpacityStop[];
+}
+
+export interface ImportedPattern {
+  name: string;
+  id: string;
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+export interface ImportedLayerStyle {
+  name: string;
+  styles: LayerStylesConfig;
+  mappedEffects: string[];
+}
+
+export interface CompiledActionStepReport {
+  index: number;
+  psEvent: string;
+  psName: string;
+  mapped: boolean;
+  command?: string | null;
+  note: string;
+}
+
+export interface CompiledPhotoshopAction {
+  setName: string;
+  name: string;
+  skill: SavedAgentSkill;
+  totalSteps: number;
+  mappedSteps: number;
+  unsupportedSteps: number;
+  report: CompiledActionStepReport[];
+}
+
+export async function importAdobeSwatches(path: string): Promise<ImportedSwatchPalette> {
+  return invoke<ImportedSwatchPalette>("import_adobe_swatches", { path });
+}
+
+export async function exportAdobeSwatches(params: {
+  destPath: string;
+  name: string;
+  format: "aco" | "ase" | "gpl";
+  swatches: ImportedSwatch[];
+}): Promise<number> {
+  return invoke<number>("export_adobe_swatches", params);
+}
+
+export async function importXmpPresets(path: string): Promise<ImportedXmpPreset[]> {
+  return invoke<ImportedXmpPreset[]>("import_xmp_presets", { path });
+}
+
+export async function exportXmpPreset(
+  destPath: string,
+  preset: ImportedXmpPreset
+): Promise<number> {
+  return invoke<number>("export_xmp_preset", { destPath, preset });
+}
+
+export async function importAdobeGradients(path: string): Promise<ImportedGradient[]> {
+  return invoke<ImportedGradient[]>("import_adobe_gradients", { path });
+}
+
+export async function importAdobePatterns(path: string): Promise<ImportedPattern[]> {
+  return invoke<ImportedPattern[]>("import_adobe_patterns", { path });
+}
+
+export async function importAdobeStyles(path: string): Promise<ImportedLayerStyle[]> {
+  return invoke<ImportedLayerStyle[]>("import_adobe_styles", { path });
+}
+
+export async function importAdobeActions(path: string): Promise<CompiledPhotoshopAction[]> {
+  return invoke<CompiledPhotoshopAction[]>("import_adobe_actions", { path });
 }

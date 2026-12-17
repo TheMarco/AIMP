@@ -198,29 +198,45 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
   {
     id: "plugins-creative-fx-and-ci",
     number: 17,
-    title: "Pro Creative FX Suite, Plugin Sandbox & Cross-Platform Releases",
-    subtitle: "10 built-in optical/retro/artistic effects, live custom JS pixel-kernel plugin sandbox, GitHub Actions multi-OS CI, and Homebrew Cask",
+    title: "Adobe Asset Migration, Plugin SDK 2.0, Creative FX & Releases",
+    subtitle: "Pure-Rust Photoshop/Lightroom asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern sandboxed Plugin SDK 2.0, 10 Pro FX, and multi-OS releases",
     badge: "Ecosystem",
     sections: [
       {
-        id: "pro-creative-fx-and-plugin-sandbox",
-        title: "Pro Creative FX Suite (10 Effects) & Zero-Friction Plugin Sandbox",
-        summary: "Apply cinema flares, chromatic aberration, VHS glitch, pixel dithering, CRT tubes, isometric 3D, watercolor, blueprints — or author custom plugins live.",
-        menuPath: "Filter → Pro Creative FX Suite & Custom Plugin Sandbox…",
-        keywords: ["creative fx", "plugins", "plugin sandbox", "anamorphic", "lens flare", "chromatic aberration", "vhs", "glitch", "pixel art", "bayer dither", "crt", "isometric", "watercolor", "blueprint", "kaleidoscope", "aerochrome"],
+        id: "adobe-creative-assets-migration-hub",
+        title: "Adobe Creative Assets & Migration Hub (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)",
+        summary: "Bring your existing Photoshop & Lightroom creative library straight into NeuralChroma via pure-Rust parsers — zero Creative Cloud required.",
+        menuPath: "File → Import Adobe Assets (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)…",
+        keywords: ["adobe", "photoshop", "lightroom", "migration", "aco", "ase", "gpl", "swatches", "xmp", "presets", "abr", "brushes", "grd", "gradients", "pat", "patterns", "asl", "layer styles", "atn", "actions"],
         paragraphs: [
-          "Open Filter → Pro Creative FX Suite & Custom Plugin Sandbox… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.",
-          "Switch to the Plugin Sandbox tab to write, preview live, save, and share custom `.neuralchroma-plugin.json` pixel-kernel filters (`(r, g, b, a, u, v, p) => [r, g, b, a]`) stored persistently in your NeuralChroma config directory — zero C compilation or restart required."
+          "Open File → Import Adobe Assets… (or search `Adobe` in `⌘K`) to open the 7-tab Adobe Creative Assets & Migration Hub powered by pure-Rust binary parsers with bounded depth and size limits:",
+          "• Swatches (`.aco` v1/v2, `.ase`, `.gpl` — Read & Write): Import palettes across RGB, HSB, CMYK, CIE Lab, and Grayscale straight into the Color Picker, or export your saved NeuralChroma swatches as `.ase`, `.aco`, or `.gpl` directly from the Color Picker popover.",
+          "• Lightroom / Camera Raw Presets (`.xmp` — Read & Write): Import individual `.xmp` presets or entire preset folders (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Clarity, Dehaze, Vibrance, Saturation, Temp/Tint, all 24 8-channel HSL sliders, Split Toning, and Tone Curve) directly inside Develop Studio — or export your current Develop Studio grade as a standard `.xmp` preset.",
+          "• Photoshop Brushes (`.abr` v6+): Decodes both `8BIMsamp` raster brush tips and `8BIMdesc` brush dynamics metadata (diameter, spacing, hardness, angle, roundness, scatter, size/opacity jitter, plus synthesized round tips for computed brushes).",
+          "• Gradients (`.grd`), Seamless Patterns (`.pat`), Layer Styles (`.asl`) & Actions (`.atn`): Import `.grd` stops directly into Gradient Fill or Develop Studio Gradient Map; stamp `.pat` seamless tiles onto canvas; map `.asl` Drop Shadow / Outer Glow / Stroke / Color Overlay into NeuralChroma's Layer Styles dialog; and compile `.atn` Photoshop Actions into replayable NeuralChroma Macro Skills with an honest step-by-step mapped vs. unsupported compatibility report."
+        ]
+      },
+      {
+        id: "pro-creative-fx-and-plugin-sandbox",
+        title: "Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0",
+        summary: "10 built-in optical/retro/artistic effects plus a modern CSP-safe .ncplugin.json SDK with typed UI parameters and declarative Action Pipelines (no risky legacy .8bf DLLs).",
+        menuPath: "Filter → Pro Creative FX Suite & Modern Plugin SDK 2.0…",
+        keywords: ["creative fx", "plugins", "plugin sdk", "ncplugin", "plugin sandbox", "action pipeline", "pixel kernel", "anamorphic", "lens flare", "chromatic aberration", "vhs", "glitch", "pixel art", "bayer dither", "crt", "isometric", "watercolor", "blueprint", "kaleidoscope", "aerochrome"],
+        paragraphs: [
+          "Open Filter → Pro Creative FX Suite & Modern Plugin SDK 2.0… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.",
+          "Instead of executing unsafe 1990s native `.8bf` DLLs inside your editor process, NeuralChroma ships Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`) with two portable, zero-compile plugin kinds that run identically on macOS, Linux, and Windows:",
+          "1. Pixel Kernel Plugins (CSP-Safe Pure-Math AST): Author live pixel shaders with multiple auto-generated typed UI controls (`slider`, `toggle`, `color`, `select`) exposed as `params.<id>` (plus `_r/_g/_b/_luma` channels for color pickers) alongside `r, g, b, a, u, v, p` and safe math helpers (`clamp`, `clamp01`, `mix`, `lerp`, `smoothstep`) — evaluated without `eval` or `new Function`.",
+          "2. Action Pipeline Plugins (Declarative Protocol v1 Steps): Bundle reusable multi-step GEGL filter and layer automation pipelines with `{{paramId}}` live parameter bindings and `$activeLayer` targeting. Use Install `.ncplugin.json` / Export `.ncplugin.json` or start from the 3 built-in SDK 2.0 starter templates (Cinema Colorist, Duotone Print Lab, Editorial Glow Pipeline)."
         ],
         figure: {
           image: "27-creative-fx-plugins",
-          caption: "Pro Creative FX Suite & Custom Plugin Sandbox — Live preview of 10 built-in creative effects plus a live-reloading custom JS pixel-kernel plugin studio.",
-          alt: "NeuralChroma Pro Creative FX Suite dialog displaying all 10 built-in effects with Anamorphic Cinema Flare previewed live over the Iceland Pavilion."
+          caption: "Pro Creative FX Suite & Modern Plugin SDK 2.0 — 10 built-in creative effects plus typed multi-parameter Pixel Kernel and Action Pipeline plugins (.ncplugin.json).",
+          alt: "NeuralChroma Pro Creative FX Suite dialog displaying all 10 built-in effects and Plugin SDK 2.0."
         },
         codeBlock: {
-          title: "Example Custom .neuralchroma-plugin.json Pixel Kernel",
+          title: "Example Modern Plugin SDK 2.0 Multi-Param Kernel (params.<id>)",
           lang: "javascript",
-          code: "// Inputs: r, g, b, a (0..255), u, v (0..1), p (slider 0..1)\nconst boost = 1 + p * 0.85;\nreturn [\n  Math.min(255, r * boost + (1 - u) * p * 40),\n  Math.min(255, g * (1 + p * 0.2)),\n  Math.min(255, b * boost + u * p * 55),\n  a\n];"
+          code: "// Two-ink Duotone Mapper (SDK 2.0 — CSP-safe pure-math AST, zero eval)\nconst lum = clamp01((0.299 * r + 0.587 * g + 0.114 * b) / 255);\nconst t = Math.pow(lum, 1 / Math.max(0.2, params.gamma));\nconst dr = mix(params.darkInk_r, params.lightInk_r, t);\nconst dg = mix(params.darkInk_g, params.lightInk_g, t);\nconst db = mix(params.darkInk_b, params.lightInk_b, t);\nreturn [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.mixAmt), a];"
         }
       },
       {
@@ -235,7 +251,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         codeBlock: {
           title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",
           lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.2.2 && git push origin v1.2.2\n\n# Install on macOS via Homebrew Tap & Cask\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
+          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.3.0 && git push origin v1.3.0\n\n# Install on macOS via Homebrew Tap & Cask\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
         }
       }
     ]
