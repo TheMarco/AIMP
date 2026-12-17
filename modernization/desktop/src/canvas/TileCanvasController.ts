@@ -172,6 +172,7 @@ export interface CanvasCallbacks {
     mode?: SelectionMode
   ) => Promise<void>;
   onWandSelect: (x: number, y: number, mode?: SelectionMode) => Promise<void>;
+  onClearSelection?: () => Promise<void>;
   onPlaceText: (x: number, y: number) => Promise<void>;
   onSampleColor: (x: number, y: number) => Promise<void>;
   onCropRectChange: (rect: CropRect | null) => void;
@@ -424,6 +425,13 @@ export class TileCanvasController {
   private brushSize = 24;
   private spaceHeld = false;
   private selectionRect: { x: number; y: number; width: number; height: number } | null = null;
+  private selectionShape:
+    | { kind: "rect" }
+    | { kind: "ellipse"; x: number; y: number; width: number; height: number }
+    | { kind: "polygon"; points: Array<{ x: number; y: number }> }
+    | null = null;
+  private antsOffset = 0;
+  private antsTimer: number | null = null;
   private isRectSelecting = false;
   private rectSelectPointerId: number | null = null;
   private rectStartDocX = 0;
@@ -565,6 +573,10 @@ export class TileCanvasController {
 
   public destroy(): void {
     this.destroyed = true;
+    if (this.antsTimer !== null) {
+      window.clearInterval(this.antsTimer);
+      this.antsTimer = null;
+    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -605,7 +617,70 @@ export class TileCanvasController {
     rect: { x: number; y: number; width: number; height: number } | null
   ): void {
     this.selectionRect = rect;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      this.selectionShape = null;
+    } else if (this.selectionShape?.kind === "ellipse") {
+      const sh = this.selectionShape;
+      if (
+        Math.abs(sh.x - rect.x) > 4 ||
+        Math.abs(sh.y - rect.y) > 4 ||
+        Math.abs(sh.width - rect.width) > 4 ||
+        Math.abs(sh.height - rect.height) > 4
+      ) {
+        this.selectionShape = { kind: "rect" };
+      }
+    } else if (this.selectionShape?.kind === "polygon") {
+      const pts = this.selectionShape.points;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      if (
+        Math.abs(minX - rect.x) > 6 ||
+        Math.abs(minY - rect.y) > 6 ||
+        Math.abs(maxX - minX - rect.width) > 6 ||
+        Math.abs(maxY - minY - rect.height) > 6
+      ) {
+        this.selectionShape = { kind: "rect" };
+      }
+    } else {
+      this.selectionShape = { kind: "rect" };
+    }
+    this.syncAntsTimer();
     this.scheduleDraw();
+  }
+
+  private syncAntsTimer(): void {
+    const hasActiveSel =
+      Boolean(this.selectionRect && this.selectionRect.width > 0 && this.selectionRect.height > 0);
+    const hasDraftSel =
+      this.isRectSelecting || this.isLassoSelecting || this.polyLassoPoints.length > 0;
+    const needsAnts = !this.destroyed && !this.agentMode && (hasActiveSel || hasDraftSel);
+    if (needsAnts && this.antsTimer === null) {
+      this.antsTimer = window.setInterval(() => {
+        if (this.destroyed || this.agentMode) return;
+        this.antsOffset = (this.antsOffset + 1) % 8;
+        this.scheduleDraw();
+      }, 75);
+    } else if (!needsAnts && this.antsTimer !== null) {
+      window.clearInterval(this.antsTimer);
+      this.antsTimer = null;
+    }
+  }
+
+  private clearActiveSelection(): void {
+    if (!this.selectionRect) return;
+    this.selectionRect = null;
+    this.selectionShape = null;
+    this.syncAntsTimer();
+    this.scheduleDraw();
+    void this.callbacks.onClearSelection?.();
   }
 
   public setBrushSize(size: number): void {
@@ -702,6 +777,7 @@ export class TileCanvasController {
 
   public setAgentMode(enabled: boolean): void {
     this.agentMode = enabled;
+    this.syncAntsTimer();
     this.scheduleDraw();
   }
 
@@ -747,6 +823,7 @@ export class TileCanvasController {
     if (this.polyLassoPoints.length < 3) {
       this.polyLassoPoints = [];
       this.polyLassoCursor = null;
+      this.syncAntsTimer();
       this.scheduleDraw();
       return false;
     }
@@ -757,6 +834,8 @@ export class TileCanvasController {
     const mode = this.activeSelectionOp;
     this.polyLassoPoints = [];
     this.polyLassoCursor = null;
+    this.selectionShape = mode === "replace" ? { kind: "polygon", points: pts } : { kind: "rect" };
+    this.syncAntsTimer();
     this.scheduleDraw();
     void this.callbacks.onLassoSelect?.(pts, mode);
     return true;
@@ -907,6 +986,7 @@ export class TileCanvasController {
       canceled = true;
     }
     if (canceled) {
+      this.syncAntsTimer();
       this.updateCursorStyle();
       this.scheduleDraw();
     }
@@ -916,6 +996,16 @@ export class TileCanvasController {
   private pointInSelection(docX: number, docY: number): boolean {
     if (!this.selectionRect || this.selectionRect.width <= 0 || this.selectionRect.height <= 0) {
       return false;
+    }
+    if (this.selectionShape?.kind === "ellipse") {
+      const sh = this.selectionShape;
+      const rx = Math.max(0.5, sh.width * 0.5);
+      const ry = Math.max(0.5, sh.height * 0.5);
+      const cx = sh.x + rx;
+      const cy = sh.y + ry;
+      const nx = (docX - cx) / rx;
+      const ny = (docY - cy) / ry;
+      return nx * nx + ny * ny <= 1.0;
     }
     return (
       docX >= this.selectionRect.x &&
@@ -1496,6 +1586,9 @@ export class TileCanvasController {
           this.activeLayerBounds = null;
           this.hoveredLayer = null;
           this.callbacks.onClearLayerSelection?.();
+          if (this.selectionRect) {
+            this.clearActiveSelection();
+          }
           this.scheduleDraw();
           return;
         }
@@ -1504,6 +1597,9 @@ export class TileCanvasController {
         this.activeLayerBounds = null;
         this.hoveredLayer = null;
         this.callbacks.onClearLayerSelection?.();
+        if (this.selectionRect) {
+          this.clearActiveSelection();
+        }
         this.scheduleDraw();
         return;
       }
@@ -1587,6 +1683,7 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
+      this.syncAntsTimer();
       this.scheduleDraw();
       return;
     }
@@ -1603,6 +1700,7 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
+      this.syncAntsTimer();
       this.scheduleDraw();
       return;
     }
@@ -1612,6 +1710,18 @@ export class TileCanvasController {
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
       if (this.polyLassoPoints.length === 0) {
         this.activeSelectionOp = this.resolveSelectionOp(ev);
+      }
+      // Double-clicking with an active selection and fewer than 3 vertices cancels & deselects (Photoshop-style)
+      if (ev.detail >= 2 && this.polyLassoPoints.length < 3) {
+        this.polyLassoPoints = [];
+        this.polyLassoCursor = null;
+        if (this.selectionRect && this.activeSelectionOp === "replace") {
+          this.clearActiveSelection();
+        } else {
+          this.syncAntsTimer();
+          this.scheduleDraw();
+        }
+        return;
       }
       // Double-click or clicking back on the starting vertex closes and commits the polygon!
       if (this.polyLassoPoints.length >= 3) {
@@ -1627,6 +1737,7 @@ export class TileCanvasController {
       }
       this.polyLassoPoints.push({ x: pt.x, y: pt.y });
       this.polyLassoCursor = { x: pt.x, y: pt.y };
+      this.syncAntsTimer();
       this.scheduleDraw();
       return;
     }
@@ -1635,6 +1746,16 @@ export class TileCanvasController {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
       const selOp = this.resolveSelectionOp(ev);
+      if (
+        selOp === "replace" &&
+        (pt.x < 0 || pt.y < 0 || pt.x >= this.doc.width || pt.y >= this.doc.height)
+      ) {
+        if (this.selectionRect) {
+          this.clearActiveSelection();
+        }
+        return;
+      }
+      this.selectionShape = { kind: "rect" };
       void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y), selOp);
       return;
     }
@@ -2313,12 +2434,29 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
-      this.scheduleDraw();
-      if (pts.length >= 3) {
-        void this.callbacks.onLassoSelect?.(
-          pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
-          mode
-        );
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const draggedEnough = pts.length >= 3 && (maxX - minX >= 2 || maxY - minY >= 2);
+      if (draggedEnough) {
+        const rounded = pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+        this.selectionShape = mode === "replace" ? { kind: "polygon", points: rounded } : { kind: "rect" };
+        this.syncAntsTimer();
+        this.scheduleDraw();
+        void this.callbacks.onLassoSelect?.(rounded, mode);
+      } else if (this.selectionRect && mode === "replace") {
+        // Photoshop-style click without drag deselects active selection
+        this.clearActiveSelection();
+      } else {
+        this.syncAntsTimer();
+        this.scheduleDraw();
       }
       return;
     }
@@ -2375,9 +2513,32 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
-      this.scheduleDraw();
       if (dx !== 0 || dy !== 0) {
+        if (this.selectionShape?.kind === "ellipse") {
+          this.selectionShape = {
+            ...this.selectionShape,
+            x: this.selectionShape.x + dx,
+            y: this.selectionShape.y + dy,
+          };
+        } else if (this.selectionShape?.kind === "polygon") {
+          this.selectionShape = {
+            kind: "polygon",
+            points: this.selectionShape.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          };
+        }
+        this.scheduleDraw();
         void this.callbacks.onMoveSelectionCommit?.(dx, dy, outlineOnly);
+      } else if (
+        this.selectionRect &&
+        (this.tool === "rect-select" ||
+          this.tool === "ellipse-select" ||
+          this.tool === "lasso" ||
+          this.tool === "move")
+      ) {
+        // Photoshop-style: single click without dragging when something is selected deselects it!
+        this.clearActiveSelection();
+      } else {
+        this.scheduleDraw();
       }
       return;
     }
@@ -2452,13 +2613,24 @@ export class TileCanvasController {
       const y = Math.round(Math.min(this.rectStartDocY, this.rectCurDocY));
       const w = Math.round(Math.abs(this.rectCurDocX - this.rectStartDocX));
       const h = Math.round(Math.abs(this.rectCurDocY - this.rectStartDocY));
-      this.scheduleDraw();
       if (w >= 2 && h >= 2) {
+        this.selectionShape =
+          isEllipse && mode === "replace"
+            ? { kind: "ellipse", x, y, width: w, height: h }
+            : { kind: "rect" };
+        this.syncAntsTimer();
+        this.scheduleDraw();
         if (isEllipse) {
           void this.callbacks.onEllipseSelect?.(x, y, w, h, mode);
         } else {
           void this.callbacks.onRectSelect(x, y, w, h, mode);
         }
+      } else if (this.selectionRect && mode === "replace") {
+        // Photoshop-style: clicking anywhere when a selection is active deselects it!
+        this.clearActiveSelection();
+      } else {
+        this.syncAntsTimer();
+        this.scheduleDraw();
       }
       return;
     }
@@ -3418,17 +3590,15 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Live direct-manipulation preview when moving selected pixels / selection outline
-    if (this.isMovingSelection && this.selectionRect) {
+    // Live coordinate badge when actively dragging selected pixels / selection outline
+    if (
+      this.isMovingSelection &&
+      this.selectionRect &&
+      (this.moveSelectionDeltaX !== 0 || this.moveSelectionDeltaY !== 0)
+    ) {
       const mx = this.panX + (this.selectionRect.x + this.moveSelectionDeltaX) * this.zoom;
       const my = this.panY + (this.selectionRect.y + this.moveSelectionDeltaY) * this.zoom;
-      const mw = this.selectionRect.width * this.zoom;
-      const mh = this.selectionRect.height * this.zoom;
       ctx.save();
-      ctx.strokeStyle = this.moveSelectionOutlineOnly ? "#FFD086" : "#4ADE80";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([6, 4]);
-      ctx.strokeRect(mx + 0.5, my + 0.5, mw, mh);
       const badge = `${this.moveSelectionOutlineOnly ? "Move Outline" : "Move Pixels"} (${
         this.moveSelectionDeltaX >= 0 ? "+" : ""
       }${this.moveSelectionDeltaX}, ${this.moveSelectionDeltaY >= 0 ? "+" : ""}${
@@ -3465,31 +3635,78 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Active selection bounds outline (high-contrast double dash)
+    // Authentic Photoshop Animated Marching Ants (1.25px alternating black/white [4,4] dashes)
+    const strokeMarchingAnts = () => {
+      ctx.lineWidth = 1.25;
+      ctx.lineCap = "butt";
+      ctx.lineJoin = "miter";
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "#000000";
+      ctx.lineDashOffset = -this.antsOffset;
+      ctx.stroke();
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineDashOffset = -this.antsOffset + 4;
+      ctx.stroke();
+    };
+
     const drawMarquee = (rx: number, ry: number, rw: number, rh: number) => {
-      const sx = this.panX + rx * this.zoom;
-      const sy = this.panY + ry * this.zoom;
-      const sw = rw * this.zoom;
-      const sh = rh * this.zoom;
+      const sx = Math.round(this.panX + rx * this.zoom) + 0.5;
+      const sy = Math.round(this.panY + ry * this.zoom) + 0.5;
+      const sw = Math.max(1, Math.round(rw * this.zoom));
+      const sh = Math.max(1, Math.round(rh * this.zoom));
       ctx.save();
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 5]);
-      ctx.lineDashOffset = 0;
-      ctx.strokeRect(sx + 0.5, sy + 0.5, sw, sh);
-      ctx.strokeStyle = "#F1F3F5";
-      ctx.lineDashOffset = 5;
-      ctx.strokeRect(sx + 0.5, sy + 0.5, sw, sh);
+      ctx.beginPath();
+      ctx.rect(sx, sy, sw, sh);
+      strokeMarchingAnts();
       ctx.restore();
     };
 
-    if (this.selectionRect && this.selectionRect.width > 0 && this.selectionRect.height > 0) {
-      drawMarquee(
-        this.selectionRect.x,
-        this.selectionRect.y,
-        this.selectionRect.width,
-        this.selectionRect.height
-      );
+    const replacingExistingSelection =
+      (this.isRectSelecting || this.isLassoSelecting) && this.activeSelectionOp === "replace";
+
+    if (
+      !replacingExistingSelection &&
+      this.selectionRect &&
+      this.selectionRect.width > 0 &&
+      this.selectionRect.height > 0
+    ) {
+      const shiftX = this.isMovingSelection ? this.moveSelectionDeltaX : 0;
+      const shiftY = this.isMovingSelection ? this.moveSelectionDeltaY : 0;
+      if (this.selectionShape?.kind === "ellipse") {
+        const sh = this.selectionShape;
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(
+          this.panX + (sh.x + shiftX + sh.width * 0.5) * this.zoom,
+          this.panY + (sh.y + shiftY + sh.height * 0.5) * this.zoom,
+          Math.max(1, sh.width * 0.5 * this.zoom),
+          Math.max(1, sh.height * 0.5 * this.zoom),
+          0,
+          0,
+          Math.PI * 2
+        );
+        strokeMarchingAnts();
+        ctx.restore();
+      } else if (this.selectionShape?.kind === "polygon" && this.selectionShape.points.length >= 3) {
+        ctx.save();
+        ctx.beginPath();
+        this.selectionShape.points.forEach((p, idx) => {
+          const px = this.panX + (p.x + shiftX) * this.zoom;
+          const py = this.panY + (p.y + shiftY) * this.zoom;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        strokeMarchingAnts();
+        ctx.restore();
+      } else {
+        drawMarquee(
+          this.selectionRect.x + shiftX,
+          this.selectionRect.y + shiftY,
+          this.selectionRect.width,
+          this.selectionRect.height
+        );
+      }
     }
     if (this.isRectSelecting) {
       const rx = Math.min(this.rectStartDocX, this.rectCurDocX);
@@ -3508,22 +3725,16 @@ export class TileCanvasController {
           0,
           Math.PI * 2
         );
-        ctx.fillStyle = "rgba(94, 163, 255, 0.14)";
+        ctx.fillStyle = "rgba(94, 163, 255, 0.08)";
         ctx.fill();
-        ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([5, 5]);
-        ctx.stroke();
-        ctx.strokeStyle = "#F1F3F5";
-        ctx.lineDashOffset = 5;
-        ctx.stroke();
+        strokeMarchingAnts();
         ctx.restore();
       } else {
         drawMarquee(rx, ry, rw, rh);
       }
     }
 
-    // Live Polygonal Lasso draft overlay with vertex nodes & rubber-band cursor line
+    // Live Polygonal Lasso draft overlay with animated marching ants & vertex nodes
     if (this.polyLassoPoints.length > 0) {
       ctx.save();
       ctx.beginPath();
@@ -3539,13 +3750,7 @@ export class TileCanvasController {
           this.panY + this.polyLassoCursor.y * this.zoom
         );
       }
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.stroke();
-      ctx.strokeStyle = "#5EA3FF";
-      ctx.lineDashOffset = 4;
-      ctx.stroke();
+      strokeMarchingAnts();
       ctx.setLineDash([]);
       this.polyLassoPoints.forEach((p, idx) => {
         const px = this.panX + p.x * this.zoom;
@@ -3592,7 +3797,7 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Live freehand Lasso polygon overlay
+    // Live freehand Lasso polygon overlay with animated marching ants
     if (this.isLassoSelecting && this.lassoPoints.length > 1) {
       ctx.save();
       ctx.beginPath();
@@ -3603,15 +3808,9 @@ export class TileCanvasController {
         else ctx.lineTo(px, py);
       });
       ctx.closePath();
-      ctx.fillStyle = "rgba(94, 163, 255, 0.14)";
+      ctx.fillStyle = "rgba(94, 163, 255, 0.08)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 5]);
-      ctx.stroke();
-      ctx.strokeStyle = "#F1F3F5";
-      ctx.lineDashOffset = 5;
-      ctx.stroke();
+      strokeMarchingAnts();
       ctx.restore();
     }
 

@@ -1698,6 +1698,10 @@ export const App: React.FC = () => {
       onWandSelect: async (x, y, mode) => {
         await stateRef.current.handleWandSelect(x, y, mode);
       },
+      onClearSelection: async () => {
+        setUnstuckNotice(null);
+        await stateRef.current.selectAction("select.clear");
+      },
       onPlaceText: async (x, y) => {
         await stateRef.current.handlePlaceText(x, y);
       },
