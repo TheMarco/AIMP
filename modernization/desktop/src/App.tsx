@@ -70,6 +70,7 @@ import {
 } from "@phosphor-icons/react";
 import appIconUrl from "./assets/app-icon.png";
 import {
+  AbrBrushTip,
   ActiveTarget,
   AlignMode,
   AssistConfig,
@@ -119,6 +120,7 @@ import {
   getSafeModeStatus,
   getWorkerStatus,
   getWorkspacePrefs,
+  importAbrBrushes,
   importExternalImage,
   layerCommitRgbaBytes,
   listAssistJobs,
@@ -167,6 +169,12 @@ import { SelectAndMaskDialog } from "./components/SelectAndMaskDialog";
 import { ColorWheelsAndPresetsDialog } from "./components/ColorWheelsAndPresetsDialog";
 import { LiquifyStudioDialog } from "./components/LiquifyStudioDialog";
 import { MeshWarpDialog } from "./components/MeshWarpDialog";
+import {
+  BrushPresetSlot,
+  PressureCurveMode,
+  RadialPaletteHud,
+  SymmetryMode,
+} from "./components/RadialPaletteHud";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -487,6 +495,15 @@ export const App: React.FC = () => {
   const [meshWarpOpen, setMeshWarpOpen] = useState(false);
   const [viewRotationDeg, setViewRotationDeg] = useState(0);
   const [viewMirroredX, setViewMirroredX] = useState(false);
+  const [brushOpacity, setBrushOpacity] = useState(1.0);
+  const [stabilizer, setStabilizer] = useState(0);
+  const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>("off");
+  const [wrapAroundMode, setWrapAroundMode] = useState(false);
+  const [pressureCurve, setPressureCurve] = useState<PressureCurveMode>("linear");
+  const [radialPalettePos, setRadialPalettePos] = useState<{ x: number; y: number } | null>(null);
+  const [activeBrushPresetId, setActiveBrushPresetId] = useState("soft-round");
+  const [abrTips, setAbrTips] = useState<AbrBrushTip[]>([]);
+  const lastStrokeArgsRef = useRef<Record<string, unknown> | null>(null);
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -1459,6 +1476,9 @@ export const App: React.FC = () => {
     shapeConfig,
     brushSize,
     brushHardness,
+    brushOpacity,
+    symmetryMode,
+    wrapAroundMode,
     pressureToOpacity,
     brushColor,
     secondaryColor,
@@ -1512,6 +1532,9 @@ export const App: React.FC = () => {
     shapeConfig,
     brushSize,
     brushHardness,
+    brushOpacity,
+    symmetryMode,
+    wrapAroundMode,
     pressureToOpacity,
     brushColor,
     secondaryColor,
@@ -1669,6 +1692,9 @@ export const App: React.FC = () => {
           };
           void flushBlurUpdateRef.current();
         }
+      },
+      onOpenRadialPalette: (clientX, clientY) => {
+        setRadialPalettePos({ x: clientX, y: clientY });
       },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
@@ -1988,6 +2014,7 @@ export const App: React.FC = () => {
           strokeArgs.aligned = true;
           strokeArgs.sampleMerged = false;
         }
+        lastStrokeArgsRef.current = strokeArgs;
         const env = await docCommand<{
           strokeId: string;
           dirtyRegions?: DirtyRect[];
@@ -2037,7 +2064,7 @@ export const App: React.FC = () => {
           controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
         }
       },
-      onStrokeCommit: async () => {
+      onStrokeCommit: async (recordedPoints?: PaintCoord[]) => {
         const st = stateRef.current;
         const strokeId = activeStrokeIdRef.current;
         activeStrokeIdRef.current = null;
@@ -2051,12 +2078,122 @@ export const App: React.FC = () => {
           arguments: { strokeId },
         });
         recordCommandTiming("paint.commit", env);
-        if (env.ok && env.data?.snapshot) {
-          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          announce("Brush stroke committed");
-        } else {
+        if (!env.ok || !env.data?.snapshot) {
           handleProtocolFailure("paint.commit", env);
+          return;
         }
+        let latestSnap: DocumentSnapshot = env.data.snapshot;
+        applySnapshot(latestSnap, env.data.dirtyRegions);
+
+        // Pillar 4: Replicate Symmetry / Mandala & Wrap-Around Tiling strokes cleanly onto GIMP layer!
+        const baseArgs = lastStrokeArgsRef.current;
+        const sym = st.symmetryMode;
+        const wrap = st.wrapAroundMode;
+        if (baseArgs && recordedPoints && recordedPoints.length > 0 && (sym !== "off" || wrap)) {
+          const w = latestSnap.width;
+          const h = latestSnap.height;
+          const cx = w * 0.5;
+          const cy = h * 0.5;
+          const transforms: Array<(p: PaintCoord) => PaintCoord> = [];
+
+          if (sym === "vertical") {
+            transforms.push((p) => ({ ...p, x: w - p.x }));
+          } else if (sym === "horizontal") {
+            transforms.push((p) => ({ ...p, y: h - p.y }));
+          } else if (sym === "quad") {
+            transforms.push(
+              (p) => ({ ...p, x: w - p.x }),
+              (p) => ({ ...p, y: h - p.y }),
+              (p) => ({ ...p, x: w - p.x, y: h - p.y })
+            );
+          } else if (sym.startsWith("radial-")) {
+            const n = Number(sym.split("-")[1]) || 6;
+            for (let k = 1; k < n; k++) {
+              const ang = (k / n) * Math.PI * 2;
+              const ca = Math.cos(ang);
+              const sa = Math.sin(ang);
+              transforms.push((p) => {
+                const dx = p.x - cx;
+                const dy = p.y - cy;
+                return { ...p, x: cx + dx * ca - dy * sa, y: cy + dx * sa + dy * ca };
+              });
+            }
+          }
+
+          if (wrap) {
+            const pad = Math.max(40, st.brushSize * 1.5);
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const p of recordedPoints) {
+              if (p.x < minX) minX = p.x;
+              if (p.x > maxX) maxX = p.x;
+              if (p.y < minY) minY = p.y;
+              if (p.y > maxY) maxY = p.y;
+            }
+            const xShifts = [0];
+            const yShifts = [0];
+            if (minX < pad) xShifts.push(w);
+            if (maxX > w - pad) xShifts.push(-w);
+            if (minY < pad) yShifts.push(h);
+            if (maxY > h - pad) yShifts.push(-h);
+            for (const ox of xShifts) {
+              for (const oy of yShifts) {
+                if (ox === 0 && oy === 0) continue;
+                transforms.push((p) => ({ ...p, x: p.x + ox, y: p.y + oy }));
+              }
+            }
+          }
+
+          for (const xf of transforms) {
+            const pts = recordedPoints.map(xf);
+            const first = pts[0];
+            const bEnv = await docCommand<{ strokeId: string }>("paint.begin", {
+              document: latestSnap.document,
+              incarnation: latestSnap.incarnation,
+              baseRevision: latestSnap.revision,
+              arguments: {
+                ...baseArgs,
+                coords: {
+                  x: first.x,
+                  y: first.y,
+                  pressure: first.pressure,
+                  xtilt: first.xtilt ?? 0,
+                  ytilt: first.ytilt ?? 0,
+                },
+              },
+            });
+            if (!bEnv.ok || !bEnv.data?.strokeId) continue;
+            if (pts.length > 1) {
+              await docCommand("paint.append", {
+                document: latestSnap.document,
+                incarnation: latestSnap.incarnation,
+                arguments: {
+                  strokeId: bEnv.data.strokeId,
+                  points: pts.slice(1).map((p) => ({
+                    x: p.x,
+                    y: p.y,
+                    pressure: p.pressure,
+                    xtilt: p.xtilt ?? 0,
+                    ytilt: p.ytilt ?? 0,
+                    timeMs: p.timeMs ?? 0,
+                  })),
+                },
+              });
+            }
+            const cEnv = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "paint.commit",
+              {
+                document: latestSnap.document,
+                incarnation: latestSnap.incarnation,
+                arguments: { strokeId: bEnv.data.strokeId },
+              }
+            );
+            if (cEnv.ok && cEnv.data?.snapshot) {
+              latestSnap = cEnv.data.snapshot;
+              applySnapshot(latestSnap, cEnv.data.dirtyRegions);
+            }
+          }
+        }
+        announce("Brush stroke committed");
       },
       onStrokeCancel: async () => {
         const st = stateRef.current;
@@ -7103,6 +7240,58 @@ export const App: React.FC = () => {
         run: () => setViewMirroredX((m) => !m),
       },
       {
+        id: "paint.radialPalette",
+        label: "Open Krita Radial Painting Palette (Brushes, Stabilizer, Symmetry, .ABR)",
+        category: "Tools",
+        synonyms: ["radial palette", "pop-up palette", "krita", "brushes", "stabilizer", "lazy nezumi", "symmetry", "mandala", "abr"],
+        shortcut: "Q",
+        enabled: !!doc,
+        run: () => setRadialPalettePos({ x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 }),
+      },
+      {
+        id: "paint.wrapAround",
+        label: wrapAroundMode ? "Disable Seamless 3×3 Wrap-Around Tiling" : "Enable Seamless 3×3 Wrap-Around Tiling (Textures)",
+        category: "View",
+        synonyms: ["wrap around", "seamless", "tile", "texture", "game art", "krita"],
+        enabled: !!doc,
+        run: () => setWrapAroundMode((w) => !w),
+      },
+      {
+        id: "paint.symmetryCycle",
+        label: `Cycle Symmetry / Mandala Mode (Current: ${symmetryMode})`,
+        category: "Tools",
+        synonyms: ["symmetry", "mirror paint", "mandala", "kaleidoscope", "krita"],
+        enabled: !!doc,
+        run: () => {
+          const order: SymmetryMode[] = ["off", "vertical", "horizontal", "quad", "radial-6", "radial-8", "radial-12"];
+          setSymmetryMode((m) => order[(order.indexOf(m) + 1) % order.length]);
+        },
+      },
+      {
+        id: "paint.importAbr",
+        label: "Import Photoshop Brush Pack (.abr)…",
+        category: "Tools",
+        synonyms: ["abr", "photoshop brushes", "import brush", "krita"],
+        enabled: true,
+        run: async () => {
+          const picked = await openDialog({
+            multiple: false,
+            title: "Import Photoshop Brush Pack (.abr)",
+            filters: [{ name: "Photoshop Brushes (.abr)", extensions: ["abr"] }],
+          });
+          if (typeof picked === "string" && picked) {
+            try {
+              const tips = await importAbrBrushes(picked);
+              setAbrTips((prev) => [...tips, ...prev].slice(0, 32));
+              setRadialPalettePos({ x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 });
+              announce(`Imported ${tips.length} Photoshop .abr brush tip${tips.length === 1 ? "" : "s"}`);
+            } catch (err) {
+              setBanner({ severity: "error", message: String(err) });
+            }
+          }
+        },
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -8083,6 +8272,11 @@ export const App: React.FC = () => {
         else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
+        else if (k === "q" && doc) {
+          setRadialPalettePos((prev) =>
+            prev ? null : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 }
+          );
+        }
         else if (k === "x") swapColors();
         else if (k === "d") resetColorsBW();
         else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
@@ -8188,6 +8382,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     controllerRef.current?.setViewTransform(viewRotationDeg, viewMirroredX);
   }, [viewRotationDeg, viewMirroredX]);
+
+  // Keep Krita Painting Engine (Stabilizer, Pressure Curve, Symmetry, Wrap-Around) synchronized
+  useEffect(() => {
+    controllerRef.current?.setPaintingEngine({
+      stabilizer,
+      pressureCurve,
+      symmetryMode,
+      wrapAroundMode,
+    });
+  }, [stabilizer, pressureCurve, symmetryMode, wrapAroundMode]);
 
   useEffect(() => {
     if (!blurPreview) {
@@ -8348,6 +8552,13 @@ export const App: React.FC = () => {
         setViewRotationDeg(0);
         setViewMirroredX(false);
       } else if (id === "view.mirror") setViewMirroredX((m) => !m);
+      else if (id === "view.wrapAround") setWrapAroundMode((w) => !w);
+      else if (id === "paint.radialPalette") {
+        setRadialPalettePos({ x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 });
+      } else if (id === "paint.symmetryOff") setSymmetryMode("off");
+      else if (id === "paint.symmetryVertical") setSymmetryMode("vertical");
+      else if (id === "paint.symmetryQuad") setSymmetryMode("quad");
+      else if (id === "paint.symmetryRadial8") setSymmetryMode("radial-8");
       else if (id === "effect.liquify" && activeLayer) setLiquifyOpen(true);
       else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
       else if (id === "layer.clippingMask" && activeLayer) void handleToggleClipping(activeLayer.id, !activeLayer.clipped);
@@ -11357,6 +11568,46 @@ export const App: React.FC = () => {
           busy={busyCmd}
           onClose={() => setMeshWarpOpen(false)}
           onCommit={(rgba, w, h) => handleCommitWebglLayerPixels(rgba, w, h, "Perspective / Mesh Warp")}
+        />
+      )}
+
+      {doc && (
+        <RadialPaletteHud
+          pos={radialPalettePos}
+          brushColor={brushColor}
+          brushSize={brushSize}
+          brushOpacity={brushOpacity}
+          stabilizer={stabilizer}
+          symmetry={symmetryMode}
+          wrapAround={wrapAroundMode}
+          pressureCurve={pressureCurve}
+          activePresetId={activeBrushPresetId}
+          abrTips={abrTips}
+          onClose={() => setRadialPalettePos(null)}
+          onChangeColor={(hex) => setBrushColor(hex)}
+          onSelectPreset={(slot: BrushPresetSlot) => {
+            setActiveBrushPresetId(slot.id);
+            setTool(slot.tool);
+            setBrushSize(slot.size);
+            setBrushHardness(slot.hardness);
+            setBrushOpacity(slot.opacity);
+            announce(`Selected brush preset: ${slot.label}`);
+          }}
+          onChangeSize={setBrushSize}
+          onChangeOpacity={setBrushOpacity}
+          onChangeStabilizer={setStabilizer}
+          onChangeSymmetry={setSymmetryMode}
+          onToggleWrapAround={() => setWrapAroundMode((w) => !w)}
+          onChangePressureCurve={setPressureCurve}
+          onImportAbr={async (path) => {
+            try {
+              const tips = await importAbrBrushes(path);
+              setAbrTips((prev) => [...tips, ...prev].slice(0, 32));
+              announce(`Imported ${tips.length} .abr brush tip${tips.length === 1 ? "" : "s"}`);
+            } catch (err) {
+              setBanner({ severity: "error", message: String(err) });
+            }
+          }}
         />
       )}
 

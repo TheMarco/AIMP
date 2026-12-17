@@ -96,7 +96,7 @@ export interface CanvasCallbacks {
   onInvalidated: (dirtyRects: number, invalidatedTiles: number) => void;
   onStrokeBegin: (coord: PaintCoord) => Promise<boolean>;
   onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
-  onStrokeCommit: () => Promise<void>;
+  onStrokeCommit: (recordedPoints?: PaintCoord[]) => Promise<void>;
   onStrokeCancel: () => Promise<void>;
   onMoveCommit: (dx: number, dy: number) => Promise<void>;
   onSelectLayerByHit?: (
@@ -169,6 +169,7 @@ export interface CanvasCallbacks {
   onSetCloneSource: (pt: { x: number; y: number }) => void;
   onAddPathPoint: (pt: { x: number; y: number }) => void;
   onDirectHandleMove?: (kind: "shadow" | "focus", docX: number, docY: number) => void;
+  onOpenRadialPalette?: (clientX: number, clientY: number) => void;
 }
 
 interface CachedTile {
@@ -369,6 +370,13 @@ export class TileCanvasController {
   private showClippingOverlay = false;
   private viewRotationDeg = 0;
   private viewMirroredX = false;
+  private stabilizer = 0;
+  private stabX = 0;
+  private stabY = 0;
+  private pressureCurve: "soft" | "linear" | "firm" = "linear";
+  private symmetryMode: "off" | "vertical" | "horizontal" | "quad" | "radial-6" | "radial-8" | "radial-12" = "off";
+  private wrapAroundMode = false;
+  private recordedStrokePoints: PaintCoord[] = [];
   private directHandle: {
     kind: "shadow" | "focus";
     originX: number;
@@ -659,6 +667,19 @@ export class TileCanvasController {
     this.overlayCanvas.style.transformOrigin = "center center";
     this.glCanvas.style.transform = xform;
     this.overlayCanvas.style.transform = xform;
+    this.scheduleDraw();
+  }
+
+  public setPaintingEngine(opts: {
+    stabilizer?: number;
+    pressureCurve?: "soft" | "linear" | "firm";
+    symmetryMode?: "off" | "vertical" | "horizontal" | "quad" | "radial-6" | "radial-8" | "radial-12";
+    wrapAroundMode?: boolean;
+  }): void {
+    if (opts.stabilizer !== undefined) this.stabilizer = Math.max(0, Math.min(0.92, opts.stabilizer));
+    if (opts.pressureCurve !== undefined) this.pressureCurve = opts.pressureCurve;
+    if (opts.symmetryMode !== undefined) this.symmetryMode = opts.symmetryMode;
+    if (opts.wrapAroundMode !== undefined) this.wrapAroundMode = opts.wrapAroundMode;
     this.scheduleDraw();
   }
 
@@ -1225,10 +1246,18 @@ export class TileCanvasController {
   }
 
   private extractPressure(ev: PointerEvent): number {
+    let raw = 1.0;
     if (ev.pointerType === "pen") {
-      return Math.max(0.02, Math.min(1.0, ev.pressure > 0 ? ev.pressure : 0.5));
+      raw = Math.max(0.02, Math.min(1.0, ev.pressure > 0 ? ev.pressure : 0.5));
+      // Subtle Apple Pencil / Wacom tilt boost for shading strokes
+      const tiltMag = Math.hypot(ev.tiltX || 0, ev.tiltY || 0) / 90;
+      raw = Math.min(1.0, raw * (1 + tiltMag * 0.12));
+    } else {
+      raw = ev.buttons > 0 ? 1.0 : 0.0;
     }
-    return ev.buttons > 0 ? 1.0 : 0.0;
+    if (this.pressureCurve === "soft") return Math.pow(raw, 0.65);
+    if (this.pressureCurve === "firm") return Math.pow(raw, 1.55);
+    return raw;
   }
 
   private onPointerDown = (ev: PointerEvent): void => {
@@ -1695,6 +1724,9 @@ export class TileCanvasController {
       this.paintStarting = true;
       this.paintPointerId = ev.pointerId;
       this.pendingPaintPoints = [];
+      this.stabX = pt.x;
+      this.stabY = pt.y;
+      this.recordedStrokePoints = [coord];
       this.provisionalStroke = [{ x: pt.x, y: pt.y }];
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
@@ -2107,15 +2139,20 @@ export class TileCanvasController {
       const list = events.length > 0 ? events : [ev];
       for (const sample of list) {
         const spt = this.screenToDoc(sample.clientX, sample.clientY);
-        this.pendingPaintPoints.push({
-          x: spt.x,
-          y: spt.y,
+        const alpha = 1 - this.stabilizer;
+        this.stabX += (spt.x - this.stabX) * alpha;
+        this.stabY += (spt.y - this.stabY) * alpha;
+        const coord: PaintCoord = {
+          x: this.stabX,
+          y: this.stabY,
           pressure: this.extractPressure(sample),
           xtilt: (sample.tiltX || 0) / 90,
           ytilt: (sample.tiltY || 0) / 90,
           timeMs: Math.round(sample.timeStamp),
-        });
-        this.provisionalStroke.push({ x: spt.x, y: spt.y });
+        };
+        this.pendingPaintPoints.push(coord);
+        this.recordedStrokePoints.push(coord);
+        this.provisionalStroke.push({ x: this.stabX, y: this.stabY });
       }
       if (this.isPainting) {
         void this.flushPaintQueue();
@@ -2440,9 +2477,11 @@ export class TileCanvasController {
     if (this.pendingPaintPoints.length > 0) {
       await this.flushPaintQueue();
     }
+    const recorded = this.recordedStrokePoints.slice();
+    this.recordedStrokePoints = [];
     this.isPainting = false;
     this.provisionalStroke = [];
-    await this.callbacks.onStrokeCommit();
+    await this.callbacks.onStrokeCommit(recorded);
     this.scheduleDraw();
   }
 
@@ -2553,6 +2592,18 @@ export class TileCanvasController {
   private onContextMenu = (ev: MouseEvent): void => {
     if (!this.doc) return;
     ev.preventDefault();
+    if (
+      (this.tool === "brush" ||
+        this.tool === "pencil" ||
+        this.tool === "eraser" ||
+        this.tool === "smudge" ||
+        this.tool === "dodge" ||
+        this.tool === "burn") &&
+      this.callbacks.onOpenRadialPalette
+    ) {
+      this.callbacks.onOpenRadialPalette(ev.clientX, ev.clientY);
+      return;
+    }
     const pt = this.screenToDoc(ev.clientX, ev.clientY);
     const hit = this.hitTestLayerAt(pt.x, pt.y);
     this.callbacks.onContextMenu?.({
@@ -2979,8 +3030,19 @@ export class TileCanvasController {
         gl.bindTexture(gl.TEXTURE_2D, tile.texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-        gl.uniform4f(uRect, sx, sy, sw, sh);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (this.wrapAroundMode) {
+          const stepX = doc.width * this.zoom * this.dpr;
+          const stepY = doc.height * this.zoom * this.dpr;
+          for (let oy = -1; oy <= 1; oy++) {
+            for (let ox = -1; ox <= 1; ox++) {
+              gl.uniform4f(uRect, sx + ox * stepX, sy + oy * stepY, sw, sh);
+              gl.drawArrays(gl.TRIANGLES, 0, 6);
+            }
+          }
+        } else {
+          gl.uniform4f(uRect, sx, sy, sw, sh);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
       }
     };
 
@@ -3726,6 +3788,68 @@ export class TileCanvasController {
       // Center dot
       ctx.fillStyle = "#91BFFF";
       ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      // Lazy Nezumi weighted pull-string tether when stabilizer active
+      if (this.isPainting && this.stabilizer > 0.05) {
+        const sx = this.panX + this.stabX * this.zoom;
+        const sy = this.panY + this.stabY * this.zoom;
+        ctx.strokeStyle = "#38BDF8";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(cx, cy);
+        ctx.stroke();
+        ctx.fillStyle = "#38BDF8";
+        ctx.beginPath();
+        ctx.arc(sx, sy, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Pillar 4: Symmetry & Mandala Axes + Wrap-Around Tile Seam Guide
+    if (this.doc && this.symmetryMode !== "off") {
+      const cx = this.panX + this.doc.width * 0.5 * this.zoom;
+      const cy = this.panY + this.doc.height * 0.5 * this.zoom;
+      const x0 = this.panX;
+      const y0 = this.panY;
+      const x1 = this.panX + this.doc.width * this.zoom;
+      const y1 = this.panY + this.doc.height * this.zoom;
+      ctx.save();
+      ctx.strokeStyle = "rgba(192, 132, 252, 0.78)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      if (this.symmetryMode === "vertical" || this.symmetryMode === "quad") {
+        ctx.moveTo(cx, y0);
+        ctx.lineTo(cx, y1);
+      }
+      if (this.symmetryMode === "horizontal" || this.symmetryMode === "quad") {
+        ctx.moveTo(x0, cy);
+        ctx.lineTo(x1, cy);
+      }
+      if (this.symmetryMode.startsWith("radial-")) {
+        const spokes = Number(this.symmetryMode.split("-")[1]) || 6;
+        const rad = Math.hypot(this.doc.width, this.doc.height) * 0.5 * this.zoom;
+        for (let i = 0; i < spokes; i++) {
+          const a = (i / spokes) * Math.PI * 2;
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (this.doc && this.wrapAroundMode) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([5, 5]);
+      ctx.strokeRect(
+        this.panX + 0.5,
+        this.panY + 0.5,
+        this.doc.width * this.zoom,
+        this.doc.height * this.zoom
+      );
       ctx.restore();
     }
 
