@@ -373,6 +373,7 @@ export interface LayerNode {
   clipped?: boolean;
   adjustment?: LayerAdjustmentInfo;
   styles?: LayerStylesConfig;
+  aiRecipe?: Record<string, unknown> | null;
   offsetX: number;
   offsetY: number;
   width: number;

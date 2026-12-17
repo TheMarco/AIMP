@@ -1014,6 +1014,51 @@ function persistAllAiRecipes(map: Record<string, AiLayerRecipe>): void {
   }
 }
 
+export function parseAiRecipeFromParasite(
+  documentId: string,
+  layerId: string,
+  raw: Record<string, unknown> | null | undefined
+): AiLayerRecipe | null {
+  if (!raw || typeof raw !== "object") return null;
+  const serverId = typeof raw.serverId === "string" ? raw.serverId : "";
+  const toolName = typeof raw.toolName === "string" ? raw.toolName : "";
+  if (!serverId && !toolName) return null;
+  const variations = Array.isArray(raw.variations)
+    ? (raw.variations as AiLayerVariation[])
+    : [];
+  return {
+    documentId,
+    layerId,
+    serverId,
+    serverName: typeof raw.serverName === "string" ? raw.serverName : serverId,
+    toolName,
+    modelId: typeof raw.modelId === "string" ? raw.modelId : null,
+    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+    negativePrompt:
+      typeof raw.negativePrompt === "string" ? raw.negativePrompt : undefined,
+    seed: typeof raw.seed === "number" ? raw.seed : null,
+    params:
+      raw.params && typeof raw.params === "object"
+        ? (raw.params as Record<string, unknown>)
+        : {},
+    masked: Boolean(raw.masked),
+    bounds:
+      raw.bounds && typeof raw.bounds === "object"
+        ? (raw.bounds as AiLayerRecipe["bounds"])
+        : null,
+    maskPath: typeof raw.maskPath === "string" ? raw.maskPath : null,
+    sourceLayerId: typeof raw.sourceLayerId === "string" ? raw.sourceLayerId : null,
+    costLabel: typeof raw.costLabel === "string" ? raw.costLabel : "Provider-billed",
+    createdAtMs: typeof raw.createdAtMs === "number" ? raw.createdAtMs : Date.now(),
+    updatedAtMs: typeof raw.updatedAtMs === "number" ? raw.updatedAtMs : Date.now(),
+    activeVariationId:
+      typeof raw.activeVariationId === "string"
+        ? raw.activeVariationId
+        : variations[0]?.id ?? "",
+    variations,
+  };
+}
+
 export function getAiLayerRecipe(documentId: string, layerId: string): AiLayerRecipe | null {
   const map = loadAllAiRecipes();
   return map[recipeMapKey(documentId, layerId)] ?? null;

@@ -250,8 +250,8 @@ import {
   extractUnifiedParams,
   getAiLayerIdsForDocument,
   getAiLayerRecipe,
+  parseAiRecipeFromParasite,
   recordSessionSpend,
-  removeAiLayerRecipe,
   saveAiLayerRecipe,
   setActiveAiLayerVariation,
 } from "./utils/mcpIntelligence";
@@ -4085,7 +4085,7 @@ export const App: React.FC = () => {
     ): Promise<string | null> => {
       if (!doc) return null;
       setBusyCmd(true);
-      const persistRecipe = (layerId: string) => {
+      const persistRecipe = async (layerId: string) => {
         const now = Date.now();
         const varId = `var-${now}`;
         const srv = mcpServers.find((s) => s.id === job.serverId);
@@ -4093,7 +4093,7 @@ export const App: React.FC = () => {
         const costLabel =
           recipeHint?.costLabel || estimateToolCost(srv, tool, recipeHint?.params).label;
         const prompt = recipeHint?.prompt?.trim() || `${job.serverName}: ${job.toolName}`;
-        saveAiLayerRecipe({
+        const recipeObj: AiLayerRecipe = {
           documentId: doc.document,
           layerId,
           serverId: job.serverId,
@@ -4129,8 +4129,28 @@ export const App: React.FC = () => {
               costLabel,
             },
           ],
-        });
+        };
+        saveAiLayerRecipe(recipeObj);
         setAiRecipesRev((n) => n + 1);
+        // Embed directly inside the .xcf layer parasite so the recipe travels with the document!
+        try {
+          const pEnv = await docCommand<{
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("layer.setAiRecipe", {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: { layerId, recipe: recipeObj },
+          });
+          if (pEnv.ok && pEnv.data?.snapshot) {
+            applySnapshot(pEnv.data.snapshot, pEnv.data.dirtyRegions, {
+              layerId,
+              component: "layer",
+            });
+          }
+        } catch {
+          // Local storage fallback already persisted cleanly
+        }
       };
       try {
         if (masked && job.capturedRegion?.maskPath) {
@@ -4164,11 +4184,11 @@ export const App: React.FC = () => {
           });
           recordCommandTiming("assist.insertCandidate", env);
           if (env.ok && env.data?.snapshot) {
-            persistRecipe(env.data.layerId);
             applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
               layerId: env.data.layerId,
               component: "layer",
             });
+            await persistRecipe(env.data.layerId);
             announce(`Inserted ${job.toolName} result as non-destructive masked AI layer`);
             return env.data.layerId;
           } else {
@@ -4189,11 +4209,11 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("layer.placeLinked", env);
         if (env.ok && env.data?.snapshot) {
-          persistRecipe(env.data.layerId);
           applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
             layerId: env.data.layerId,
             component: "layer",
           });
+          await persistRecipe(env.data.layerId);
           announce(`Inserted ${job.toolName} output as non-destructive AI layer`);
           return env.data.layerId;
         } else {
@@ -4214,81 +4234,66 @@ export const App: React.FC = () => {
       nextRecipe: AiLayerRecipe
     ): Promise<void> => {
       if (!doc) return;
+      const targetLayer = findLayerById(doc.layers, recipe.layerId);
       setBusyCmd(true);
       try {
-        let newLayerId: string | null = null;
-        if (recipe.masked && recipe.maskPath && recipe.bounds) {
-          const fitted = await fitMcpCandidate({
-            assetPath,
-            width: Math.max(1, recipe.bounds.width),
-            height: Math.max(1, recipe.bounds.height),
-          });
+        // True in-place replacement: preserves exact layerId, z-order, opacity, blend mode,
+        // clipping mask, layer mask, layer styles (fx), and live GEGL filters!
+        if (targetLayer?.kind === "link") {
           const env = await docCommand<{
-            layerId: string;
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
-          }>("assist.insertCandidate", {
+          }>("layer.repairLink", {
             document: doc.document,
             incarnation: doc.incarnation,
-            arguments: {
-              candidatePath: fitted,
-              maskPath: recipe.maskPath,
-              x: recipe.bounds.x,
-              y: recipe.bounds.y,
-              width: recipe.bounds.width,
-              height: recipe.bounds.height,
-              name: `${recipe.serverName}: ${recipe.toolName}`.slice(0, 48),
-              ...(recipe.sourceLayerId ? { sourceLayerId: recipe.sourceLayerId } : {}),
-              expectedRevision: doc.revision,
-              allowStalePlacement: true,
-            },
+            arguments: { layerId: recipe.layerId, path: assetPath },
           });
           if (env.ok && env.data?.snapshot) {
-            newLayerId = env.data.layerId;
             applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-              layerId: env.data.layerId,
+              layerId: recipe.layerId,
               component: "layer",
             });
           }
         } else {
+          const targetW = Math.max(1, targetLayer?.width ?? recipe.bounds?.width ?? doc.width);
+          const targetH = Math.max(1, targetLayer?.height ?? recipe.bounds?.height ?? doc.height);
+          const fitted = await fitMcpCandidate({
+            assetPath,
+            width: targetW,
+            height: targetH,
+          });
           const env = await docCommand<{
-            layerId: string;
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
-          }>("layer.placeLinked", {
+          }>("layer.replacePixels", {
             document: doc.document,
             incarnation: doc.incarnation,
-            baseRevision: doc.revision,
-            arguments: { path: assetPath, x: 0, y: 0 },
+            arguments: { layerId: recipe.layerId, path: fitted },
           });
           if (env.ok && env.data?.snapshot) {
-            newLayerId = env.data.layerId;
             applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-              layerId: env.data.layerId,
+              layerId: recipe.layerId,
               component: "layer",
             });
           }
         }
-        if (newLayerId) {
-          // Move recipe ownership to the updated layer and remove the superseded pixel layer
-          const oldLayerId = recipe.layerId;
-          removeAiLayerRecipe(doc.document, oldLayerId);
-          saveAiLayerRecipe({ ...nextRecipe, layerId: newLayerId });
-          setAiRecipesRev((n) => n + 1);
-          const delEnv = await docCommand<{
-            snapshot: DocumentSnapshot;
-            dirtyRegions?: DirtyRect[];
-          }>("layer.delete", {
-            document: doc.document,
-            incarnation: doc.incarnation,
-            arguments: { layerId: oldLayerId },
+
+        // Persist updated recipe both locally and natively inside the .xcf layer parasite
+        saveAiLayerRecipe(nextRecipe);
+        setAiRecipesRev((n) => n + 1);
+        const pEnv = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.setAiRecipe", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: { layerId: recipe.layerId, recipe: nextRecipe },
+        });
+        if (pEnv.ok && pEnv.data?.snapshot) {
+          applySnapshot(pEnv.data.snapshot, pEnv.data.dirtyRegions, {
+            layerId: recipe.layerId,
+            component: "layer",
           });
-          if (delEnv.ok && delEnv.data?.snapshot) {
-            applySnapshot(delEnv.data.snapshot, delEnv.data.dirtyRegions, {
-              layerId: newLayerId,
-              component: "layer",
-            });
-          }
         }
       } finally {
         setBusyCmd(false);
@@ -4384,13 +4389,26 @@ export const App: React.FC = () => {
   const activeAiLayerRecipe = useMemo(() => {
     void aiRecipesRev;
     if (!doc || !activeLayer) return null;
-    return getAiLayerRecipe(doc.document, activeLayer.id);
+    const fromXcf = parseAiRecipeFromParasite(doc.document, activeLayer.id, activeLayer.aiRecipe);
+    const fromLocal = getAiLayerRecipe(doc.document, activeLayer.id);
+    if (fromXcf && fromLocal) {
+      return (fromLocal.updatedAtMs ?? 0) >= (fromXcf.updatedAtMs ?? 0) ? fromLocal : fromXcf;
+    }
+    return fromXcf ?? fromLocal;
   }, [activeLayer, aiRecipesRev, doc]);
 
   const docAiLayerIds = useMemo(() => {
     void aiRecipesRev;
     if (!doc) return new Set<string>();
-    return getAiLayerIdsForDocument(doc.document);
+    const ids = getAiLayerIdsForDocument(doc.document);
+    const walk = (nodes: LayerNode[]) => {
+      for (const n of nodes) {
+        if (n.aiRecipe) ids.add(n.id);
+        if (n.children?.length) walk(n.children);
+      }
+    };
+    walk(doc.layers);
+    return ids;
   }, [aiRecipesRev, doc]);
 
   const handleOpenMcpAssetAsDocument = useCallback(
@@ -10886,7 +10904,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.1.0 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.0 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >

@@ -24,10 +24,9 @@ use formats::{
     PsdLayerKind, PsdWriteOptions,
 };
 use mcp::{
-    base64_encode, connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions,
-    load_mcp_servers, parse_mcp_servers_json, query_mcp_tool, upsert_mcp_server,
-    McpCapturedRegion, McpConnectResult, McpDeferredUpload, McpManager, McpRunJob,
-    McpServerConfig,
+    connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions, load_mcp_servers,
+    parse_mcp_servers_json, query_mcp_tool, upsert_mcp_server, McpCapturedRegion,
+    McpConnectResult, McpDeferredUpload, McpManager, McpRunJob, McpServerConfig,
 };
 use mcp_auth::{
     import_local_mcp_servers, open_external_url as open_url_in_browser, parse_quick_connect_input,
@@ -1396,21 +1395,19 @@ fn mcp_run_tool(
                         });
                     }
                     other_fmt => {
+                        let is_mask_binding = binding.source == "selection-mask";
                         let encoded_val: Value = match other_fmt {
                             "file-path" => Value::String(png_path.display().to_string()),
-                            "base64" => {
-                                let bytes = std::fs::read(&png_path)
-                                    .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                                Value::String(base64_encode(&bytes))
-                            }
-                            _ => {
-                                let bytes = std::fs::read(&png_path)
-                                    .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                                Value::String(format!(
-                                    "data:image/png;base64,{}",
-                                    base64_encode(&bytes)
-                                ))
-                            }
+                            "base64" => Value::String(mcp::encode_bound_image_for_mcp(
+                                &png_path,
+                                is_mask_binding,
+                                false,
+                            )?),
+                            _ => Value::String(mcp::encode_bound_image_for_mcp(
+                                &png_path,
+                                is_mask_binding,
+                                true,
+                            )?),
                         };
                         if let Some((parent_key, child_key)) = param_name.split_once('.') {
                             let entry = args_obj
@@ -4368,7 +4365,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "activeDocument": st.active_document,
                 "skillCount": st.skill_count
             })
@@ -4407,7 +4404,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.1.0" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.0" },
                 "capabilities": { "tools": { "listChanged": true } }
             }
         }),
@@ -4737,7 +4734,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.1.0 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.2.0 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {

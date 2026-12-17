@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.1.0)
+# NeuralChroma — The Complete Manual (v1.2.0)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -965,7 +965,7 @@ macOS users can also install via the bundled Homebrew Cask definition (`moderniz
 **Trigger a Full Cross-Platform Release & Install via Homebrew**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.1.0 && git push origin v1.1.0
+git tag v1.2.0 && git push origin v1.2.0
 
 # Install on macOS via Homebrew Cask
 brew install --cask ./modernization/packaging/homebrew/neuralchroma.rb

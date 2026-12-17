@@ -484,6 +484,378 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
+const KEYCHAIN_SERVICE: &str = "org.neuralchroma.mcp";
+const KEYCHAIN_SENTINEL: &str = "__KEYCHAIN__";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpSecretBundle {
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+fn is_sensitive_header_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("auth")
+        || k.contains("key")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("bearer")
+        || k.contains("cookie")
+}
+
+#[cfg(test)]
+fn test_keychain_store() -> &'static Mutex<HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn keychain_account_name(config_dir: &Path, server_id: &str) -> String {
+    // Scope account key cleanly to server_id (and dir hash in tests so parallel tests never collide)
+    #[cfg(test)]
+    {
+        return format!("nc-mcp:{}:{}", config_dir.display(), server_id);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config_dir;
+        format!("nc-mcp:{server_id}")
+    }
+}
+
+fn keychain_write_secret(config_dir: &Path, server_id: &str, secret_json: &str) -> bool {
+    let account = keychain_account_name(config_dir, server_id);
+    #[cfg(test)]
+    {
+        if let Ok(mut g) = test_keychain_store().lock() {
+            g.insert(account, secret_json.to_string());
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var("NEURALCHROMA_NO_KEYCHAIN").ok().as_deref() == Some("1") {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    &account,
+                    "-s",
+                    KEYCHAIN_SERVICE,
+                    "-w",
+                    secret_json,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            return status.map(|s| s.success()).unwrap_or(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mut child) = Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label=NeuralChroma MCP Credential",
+                    "service",
+                    KEYCHAIN_SERVICE,
+                    "account",
+                    &account,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(secret_json.as_bytes());
+                }
+                if let Ok(st) = child.wait() {
+                    return st.success();
+                }
+            }
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let safe_id: String = server_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let dir = config_dir.join("keychain");
+            let _ = fs::create_dir_all(&dir);
+            let blob_path = dir.join(format!("{safe_id}.dpapi"));
+            let b64 = base64_encode(secret_json.as_bytes());
+            let script = format!(
+                "Add-Type -AssemblyName System.Security; \
+                 $raw=[Convert]::FromBase64String('{b64}'); \
+                 $enc=[System.Security.Cryptography.ProtectedData]::Protect($raw,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+                 [IO.File]::WriteAllBytes('{}',$enc)",
+                blob_path.display().to_string().replace('\'', "''")
+            );
+            return Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (account, secret_json);
+            false
+        }
+    }
+}
+
+fn keychain_read_secret(config_dir: &Path, server_id: &str) -> Option<String> {
+    let account = keychain_account_name(config_dir, server_id);
+    #[cfg(test)]
+    {
+        return test_keychain_store().lock().ok()?.get(&account).cloned();
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var("NEURALCHROMA_NO_KEYCHAIN").ok().as_deref() == Some("1") {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("/usr/bin/security")
+                .args([
+                    "find-generic-password",
+                    "-a",
+                    &account,
+                    "-s",
+                    KEYCHAIN_SERVICE,
+                    "-w",
+                ])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("secret-tool")
+                .args(["lookup", "service", KEYCHAIN_SERVICE, "account", &account])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let safe_id: String = server_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let blob_path = config_dir.join("keychain").join(format!("{safe_id}.dpapi"));
+            if !blob_path.is_file() {
+                return None;
+            }
+            let script = format!(
+                "Add-Type -AssemblyName System.Security; \
+                 $enc=[IO.File]::ReadAllBytes('{}'); \
+                 $raw=[System.Security.Cryptography.ProtectedData]::Unprotect($enc,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+                 [Text.Encoding]::UTF8.GetString($raw)",
+                blob_path.display().to_string().replace('\'', "''")
+            );
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = account;
+            None
+        }
+    }
+}
+
+fn keychain_delete_secret(config_dir: &Path, server_id: &str) {
+    let account = keychain_account_name(config_dir, server_id);
+    #[cfg(test)]
+    {
+        if let Ok(mut g) = test_keychain_store().lock() {
+            g.remove(&account);
+        }
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("/usr/bin/security")
+                .args([
+                    "delete-generic-password",
+                    "-a",
+                    &account,
+                    "-s",
+                    KEYCHAIN_SERVICE,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("secret-tool")
+                .args(["clear", "service", KEYCHAIN_SERVICE, "account", &account])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let safe_id: String = server_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let _ = fs::remove_file(config_dir.join("keychain").join(format!("{safe_id}.dpapi")));
+        }
+    }
+}
+
+fn strip_secrets_into_keychain(config_dir: &Path, srv: &McpServerConfig) -> McpServerConfig {
+    let mut redacted = srv.clone();
+    let mut bundle = McpSecretBundle::default();
+    let mut has_any = false;
+
+    for (k, v) in &srv.headers {
+        if is_sensitive_header_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
+            bundle.headers.insert(k.clone(), v.clone());
+            has_any = true;
+        }
+    }
+    if let Some(ref oa) = srv.oauth {
+        if let Some(ref t) = oa.access_token {
+            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
+                bundle.access_token = Some(t.clone());
+                has_any = true;
+            }
+        }
+        if let Some(ref t) = oa.refresh_token {
+            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
+                bundle.refresh_token = Some(t.clone());
+                has_any = true;
+            }
+        }
+        if let Some(ref t) = oa.client_secret {
+            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
+                bundle.client_secret = Some(t.clone());
+                has_any = true;
+            }
+        }
+    }
+
+    if !has_any {
+        return redacted;
+    }
+
+    if let Ok(json_str) = serde_json::to_string(&bundle) {
+        if keychain_write_secret(config_dir, &srv.id, &json_str) {
+            for k in bundle.headers.keys() {
+                redacted.headers.insert(k.clone(), KEYCHAIN_SENTINEL.to_string());
+            }
+            if let Some(ref mut oa) = redacted.oauth {
+                if bundle.access_token.is_some() {
+                    oa.access_token = Some(KEYCHAIN_SENTINEL.to_string());
+                }
+                if bundle.refresh_token.is_some() {
+                    oa.refresh_token = Some(KEYCHAIN_SENTINEL.to_string());
+                }
+                if bundle.client_secret.is_some() {
+                    oa.client_secret = Some(KEYCHAIN_SENTINEL.to_string());
+                }
+            }
+        }
+    }
+    redacted
+}
+
+fn hydrate_secrets_from_keychain(config_dir: &Path, mut srv: McpServerConfig) -> (McpServerConfig, bool) {
+    let mut had_plaintext = false;
+    for (k, v) in &srv.headers {
+        if is_sensitive_header_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
+            had_plaintext = true;
+        }
+    }
+    if let Some(ref oa) = srv.oauth {
+        for field in [&oa.access_token, &oa.refresh_token, &oa.client_secret] {
+            if let Some(v) = field {
+                if !v.is_empty() && v != KEYCHAIN_SENTINEL {
+                    had_plaintext = true;
+                }
+            }
+        }
+    }
+
+    if let Some(raw) = keychain_read_secret(config_dir, &srv.id) {
+        if let Ok(bundle) = serde_json::from_str::<McpSecretBundle>(&raw) {
+            for (k, v) in bundle.headers {
+                if srv.headers.get(&k).map(String::as_str) == Some(KEYCHAIN_SENTINEL)
+                    || !srv.headers.contains_key(&k)
+                {
+                    srv.headers.insert(k, v);
+                }
+            }
+            if let Some(ref mut oa) = srv.oauth {
+                if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.access_token = bundle.access_token;
+                }
+                if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.refresh_token = bundle.refresh_token;
+                }
+                if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.client_secret = bundle.client_secret;
+                }
+            }
+        }
+    }
+    // Never leave raw sentinel strings active if keychain entry was manually deleted by user
+    srv.headers.retain(|_, v| v != KEYCHAIN_SENTINEL);
+    if let Some(ref mut oa) = srv.oauth {
+        if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+            oa.access_token = None;
+        }
+        if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+            oa.refresh_token = None;
+        }
+        if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
+            oa.client_secret = None;
+        }
+    }
+    (srv, had_plaintext)
+}
+
 fn store_path(config_dir: &Path) -> PathBuf {
     config_dir.join("mcp_servers.json")
 }
@@ -493,10 +865,26 @@ pub fn load_mcp_servers(config_dir: &Path) -> Vec<McpServerConfig> {
     let Ok(text) = fs::read_to_string(&path) else {
         return Vec::new();
     };
-    match serde_json::from_str::<McpStoreFile>(&text) {
-        Ok(file) => file.servers.into_iter().map(|s| s.sanitized()).collect(),
-        Err(_) => Vec::new(),
+    let Ok(file) = serde_json::from_str::<McpStoreFile>(&text) else {
+        return Vec::new();
+    };
+    let mut needs_migration = false;
+    let servers: Vec<McpServerConfig> = file
+        .servers
+        .into_iter()
+        .map(|s| {
+            let (hydrated, had_plaintext) = hydrate_secrets_from_keychain(config_dir, s.sanitized());
+            if had_plaintext {
+                needs_migration = true;
+            }
+            hydrated
+        })
+        .collect();
+    if needs_migration {
+        // Automatically migrate legacy plaintext secrets into OS Keychain & scrub mcp_servers.json
+        let _ = save_mcp_servers(config_dir, &servers);
     }
+    servers
 }
 
 pub fn save_mcp_servers(
@@ -505,15 +893,24 @@ pub fn save_mcp_servers(
 ) -> Result<Vec<McpServerConfig>, String> {
     fs::create_dir_all(config_dir).map_err(|e| format!("Cannot create config dir: {e}"))?;
     let clean: Vec<McpServerConfig> = servers.iter().cloned().map(|s| s.sanitized()).collect();
+    let redacted_for_disk: Vec<McpServerConfig> = clean
+        .iter()
+        .map(|s| strip_secrets_into_keychain(config_dir, s))
+        .collect();
     let payload = McpStoreFile {
         schema_version: 1,
-        servers: clean.clone(),
+        servers: redacted_for_disk,
     };
     let text = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Cannot serialize MCP config: {e}"))?;
     let dest = store_path(config_dir);
     let tmp = config_dir.join(format!("mcp_servers.{}.tmp", now_ms()));
     fs::write(&tmp, text).map_err(|e| format!("Cannot write MCP config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, &dest).map_err(|e| format!("Cannot commit MCP config: {e}"))?;
     Ok(clean)
 }
@@ -533,9 +930,70 @@ pub fn upsert_mcp_server(
 }
 
 pub fn delete_mcp_server(config_dir: &Path, server_id: &str) -> Result<Vec<McpServerConfig>, String> {
+    keychain_delete_secret(config_dir, server_id);
     let mut list = load_mcp_servers(config_dir);
     list.retain(|s| s.id != server_id);
     save_mcp_servers(config_dir, &list)
+}
+
+/// Auto-caps giant 4K/8K canvas uploads before base64 / data-URI encoding so remote cloud
+/// MCP endpoints (fal.ai, Replicate, Magnific, Hedra, etc.) never reject oversized JSON bodies.
+/// - Preserves full lossless PNG for masks (`is_mask = true`) and small images (`<= 2048px` & `<= 2.5 MB`).
+/// - Downscales images > 2048px on the long edge (Lanczos3) and uses JPEG q90 when opaque or
+///   optimized PNG when transparency is present.
+pub fn encode_bound_image_for_mcp(
+    path: &Path,
+    is_mask: bool,
+    as_data_uri: bool,
+) -> Result<String, String> {
+    const MAX_EDGE: u32 = 2048;
+    const MAX_RAW_BYTES: usize = 2_500_000;
+
+    let raw_bytes = fs::read(path).map_err(|e| format!("Failed to read bound image: {e}"))?;
+    let mut mime = "image/png";
+    let mut out_bytes = raw_bytes.clone();
+
+    if let Ok(img) = image::load_from_memory(&raw_bytes) {
+        let (w, h) = (img.width(), img.height());
+        let needs_resize = w > MAX_EDGE || h > MAX_EDGE;
+        let needs_compress = !is_mask && raw_bytes.len() > MAX_RAW_BYTES;
+        if needs_resize || needs_compress {
+            let resized = if needs_resize {
+                let filter = if is_mask {
+                    image::imageops::FilterType::Triangle
+                } else {
+                    image::imageops::FilterType::Lanczos3
+                };
+                img.resize(MAX_EDGE, MAX_EDGE, filter)
+            } else {
+                img
+            };
+            let rgba = resized.to_rgba8();
+            let has_alpha = is_mask || rgba.pixels().any(|p| p.0[3] < 252);
+            let mut buf = Vec::new();
+            if has_alpha {
+                let mut cursor = std::io::Cursor::new(&mut buf);
+                if resized.write_to(&mut cursor, image::ImageFormat::Png).is_ok() && !buf.is_empty() {
+                    mime = "image/png";
+                    out_bytes = buf;
+                }
+            } else {
+                let rgb = resized.to_rgb8();
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+                if enc.encode_image(&rgb).is_ok() && !buf.is_empty() {
+                    mime = "image/jpeg";
+                    out_bytes = buf;
+                }
+            }
+        }
+    }
+
+    let b64 = base64_encode(&out_bytes);
+    if as_data_uri {
+        Ok(format!("data:{mime};base64,{b64}"))
+    } else {
+        Ok(b64)
+    }
 }
 
 /// Parses standard Claude Desktop / Cursor / vendor `mcpServers` JSON snippets OR single server objects.
@@ -2934,6 +3392,101 @@ for line in sys.stdin:
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         assert_eq!((w, h), (64, 48));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn keychain_scrubs_secrets_from_json_and_roundtrips_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-keychain-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".into(), "Key fal_super_secret_12345".into());
+        headers.insert("X-Custom-Label".into(), "public-tag".into());
+
+        let srv = McpServerConfig {
+            id: "fal-kc".into(),
+            name: "fal.ai".into(),
+            provider_hint: "fal".into(),
+            transport: "http".into(),
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: "https://mcp.fal.ai/mcp-relay".into(),
+            headers,
+            oauth: Some(McpOAuthState {
+                access_token: Some("oauth_access_xyz987".into()),
+                refresh_token: Some("oauth_refresh_abc654".into()),
+                expires_at_ms: Some(9_999_999_999_999),
+                token_endpoint: Some("https://mcp.fal.ai/token".into()),
+                client_id: Some("client_pub".into()),
+                client_secret: Some("client_secret_999".into()),
+                scope: Some("read write".into()),
+            }),
+            timeout_seconds: 120,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+
+        save_mcp_servers(&tmp, &[srv]).expect("save with keychain");
+        let on_disk = fs::read_to_string(store_path(&tmp)).expect("read json");
+        assert!(!on_disk.contains("fal_super_secret_12345"), "API key leaked to disk!");
+        assert!(!on_disk.contains("oauth_access_xyz987"), "OAuth access token leaked to disk!");
+        assert!(!on_disk.contains("oauth_refresh_abc654"), "OAuth refresh token leaked to disk!");
+        assert!(!on_disk.contains("client_secret_999"), "OAuth client secret leaked to disk!");
+        assert!(on_disk.contains(KEYCHAIN_SENTINEL), "sentinel missing");
+        assert!(on_disk.contains("public-tag"), "non-secret header lost");
+
+        let loaded = load_mcp_servers(&tmp);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].headers.get("Authorization").map(String::as_str),
+            Some("Key fal_super_secret_12345")
+        );
+        let oa = loaded[0].oauth.as_ref().expect("oauth hydrated");
+        assert_eq!(oa.access_token.as_deref(), Some("oauth_access_xyz987"));
+        assert_eq!(oa.refresh_token.as_deref(), Some("oauth_refresh_abc654"));
+        assert_eq!(oa.client_secret.as_deref(), Some("client_secret_999"));
+
+        delete_mcp_server(&tmp, "fal-kc").expect("delete server");
+        assert!(keychain_read_secret(&tmp, "fal-kc").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_caps_oversized_4k_canvas_upload_payload() {
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-cap-upload-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Opaque 3200x1600 image -> auto-resized to <=2048px and encoded as compact JPEG data-URI
+        let opaque_path = tmp.join("big_opaque.png");
+        let img = image::RgbaImage::from_pixel(3200, 1600, image::Rgba([40, 120, 210, 255]));
+        img.save(&opaque_path).expect("save 3200x1600 png");
+
+        let uri = encode_bound_image_for_mcp(&opaque_path, false, true).expect("encode opaque");
+        assert!(uri.starts_with("data:image/jpeg;base64,"), "expected jpeg data URI for oversized opaque image");
+        let b64 = uri.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let decoded = image::load_from_memory(&base64_decode(b64).unwrap()).unwrap();
+        assert!(decoded.width() <= 2048 && decoded.height() <= 2048);
+        assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
+
+        // Transparent 2400x1200 image -> auto-resized to <=2048px and keeps lossless PNG alpha!
+        let alpha_path = tmp.join("big_alpha.png");
+        let mut aimg = image::RgbaImage::from_pixel(2400, 1200, image::Rgba([200, 50, 90, 255]));
+        aimg.put_pixel(10, 10, image::Rgba([0, 0, 0, 0]));
+        aimg.save(&alpha_path).expect("save alpha png");
+
+        let auri = encode_bound_image_for_mcp(&alpha_path, false, true).expect("encode alpha");
+        assert!(auri.starts_with("data:image/png;base64,"), "expected png data URI for transparent image");
+        let ab64 = auri.strip_prefix("data:image/png;base64,").unwrap();
+        let adec = image::load_from_memory(&base64_decode(ab64).unwrap()).unwrap();
+        assert_eq!((adec.width(), adec.height()), (2048, 1024));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

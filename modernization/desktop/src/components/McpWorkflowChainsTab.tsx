@@ -717,6 +717,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
                         <button
                           type="button"
                           className="icon-btn"
+                          aria-label={`Move ${step.label} up`}
                           disabled={idx === 0 || running}
                           onClick={() => handleMoveStep(idx, -1)}
                           title="Move step up"
@@ -726,6 +727,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
                         <button
                           type="button"
                           className="icon-btn"
+                          aria-label={`Move ${step.label} down`}
                           disabled={idx === activeChain.steps.length - 1 || running}
                           onClick={() => handleMoveStep(idx, 1)}
                           title="Move step down"
@@ -735,6 +737,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
                         <button
                           type="button"
                           className="icon-btn"
+                          aria-label={`Remove ${step.label}`}
                           disabled={activeChain.steps.length <= 1 || running}
                           onClick={() => handleRemoveStep(step.id)}
                           title="Remove step"

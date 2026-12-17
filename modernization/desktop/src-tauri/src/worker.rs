@@ -62,6 +62,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "layer.applyLut",
     "layer.applyStyle",
     "layer.replacePixels",
+    "layer.setAiRecipe",
     "image.frequencySeparation",
     "select.byRange",
     "mask.fromPng",

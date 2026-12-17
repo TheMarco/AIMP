@@ -753,6 +753,7 @@ snapshot_link (GimpLinkLayer *layer)
 #define ADJUSTMENT_PARASITE_NAME "aimp-adjustment-v1"
 #define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
 #define FX_HOST_PARASITE_NAME "aimp-fx-host-id"
+#define AI_RECIPE_PARASITE_NAME "neuralchroma-ai-recipe-v1"
 
 static JsonObject *
 snapshot_parasite_json (GimpItem    *item,
@@ -860,11 +861,14 @@ snapshot_layers (GimpContainer *layers)
       {
         JsonObject *adj = snapshot_parasite_json (item, ADJUSTMENT_PARASITE_NAME);
         JsonObject *styles = snapshot_parasite_json (item, STYLES_PARASITE_NAME);
+        JsonObject *ai_recipe = snapshot_parasite_json (item, AI_RECIPE_PARASITE_NAME);
 
         if (adj)
           json_object_set_object_member (entry, "adjustment", adj);
         if (styles)
           json_object_set_object_member (entry, "styles", styles);
+        if (ai_recipe)
+          json_object_set_object_member (entry, "aiRecipe", ai_recipe);
       }
       json_object_set_boolean_member (entry, "hasAlpha", gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)));
       json_object_set_boolean_member (entry, "hasMask", mask != NULL);
@@ -5320,6 +5324,32 @@ replace_layer_pixels_cmd (Request   *r,
 }
 
 static gboolean
+set_ai_recipe_cmd (Request   *r,
+                   GimpLayer *layer)
+{
+  JsonNode *recipe_node = NULL;
+
+  if (! json_object_has_member (r->args, "recipe"))
+    return invalid (r, "recipe");
+  recipe_node = json_object_get_member (r->args, "recipe");
+  if (! recipe_node || JSON_NODE_HOLDS_NULL (recipe_node))
+    {
+      gimp_item_parasite_detach (GIMP_ITEM (layer), AI_RECIPE_PARASITE_NAME, TRUE);
+      r->doc->revision++;
+      return TRUE;
+    }
+  if (! JSON_NODE_HOLDS_OBJECT (recipe_node))
+    return invalid (r, "recipe");
+
+  attach_parasite_json (GIMP_ITEM (layer),
+                        AI_RECIPE_PARASITE_NAME,
+                        json_node_get_object (recipe_node),
+                        TRUE);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
 mask_from_png_cmd (Request   *r,
                    GimpLayer *layer)
 {
@@ -7486,6 +7516,8 @@ layer_command (Request *r)
     return set_clipping_cmd (r, layer);
   if (g_str_equal (cmd, "layer.replacePixels"))
     return replace_layer_pixels_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.setAiRecipe"))
+    return set_ai_recipe_cmd (r, layer);
   if (g_str_equal (cmd, "layer.applyLut"))
     return apply_lut_cmd (r, layer);
   if (g_str_equal (cmd, "layer.applyStyle"))
@@ -7611,6 +7643,7 @@ static const CommandSpec commands[] =
   { "layer.applyLut",         RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
   { "layer.applyStyle",       RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.replacePixels",    RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "layer.setAiRecipe",      RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "image.frequencySeparation", RUN_EDIT, frequency_separation_cmd, UNDOABLE, { "edit:document" } },
   { "select.byRange",         RUN_EDIT,    select_by_range_cmd, UNDOABLE, { "read:document", "edit:document" } },
   { "mask.fromPng",           RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
