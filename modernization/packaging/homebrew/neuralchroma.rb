@@ -1,13 +1,13 @@
 cask "neuralchroma" do
-  version "1.2.0"
-  sha256 "3a0fa4d336f8bc43d083cca41dfb525cbbaf72523c18a1451860b5ed338b06b2"
+  version "1.2.1"
+  sha256 "cc8fc4c216dd470f2a9e88a5c4cb5180a126ffd601c368be880a7bca1dd36a0a"
 
   url "https://github.com/TheMarco/NeuralChroma/releases/download/v#{version}/NeuralChroma-#{version}-macos-arm64.dmg"
   name "NeuralChroma"
   desc "The AI-Age Image Studio — AI-first, agent-native, zero-GTK fork of GNU GIMP"
   homepage "https://themarco.github.io/NeuralChroma/"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: ">= :sequoia"
   depends_on arch: :arm64
 
   app "NeuralChroma.app"
