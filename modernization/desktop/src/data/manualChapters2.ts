@@ -1,0 +1,428 @@
+import { ManualChapter } from "./manualTypes";
+
+export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
+  {
+    id: "channels-prepress-and-blend-if",
+    number: 8,
+    title: "Channels, CMYK Prepress & Blend-If Studio",
+    subtitle: "Inspect RGB & CMYK separation plates, Total Area Coverage (TAC %) ink-limit heatmaps, and Photoshop Blend-If sliders",
+    badge: "Prepress & Pro",
+    sections: [
+      {
+        id: "cmyk-plates-and-tac-heatmap",
+        title: "RGB / CMYK Channel Inspector & Total Area Coverage (TAC %) Heatmap",
+        summary: "Inspect individual C/M/Y/K and R/G/B/A plates, detect ink oversaturation over 280%–340%, and extract any plate as a layer.",
+        menuPath: "Filter → Channels, CMYK Prepress & Blend-If Studio…",
+        keywords: ["channels", "cmyk", "prepress", "tac", "total area coverage", "ink limit", "cyan", "magenta", "yellow", "black", "alpha", "separation", "plates", "gamut"],
+        paragraphs: [
+          "Commercial offset presses reject artwork where combined Cyan + Magenta + Yellow + Black ink coverage (Total Area Coverage, or TAC) exceeds paper limits (typically 280% for uncoated stock, 300% for coated magazine FOGRA39, or 320% for sheet-fed luxury print).",
+          "Open Filter → Channels, CMYK Prepress & Blend-If Studio… to inspect every individual RGB channel (R, G, B, Alpha), every separated CMYK print plate (C, M, Y, K), the live CMYK Gamut overlay, and the interactive Ink TAC % Heatmap.",
+          "Slide the Press Total Ink Limit Alert threshold (220%–360%) to flag over-inked shadows in vivid red and read exact Peak Ink Coverage (%), Pixels Over Limit (%), and Out-of-CMYK-Gamut (%) telemetry. Click Extract Plate as Layer to turn any channel or TAC plate into a grayscale mask or layer."
+        ],
+        figure: {
+          image: "07-channels-cmyk-prepress",
+          caption: "Channels, CMYK Prepress & Blend-If Studio — Inspecting the Ink TAC % coverage plate alongside live Peak TAC and Out-of-Gamut metrics.",
+          alt: "AIMP Channels and CMYK Prepress dialog displaying a grayscale TAC ink coverage preview and C/M/Y/K/R/G/B/A plate buttons."
+        }
+      },
+      {
+        id: "photoshop-blend-if-sliders",
+        title: "Photoshop-Style Blend-If Luminosity Sliders (Split Feather Handles)",
+        summary: "Knock out pure shadows or blown highlights cleanly with smooth feathered transitions — ideal for clouds, flares, and textures.",
+        menuPath: "Filter → Channels, CMYK Prepress & Blend-If Studio… → Blend-If Sliders",
+        keywords: ["blend if", "blending options", "luminosity", "knockout", "feather", "shadows", "highlights", "photoshop"],
+        paragraphs: [
+          "Switch to the Blend-If Sliders tab inside the Channels Studio to access Photoshop's beloved luminosity knockout controls.",
+          "Set Black Cutoff (Hide Below) and Black Feather (Full Above) to fade out dark backgrounds smoothly (for instance, dropping black behind lightning bolts, fire sparks, or lens flares without harsh edges). Set White Feather (Full Below) and White Cutoff (Hide Above) to drop bright skies or paper grain seamlessly.",
+          "Click Apply Blend-If to Layer (or Commit as New Layer) to bake the feathered alpha luminosity mask cleanly at full document resolution."
+        ],
+        callout: {
+          kind: "photoshop",
+          title: "Why Pros Love Blend-If",
+          body: "Unlike hard Magic Wand cutouts, split-handle Blend-If transitions preserve soft smoke, glow halos, and delicate edge anti-aliasing in seconds."
+        }
+      }
+    ]
+  },
+  {
+    id: "creative-procedural-and-warp-studios",
+    number: 9,
+    title: "Creative Studios: Liquify, Mesh Warp, Depth, Gradients, Halftone & Text Warp",
+    subtitle: "WebGL2 sculptural distortion, 3D depth relighting, organic mesh gradients, CMYK/Risograph halftones, and curved path typography",
+    badge: "Design & FX",
+    sections: [
+      {
+        id: "liquify-mesh-warp-and-depth-studio",
+        title: "WebGL2 Liquify Persona, Perspective Mesh Warp & 3D Depth Studio",
+        summary: "Sculpt pixels smoothly on GPU, map graphics onto 3D surfaces with Bézier meshes, and add optical bokeh, fog, and 3D relighting.",
+        menuPath: "Filter → Liquify Persona (⇧⌘X) · Perspective & Bézier Mesh Warp… · 3D Depth Studio…",
+        shortcut: "⇧⌘X",
+        keywords: ["liquify", "warp", "mesh warp", "perspective", "bezier", "depth", "bokeh", "fog", "relight", "3d"],
+        paragraphs: [
+          "Press ⇧⌘X to enter AIMP's hardware-accelerated WebGL2 Liquify Persona: Push Forward, Bloat, Pinch, Twirl Clockwise/Counter-Clockwise, and Reconstruct brushes deform high-resolution imagery smoothly at 60fps before committing full-resolution pixels back to your layer.",
+          "Use Filter → Perspective & Bézier Mesh Warp… to drag 4-corner perspective pins (great for placing posters on billboards or screens on laptops) or multi-node Bézier curvature grids for wrapping labels around bottles and fabrics.",
+          "Open Filter → 3D Depth Studio… to generate a neural depth map of any photograph and dial in true Depth-of-Field Optical Bokeh (with adjustable focal plane & aperture blades), Atmospheric Depth Fog, and 3D Directional Relighting."
+        ]
+      },
+      {
+        id: "mesh-gradient-and-halftone-studio",
+        title: "Organic Mesh Gradient & Halftone / Risograph Print Screen Studio",
+        summary: "Sculpt draggable multi-orb aura gradients with anti-banding film grain, or convert layers into CMYK Rosette and 2-Ink Risograph prints.",
+        menuPath: "Filter → Mesh Gradient & Halftone / Risograph Print Studio…",
+        keywords: ["mesh gradient", "aura", "gradient", "grain", "halftone", "risograph", "cmyk rosette", "pop art", "scanlines", "print screen"],
+        paragraphs: [
+          "Tab 1 — Organic Mesh Gradient: Drag glowing color orbs directly across the canvas to sculpt luminous Apple-grade mesh backgrounds. Choose from curated Studio Palettes (Apple Pro Aura, Editorial Sunset, Nordic Glacier, Editorial Cream), add up to 8 color orbs, tune each orb's Spread Radius, and dial in Anti-Banding Film Grain so gradients print and compress with zero banding.",
+          "Tab 2 — Halftone & Risograph Print Screen: Transform your active layer into authentic tactile print screens: CMYK Rosette (classic angled 4-plate offset dot matrix at 15°/75°/0°/45°), 2-Ink Risograph Duotone (customizable Paper + Ink A + Ink B multiply overprint), Pop-Art Mono Dots, or Print Scanlines — complete with live Screen Pitch, Angle, and Ink Density sliders."
+        ],
+        figure: {
+          image: "08-mesh-gradient",
+          caption: "Organic Mesh Gradient Studio — Drag glowing aura orbs interactively with curated palettes and anti-banding film grain.",
+          alt: "AIMP Organic Mesh Gradient dialog with four draggable color orbs over a smooth purple-magenta-cyan gradient."
+        }
+      },
+      {
+        id: "halftone-risograph-preview",
+        title: "Tactile Print Effects: CMYK Rosette & 2-Ink Risograph",
+        summary: "Live print-screen preview over your active layer rendered at full document resolution onto a non-destructive layer.",
+        menuPath: "Filter → Mesh Gradient & Halftone / Risograph Print Studio… → Halftone & Risograph",
+        keywords: ["risograph", "halftone", "dots", "offset", "duotone", "comic", "retro print"],
+        paragraphs: [
+          "Switching to the Halftone & Risograph tab samples your active layer immediately and computes real multiply-overprinted angled halftone dots over textured paper tones.",
+          "Because every output commits as a brand-new non-destructive layer, you can blend a CMYK Rosette or Risograph print layer back over your original photograph using Soft Light, Multiply, or Overlay at 35% opacity for ultra-tactile editorial posters."
+        ],
+        figure: {
+          image: "09-halftone-risograph",
+          caption: "Halftone & Risograph Print Screen — CMYK Rosette angled screen preview computed live from the Iceland Pavilion layer.",
+          alt: "AIMP Halftone and Risograph tab rendering CMYK rosette dots of the Iceland Pavilion photo."
+        }
+      },
+      {
+        id: "typography-and-text-warp",
+        title: "Unified Typography Inspector & Text Warp / Curved Path Type Studio",
+        summary: "Persistent editable text layers plus Arc, Arch, Circular Emblem, Flag, Wave, Bulge, and Rise curved path typography.",
+        menuPath: "Tools → Text (T) · Filter → Text Warp & Curved Path Type Studio…",
+        shortcut: "T",
+        keywords: ["text", "typography", "font", "tracking", "line height", "text warp", "curved text", "arc", "circle emblem", "path text", "logo"],
+        paragraphs: [
+          "Press T and click anywhere on canvas to create a persistent, non-destructive editable Text Layer. Unlike classic GIMP's fragmented floating text toolbar and Tool Options conflicts, AIMP provides one Unified Typography Inspector in the right panel: Font Search & Picker, Size, Weight, Line Height, Letter Tracking, Alignment, Color, and direct canvas editing (double-click any text layer anytime to edit).",
+          "For curved headlines, streetwear graphics, badges, and circular stamps, open Filter → Text Warp & Curved Path Type Studio…. Choose Arc, Arch, Circle Emblem, Flag, Wave, Bulge, or Rise, customize Bend/Curve (-100% to +100%), Font Size, Weight, Tracking, Outline Stroke, Drop Shadow, and Fill/Stroke colors, and place it onto your canvas as a razor-sharp transparent RGBA layer."
+        ],
+        figure: {
+          image: "10-text-warp-studio",
+          caption: "Text Warp & Curved Path Type Studio — Real-time curved typography preview with Arc, Arch, Circle Emblem, Flag, Wave, Bulge, and Rise styles.",
+          alt: "AIMP Text Warp dialog displaying curved white AIMP STUDIO text over a dark checkerboard with bend and stroke sliders."
+        }
+      }
+    ]
+  },
+  {
+    id: "local-ai-superpowers",
+    number: 10,
+    title: "Local AI Superpowers & Cross-Platform Fallbacks",
+    subtitle: "Offline Content-Aware Fill (⇧⌫), OCR De-Rasterize Text, 1-Click Explode Image into Layers, Smart Portrait Studio, and Linux/Windows degradation",
+    badge: "Local AI",
+    sections: [
+      {
+        id: "content-aware-fill-offline",
+        title: "Offline Content-Aware Fill (⇧⌫)",
+        summary: "Erase unwanted objects, tourists, wires, or blemishes 100% offline using pure-Rust multi-scale PatchMatch inpainting.",
+        menuPath: "Edit → Content-Aware Fill (Offline Inpaint)",
+        shortcut: "⇧⌫ (Shift+Backspace)",
+        keywords: ["content aware fill", "inpaint", "patchmatch", "remove object", "erase", "blemish", "offline", "heal"],
+        paragraphs: [
+          "Select any unwanted object, logo, sensor dust spot, or bystander using the Marquee (M) or Lasso (L) tool, then press ⇧⌫ (Shift+Backspace) or choose Edit → Content-Aware Fill.",
+          "AIMP runs a native pure-Rust multi-scale harmonic diffusion + PatchMatch texture synthesis engine directly inside the host process — requiring zero internet connection, zero cloud credits, and zero API keys. It works identically across macOS, Linux, and Windows and commits as a single clean undo step."
+        ],
+        steps: [
+          "Select the target layer in the Layers panel.",
+          "Draw a selection slightly larger than the object you want to remove (M or L).",
+          "Press ⇧⌫ (Shift+Backspace). AIMP synthesizes matching surrounding texture seamlessly into the region.",
+          "Press ⌘D to deselect (or ⌘Z anytime to undo)."
+        ]
+      },
+      {
+        id: "ocr-derasterize-and-explode-layers",
+        title: "OCR De-Rasterize Text & 1-Click Explode Flat Image into Layers",
+        summary: "Turn flat PNGs, screenshots, or AI generations into live editable text layers and separated BG / Sky / Subject / Text stacks.",
+        menuPath: "Filter → OCR De-Rasterize Text → Editable Layers · Explode Flat Image into Layers",
+        keywords: ["ocr", "derasterize", "extract text", "editable text", "explode layers", "separate layers", "decompose", "flat image", "tesseract"],
+        paragraphs: [
+          "Ever receive a flat PNG screenshot, slide, or AI-generated poster with a typo baked into the pixels? Run Filter → OCR De-Rasterize Text → Editable Layers. AIMP detects every line of text, samples its foreground hex color and font size, inpaints the clean background behind the letters using PatchMatch, and spawns genuine editable AIMP Text Layers positioned at the exact pixel coordinates!",
+          "Want to dissect an entire flat image into editable parts? Run Filter → Explode Flat Image into Layers. In one click, AIMP separates the image into: (1) Clean Inpainted Background, (2) Sky Layer (masked), (3) Foreground Subject Layer (masked), and (4) Editable OCR Text Layers."
+        ],
+        callout: {
+          kind: "platform",
+          title: "Graceful Cross-Platform OCR Fallback",
+          body: "On macOS, OCR runs locally on Apple Silicon via VNRecognizeTextRequest (aimp-macos-helper). On Linux and Windows, AIMP automatically uses local `tesseract` CLI if installed, or seamlessly falls back to your configured Vision-LLM provider!"
+        }
+      },
+      {
+        id: "portrait-retouch-and-cross-platform-matrix",
+        title: "Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix",
+        summary: "Automatic face/eye/lip detection for edge-preserving skin smoothing & eye catchlights, plus complete OS compatibility table.",
+        menuPath: "Filter → Smart Portrait & Face Landmarks Retouch… · ML Auto-Enhance · Super Resolution (2×/4×)",
+        keywords: ["portrait", "face", "landmarks", "skin smoothing", "eyes", "lips", "auto enhance", "super resolution", "upscale", "linux", "windows", "macos", "cross platform"],
+        paragraphs: [
+          "Open Filter → Smart Portrait & Face Landmarks Retouch… to refine portraits non-destructively on a new layer: edge-preserving bilateral Skin Smoothing softens blemishes while keeping hair, eyebrows, and eyes razor sharp; Eye Catchlight & Brighten lifts irises naturally; and Natural Lip Vibrance adds subtle editorial polish.",
+          "Every local AI feature in AIMP is engineered with clean cross-platform graceful degradation so Linux and Windows users never hit dead ends:"
+        ],
+        table: {
+          headers: ["Feature", "macOS (Apple Silicon)", "Linux & Windows Fallback"],
+          rows: [
+            ["Content-Aware Fill (⇧⌫)", "Pure-Rust PatchMatch (Offline)", "Pure-Rust PatchMatch (Offline)"],
+            ["OCR De-Rasterize Text", "Apple Vision (VNRecognizeTextRequest)", "tesseract CLI → Vision-LLM fallback"],
+            ["Smart Portrait Landmarks", "Apple Vision (VNDetectFaceLandmarks)", "Vision-LLM / Centered Portrait Rust engine"],
+            ["Lift Subject / Select Sky", "Apple Vision Neural Matting", "Pure-Rust Saliency & Sky Gradient engine"],
+            ["ML Auto-Enhance / 2× Super-Res", "CoreImage Metal Filters", "Pure-Rust Auto-Levels & Bicubic-Sharpen"],
+            ["4-Channel CMYK TIFF Export", "macOS ColorSync ICC + Rust fallback", "Pure-Rust 4-Channel CMYK Baseline TIFF"],
+            ["Layered Window Capture", "macOS ScreenCaptureKit", "Graceful capability notice (use clipboard paste)"]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    id: "external-mcp-and-inline-ai",
+    number: 11,
+    title: "External AI & MCP Studio + Inline Generative Fill",
+    subtitle: "Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections",
+    badge: "Generative AI",
+    sections: [
+      {
+        id: "connecting-any-mcp-server",
+        title: "AI & MCP Studio: One-Click OAuth, Local App Import & Universal Connectors",
+        summary: "Plug in any remote HTTP/SSE or local stdio MCP image server in seconds with OAuth 2.1 + PKCE and automatic tool discovery.",
+        menuPath: "Filter → AI & MCP Studio… (Top Bar: AI / MCP button)",
+        keywords: ["mcp", "scenario", "hedra", "magnific", "higgsfield", "replicate", "fal", "oauth", "pkce", "stdio", "http", "sse", "import", "claude desktop", "cursor"],
+        paragraphs: [
+          "AIMP is the first image editor built natively around the Model Context Protocol (MCP). Click AI / MCP in the top bar (or Filter → AI & MCP Studio…) to connect any AI image/video/upscaling studio without writing glue scripts.",
+          "Three effortless ways to connect: (1) One-Click Studio Presets (Scenario, Magnific, Hedra, Higgsfield, Replicate, fal.ai) with built-in OAuth 2.1 + PKCE browser sign-in, (2) One-Click Local App Importer that auto-discovers MCP configs already set up in Claude Desktop, Cursor, Windsurf, or Antigravity, or (3) Paste any MCP server URL, `npx` command, or `mcpServers` JSON snippet.",
+          "Once connected, AIMP inspects each tool's JSON Schema automatically and presents a clean studio form with the Canvas Source Binder — letting you bind Full Canvas, Active Layer, Selection Crop, Selection Mask, or any disk file directly into the tool's image parameter as Data URI, Base64, File Path, or provider-native uploaded asset."
+        ],
+        figure: {
+          image: "11-mcp-studio",
+          caption: "AI & MCP Studio — Connected Scenario, Magnific, and Hedra servers with automatic schema forms and the Canvas Source Binder (Full Canvas, Active Layer, Selection Crop, Selection Mask).",
+          alt: "AIMP AI and MCP Studio dialog showing connected Scenario and Magnific MCP servers with model_run prompt form and Canvas Source Binder pills."
+        }
+      },
+      {
+        id: "inline-generative-fill-and-live-sketch",
+        title: "Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair",
+        summary: "Prompt directly inside any selection on canvas, preview live progress, Keep or discard in one click, or run 100% offline ComfyUI.",
+        menuPath: "Filter → Inline Generative Fill… (⇧⌘G) · Live AI Sketch · Local ComfyUI Repair…",
+        shortcut: "⇧⌘G",
+        keywords: ["generative fill", "inline ai", "inpaint", "selection fill", "live sketch", "controlnet", "comfyui", "local"],
+        paragraphs: [
+          "Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⇧⌘G (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.",
+          "AIMP automatically exports the cropped context + exact alpha mask, runs the MCP job asynchronously with live step-by-step progress (so you can keep editing or switch tabs), fits the output to the exact selection pixel dimensions, and inserts it live as a masked non-destructive layer with one-click Keep, Open as New Doc, Retry, or Discard buttons.",
+          "Prefer 100% local open-weight diffusion? Enable Filter → Local ComfyUI Repair… (strict loopback `127.0.0.1` trust boundary — disabled and offline by default!) or toggle Filter → Live AI Sketch to iterate interactively from rough brush strokes."
+        ]
+      }
+    ]
+  },
+  {
+    id: "agent-native-copilot-and-voice",
+    number: 12,
+    title: "Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice",
+    subtitle: "Let Claude, Codex, or Cursor drive AIMP over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA",
+    badge: "Agent-Native",
+    sections: [
+      {
+        id: "set-of-mark-computer-use",
+        title: "Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)",
+        summary: "High-contrast numbered tool badges (T1–T19) and color-coded layer bounding boxes engineered for zero-ambiguity AI agent operation.",
+        menuPath: "View → Agent Computer-Use & Set-of-Mark Mode",
+        shortcut: "⇧⌘A",
+        keywords: ["set of mark", "som", "agent mode", "computer use", "automation", "bounding box", "labels", "autonomous"],
+        paragraphs: [
+          "Press ⇧⌘A (or click the Agent icon in the top bar) to toggle Set-of-Mark Computer-Use Mode. Every tool on the left rail receives a crisp high-contrast yellow badge (T1–T19), every canvas layer renders a numbered color-coded bounding box (`[#1 NORDIC TWILIGHT]`, `[#2 Aurora Rim Glow]`, etc.), animated marching ants pause for flicker-free screenshots, and full deterministic JSON scene-graph data is exposed to external agents.",
+          "Whether an AI agent operates AIMP visually via screenshots or programmatically via HTTP JSON-RPC, Set-of-Mark mode eliminates misclicks and ambiguity."
+        ],
+        figure: {
+          image: "12-set-of-mark-agent",
+          caption: "Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.",
+          alt: "AIMP workspace in Set-of-Mark Agent Mode showing yellow T1-T19 tool tags and numbered dashed bounding boxes around every layer."
+        }
+      },
+      {
+        id: "built-in-local-mcp-server",
+        title: "Built-In Local MCP Server (127.0.0.1:47321/mcp), Macro Skills & C2PA Provenance",
+        summary: "Expose AIMP itself as an authenticated local MCP server for Claude, Codex, Cursor, or Python scripts, record reusable Skills, and audit C2PA provenance.",
+        menuPath: "Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…",
+        keywords: ["local mcp", "mcp server", "agent hub", "json-rpc", "claude", "codex", "cursor", "macro", "skill recorder", "c2pa", "provenance", "audit"],
+        paragraphs: [
+          "Open Filter → Agent Hub, Local MCP Server & Skills… to start AIMP's built-in loopback HTTP MCP Server (`http://127.0.0.1:47321/mcp`) protected by a per-session Bearer Auth Token. External coding and multimodal agents can call `aimp_get_scene_graph`, `aimp_render_annotated_preview` (returns Set-of-Mark PNG + legend), `aimp_run_command`, `aimp_execute_plan`, `aimp_semantic_mask`, and `aimp_run_skill`.",
+          "Switch to the Macro Skills tab to record any sequence of manual edits (`REC Skill`) and save it as a named, replayable Skill that also appears inside the AI Batch Folder Studio and MCP Server tool catalog.",
+          "Switch to the C2PA Provenance tab to review an immutable edit ledger recording every human, Apple Vision, Vision-LLM, and external MCP action on your document, and export it as a structured JSON manifest for client transparency."
+        ],
+        figure: {
+          image: "13-agent-hub-mcp-server",
+          caption: "Agent Hub — Built-in Local MCP Server (127.0.0.1:47321/mcp), copyable Claude/Cursor/Codex JSON snippet, Macro Skill Recorder, and C2PA Provenance Ledger.",
+          alt: "AIMP Agent Hub dialog displaying running Local MCP Server status, endpoint URL, auth token, and built-in MCP tools."
+        },
+        codeBlock: {
+          title: "Connect Claude Desktop, Cursor, or Codex to AIMP's Local MCP Server",
+          lang: "json",
+          code: "{\n  \"mcpServers\": {\n    \"aimp\": {\n      \"url\": \"http://127.0.0.1:47321/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <COPY_TOKEN_FROM_AGENT_HUB>\"\n      }\n    }\n  }\n}"
+        }
+      },
+      {
+        id: "vision-llm-copilot-variants-and-voice",
+        title: "Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)",
+        summary: "Multimodal AI art direction with OpenAI, Anthropic, Gemini, or local Ollama — plus visual A/B grading sheets and hands-free voice commands.",
+        menuPath: "Filter → AIMP Vision-LLM Art Director & Copilot… (⇧⌘P) · A/B Visual Variant Contact Sheet… · Push-to-Talk Voice Studio (⇧⌘V)",
+        shortcut: "⇧⌘P · ⇧⌘V",
+        keywords: ["copilot", "art director", "vision llm", "openai", "anthropic", "claude", "gemini", "ollama", "voice", "variants", "contact sheet", "auto name layers", "reverse engineer look"],
+        paragraphs: [
+          "Press ⇧⌘P to open the AIMP Vision-LLM Art Director & Copilot. Configure your preferred provider — OpenAI (GPT-4o / GPT-4.1), Anthropic (Claude), Google Gemini (Gemini 2.5 Pro/Flash), or 100% private local Ollama — and let the Copilot inspect your rendered canvas directly.",
+          "Ask for lighting critiques, execute multi-step non-destructive GEGL plans with automatic Execute & Verify pixel-diff self-checking, run Semantic Select ('select the cobalt coupe'), Auto-Name messy layers (`Layer 1`, `Copy 4` → descriptive names), or Reverse-Engineer Look from any reference photograph.",
+          "Explore color directions visually with Filter → A/B Visual Variant Contact Sheet (side-by-side live look thumbnails; click any variant to promote it cleanly), or press ⇧⌘V for Push-to-Talk Voice Studio ('brush size 60', 'remove background', 'zoom fit', 'export png')."
+        ],
+        figure: {
+          image: "14-vision-llm-copilot",
+          caption: "Vision-LLM Art Director & Copilot (⇧⌘P) — Connects to Gemini, OpenAI, Anthropic, or local Ollama to critique your live canvas, execute non-destructive plans, and verify results.",
+          alt: "AIMP Vision-LLM Art Director and Copilot dialog configured with Gemini 2.5 Pro showing prompt box and one-click art direction tasks."
+        }
+      }
+    ]
+  },
+  {
+    id: "export-batch-artboards-and-print",
+    number: 13,
+    title: "Export Studio, Multi-Artboards, AI Batch Folder & Print",
+    subtitle: "Clear Save vs Export workflows, PSD / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing",
+    badge: "Delivery",
+    sections: [
+      {
+        id: "save-vs-export-and-pro-formats",
+        title: "Save Project vs Export Image & Complete Format Support",
+        summary: "Zero adversarial close warnings, real-time byte-size estimation, multi-layer PSD, genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.",
+        menuPath: "File → Save Project (⌘S) · File → Export Image… (⌥⇧⌘W) · File → Print… (⌘P)",
+        shortcut: "⌘S · ⌥⇧⌘W · ⌘P",
+        keywords: ["save", "export", "psd", "cmyk tiff", "cmyk jpeg", "hdr", "radiance", "webp", "heic", "png", "jpeg", "pdf", "print", "xcf"],
+        paragraphs: [
+          "AIMP preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image.",
+          "The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports every modern web, photography, cinema, and print press format: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD (preserving layers, positions, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF."
+        ],
+        figure: {
+          image: "15-export-studio",
+          caption: "Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer PSD, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.",
+          alt: "AIMP Export Image dialog showing format options, quality slider, bit depth, and live size readout."
+        },
+        table: {
+          headers: ["Format", "Channels / Depth", "Notes"],
+          rows: [
+            ["AIMP / GIMP Project (.xcf)", "Full lossless layers + live GEGL", "100% compatible with upstream GNU GIMP 3.2.8"],
+            ["Photoshop (.psd)", "Multi-layer RGBA", "Exports discrete named layers, opacity, offsets & modes"],
+            ["CMYK Press TIFF (.tif)", "4-Channel CMYK (8-bit)", "ColorSync ICC on macOS; pure-Rust CMYK TIFF on Linux/Windows"],
+            ["CMYK Press JPEG (.jpg)", "4-Channel CMYK", "Ready for magazine & commercial offset workflows"],
+            ["32-bit HDR TIFF / .HDR", "32-bit Float Linear", "Preserves unclamped HDR lighting for VFX & 3D IBL"],
+            ["PNG / WebP / JPEG / HEIC / PDF", "8/16-bit sRGB / Display P3", "Real-time compressed byte estimate before writing"]
+          ]
+        }
+      },
+      {
+        id: "recipes-artboards-window-capture-and-ai-batch",
+        title: "Export Recipes, Multi-Artboards, Layered Window Capture & AI Batch Folder Studio",
+        summary: "Export @1x/@2x/@3x assets, manage multi-artboard frames, capture layered macOS desktops, or batch-process 200 images with AI.",
+        menuPath: "File → Export Recipes… · Multi-Artboards… · Capture Layered macOS Windows… · AI Batch Folder Studio…",
+        keywords: ["export recipes", "artboards", "batch", "ai batch", "folder", "bulk", "capture windows", "screenshot", "acorn", "automation"],
+        paragraphs: [
+          "Export Recipes (File → Export Recipes…) let UI and game designers bind a document, group, or layer to multi-scale outputs (`@1x`, `@2x`, `@3x`) with custom resampling (Nearest for pixel art, Cubic for photos) and export them all in one click.",
+          "File → Multi-Artboards & Batch Export… turns a single canvas into multiple named frames (e.g. Instagram Story, YouTube Thumbnail, OpenGraph Banner) that batch-export into individual files cleanly. On macOS, File → Capture Layered macOS Windows… captures every open desktop window onto its own separate movable AIMP layer (Acorn-style).",
+          "Need to auto-enhance, remove backgrounds, 2× upscale, convert to 4-channel CMYK TIFF, or replay a recorded Macro Skill across an entire folder of up to 200 photos? Open File → AI Batch Folder Studio…, pick an Input Folder and Output Folder, select a built-in AI Preset or Saved Macro Skill, choose your output format, and watch the per-file completion report stream cleanly."
+        ],
+        figure: {
+          image: "16-ai-batch-folder",
+          caption: "AI Batch Folder Studio — Process up to 200 images per folder using cross-platform AI presets or saved Macro Skills into PNG, WebP, JPEG, or 4-Channel CMYK TIFF.",
+          alt: "AIMP AI Batch Folder Studio dialog showing input/output folder pickers, Built-in AI Preset vs Saved Macro Skill selector, and output format controls."
+        }
+      }
+    ]
+  },
+  {
+    id: "reference-shortcuts-migration-and-troubleshooting",
+    number: 14,
+    title: "Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide",
+    subtitle: "Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source",
+    badge: "Reference",
+    sections: [
+      {
+        id: "complete-keyboard-shortcuts",
+        title: "Master Keyboard Shortcuts Reference",
+        summary: "Every tool, layer, selection, view, and AI studio shortcut at a glance — press F1 or ? anytime.",
+        menuPath: "Help → Keyboard Shortcuts & Accessibility",
+        shortcut: "F1 · ⌘K",
+        keywords: ["shortcuts", "hotkeys", "keyboard", "cheatsheet", "accessibility", "keybindings"],
+        paragraphs: [
+          "AIMP aligns its primary shortcuts with universal creative-suite muscle memory so Photoshop, Affinity, Pixelmator, and Figma users feel productive in the first 60 seconds. Open Help → Keyboard Shortcuts & Accessibility anytime for the live quick card."
+        ],
+        figure: {
+          image: "18-keyboard-shortcuts",
+          caption: "Keyboard Shortcuts & Accessibility Quick Card — Full reference accessible anytime from Help or ⌘K.",
+          alt: "AIMP Keyboard Shortcuts and Accessibility dialog showing grouped shortcuts for tools, canvas, layers, and AI studios."
+        },
+        table: {
+          headers: ["Category", "Shortcut", "Action"],
+          rows: [
+            ["Tools", "V · M · L · W · C · U · T", "Move · Marquee · Lasso · Magic Wand · Crop · Shape · Text"],
+            ["Paint", "B · E · S · J · O · G · P · I · Q", "Brush · Eraser · Clone · Heal · Dodge · Bucket · Pen · Eyedropper · Radial Palette"],
+            ["Brush Size / Color", "[ / ] · X · D", "Decrease/Increase Size · Swap FG/BG · Reset Black/White"],
+            ["Selection", "⌘A · ⌘D · ⇧⌘I · ⌥⌘R", "Select All · Deselect · Invert Selection · Refine Edge"],
+            ["Edit & AI Inpaint", "⌘Z · ⇧⌘Z · ⇧⌫ · ⇧⌘G", "Undo · Redo · Offline Content-Aware Fill · Inline Generative Fill"],
+            ["Layers", "⇧⌘N · ⌘J · ⇧⌘J · ⌘E · ⇧⌘E · ⌥⇧⌘E · ⌘G", "New · Via Copy · Via Cut · Merge Down · Merge Visible · Stamp Visible · Group"],
+            ["Studios & Agents", "⌘K · ⇧⌘P · ⇧⌘A · ⇧⌘V · ⇧⌘X · F1", "Command Palette · Vision Copilot · Agent SoM Mode · Voice · Liquify · Complete Manual"],
+            ["View & Export", "⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W", "Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus Mode · Export Studio"]
+          ]
+        }
+      },
+      {
+        id: "photoshop-and-gimp-rosetta-stone",
+        title: "Photoshop & Classic GIMP → AIMP Terminology Rosetta Stone",
+        summary: "Instant translation from classic GIMP internals and Adobe Photoshop menus to AIMP's plain-English UI.",
+        keywords: ["photoshop", "gimp", "migration", "rosetta", "terminology", "drawable", "gegl", "fuzzy select", "floating selection", "blend if", "camera raw"],
+        paragraphs: [
+          "AIMP deliberately replaces opaque internal GIMP engineering jargon (like 'Drawable', 'Anchor Floating Selection', or 'GEGL Operation') with clear creative language while keeping 100% of GIMP's underlying precision intact."
+        ],
+        table: {
+          headers: ["Classic GIMP Term", "Photoshop Term", "AIMP Name & Location"],
+          rows: [
+            ["Drawable", "Layer / Mask Target", "Layer / Pixels or Layer / Mask (Breadcrumb in Properties)"],
+            ["Fuzzy Select", "Magic Wand", "Magic Wand (W)"],
+            ["Layer to Image Size", "Expand Canvas Bounds", "Expand Layer to Canvas (Properties + Auto-Expand default)"],
+            ["Add Alpha Channel", "Unlock Background Transparency", "Enable Transparency (Layer Menu + 1-click Unstuck fix)"],
+            ["GEGL Operation", "Smart Filter / Adjustment", "Live Non-Destructive Effect (Filter Menu & Properties Grid)"],
+            ["Anchor Floating Selection", "Commit / New Layer", "Pasting creates a real Layer automatically — no floating traps"],
+            ["Stroke Selection", "Edit → Stroke", "Outline Selection (Select Menu & Selection Bar)"],
+            ["—", "Camera Raw Filter", "Camera RAW & Develop Studio (Filter Menu)"],
+            ["—", "Content-Aware Fill (⇧⌫)", "Content-Aware Fill — Offline Rust PatchMatch (⇧⌫)"],
+            ["—", "Blending Options → Blend If", "Channels, CMYK Prepress & Blend-If Studio (Filter Menu)"],
+            ["—", "Generative Fill", "Inline Generative Fill via ANY MCP Server (⇧⌘G)"]
+          ]
+        }
+      },
+      {
+        id: "never-get-stuck-troubleshooting",
+        title: "Never Get Stuck: Instant Troubleshooting Matrix",
+        summary: "Why an action was blocked and how AIMP's actionable canvas banners resolve it in a single click.",
+        menuPath: "Help → Diagnostics & Engine Inventory…",
+        keywords: ["troubleshooting", "stuck", "cannot paint", "locked", "selection", "alpha", "mask", "error", "diagnostics", "help"],
+        paragraphs: [
+          "Classic GIMP infamously needed an entire manual chapter called 'What to do if you are stuck' because operations failed silently. In AIMP, every blocked edit surfaces an immediate glass Unstuck Banner directly on the canvas explaining the exact cause alongside a one-click fix button."
+        ],
+        table: {
+          headers: ["Symptom / Situation", "Root Cause", "Instant Fix in AIMP"],
+          rows: [
+            ["Brush strokes don't appear where you paint", "Active selection is elsewhere on canvas", "Click 'Deselect' on the canvas Unstuck Banner (or press ⌘D / click once)"],
+            ["Cannot paint, move, or filter a layer", "Layer Content Lock or Group target active", "Click 'Unlock Layer' on the Unstuck Banner or select a child raster layer"],
+            ["Eraser paints background color instead of transparency", "Layer lacks an alpha channel", "Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency)"],
+            ["Painting hides pixels instead of applying color", "Editing Layer Mask instead of Pixels", "Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels"],
+            ["Colors look duller than expected on screen", "CMYK Print Soft-Proofing is active", "Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off)"],
+            ["Exported JPEG didn't save layers", "JPEG is a flat raster format", "Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD to preserve layers"],
+            ["External MCP server asks for authentication", "OAuth token expired or API key missing", "Open AI & MCP Studio → click Sign In (OAuth 2.1) or paste API key"]
+          ]
+        }
+      }
+    ]
+  }
+];

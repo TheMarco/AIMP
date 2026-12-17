@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowSquareOut,
+  BookOpenText,
   Cpu,
   GitCommit,
   Globe,
@@ -21,6 +22,7 @@ interface AboutDialogProps {
   onClose: () => void;
   onOpenDiagnostics: () => void;
   onOpenShortcuts: () => void;
+  onOpenManual?: () => void;
 }
 
 const CREATOR_X_URL = "https://x.com/aianddesign";
@@ -40,6 +42,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
   onClose,
   onOpenDiagnostics,
   onOpenShortcuts,
+  onOpenManual,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<"overview" | "license">("overview");
@@ -301,6 +304,19 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
 
       <div className="dialog-footer about-footer">
         <div className="btn-group">
+          {onOpenManual && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                onClose();
+                onOpenManual();
+              }}
+            >
+              <BookOpenText size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+              Complete Manual
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary"

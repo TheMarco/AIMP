@@ -449,11 +449,11 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="agent-tab-bar" role="tablist" aria-label="Develop panels">
+          <div className="agent-tab-bar" role="tablist" aria-label="Develop panels" style={{ flexWrap: "nowrap" }}>
             {[
-              { id: "basic", label: "Basic / Dehaze" },
+              { id: "basic", label: "Basic" },
               { id: "hsl", label: "8-Ch HSL" },
-              { id: "gradmap", label: "Split & Grad Map" },
+              { id: "gradmap", label: "Split / Grad" },
               { id: "hdr", label: "HDR Tone" },
             ].map((t) => (
               <button

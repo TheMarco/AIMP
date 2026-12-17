@@ -4690,6 +4690,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&item("help.manual", "AIMP Complete Manual (14 Chapters & Index)…", Some("F1"))?)
+        .separator()
         .item(&item("help.about", "About AIMP (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
         .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)

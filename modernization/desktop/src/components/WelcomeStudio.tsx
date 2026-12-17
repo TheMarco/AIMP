@@ -1,6 +1,7 @@
 import React from "react";
 import {
   ArrowCounterClockwise,
+  BookOpenText,
   ClockCounterClockwise,
   FileImage,
   FolderOpen,
@@ -30,6 +31,7 @@ interface WelcomeStudioProps {
   onOpenMcpStudio: () => void;
   mcpServerCount: number;
   onOpenShortcuts: () => void;
+  onOpenManual: () => void;
   onOpenAbout: () => void;
 }
 
@@ -124,6 +126,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onOpenMcpStudio,
   mcpServerCount,
   onOpenShortcuts,
+  onOpenManual,
   onOpenAbout,
 }) => {
   return (
@@ -197,6 +200,15 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
             >
               <Images size={15} weight="regular" />
               <span>Batch Export</span>
+            </button>
+            <button
+              type="button"
+              className="studio-cta-ghost"
+              onClick={onOpenManual}
+            >
+              <BookOpenText size={15} weight="duotone" />
+              <span>Complete Manual</span>
+              <kbd>F1</kbd>
             </button>
           </div>
 

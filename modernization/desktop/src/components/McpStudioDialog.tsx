@@ -591,7 +591,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   );
 
   const unimportedLocal = useMemo(
-    () => discoveredLocal.filter((d) => !d.alreadyConfigured),
+    () => (Array.isArray(discoveredLocal) ? discoveredLocal : []).filter((d) => !d.alreadyConfigured),
     [discoveredLocal]
   );
 

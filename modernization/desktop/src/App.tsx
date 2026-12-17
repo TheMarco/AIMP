@@ -16,6 +16,7 @@ import {
   ArrowsOut,
   ArrowsVertical,
   Bandaids,
+  BookOpenText,
   ChartBar,
   Checkerboard,
   Circle,
@@ -230,6 +231,7 @@ import { InlineAiBar, InlineAiLiveProgress } from "./components/InlineAiBar";
 import { InlineAiScope } from "./utils/inlineMcp";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
+import { ManualDialog } from "./components/ManualDialog";
 import { StudioSlider } from "./components/StudioSlider";
 import { ColorPickerPopover } from "./components/ColorPickerPopover";
 import { WelcomeStudio } from "./components/WelcomeStudio";
@@ -583,6 +585,7 @@ export const App: React.FC = () => {
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
   const activeLocale = useMemo(
     () => resolveLocale(prefs.locale ?? "system"),
@@ -7827,6 +7830,15 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: "help.manual",
+        label: "AIMP Complete Manual (14 Chapters, 18 Screenshots & A–Z Index)…",
+        category: "Help",
+        synonyms: ["manual", "documentation", "docs", "guide", "handbook", "tutorial", "index", "reference", "how to", "help"],
+        shortcut: "F1",
+        enabled: true,
+        run: () => setManualOpen(true),
+      },
+      {
         id: "help.about",
         label: "About AIMP (AI Image Manipulation Program · GPL-3.0)",
         category: "Help",
@@ -9560,6 +9572,11 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (e.key === "F1") {
+        e.preventDefault();
+        setManualOpen((v) => !v);
+        return;
+      }
       if (e.key === "Backspace" || e.key === "Delete") {
         const inLayerTree =
           e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
@@ -10073,6 +10090,7 @@ export const App: React.FC = () => {
           return { ...p, locale: order[(idx + 1) % order.length] };
         });
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
+      else if (id === "help.manual") setManualOpen(true);
       else if (id === "help.about") setAboutOpen(true);
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
       else if (id === "help.diagnostics") setDiagnosticsOpen(true);
@@ -10355,6 +10373,7 @@ export const App: React.FC = () => {
                 }}
                 mcpServerCount={mcpServers.filter((s) => s.cachedTools.length > 0).length}
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
+                onOpenManual={() => setManualOpen(true)}
                 onOpenAbout={() => setAboutOpen(true)}
               />
             )}
@@ -10747,6 +10766,15 @@ export const App: React.FC = () => {
                   title="Live WebGL & Worker Telemetry"
                 >
                   <Sliders size={16} weight="regular" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn header-icon-btn"
+                  aria-label="Open AIMP Complete Manual"
+                  onClick={() => setManualOpen(true)}
+                  title="AIMP Complete Manual — 14 Chapters, Screenshots & A–Z Index (F1)"
+                >
+                  <BookOpenText size={16} weight="duotone" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -13571,6 +13599,12 @@ export const App: React.FC = () => {
         onClose={() => setAboutOpen(false)}
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onOpenShortcuts={() => setKeyboardHelpOpen(true)}
+        onOpenManual={() => setManualOpen(true)}
+      />
+
+      <ManualDialog
+        open={manualOpen}
+        onClose={() => setManualOpen(false)}
       />
 
       <AutomationDialog

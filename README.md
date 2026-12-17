@@ -4,6 +4,11 @@
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
+> **Read the Complete Manual (14 Chapters · 18 Screenshots · 158-Entry A–Z Index):**
+> - **In-App Interactive Manual:** Press **`F1`** or open **`Help → AIMP Complete Manual…`** inside AIMP
+> - **GitHub Illustrated Manual:** [docs/manual/MANUAL.md](docs/manual/MANUAL.md)
+> - **Offline Searchable Web Manual:** Open [docs/manual/index.html](docs/manual/index.html) in any browser
+
 ---
 
 ## Why AIMP Exists
