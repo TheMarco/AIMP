@@ -1416,3 +1416,19 @@ export async function importAbrBrushes(path: string): Promise<AbrBrushTip[]> {
 export async function captureMacosLayeredWindows(): Promise<CapturedDesktopResult> {
   return invoke<CapturedDesktopResult>("capture_macos_layered_windows");
 }
+
+export async function exportArtboardsBatch(params: {
+  document: string;
+  incarnation: number;
+  destDir: string;
+  format: "png" | "jpeg" | "webp";
+  artboards: Array<{ name: string; x: number; y: number; width: number; height: number }>;
+}): Promise<string[]> {
+  return invoke<string[]>("export_artboards_batch", {
+    document: params.document,
+    incarnation: params.incarnation,
+    destDir: params.destDir,
+    format: params.format,
+    artboards: params.artboards,
+  });
+}

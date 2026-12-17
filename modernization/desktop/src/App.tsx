@@ -104,12 +104,14 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
+  captureMacosLayeredWindows,
   clipboardReadPng,
   clipboardTempPngPath,
   clipboardWritePng,
   deleteExportRecipe,
   discardRecovery,
   docCommand,
+  exportArtboardsBatch,
   exportExternalFormat,
   findLayerById,
   findLayerLocation,
@@ -142,6 +144,7 @@ import {
 import { resolveLocale, t } from "./i18n";
 import {
   ActiveTool,
+  ArtboardFrame,
   CanvasLayerBox,
   CropRect,
   InspectionBackdrop,
@@ -175,6 +178,7 @@ import {
   RadialPaletteHud,
   SymmetryMode,
 } from "./components/RadialPaletteHud";
+import { ArtboardsDialog } from "./components/ArtboardsDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -504,6 +508,8 @@ export const App: React.FC = () => {
   const [activeBrushPresetId, setActiveBrushPresetId] = useState("soft-round");
   const [abrTips, setAbrTips] = useState<AbrBrushTip[]>([]);
   const lastStrokeArgsRef = useRef<Record<string, unknown> | null>(null);
+  const [artboardsOpen, setArtboardsOpen] = useState(false);
+  const [artboardsByDoc, setArtboardsByDoc] = useState<Record<string, ArtboardFrame[]>>({});
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -5112,6 +5118,134 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
+  // Pillar 5: Multi-Artboards & Acorn-Style Layered macOS Window Screenshot Capture
+  const activeArtboards = useMemo(
+    () => (doc ? artboardsByDoc[doc.document] ?? [] : []),
+    [artboardsByDoc, doc]
+  );
+
+  const handleChangeArtboards = useCallback(
+    async (next: ArtboardFrame[], resizeCanvasTo?: { width: number; height: number }) => {
+      if (!doc) return;
+      setArtboardsByDoc((prev) => ({ ...prev, [doc.document]: next }));
+      if (resizeCanvasTo) {
+        setBusyCmd(true);
+        try {
+          const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+            "image.resizeCanvas",
+            {
+              document: doc.document,
+              incarnation: doc.incarnation,
+              arguments: {
+                width: resizeCanvasTo.width,
+                height: resizeCanvasTo.height,
+                offsetX: 0,
+                offsetY: 0,
+                fill: "transparent",
+              },
+            }
+          );
+          if (env.ok && env.data?.snapshot) {
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          }
+        } finally {
+          setBusyCmd(false);
+        }
+      }
+      announce(`Updated artboards (${next.length})`);
+    },
+    [announce, applySnapshot, doc]
+  );
+
+  const handleBatchExportArtboards = useCallback(
+    async (destDir: string, format: "png" | "jpeg" | "webp") => {
+      if (!doc || activeArtboards.length === 0) return;
+      setBusyCmd(true);
+      try {
+        const files = await exportArtboardsBatch({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          destDir,
+          format,
+          artboards: activeArtboards.map(({ name, x, y, width, height }) => ({
+            name,
+            x,
+            y,
+            width,
+            height,
+          })),
+        });
+        announce(`Batch exported ${files.length} artboard${files.length === 1 ? "" : "s"} to ${destDir}`);
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeArtboards, announce, doc]
+  );
+
+  const handleCaptureLayeredWindows = useCallback(async () => {
+    setBusyCmd(true);
+    try {
+      const cap = await captureMacosLayeredWindows();
+      if (!cap.layers.length) {
+        setBanner({
+          severity: "warning",
+          message:
+            "No capturable macOS windows returned. Grant Screen Recording permission to AIMP in System Settings → Privacy & Security.",
+        });
+        return;
+      }
+      const createEnv = await docCommand<{ document: string; incarnation: number; snapshot: DocumentSnapshot }>(
+        "document.create",
+        {
+          arguments: {
+            name: "Layered Desktop Capture",
+            width: Math.max(640, Math.min(8192, cap.width)),
+            height: Math.max(480, Math.min(8192, cap.height)),
+            fill: "transparent",
+          },
+        }
+      );
+      if (!createEnv.ok || !createEnv.data?.snapshot) {
+        handleProtocolFailure("document.create", createEnv);
+        return;
+      }
+      let snap = createEnv.data.snapshot;
+      for (const win of [...cap.layers].reverse()) {
+        const pEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("layer.pastePng", {
+          document: snap.document,
+          incarnation: snap.incarnation,
+          arguments: {
+            path: win.path,
+            name: win.name.slice(0, 64),
+            x: win.x,
+            y: win.y,
+          },
+        });
+        if (pEnv.ok && pEnv.data?.snapshot) snap = pEnv.data.snapshot;
+      }
+      const firstL = pickDefaultLayer(snap.layers);
+      setTabs((prev) => [
+        ...prev,
+        {
+          snapshot: snap,
+          target: firstL ? { layerId: firstL.id, component: "layer" } : null,
+          selectedIds: firstL ? [firstL.id] : [],
+          selectedFilterId: null,
+          viewport: { zoom: 1, panX: 0, panY: 0, cursorDocX: null, cursorDocY: null },
+        },
+      ]);
+      setActiveDocId(snap.document);
+      announce(`Captured ${cap.layers.length} macOS desktop windows as separate editable layers`);
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [announce, handleProtocolFailure]);
+
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
     const isTauri =
@@ -7292,6 +7426,22 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: "file.artboards",
+        label: "Multi-Artboards Canvas & Batch Export…",
+        category: "Document",
+        synonyms: ["artboards", "carousel", "instagram", "youtube thumbnails", "figma", "pages", "batch export"],
+        enabled: !!doc,
+        run: () => setArtboardsOpen(true),
+      },
+      {
+        id: "file.captureWindows",
+        label: "Capture Layered macOS Desktop Windows (Acorn-Style)",
+        category: "File",
+        synonyms: ["screenshot", "capture windows", "acorn", "layered screenshot", "macos capture"],
+        enabled: true,
+        run: () => void handleCaptureLayeredWindows(),
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -8205,6 +8355,9 @@ export const App: React.FC = () => {
         }
       }
 
+      if (e.key === "Alt" && !e.repeat) {
+        controllerRef.current?.setAltMeasureHeld(true);
+      }
       if (e.code === "Space" && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
         e.preventDefault();
         controllerRef.current?.setSpaceHeld(true);
@@ -8294,10 +8447,14 @@ export const App: React.FC = () => {
       if (e.code === "Space") {
         controllerRef.current?.setSpaceHeld(false);
       }
+      if (e.key === "Alt") {
+        controllerRef.current?.setAltMeasureHeld(false);
+      }
     };
 
     const onBlur = () => {
       controllerRef.current?.setSpaceHeld(false);
+      controllerRef.current?.setAltMeasureHeld(false);
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -8393,6 +8550,11 @@ export const App: React.FC = () => {
     });
   }, [stabilizer, pressureCurve, symmetryMode, wrapAroundMode]);
 
+  // Keep Multi-Artboards synchronized on Canvas
+  useEffect(() => {
+    controllerRef.current?.setArtboards(activeArtboards);
+  }, [activeArtboards]);
+
   useEffect(() => {
     if (!blurPreview) {
       controllerRef.current?.setDirectHandle(null);
@@ -8440,6 +8602,8 @@ export const App: React.FC = () => {
       } else if (id === "file.recipes") {
         if (doc) setRecipesOpen(true);
       } else if (id === "file.batch") setAutomationOpen(true);
+      else if (id === "file.artboards" && doc) setArtboardsOpen(true);
+      else if (id === "file.captureWindows") void handleCaptureLayeredWindows();
       else if (id === "file.print") void handlePrintDocument();
       else if (id === "file.close") {
         if (doc) handleRequestCloseDoc(doc.document);
@@ -11608,6 +11772,19 @@ export const App: React.FC = () => {
               setBanner({ severity: "error", message: String(err) });
             }
           }}
+        />
+      )}
+
+      {doc && (
+        <ArtboardsDialog
+          open={artboardsOpen}
+          artboards={activeArtboards}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          busy={busyCmd}
+          onClose={() => setArtboardsOpen(false)}
+          onChangeArtboards={handleChangeArtboards}
+          onBatchExportArtboards={handleBatchExportArtboards}
         />
       )}
 

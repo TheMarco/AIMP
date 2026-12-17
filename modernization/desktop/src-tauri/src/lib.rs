@@ -1852,6 +1852,115 @@ fn capture_macos_layered_windows(app: AppHandle) -> Result<vision::CapturedDeskt
         .map_err(|e| format!("Failed parsing captured windows manifest: {e}"))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtboardExportSpec {
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[tauri::command]
+fn export_artboards_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    dest_dir: String,
+    format: String,
+    artboards: Vec<ArtboardExportSpec>,
+) -> Result<Vec<String>, String> {
+    let work_dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let full_png = work_dir.join(format!("ab-full-{ts}.png"));
+    {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "destPath": full_png.to_string_lossy(),
+                    "format": "png",
+                    "quality": 100,
+                    "bitDepth": 8
+                }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting canvas for artboards batch".into());
+        }
+    }
+    let (img_w, img_h, rgba) = formats::decode_png_to_rgba(&full_png)?;
+    let _ = std::fs::remove_file(&full_png);
+
+    let ext = match format.to_lowercase().as_str() {
+        "jpeg" | "jpg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
+    };
+    let mut written = Vec::new();
+    for (idx, ab) in artboards.iter().enumerate() {
+        let aw = ab.width.max(1) as usize;
+        let ah = ab.height.max(1) as usize;
+        let mut crop = vec![0u8; aw * ah * 4];
+        for row in 0..ah {
+            let sy = ab.y + row as i32;
+            if sy < 0 || sy >= img_h as i32 {
+                continue;
+            }
+            for col in 0..aw {
+                let sx = ab.x + col as i32;
+                if sx < 0 || sx >= img_w as i32 {
+                    continue;
+                }
+                let src_i = (sy as usize * img_w as usize + sx as usize) * 4;
+                let dst_i = (row * aw + col) * 4;
+                crop[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+            }
+        }
+        let safe: String = ab
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let base = if safe.trim_matches('_').is_empty() {
+            format!("artboard_{}", idx + 1)
+        } else {
+            safe.trim_matches('_').to_string()
+        };
+        let out_path = std::path::Path::new(&dest_dir).join(format!("{base}.{ext}"));
+        if ext == "png" {
+            let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
+            std::fs::write(&out_path, &bytes).map_err(|e| format!("write artboard failed: {e}"))?;
+        } else {
+            let tmp_ab = work_dir.join(format!("ab-tmp-{ts}-{idx}.png"));
+            let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
+            std::fs::write(&tmp_ab, &bytes).map_err(|e| format!("write tmp artboard failed: {e}"))?;
+            let fmt_arg = if ext == "jpg" { "jpeg" } else { "webp" };
+            let status = std::process::Command::new("sips")
+                .args(["-s", "format", fmt_arg, &tmp_ab.to_string_lossy(), "--out", &out_path.to_string_lossy()])
+                .status()
+                .map_err(|e| format!("sips failed: {e}"))?;
+            let _ = std::fs::remove_file(&tmp_ab);
+            if !status.success() {
+                return Err(format!("Failed converting artboard {} to {ext}", ab.name));
+            }
+        }
+        written.push(out_path.to_string_lossy().to_string());
+    }
+    Ok(written)
+}
+
 #[tauri::command]
 fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
@@ -1998,6 +2107,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .separator()
         .item(&item("file.recipes", "Export Recipes…", None)?)
         .item(&item("file.batch", "Batch Automation…", None)?)
+        .item(&item("file.artboards", "Multi-Artboards & Batch Export…", None)?)
+        .item(&item("file.captureWindows", "Capture Layered macOS Windows…", None)?)
         .separator()
         .item(&item("file.print", "Print…", Some("CmdOrCtrl+P"))?)
         .separator()
@@ -2248,6 +2359,7 @@ pub fn run() {
             layer_commit_rgba_bytes,
             import_abr_brushes,
             capture_macos_layered_windows,
+            export_artboards_batch,
             clipboard_temp_png_path,
             clipboard_write_png,
             clipboard_read_png,

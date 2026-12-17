@@ -69,6 +69,15 @@ export interface CropRect {
   height: number;
 }
 
+export interface ArtboardFrame {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type InspectionBackdrop = "checker" | "white" | "black" | "garment";
 
 export interface ViewportState {
@@ -377,6 +386,8 @@ export class TileCanvasController {
   private symmetryMode: "off" | "vertical" | "horizontal" | "quad" | "radial-6" | "radial-8" | "radial-12" = "off";
   private wrapAroundMode = false;
   private recordedStrokePoints: PaintCoord[] = [];
+  private artboards: ArtboardFrame[] = [];
+  private altMeasureHeld = false;
   private directHandle: {
     kind: "shadow" | "focus";
     originX: number;
@@ -680,6 +691,17 @@ export class TileCanvasController {
     if (opts.pressureCurve !== undefined) this.pressureCurve = opts.pressureCurve;
     if (opts.symmetryMode !== undefined) this.symmetryMode = opts.symmetryMode;
     if (opts.wrapAroundMode !== undefined) this.wrapAroundMode = opts.wrapAroundMode;
+    this.scheduleDraw();
+  }
+
+  public setArtboards(frames: ArtboardFrame[]): void {
+    this.artboards = frames;
+    this.scheduleDraw();
+  }
+
+  public setAltMeasureHeld(held: boolean): void {
+    if (this.altMeasureHeld === held) return;
+    this.altMeasureHeld = held;
     this.scheduleDraw();
   }
 
@@ -1770,6 +1792,9 @@ export class TileCanvasController {
     const pt = this.screenToDoc(ev.clientX, ev.clientY);
     this.cursorDocX = pt.x;
     this.cursorDocY = pt.y;
+    if (this.altMeasureHeld !== ev.altKey && !this.isMoving && !this.isPainting) {
+      this.altMeasureHeld = ev.altKey;
+    }
 
     if (this.draggingDirectHandle && this.directHandle && ev.pointerId === this.directHandlePointerId) {
       this.directHandle = { ...this.directHandle, x: pt.x, y: pt.y };
@@ -3850,6 +3875,85 @@ export class TileCanvasController {
         this.doc.width * this.zoom,
         this.doc.height * this.zoom
       );
+      ctx.restore();
+    }
+
+    // Pillar 5: Multi-Artboard Frames & Labels on Infinite Canvas
+    if (this.doc && this.artboards.length > 0) {
+      ctx.save();
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      for (const ab of this.artboards) {
+        const ax = this.panX + ab.x * this.zoom;
+        const ay = this.panY + ab.y * this.zoom;
+        const aw = ab.width * this.zoom;
+        const ah = ab.height * this.zoom;
+        ctx.strokeStyle = "rgba(96, 165, 250, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(Math.round(ax) + 0.5, Math.round(ay) + 0.5, Math.round(aw), Math.round(ah));
+        const tag = `${ab.name} · ${ab.width}×${ab.height}`;
+        const tw = ctx.measureText(tag).width;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        ctx.fillRect(ax, ay - 22, tw + 12, 18);
+        ctx.fillStyle = "#93C5FD";
+        ctx.fillText(tag, ax + 6, ay - 9);
+      }
+      ctx.restore();
+    }
+
+    // Pillar 5: Figma-Style Live ⌥-Hover Pixel Spacing Readouts
+    if (
+      this.doc &&
+      this.altMeasureHeld &&
+      this.tool === "move" &&
+      this.activeLayerBounds &&
+      !this.isMoving
+    ) {
+      const a = this.activeLayerBounds;
+      const targetBox = this.hoveredLayer ?? {
+        x: 0,
+        y: 0,
+        width: this.doc.width,
+        height: this.doc.height,
+      };
+      const drawMeasure = (x1: number, y1: number, x2: number, y2: number, pxVal: number) => {
+        if (pxVal <= 0) return;
+        const sx1 = this.panX + x1 * this.zoom;
+        const sy1 = this.panY + y1 * this.zoom;
+        const sx2 = this.panX + x2 * this.zoom;
+        const sy2 = this.panY + y2 * this.zoom;
+        ctx.strokeStyle = "#F43F5E";
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+        const mx = (sx1 + sx2) * 0.5;
+        const my = (sy1 + sy2) * 0.5;
+        const txt = `${Math.round(pxVal)}`;
+        ctx.font = "600 10px -apple-system, BlinkMacSystemFont, monospace";
+        const tw = ctx.measureText(txt).width;
+        ctx.fillStyle = "#F43F5E";
+        ctx.fillRect(mx - tw * 0.5 - 4, my - 8, tw + 8, 15);
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillText(txt, mx - tw * 0.5, my + 3);
+      };
+      ctx.save();
+      const aMidX = a.x + a.width * 0.5;
+      const aMidY = a.y + a.height * 0.5;
+      if (this.hoveredLayer) {
+        // Measure gaps between active layer and hovered sibling layer
+        const b = targetBox;
+        if (a.x + a.width < b.x) drawMeasure(a.x + a.width, aMidY, b.x, aMidY, b.x - (a.x + a.width));
+        else if (b.x + b.width < a.x) drawMeasure(b.x + b.width, aMidY, a.x, aMidY, a.x - (b.x + b.width));
+        if (a.y + a.height < b.y) drawMeasure(aMidX, a.y + a.height, aMidX, b.y, b.y - (a.y + a.height));
+        else if (b.y + b.height < a.y) drawMeasure(aMidX, b.y + b.height, aMidX, a.y, a.y - (b.y + b.height));
+      } else {
+        // Measure all 4 distances to canvas margins
+        drawMeasure(0, aMidY, a.x, aMidY, a.x);
+        drawMeasure(a.x + a.width, aMidY, this.doc.width, aMidY, this.doc.width - (a.x + a.width));
+        drawMeasure(aMidX, 0, aMidX, a.y, a.y);
+        drawMeasure(aMidX, a.y + a.height, aMidX, this.doc.height, this.doc.height - (a.y + a.height));
+      }
       ctx.restore();
     }
 
