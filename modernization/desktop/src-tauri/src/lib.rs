@@ -1,5 +1,6 @@
 mod assist;
 mod automation;
+mod mcp;
 mod prefs;
 mod recipes;
 mod recovery;
@@ -11,6 +12,11 @@ use assist::{
 };
 use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
+};
+use mcp::{
+    base64_encode, connect_and_list_tools, delete_mcp_server, load_mcp_servers,
+    parse_mcp_servers_json, upsert_mcp_server, McpCapturedRegion, McpConnectResult, McpManager,
+    McpRunJob, McpServerConfig,
 };
 use prefs::{
     evaluate_startup_safe_mode, load_prefs, mark_startup_healthy_on_disk,
@@ -35,6 +41,7 @@ use worker::{
 struct AppState {
     worker: Mutex<WorkerHost>,
     assist: AssistJobManager,
+    mcp: McpManager,
     batch: BatchCoordinator,
     safe_mode: Mutex<Option<SafeModeStatus>>,
 }
@@ -275,6 +282,299 @@ fn assist_read_image(app: AppHandle, path: String) -> Result<Response, String> {
         return Err("Refused read outside assist-jobs directory".to_string());
     }
     let bytes = std::fs::read(&canon_file).map_err(|e| format!("Cannot read image: {e}"))?;
+    Ok(Response::new(bytes))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpCanvasBinding {
+    source: String, // "full-canvas" | "active-layer" | "selection-crop" | "selection-mask" | "disk-file"
+    format: String, // "data-uri" | "base64" | "file-path"
+    disk_path: Option<String>,
+}
+
+#[tauri::command]
+fn mcp_list_servers(app: AppHandle) -> Vec<McpServerConfig> {
+    load_mcp_servers(&resolve_config_dir(&app))
+}
+
+#[tauri::command]
+fn mcp_upsert_server(
+    app: AppHandle,
+    server: McpServerConfig,
+) -> Result<Vec<McpServerConfig>, String> {
+    upsert_mcp_server(&resolve_config_dir(&app), server)
+}
+
+#[tauri::command]
+fn mcp_delete_server(app: AppHandle, server_id: String) -> Result<Vec<McpServerConfig>, String> {
+    delete_mcp_server(&resolve_config_dir(&app), &server_id)
+}
+
+#[tauri::command]
+fn mcp_import_json(app: AppHandle, raw_json: String) -> Result<Vec<McpServerConfig>, String> {
+    let parsed = parse_mcp_servers_json(&raw_json)?;
+    let dir = resolve_config_dir(&app);
+    let mut latest = load_mcp_servers(&dir);
+    for srv in parsed {
+        latest = upsert_mcp_server(&dir, srv)?;
+    }
+    Ok(latest)
+}
+
+#[tauri::command]
+fn mcp_connect_server(app: AppHandle, server_id: String) -> Result<McpConnectResult, String> {
+    let dir = resolve_config_dir(&app);
+    let servers = load_mcp_servers(&dir);
+    let target = servers
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+    Ok(connect_and_list_tools(&dir, target))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn mcp_run_tool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    tool_name: String,
+    mut arguments: Value,
+    bindings: Option<std::collections::HashMap<String, McpCanvasBinding>>,
+    document: Option<String>,
+    incarnation: Option<u64>,
+    active_layer_id: Option<String>,
+) -> Result<McpRunJob, String> {
+    let dir = resolve_config_dir(&app);
+    let server = load_mcp_servers(&dir)
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+
+    let mut captured_region: Option<McpCapturedRegion> = None;
+
+    if let Some(bind_map) = bindings {
+        if !bind_map.is_empty() {
+            let stage_dir = McpManager::jobs_root(&dir).join(format!(
+                "inputs-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("Cannot create MCP input staging dir: {e}"))?;
+
+            let mut cached_full: Option<PathBuf> = None;
+            let mut cached_layer: Option<PathBuf> = None;
+            let mut cached_sel_crop: Option<PathBuf> = None;
+            let mut cached_sel_mask: Option<PathBuf> = None;
+
+            let args_obj = arguments
+                .as_object_mut()
+                .ok_or_else(|| "MCP tool arguments must be a JSON object".to_string())?;
+
+            for (param_name, binding) in bind_map {
+                let png_path: PathBuf = match binding.source.as_str() {
+                    "disk-file" => {
+                        let p = binding
+                            .disk_path
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| format!("Choose a file for '{param_name}'"))?;
+                        PathBuf::from(p)
+                    }
+                    "full-canvas" => {
+                        if let Some(ref p) = cached_full {
+                            p.clone()
+                        } else {
+                            let doc_id = document
+                                .as_deref()
+                                .ok_or_else(|| "Open a document before binding Full Canvas".to_string())?;
+                            let inc = incarnation.unwrap_or(1);
+                            let dest = stage_dir.join("canvas.png");
+                            let mut host = state
+                                .worker
+                                .lock()
+                                .map_err(|_| "Worker host lock poisoned".to_string())?;
+                            let (resp, _, _) = host
+                                .request(
+                                    "document.exportImage",
+                                    Some(doc_id),
+                                    Some(inc),
+                                    None,
+                                    json!({
+                                        "destPath": dest.display().to_string(),
+                                        "format": "png",
+                                        "bitDepth": 8
+                                    }),
+                                )
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                                return Err(resp
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Failed to export canvas PNG")
+                                    .to_string());
+                            }
+                            cached_full = Some(dest.clone());
+                            dest
+                        }
+                    }
+                    "active-layer" => {
+                        if let Some(ref p) = cached_layer {
+                            p.clone()
+                        } else {
+                            let doc_id = document
+                                .as_deref()
+                                .ok_or_else(|| "Open a document before binding Active Layer".to_string())?;
+                            let inc = incarnation.unwrap_or(1);
+                            let lid = active_layer_id
+                                .as_deref()
+                                .ok_or_else(|| "Select a layer before binding Active Layer".to_string())?;
+                            let dest = stage_dir.join("layer.png");
+                            let mut host = state
+                                .worker
+                                .lock()
+                                .map_err(|_| "Worker host lock poisoned".to_string())?;
+                            let (resp, _, _) = host
+                                .request(
+                                    "export.recipeRun",
+                                    Some(doc_id),
+                                    Some(inc),
+                                    None,
+                                    json!({
+                                        "source": { "kind": "layer", "layerId": lid },
+                                        "bounds": { "mode": "layer" },
+                                        "sampling": "linear",
+                                        "trim": false,
+                                        "outputs": [{
+                                            "scale": 1.0,
+                                            "destPath": dest.display().to_string(),
+                                            "format": "png",
+                                            "bitDepth": 8
+                                        }]
+                                    }),
+                                )
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                                return Err(resp
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Failed to export active layer PNG")
+                                    .to_string());
+                            }
+                            cached_layer = Some(dest.clone());
+                            dest
+                        }
+                    }
+                    "selection-crop" | "selection-mask" => {
+                        if cached_sel_crop.is_none() {
+                            let doc_id = document
+                                .as_deref()
+                                .ok_or_else(|| "Open a document with a selection first".to_string())?;
+                            let inc = incarnation.unwrap_or(1);
+                            let crop_dest = stage_dir.join("selection_crop.png");
+                            let mask_dest = stage_dir.join("selection_mask.png");
+                            let mut host = state
+                                .worker
+                                .lock()
+                                .map_err(|_| "Worker host lock poisoned".to_string())?;
+                            let (resp, _, _) = host
+                                .request(
+                                    "assist.capturePatch",
+                                    Some(doc_id),
+                                    Some(inc),
+                                    None,
+                                    json!({
+                                        "cropPath": crop_dest.display().to_string(),
+                                        "maskPath": mask_dest.display().to_string(),
+                                        "scope": "merged",
+                                        "padding": 32
+                                    }),
+                                )
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                                return Err(resp
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Make a selection before binding Selection Crop / Mask")
+                                    .to_string());
+                            }
+                            let data = &resp["data"];
+                            captured_region = Some(McpCapturedRegion {
+                                x: data["bounds"]["x"].as_i64().unwrap_or(0) as i32,
+                                y: data["bounds"]["y"].as_i64().unwrap_or(0) as i32,
+                                width: data["bounds"]["width"].as_i64().unwrap_or(1) as i32,
+                                height: data["bounds"]["height"].as_i64().unwrap_or(1) as i32,
+                                mask_path: Some(mask_dest.display().to_string()),
+                                source_revision: data["revision"].as_u64(),
+                                source_layer_id: active_layer_id.clone(),
+                            });
+                            cached_sel_crop = Some(crop_dest);
+                            cached_sel_mask = Some(mask_dest);
+                        }
+                        if binding.source == "selection-mask" {
+                            cached_sel_mask.clone().unwrap()
+                        } else {
+                            cached_sel_crop.clone().unwrap()
+                        }
+                    }
+                    other => {
+                        return Err(format!("Unsupported canvas binding source '{other}'"));
+                    }
+                };
+
+                let encoded_val = match binding.format.as_str() {
+                    "file-path" => png_path.display().to_string(),
+                    "base64" => {
+                        let bytes = std::fs::read(&png_path)
+                            .map_err(|e| format!("Failed to read bound image: {e}"))?;
+                        base64_encode(&bytes)
+                    }
+                    _ => {
+                        let bytes = std::fs::read(&png_path)
+                            .map_err(|e| format!("Failed to read bound image: {e}"))?;
+                        format!("data:image/png;base64,{}", base64_encode(&bytes))
+                    }
+                };
+                args_obj.insert(param_name, Value::String(encoded_val));
+            }
+        }
+    }
+
+    state.mcp.start_tool_call(
+        &dir,
+        server,
+        tool_name,
+        arguments,
+        document,
+        incarnation,
+        captured_region,
+    )
+}
+
+#[tauri::command]
+fn mcp_list_jobs(state: State<'_, AppState>) -> Vec<McpRunJob> {
+    state.mcp.list_jobs()
+}
+
+#[tauri::command]
+fn mcp_discard_job(app: AppHandle, state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    state.mcp.discard_job(&resolve_config_dir(&app), &job_id)
+}
+
+#[tauri::command]
+fn mcp_read_asset(app: AppHandle, path: String) -> Result<Response, String> {
+    let root = McpManager::jobs_root(&resolve_config_dir(&app));
+    let canon_root =
+        std::fs::canonicalize(&root).map_err(|_| "MCP jobs directory missing".to_string())?;
+    let canon_file = std::fs::canonicalize(&path).map_err(|_| "Invalid MCP asset path".to_string())?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return Err("Refused read outside mcp-jobs directory".to_string());
+    }
+    let bytes = std::fs::read(&canon_file).map_err(|e| format!("Cannot read MCP asset: {e}"))?;
     Ok(Response::new(bytes))
 }
 
@@ -839,7 +1139,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.unsharp", "Sharpen…", None)?)
         .item(&item("effect.curves", "Curves & Histogram…", None)?)
         .separator()
-        .item(&item("effect.assist", "Local AI Repair…", None)?)
+        .item(&item("effect.mcp", "AI & MCP Studio…", None)?)
+        .item(&item("effect.assist", "Local ComfyUI Repair…", None)?)
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
@@ -892,6 +1193,7 @@ pub fn run() {
         .manage(AppState {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
+            mcp: McpManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
         })
@@ -913,6 +1215,15 @@ pub fn run() {
             assist_cancel_job,
             assist_discard_job,
             assist_read_image,
+            mcp_list_servers,
+            mcp_upsert_server,
+            mcp_delete_server,
+            mcp_import_json,
+            mcp_connect_server,
+            mcp_run_tool,
+            mcp_list_jobs,
+            mcp_discard_job,
+            mcp_read_asset,
             automation_plan_batch,
             automation_run_batch,
             automation_cancel_batch,
@@ -1722,6 +2033,7 @@ mod m3_recovery_rehearsal {
         let state = AppState {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
+            mcp: McpManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
         };

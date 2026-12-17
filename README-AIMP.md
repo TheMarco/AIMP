@@ -11,6 +11,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **AIMP** is free software licen
 
 ## Highlights
 
+- **Universal AI & MCP Studio (`stdio` + Streamable HTTP / SSE)** — Connect **Hedra**, **Magnific / Freepik**, **Higgsfield**, **Scenario**, **Fal.ai**, **Replicate**, local **ComfyUI**, or any custom MCP server via quick-add templates or pasting standard `mcpServers` JSON. Automatically discovers `tools/list` schemas into dynamic studio forms with 1-click **Canvas Source Binders** (*Full Canvas*, *Active Layer*, *Selection Crop*, *Selection Mask*, *Disk File*), registers every discovered tool inside the **`⌘K` Command Palette**, and returns generated images non-destructively as a **New Layer**, **Masked Layer at Selection**, or **New Document**.
 - **Zero-GTK Persistent GIMP 3.2.8 C Worker** (`84` atomic Protocol v1 commands, `100%` native `.xcf` roundtrip up to 32-bit float with embedded ICC profiles).
 - **60 FPS WebGL2 Studio Viewport** with interactive bounding-box resize & corner rotation handles, pixel-alpha hit-testing, direct on-canvas live typography editing, Freehand Lasso (`L`), and WebGL2 `SCISSOR_TEST` Before/After Split-Screen Wipe (`\`).
 - **Pro Color Studio** with continuous 360° Hue Wheel + live harmony pins, 2D Spectrum Box, multi-space tonal gradient sliders (`OKLCH`, `HSB`, `RGB`, `HSL`, `CMYK`), split before/after comparison, WCAG contrast badge, and Cinema / Studio / Portrait / UI Pro / Saved swatch libraries.
@@ -23,7 +24,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **AIMP** is free software licen
 # 1. Run full Meson modernization test suite (24 tests across 2 repeats)
 meson test -C _build-ref --suite modernization --repeat=2
 
-# 2. Run Rust Tauri host test suite (26 tests)
+# 2. Run Rust Tauri host & MCP integration test suite (29 tests)
 cargo test --manifest-path modernization/desktop/src-tauri/Cargo.toml
 
 # 3. Build, sign & verify standalone AIMP.app + SHA256SUMS + BOM

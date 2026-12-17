@@ -13,7 +13,7 @@ This program is distributed in the hope that it will be useful, but **WITHOUT AN
 
 ## Corresponding Source & Modification Notice (GPLv3 §5)
 
-- **Repository & Corresponding Source:** `https://github.com/TheMarco/GIMP-next`
+- **Repository & Corresponding Source:** `https://github.com/TheMarco/AIMP`
 - **Upstream Baseline Tag:** `upstream/gimp-3.2.8` (commit `fa88351`, zero upstream GIMP C/C++ source files modified; only 10 narrow Meson build files `+40/−7` lines for macOS Homebrew `gexiv2-0.16` discovery and the opt-in `-Dmodernization-harness=false` switch)
 - **Modifications Date:** December 2026 — all AIMP application code, zero-GTK C worker adapter, WebGL2 studio interface, Pro Color Studio, and modernization tests reside strictly under `modernization/`, `.github/workflows/modernization-ci.yml`, `GIMP-Application-Design.md`, and `README-AIMP.md`.
 - **License of AIMP Desktop Shell, C Worker & Modernization Tests:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`).

@@ -27,6 +27,8 @@ interface WelcomeStudioProps {
   onOpenRecovery: (entry: RecoveryEntry, alsoOpenSource: boolean) => void;
   onDiscardRecovery: (docKey: string) => void;
   onOpenBatch: () => void;
+  onOpenMcpStudio: () => void;
+  mcpServerCount: number;
   onOpenShortcuts: () => void;
   onOpenAbout: () => void;
 }
@@ -119,6 +121,8 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onOpenRecovery,
   onDiscardRecovery,
   onOpenBatch,
+  onOpenMcpStudio,
+  mcpServerCount,
   onOpenShortcuts,
   onOpenAbout,
 }) => {
@@ -174,6 +178,16 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               <FolderOpen size={15} weight="regular" />
               <span>Open or Import</span>
               <kbd>⌘O</kbd>
+            </button>
+            <button
+              type="button"
+              className="studio-cta-ai"
+              disabled={busy}
+              onClick={onOpenMcpStudio}
+            >
+              <Sparkle size={15} weight="duotone" />
+              <span>AI &amp; MCP Studio</span>
+              {mcpServerCount > 0 && <span className="mcp-count tabular">{mcpServerCount}</span>}
             </button>
             <button
               type="button"

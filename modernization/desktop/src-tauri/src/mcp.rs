@@ -1,0 +1,1621 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_MAGIC: &[u8; 3] = b"\xff\xd8\xff";
+const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+fn default_mcp_schema() -> u32 {
+    1
+}
+
+fn default_timeout() -> u64 {
+    120
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_input_schema")]
+    pub input_schema: Value,
+}
+
+fn default_input_schema() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_provider_hint")]
+    pub provider_hint: String,
+    #[serde(default = "default_transport")]
+    pub transport: String, // "http" | "stdio"
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
+    #[serde(default)]
+    pub cached_tools: Vec<McpToolSpec>,
+    #[serde(default)]
+    pub last_connected_ms: Option<u64>,
+    #[serde(default)]
+    pub last_server_info: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+fn default_provider_hint() -> String {
+    "custom".to_string()
+}
+
+fn default_transport() -> String {
+    "http".to_string()
+}
+
+impl McpServerConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.id = self
+            .id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if self.id.is_empty() {
+            self.id = format!("mcp-{}", now_ms());
+        }
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            self.name = self.id.clone();
+        }
+        self.transport = if self.transport.eq_ignore_ascii_case("stdio") {
+            "stdio".to_string()
+        } else {
+            "http".to_string()
+        };
+        self.command = self.command.trim().to_string();
+        self.url = self.url.trim().to_string();
+        self.timeout_seconds = self.timeout_seconds.clamp(10, 600);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpStoreFile {
+    #[serde(default = "default_mcp_schema")]
+    schema_version: u32,
+    #[serde(default)]
+    servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnectResult {
+    pub ok: bool,
+    pub server: McpServerConfig,
+    pub server_info: String,
+    pub tools: Vec<McpToolSpec>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOutputAsset {
+    pub index: usize,
+    pub path: String,
+    pub mime_type: String,
+    pub bytes: usize,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCapturedRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub mask_path: Option<String>,
+    pub source_revision: Option<u64>,
+    pub source_layer_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRunJob {
+    pub job_id: String,
+    pub state: String, // "running" | "completed" | "failed" | "canceled"
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub document_id: Option<String>,
+    pub incarnation: Option<u64>,
+    pub captured_region: Option<McpCapturedRegion>,
+    pub assets: Vec<McpOutputAsset>,
+    pub text_output: String,
+    pub error: Option<String>,
+}
+
+pub struct McpManager {
+    jobs: Arc<Mutex<Vec<McpRunJob>>>,
+}
+
+impl McpManager {
+    pub fn new() -> Self {
+        Self {
+            jobs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn jobs_root(config_dir: &Path) -> PathBuf {
+        config_dir.join("mcp-jobs")
+    }
+
+    pub fn list_jobs(&self) -> Vec<McpRunJob> {
+        self.jobs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn discard_job(&self, config_dir: &Path, job_id: &str) -> Result<(), String> {
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.retain(|j| j.job_id != job_id);
+        }
+        let clean: String = job_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !clean.is_empty() {
+            let dir = Self::jobs_root(config_dir).join(&clean);
+            if dir.exists() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_tool_call(
+        &self,
+        config_dir: &Path,
+        server: McpServerConfig,
+        tool_name: String,
+        arguments: Value,
+        document_id: Option<String>,
+        incarnation: Option<u64>,
+        captured_region: Option<McpCapturedRegion>,
+    ) -> Result<McpRunJob, String> {
+        let now = now_ms();
+        let job_id = format!("mcp-{now}-{}", std::process::id());
+        let job_dir = Self::jobs_root(config_dir).join(&job_id);
+        fs::create_dir_all(&job_dir)
+            .map_err(|e| format!("Cannot create MCP job directory: {e}"))?;
+
+        let initial = McpRunJob {
+            job_id: job_id.clone(),
+            state: "running".to_string(),
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            tool_name: tool_name.clone(),
+            created_at_ms: now,
+            finished_at_ms: None,
+            duration_ms: None,
+            document_id,
+            incarnation,
+            captured_region,
+            assets: Vec::new(),
+            text_output: String::new(),
+            error: None,
+        };
+
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.insert(0, initial.clone());
+            if guard.len() > 24 {
+                guard.truncate(24);
+            }
+        }
+
+        let jobs_arc = Arc::clone(&self.jobs);
+        let jid = job_id.clone();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = invoke_mcp_tool(&server, &tool_name, arguments, &job_dir);
+            let elapsed = started.elapsed().as_millis() as u64;
+            let done_ms = now_ms();
+
+            if let Ok(mut guard) = jobs_arc.lock() {
+                if let Some(job) = guard.iter_mut().find(|j| j.job_id == jid) {
+                    job.finished_at_ms = Some(done_ms);
+                    job.duration_ms = Some(elapsed);
+                    match outcome {
+                        Ok((assets, text_output)) => {
+                            job.state = "completed".to_string();
+                            job.assets = assets;
+                            job.text_output = text_output;
+                            job.error = None;
+                        }
+                        Err(err) => {
+                            job.state = "failed".to_string();
+                            job.error = Some(err);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(initial)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn store_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("mcp_servers.json")
+}
+
+pub fn load_mcp_servers(config_dir: &Path) -> Vec<McpServerConfig> {
+    let path = store_path(config_dir);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<McpStoreFile>(&text) {
+        Ok(file) => file.servers.into_iter().map(|s| s.sanitized()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn save_mcp_servers(
+    config_dir: &Path,
+    servers: &[McpServerConfig],
+) -> Result<Vec<McpServerConfig>, String> {
+    fs::create_dir_all(config_dir).map_err(|e| format!("Cannot create config dir: {e}"))?;
+    let clean: Vec<McpServerConfig> = servers.iter().cloned().map(|s| s.sanitized()).collect();
+    let payload = McpStoreFile {
+        schema_version: 1,
+        servers: clean.clone(),
+    };
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Cannot serialize MCP config: {e}"))?;
+    let dest = store_path(config_dir);
+    let tmp = config_dir.join(format!("mcp_servers.{}.tmp", now_ms()));
+    fs::write(&tmp, text).map_err(|e| format!("Cannot write MCP config: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("Cannot commit MCP config: {e}"))?;
+    Ok(clean)
+}
+
+pub fn upsert_mcp_server(
+    config_dir: &Path,
+    server: McpServerConfig,
+) -> Result<Vec<McpServerConfig>, String> {
+    let incoming = server.sanitized();
+    let mut list = load_mcp_servers(config_dir);
+    if let Some(slot) = list.iter_mut().find(|s| s.id == incoming.id) {
+        *slot = incoming;
+    } else {
+        list.push(incoming);
+    }
+    save_mcp_servers(config_dir, &list)
+}
+
+pub fn delete_mcp_server(config_dir: &Path, server_id: &str) -> Result<Vec<McpServerConfig>, String> {
+    let mut list = load_mcp_servers(config_dir);
+    list.retain(|s| s.id != server_id);
+    save_mcp_servers(config_dir, &list)
+}
+
+/// Parses standard Claude Desktop / Cursor / vendor `mcpServers` JSON snippets OR single server objects.
+pub fn parse_mcp_servers_json(raw_json: &str) -> Result<Vec<McpServerConfig>, String> {
+    let val: Value =
+        serde_json::from_str(raw_json.trim()).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Expected a JSON object containing mcpServers or a server definition".to_string())?;
+
+    let mut out = Vec::new();
+    if let Some(map) = obj.get("mcpServers").and_then(Value::as_object) {
+        for (key, entry) in map {
+            out.push(parse_single_mcp_entry(key, entry)?);
+        }
+    } else if obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl") {
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Custom MCP");
+        out.push(parse_single_mcp_entry(name, &val)?);
+    } else {
+        // Bare map of { "hedra": { ... }, "magnific": { ... } }
+        for (key, entry) in obj {
+            if entry.is_object() {
+                out.push(parse_single_mcp_entry(key, entry)?);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err("No valid MCP server entries found in JSON".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, String> {
+    let obj = entry
+        .as_object()
+        .ok_or_else(|| format!("Entry '{key}' must be a JSON object"))?;
+
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("endpoint"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let command = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if url.is_empty() && command.is_empty() {
+        return Err(format!(
+            "Server '{key}' must specify either 'url' (HTTP MCP) or 'command' (stdio MCP)"
+        ));
+    }
+
+    let transport = if !command.is_empty() { "stdio" } else { "http" }.to_string();
+    let args = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let env = extract_string_map(obj.get("env"));
+    let headers = extract_string_map(obj.get("headers"));
+
+    let lower = format!("{key} {url} {command}").to_ascii_lowercase();
+    let provider_hint = if lower.contains("magnific") || lower.contains("freepik") {
+        "magnific"
+    } else if lower.contains("hedra") {
+        "hedra"
+    } else if lower.contains("higgsfield") {
+        "higgsfield"
+    } else if lower.contains("scenario") {
+        "scenario"
+    } else if lower.contains("fal") {
+        "fal"
+    } else if lower.contains("replicate") {
+        "replicate"
+    } else if lower.contains("comfy") {
+        "comfyui"
+    } else {
+        "custom"
+    }
+    .to_string();
+
+    let display_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| title_case(key));
+
+    Ok(McpServerConfig {
+        id: key.to_string(),
+        name: display_name,
+        provider_hint,
+        transport,
+        enabled: true,
+        command,
+        args,
+        env,
+        url,
+        headers,
+        timeout_seconds: obj
+            .get("timeoutSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(120),
+        cached_tools: Vec::new(),
+        last_connected_ms: None,
+        last_server_info: None,
+        last_error: None,
+    }
+    .sanitized())
+}
+
+fn extract_string_map(val: Option<&Value>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(obj) = val.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_string());
+            } else if !v.is_null() {
+                map.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn title_case(s: &str) -> String {
+    s.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Connects to an MCP server, performs initialize + tools/list, and returns updated config.
+pub fn connect_and_list_tools(
+    config_dir: &Path,
+    server: McpServerConfig,
+) -> McpConnectResult {
+    let mut updated = server.sanitized();
+    let res = if updated.transport == "stdio" {
+        run_stdio_exchange(&updated, "tools/list", json!({}))
+    } else {
+        run_http_exchange(&updated, "tools/list", json!({}))
+    };
+
+    match res {
+        Ok((server_info, payload)) => {
+            let tools = parse_tools_list(&payload);
+            updated.cached_tools = tools.clone();
+            updated.last_connected_ms = Some(now_ms());
+            updated.last_server_info = Some(server_info.clone());
+            updated.last_error = None;
+            let _ = upsert_mcp_server(config_dir, updated.clone());
+            McpConnectResult {
+                ok: true,
+                server: updated,
+                server_info,
+                tools,
+                error: None,
+            }
+        }
+        Err(err) => {
+            updated.last_error = Some(err.clone());
+            let _ = upsert_mcp_server(config_dir, updated.clone());
+            McpConnectResult {
+                ok: false,
+                server: updated,
+                server_info: String::new(),
+                tools: Vec::new(),
+                error: Some(err),
+            }
+        }
+    }
+}
+
+fn parse_tools_list(result: &Value) -> Vec<McpToolSpec> {
+    let Some(arr) = result.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let input_schema = item
+                .get("inputSchema")
+                .or_else(|| item.get("input_schema"))
+                .cloned()
+                .unwrap_or_else(default_input_schema);
+            Some(McpToolSpec {
+                name,
+                title,
+                description,
+                input_schema,
+            })
+        })
+        .collect()
+}
+
+fn invoke_mcp_tool(
+    server: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    job_dir: &Path,
+) -> Result<(Vec<McpOutputAsset>, String), String> {
+    let params = json!({
+        "name": tool_name,
+        "arguments": arguments
+    });
+    let (_, result) = if server.transport == "stdio" {
+        run_stdio_exchange(server, "tools/call", params)?
+    } else {
+        run_http_exchange(server, "tools/call", params)?
+    };
+
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = extract_plain_text(&result);
+        return Err(if msg.is_empty() {
+            format!("Tool '{tool_name}' reported an error")
+        } else {
+            msg
+        });
+    }
+
+    let assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
+    let text_output = extract_plain_text(&result);
+    Ok((assets, text_output))
+}
+
+/// Builds an augmented PATH so Finder-launched macOS .app bundles can resolve npx/node/uvx/python3.
+fn augmented_path() -> String {
+    let existing = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut parts: Vec<String> = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/opt/homebrew/sbin".to_string(),
+        "/usr/local/bin".to_string(),
+    ];
+    if !home.is_empty() {
+        parts.push(format!("{home}/.local/bin"));
+        parts.push(format!("{home}/.cargo/bin"));
+        parts.push(format!("{home}/.bun/bin"));
+        parts.push(format!("{home}/.volta/bin"));
+    }
+    if !existing.is_empty() {
+        parts.push(existing);
+    }
+    parts.join(":")
+}
+
+fn run_stdio_exchange(
+    server: &McpServerConfig,
+    method: &str,
+    params: Value,
+) -> Result<(String, Value), String> {
+    if server.command.trim().is_empty() {
+        return Err("stdio MCP server requires a non-empty command".to_string());
+    }
+
+    let mut cmd = Command::new(&server.command);
+    cmd.args(&server.args)
+        .env("PATH", augmented_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in &server.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start '{}': {e}", server.command))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open MCP server stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to open MCP server stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    // Drain stderr in background so server never deadlocks on full stderr pipe
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_arc = Arc::clone(&stderr_buf);
+    if let Some(err_stream) = stderr {
+        thread::spawn(move || {
+            let reader = BufReader::new(err_stream);
+            for line in reader.lines().take(64).flatten() {
+                if let Ok(mut g) = stderr_arc.lock() {
+                    if g.len() < 4096 {
+                        g.push_str(&line);
+                        g.push('\n');
+                    }
+                }
+            }
+        });
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().flatten() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(10, 600));
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    writeln!(stdin, "{init_req}").map_err(|e| format!("Failed writing initialize: {e}"))?;
+    let _ = stdin.flush();
+
+    let init_resp = read_jsonrpc_response(&rx, 1, deadline).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let server_info = format_server_info(&init_resp);
+
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = writeln!(stdin, "{notif}");
+    let _ = stdin.flush();
+
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params
+    });
+    writeln!(stdin, "{call_req}").map_err(|e| format!("Failed writing {method}: {e}"))?;
+    let _ = stdin.flush();
+
+    let call_res = read_jsonrpc_response(&rx, 2, deadline);
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    match call_res {
+        Ok(result) => Ok((server_info, result)),
+        Err(e) => {
+            let err_tail = stderr_buf
+                .lock()
+                .map(|g| g.trim().to_string())
+                .unwrap_or_default();
+            if err_tail.is_empty() {
+                Err(e)
+            } else {
+                Err(format!("{e} (stderr: {err_tail})"))
+            }
+        }
+    }
+}
+
+fn read_jsonrpc_response(
+    rx: &std::sync::mpsc::Receiver<String>,
+    expected_id: u64,
+    deadline: Instant,
+) -> Result<Value, String> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("Timed out waiting for MCP server response".to_string());
+        }
+        let rem = deadline - now;
+        match rx.recv_timeout(rem) {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP JSON-RPC error");
+                    return Err(msg.to_string());
+                }
+                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("Timed out waiting for MCP server response".to_string());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("MCP server exited before returning a response".to_string());
+            }
+        }
+    }
+}
+
+fn run_http_exchange(
+    server: &McpServerConfig,
+    method: &str,
+    params: Value,
+) -> Result<(String, Value), String> {
+    let url = server.url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("HTTP MCP server URL must start with https:// or http://".to_string());
+    }
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let (init_val, session_id) =
+        http_post_jsonrpc(url, &server.headers, None, &init_req, 1, server.timeout_seconds)?;
+    let server_info = format_server_info(&init_val);
+
+    // Best-effort initialized notification (some servers return 202/204 with empty body)
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = http_post_raw(
+        url,
+        &server.headers,
+        session_id.as_deref(),
+        &notif.to_string(),
+        15,
+    );
+
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params
+    });
+    let (call_val, _) = http_post_jsonrpc(
+        url,
+        &server.headers,
+        session_id.as_deref(),
+        &call_req,
+        2,
+        server.timeout_seconds,
+    )?;
+    Ok((server_info, call_val))
+}
+
+fn http_post_jsonrpc(
+    url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: &Value,
+    expected_id: u64,
+    timeout_secs: u64,
+) -> Result<(Value, Option<String>), String> {
+    let (status, resp_headers, resp_body) =
+        http_post_raw(url, headers, session_id, &body.to_string(), timeout_secs)?;
+    if !(200..300).contains(&status) {
+        let preview: String = resp_body.chars().take(280).collect();
+        return Err(format!("HTTP {status} from MCP server: {preview}"));
+    }
+    let next_session = extract_header(&resp_headers, "mcp-session-id");
+    let parsed = parse_json_or_sse_response(&resp_body, expected_id)?;
+    Ok((parsed, next_session))
+}
+
+/// Sends an HTTP POST via system `curl` passing auth headers strictly over stdin (`--config -`)
+/// so secret tokens never appear in process argument lists.
+fn http_post_raw(
+    url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body_json: &str,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    let stamp = format!("{}-{}", now_ms(), std::process::id());
+    let hdr_file = std::env::temp_dir().join(format!("aimp-mcp-hdr-{stamp}.txt"));
+    let body_file = std::env::temp_dir().join(format!("aimp-mcp-body-{stamp}.json"));
+    fs::write(&body_file, body_json.as_bytes())
+        .map_err(|e| format!("Failed to stage MCP request payload: {e}"))?;
+
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(url)));
+    cfg.push_str("request = \"POST\"\n");
+    cfg.push_str("header = \"Content-Type: application/json\"\n");
+    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
+    if let Some(sid) = session_id {
+        cfg.push_str(&format!("header = \"Mcp-Session-Id: {}\"\n", escape_curl(sid)));
+    }
+    for (k, v) in headers {
+        let clean_k = k.trim();
+        let clean_v = v.trim();
+        if !clean_k.is_empty() && !clean_k.contains(['\r', '\n']) && !clean_v.contains(['\r', '\n']) {
+            cfg.push_str(&format!(
+                "header = \"{}: {}\"\n",
+                escape_curl(clean_k),
+                escape_curl(clean_v)
+            ));
+        }
+    }
+
+    let mut child = Command::new("/usr/bin/curl")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--location")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("--dump-header")
+        .arg(&hdr_file)
+        .arg("--data-binary")
+        .arg(format!("@{}", body_file.display()))
+        .arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot launch curl for MCP HTTP request: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
+
+    let raw_headers = fs::read_to_string(&hdr_file).unwrap_or_default();
+    let _ = fs::remove_file(&hdr_file);
+    let _ = fs::remove_file(&body_file);
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "MCP HTTP connection failed".to_string()
+        } else {
+            err
+        });
+    }
+
+    let status = parse_http_status(&raw_headers).unwrap_or(200);
+    let body_text = String::from_utf8_lossy(&output.stdout).to_string();
+    Ok((status, raw_headers, body_text))
+}
+
+fn escape_curl(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn parse_http_status(raw_headers: &str) -> Option<u16> {
+    let mut last_code = None;
+    for line in raw_headers.lines() {
+        if line.starts_with("HTTP/") {
+            if let Some(code_str) = line.split_whitespace().nth(1) {
+                if let Ok(code) = code_str.parse::<u16>() {
+                    last_code = Some(code);
+                }
+            }
+        }
+    }
+    last_code
+}
+
+fn extract_header(raw_headers: &str, name_lower: &str) -> Option<String> {
+    let mut found = None;
+    for line in raw_headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name_lower) {
+                found = Some(v.trim().to_string());
+            }
+        }
+    }
+    found
+}
+
+fn parse_json_or_sse_response(body: &str, expected_id: u64) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+    // 1. Direct JSON-RPC object
+    if trimmed.starts_with('{') {
+        let val: Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid MCP JSON response: {e}"))?;
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP JSON-RPC error");
+            return Err(msg.to_string());
+        }
+        return Ok(val.get("result").cloned().unwrap_or(val));
+    }
+
+    // 2. Streamable HTTP SSE frames (`data: {...}`)
+    let mut fallback_val: Option<Value> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if let Some(payload) = l.strip_prefix("data:") {
+            let data = payload.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("MCP JSON-RPC error");
+                        return Err(msg.to_string());
+                    }
+                    return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                }
+                if val.get("result").is_some() {
+                    fallback_val = val.get("result").cloned();
+                }
+            }
+        }
+    }
+
+    if let Some(v) = fallback_val {
+        return Ok(v);
+    }
+    let snippet: String = trimmed.chars().take(240).collect();
+    Err(format!("Unrecognized MCP response body: {snippet}"))
+}
+
+fn format_server_info(init_result: &Value) -> String {
+    let name = init_result
+        .pointer("/serverInfo/name")
+        .and_then(Value::as_str)
+        .unwrap_or("MCP Server");
+    let ver = init_result
+        .pointer("/serverInfo/version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let proto = init_result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("2025-03-26");
+    if ver.is_empty() {
+        format!("{name} (MCP {proto})")
+    } else {
+        format!("{name} {ver} (MCP {proto})")
+    }
+}
+
+fn extract_plain_text(result: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        for item in arr {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    if !t.trim().is_empty() {
+                        lines.push(t.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Extracts image outputs from MCP tool responses:
+/// - Native MCP `image` content blocks (base64)
+/// - MCP `resource` blocks with `blob` or image `uri`
+/// - Data URIs, direct HTTPS image URLs, or local image paths inside text/JSON blocks
+fn extract_result_assets(
+    result: &Value,
+    job_dir: &Path,
+    timeout_secs: u64,
+) -> Result<Vec<McpOutputAsset>, String> {
+    let mut assets = Vec::new();
+    let mut seen_urls = Vec::<String>::new();
+
+    if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        for item in arr {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "image" {
+                if let Some(b64) = item.get("data").and_then(Value::as_str) {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    if let Ok(bytes) = base64_decode(b64) {
+                        if let Some(asset) =
+                            save_verified_image(&bytes, mime, "MCP image block", job_dir, assets.len())
+                        {
+                            assets.push(asset);
+                        }
+                    }
+                }
+            } else if kind == "resource" {
+                if let Some(res) = item.get("resource") {
+                    if let Some(b64) = res.get("blob").and_then(Value::as_str) {
+                        let mime = res
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        if let Ok(bytes) = base64_decode(b64) {
+                            if let Some(asset) =
+                                save_verified_image(&bytes, mime, "MCP resource", job_dir, assets.len())
+                            {
+                                assets.push(asset);
+                            }
+                        }
+                    } else if let Some(uri) = res.get("uri").and_then(Value::as_str) {
+                        collect_uri_asset(uri, job_dir, timeout_secs, &mut seen_urls, &mut assets);
+                    }
+                }
+            } else if kind == "text" {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    extract_assets_from_text(
+                        text,
+                        job_dir,
+                        timeout_secs,
+                        &mut seen_urls,
+                        &mut assets,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(structured) = result.get("structuredContent") {
+        let mut urls = Vec::new();
+        collect_urls_from_json(structured, &mut urls);
+        for u in urls {
+            collect_uri_asset(&u, job_dir, timeout_secs, &mut seen_urls, &mut assets);
+        }
+    }
+
+    Ok(assets)
+}
+
+fn extract_assets_from_text(
+    text: &str,
+    job_dir: &Path,
+    timeout_secs: u64,
+    seen_urls: &mut Vec<String>,
+    assets: &mut Vec<McpOutputAsset>,
+) {
+    // 1. Embedded data:image/...;base64,... URI
+    if let Some(pos) = text.find("data:image/") {
+        let slice = &text[pos..];
+        if let Some(comma) = slice.find(";base64,") {
+            let mime = &slice["data:".len()..comma];
+            let b64_part = &slice[comma + ";base64,".len()..];
+            let b64: String = b64_part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
+                .collect();
+            if let Ok(bytes) = base64_decode(&b64) {
+                if let Some(asset) =
+                    save_verified_image(&bytes, mime, "Data URI", job_dir, assets.len())
+                {
+                    assets.push(asset);
+                }
+            }
+        }
+    }
+
+    // 2. If text is JSON, extract URL/path fields cleanly
+    if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
+        let mut urls = Vec::new();
+        collect_urls_from_json(&val, &mut urls);
+        for u in urls {
+            collect_uri_asset(&u, job_dir, timeout_secs, seen_urls, assets);
+        }
+        return;
+    }
+
+    // 3. Scan whitespace/quote-delimited tokens for https://... or local image file paths
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',')
+    }) {
+        let tok = raw_tok.trim_end_matches('.');
+        if tok.starts_with("https://") || tok.starts_with("http://") {
+            let lower = tok.to_ascii_lowercase();
+            let path_only = lower.split('?').next().unwrap_or("");
+            if path_only.ends_with(".png")
+                || path_only.ends_with(".jpg")
+                || path_only.ends_with(".jpeg")
+                || path_only.ends_with(".webp")
+                || lower.contains("image")
+                || lower.contains("cdn")
+                || lower.contains("storage")
+                || lower.contains("asset")
+            {
+                collect_uri_asset(tok, job_dir, timeout_secs, seen_urls, assets);
+            }
+        } else if tok.starts_with('/') {
+            let lower = tok.to_ascii_lowercase();
+            if lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+            {
+                collect_uri_asset(tok, job_dir, timeout_secs, seen_urls, assets);
+            }
+        }
+    }
+}
+
+fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if s.starts_with("https://")
+                || s.starts_with("http://")
+                || s.starts_with("file://")
+                || (s.starts_with('/')
+                    && (s.ends_with(".png")
+                        || s.ends_with(".jpg")
+                        || s.ends_with(".jpeg")
+                        || s.ends_with(".webp")))
+            {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_urls_from_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map {
+                collect_urls_from_json(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_uri_asset(
+    uri: &str,
+    job_dir: &Path,
+    timeout_secs: u64,
+    seen: &mut Vec<String>,
+    assets: &mut Vec<McpOutputAsset>,
+) {
+    if assets.len() >= 8 || seen.iter().any(|u| u == uri) {
+        return;
+    }
+    seen.push(uri.to_string());
+
+    if let Some(local_path) = uri.strip_prefix("file://").or_else(|| {
+        if uri.starts_with('/') {
+            Some(uri)
+        } else {
+            None
+        }
+    }) {
+        if let Ok(bytes) = fs::read(local_path) {
+            if let Some(asset) =
+                save_verified_image(&bytes, "", "Local file output", job_dir, assets.len())
+            {
+                assets.push(asset);
+            }
+        }
+        return;
+    }
+
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60)) {
+            if let Some(asset) =
+                save_verified_image(&bytes, "", "Remote image URL", job_dir, assets.len())
+            {
+                assets.push(asset);
+            }
+        }
+    }
+}
+
+fn download_image_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    let output = Command::new("/usr/bin/curl")
+        .arg("--silent")
+        .arg("--fail")
+        .arg("--location")
+        .arg("--max-filesize")
+        .arg(MAX_DOWNLOAD_BYTES.to_string())
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("--proto")
+        .arg("=http,https")
+        .arg(url)
+        .output()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !output.status.success() {
+        return Err("Download returned non-2xx status".to_string());
+    }
+    Ok(output.stdout)
+}
+
+fn sniff_image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[..8] == PNG_MAGIC {
+        return Some(("png", "image/png"));
+    }
+    if bytes.len() >= 3 && &bytes[..3] == JPEG_MAGIC {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+fn save_verified_image(
+    bytes: &[u8],
+    _declared_mime: &str,
+    source_label: &str,
+    job_dir: &Path,
+    index: usize,
+) -> Option<McpOutputAsset> {
+    if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD_BYTES {
+        return None;
+    }
+    let (ext, mime) = sniff_image_format(bytes)?;
+    let path = job_dir.join(format!("output_{index}.{ext}"));
+    fs::write(&path, bytes).ok()?;
+    Some(McpOutputAsset {
+        index,
+        path: path.display().to_string(),
+        mime_type: mime.to_string(),
+        bytes: bytes.len(),
+        source_label: source_label.to_string(),
+    })
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("Invalid base64 byte".to_string()),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    // Minimal valid 1x1 transparent PNG
+    const SAMPLE_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    #[test]
+    fn parses_standard_mcp_servers_json_and_detects_providers() {
+        let raw = r#"{
+          "mcpServers": {
+            "magnific": {
+              "url": "https://api.magnific.ai/mcp",
+              "headers": { "Authorization": "Bearer test-tok" }
+            },
+            "hedra-studio": {
+              "command": "npx",
+              "args": ["-y", "@hedra/mcp-server"],
+              "env": { "HEDRA_API_KEY": "sk-test" }
+            },
+            "higgsfield": {
+              "url": "https://mcp.higgsfield.ai/sse"
+            }
+          }
+        }"#;
+        let servers = parse_mcp_servers_json(raw).expect("parse mcpServers json");
+        assert_eq!(servers.len(), 3);
+        let mag = servers.iter().find(|s| s.id == "magnific").unwrap();
+        assert_eq!(mag.transport, "http");
+        assert_eq!(mag.provider_hint, "magnific");
+        let hedra = servers.iter().find(|s| s.id == "hedra-studio").unwrap();
+        assert_eq!(hedra.transport, "stdio");
+        assert_eq!(hedra.provider_hint, "hedra");
+        assert_eq!(hedra.args, vec!["-y", "@hedra/mcp-server"]);
+        let higgs = servers.iter().find(|s| s.id == "higgsfield").unwrap();
+        assert_eq!(higgs.provider_hint, "higgsfield");
+    }
+
+    #[test]
+    fn end_to_end_stdio_mcp_discovers_tools_and_extracts_png_image() {
+        let tmp = std::env::temp_dir().join(format!("aimp-mcp-stdio-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let script_path = tmp.join("mock_mcp.py");
+        let py = format!(
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"MockImageMCP","version":"2.1"}}}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "tools/list":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"upscale_4x","description":"Upscale image 4x","inputSchema":{{"type":"object","properties":{{"image":{{"type":"string"}},"prompt":{{"type":"string"}}}}}}}}]}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "tools/call":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"Upscaled OK"}},{{"type":"image","data":"{}","mimeType":"image/png"}}]}}}}
+        print(json.dumps(resp), flush=True)
+"#,
+            SAMPLE_PNG_B64
+        );
+        fs::write(&script_path, py).unwrap();
+
+        let cfg = McpServerConfig {
+            id: "mock-stdio".to_string(),
+            name: "Mock Stdio".to_string(),
+            provider_hint: "magnific".to_string(),
+            transport: "stdio".to_string(),
+            enabled: true,
+            command: "python3".to_string(),
+            args: vec![script_path.display().to_string()],
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            timeout_seconds: 20,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+
+        let conn = connect_and_list_tools(&tmp, cfg);
+        assert!(conn.ok, "connect failed: {:?}", conn.error);
+        assert_eq!(conn.tools.len(), 1);
+        assert_eq!(conn.tools[0].name, "upscale_4x");
+
+        let out_dir = tmp.join("job-out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let (assets, txt) = invoke_mcp_tool(
+            &conn.server,
+            "upscale_4x",
+            json!({ "prompt": "ultra sharp" }),
+            &out_dir,
+        )
+        .expect("invoke stdio tool");
+        assert_eq!(txt, "Upscaled OK");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].mime_type, "image/png");
+        let saved = fs::read(&assets[0].path).unwrap();
+        assert_eq!(&saved[..8], PNG_MAGIC);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn end_to_end_streamable_http_sse_mcp_forwards_session_and_downloads_image() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_bytes = base64_decode(SAMPLE_PNG_B64).unwrap();
+        let img_url = format!("http://{addr}/rendered.png");
+
+        let server_thread = thread::spawn(move || {
+            for _ in 0..7 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = vec![0u8; 16384];
+                let n = stream.read(&mut raw).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&raw[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /rendered.png") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&png_bytes);
+                    continue;
+                }
+
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
+
+                if method == "initialize" {
+                    let sse = format!(
+                        "event: message\ndata: {}\n\n",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"MockHTTP","version":"1.0"}}})
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-xyz\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "notifications/initialized" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if method == "tools/list" {
+                    assert!(req_str.to_ascii_lowercase().contains("mcp-session-id: sess-xyz"));
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "generate_image",
+                                "description": "Generate studio image",
+                                "inputSchema": { "type": "object", "properties": { "prompt": { "type": "string" } } }
+                            }]
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "tools/call" {
+                    let sse = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json!({ "status": "done", "image_url": img_url }).to_string()
+                                }]
+                            }
+                        })
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("aimp-mcp-http-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = McpServerConfig {
+            id: "mock-http".to_string(),
+            name: "Mock HTTP".to_string(),
+            provider_hint: "higgsfield".to_string(),
+            transport: "http".to_string(),
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: format!("http://{addr}/mcp"),
+            headers: HashMap::from([("Authorization".to_string(), "Bearer secret".to_string())]),
+            timeout_seconds: 15,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+
+        let conn = connect_and_list_tools(&tmp, cfg);
+        assert!(conn.ok, "http connect failed: {:?}", conn.error);
+        assert_eq!(conn.tools.len(), 1);
+        assert_eq!(conn.tools[0].name, "generate_image");
+
+        let out_dir = tmp.join("job-http");
+        fs::create_dir_all(&out_dir).unwrap();
+        let (assets, _) = invoke_mcp_tool(
+            &conn.server,
+            "generate_image",
+            json!({ "prompt": "leica studio" }),
+            &out_dir,
+        )
+        .expect("invoke http tool");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].mime_type, "image/png");
+        let saved = fs::read(&assets[0].path).unwrap();
+        assert_eq!(&saved[..8], PNG_MAGIC);
+
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -910,3 +910,164 @@ function findLayerByName(layers: LayerNode[], name: string): LayerNode | null {
   }
   return null;
 }
+
+
+// ============================================================================
+// Universal MCP Client Types & Tauri Host Commands (Hedra, Magnific, Higgsfield, Any MCP)
+// ============================================================================
+
+export type McpTransport = "http" | "stdio";
+
+export type McpProviderHint =
+  | "magnific"
+  | "hedra"
+  | "higgsfield"
+  | "scenario"
+  | "fal"
+  | "replicate"
+  | "comfyui"
+  | "custom";
+
+export interface McpToolSpec {
+  name: string;
+  title?: string | null;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  providerHint: McpProviderHint | string;
+  transport: McpTransport;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  timeoutSeconds: number;
+  cachedTools: McpToolSpec[];
+  lastConnectedMs?: number | null;
+  lastServerInfo?: string | null;
+  lastError?: string | null;
+}
+
+export interface McpConnectResult {
+  ok: boolean;
+  server: McpServerConfig;
+  serverInfo: string;
+  tools: McpToolSpec[];
+  error?: string | null;
+}
+
+export type McpCanvasSource =
+  | "full-canvas"
+  | "active-layer"
+  | "selection-crop"
+  | "selection-mask"
+  | "disk-file";
+
+export type McpImageFormat = "data-uri" | "base64" | "file-path";
+
+export interface McpCanvasBinding {
+  source: McpCanvasSource;
+  format: McpImageFormat;
+  diskPath?: string | null;
+}
+
+export interface McpOutputAsset {
+  index: number;
+  path: string;
+  mimeType: string;
+  bytes: number;
+  sourceLabel: string;
+}
+
+export interface McpCapturedRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maskPath?: string | null;
+  sourceRevision?: number | null;
+  sourceLayerId?: string | null;
+}
+
+export interface McpRunJob {
+  jobId: string;
+  state: "running" | "completed" | "failed" | "canceled";
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  createdAtMs: number;
+  finishedAtMs?: number | null;
+  durationMs?: number | null;
+  documentId?: string | null;
+  incarnation?: number | null;
+  capturedRegion?: McpCapturedRegion | null;
+  assets: McpOutputAsset[];
+  textOutput: string;
+  error?: string | null;
+}
+
+export async function listMcpServers(): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_list_servers");
+}
+
+export async function upsertMcpServer(
+  server: McpServerConfig
+): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_upsert_server", { server });
+}
+
+export async function deleteMcpServer(
+  serverId: string
+): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_delete_server", { serverId });
+}
+
+export async function importMcpServersJson(
+  rawJson: string
+): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_import_json", { rawJson });
+}
+
+export async function connectMcpServer(
+  serverId: string
+): Promise<McpConnectResult> {
+  return invoke<McpConnectResult>("mcp_connect_server", { serverId });
+}
+
+export async function runMcpTool(params: {
+  serverId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  bindings?: Record<string, McpCanvasBinding>;
+  document?: string | null;
+  incarnation?: number | null;
+  activeLayerId?: string | null;
+}): Promise<McpRunJob> {
+  return invoke<McpRunJob>("mcp_run_tool", {
+    serverId: params.serverId,
+    toolName: params.toolName,
+    arguments: params.arguments,
+    bindings: params.bindings ?? null,
+    document: params.document ?? null,
+    incarnation: params.incarnation ?? null,
+    activeLayerId: params.activeLayerId ?? null,
+  });
+}
+
+export async function listMcpJobs(): Promise<McpRunJob[]> {
+  return invoke<McpRunJob[]>("mcp_list_jobs");
+}
+
+export async function discardMcpJob(jobId: string): Promise<void> {
+  return invoke<void>("mcp_discard_job", { jobId });
+}
+
+export async function readMcpAsset(path: string): Promise<Uint8Array> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>("mcp_read_asset", { path });
+  return raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+}

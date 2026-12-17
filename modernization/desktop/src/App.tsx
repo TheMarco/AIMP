@@ -51,6 +51,7 @@ import {
   Selection,
   Shapes,
   Sliders,
+  Sparkle,
   SplitHorizontal,
   SquareHalf,
   Stamp,
@@ -80,6 +81,9 @@ import {
   HistoryTimeline as HistoryTimelineData,
   LayerNode,
   LayerShapeInfo,
+  McpOutputAsset,
+  McpRunJob,
+  McpServerConfig,
   PaintCoord,
   RecoveryEntry,
   SafeModeStatus,
@@ -103,6 +107,7 @@ import {
   getWorkspacePrefs,
   listAssistJobs,
   listExportRecipes,
+  listMcpServers,
   listRecoverable,
   markStartupHealthy,
   pickDefaultLayer,
@@ -138,6 +143,7 @@ import { CompatibilityDialog } from "./components/CompatibilityDialog";
 import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { AssistDialog } from "./components/AssistDialog";
+import { McpStudioDialog } from "./components/McpStudioDialog";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
 import { StudioSlider } from "./components/StudioSlider";
@@ -204,6 +210,146 @@ interface EffectPreviewState {
   inFlight: boolean;
 }
 
+const BROWSER_PREVIEW_MCP_SERVERS: McpServerConfig[] = [
+  {
+    id: "demo-magnific",
+    name: "Magnific / Freepik",
+    providerHint: "magnific",
+    transport: "http",
+    url: "https://api.freepik.com/mcp",
+    command: "",
+    args: [],
+    headers: { "x-freepik-api-key": "FPSX-demo" },
+    env: {},
+    enabled: true,
+    timeoutSeconds: 180,
+    cachedTools: [
+      {
+        name: "creative_upscale",
+        title: "Magnific Creative Upscaler",
+        description:
+          "4× AI detail hallucination & texture enhancement tailored for photography, editorial art, and 3D renders.",
+        inputSchema: {
+          type: "object",
+          required: ["image"],
+          properties: {
+            image: {
+              type: "string",
+              description: "Source canvas, active layer, or selection crop to upscale.",
+            },
+            prompt: {
+              type: "string",
+              description: "Optional creative guidance for fine surface textures and lighting.",
+            },
+            scale_factor: {
+              type: "string",
+              enum: ["2x", "4x", "8x"],
+              default: "4x",
+              description: "Output upscale multiplier.",
+            },
+            creativity: {
+              type: "number",
+              minimum: -10,
+              maximum: 10,
+              default: 2,
+              description: "Balance between faithful sharpening and generative micro-detail.",
+            },
+            hdr_detail: {
+              type: "number",
+              minimum: -10,
+              maximum: 10,
+              default: 1,
+              description: "Local micro-contrast and crispness.",
+            },
+            preserve_transparency: {
+              type: "boolean",
+              default: true,
+              description: "Keep original alpha channel edges intact.",
+            },
+          },
+        },
+      },
+      {
+        name: "relight_scene",
+        title: "Relight Studio",
+        description: "Re-illuminate a subject or layer using custom studio lighting prompts.",
+        inputSchema: {
+          type: "object",
+          required: ["image", "prompt"],
+          properties: {
+            image: { type: "string", description: "Subject layer or canvas image." },
+            mask_image: { type: "string", description: "Optional selection mask for localized relighting." },
+            prompt: { type: "string", description: "Lighting direction, color temperature, and mood." },
+            light_transfer_strength: { type: "number", minimum: 0, maximum: 100, default: 65 },
+          },
+        },
+      },
+    ],
+    lastConnectedMs: Date.now() - 120000,
+  },
+  {
+    id: "demo-hedra",
+    name: "Hedra Studio",
+    providerHint: "hedra",
+    transport: "stdio",
+    url: "",
+    command: "npx",
+    args: ["-y", "hedra-mcp-server"],
+    headers: {},
+    env: { HEDRA_API_KEY: "sk-hedra-demo" },
+    enabled: true,
+    timeoutSeconds: 180,
+    cachedTools: [
+      {
+        name: "generate_portrait",
+        title: "Character Portrait Studio",
+        description: "Generate or restyle expressive high-resolution portraits with consistent identity.",
+        inputSchema: {
+          type: "object",
+          required: ["prompt"],
+          properties: {
+            reference_image: { type: "string", description: "Optional character reference from canvas." },
+            prompt: { type: "string", description: "Portrait styling, lens, and studio background." },
+            aspect_ratio: { type: "string", enum: ["1:1", "3:4", "4:5", "16:9"], default: "3:4" },
+          },
+        },
+      },
+    ],
+    lastConnectedMs: Date.now() - 240000,
+  },
+  {
+    id: "demo-higgsfield",
+    name: "Higgsfield",
+    providerHint: "higgsfield",
+    transport: "http",
+    url: "https://mcp.higgsfield.ai/mcp",
+    command: "",
+    args: [],
+    headers: { Authorization: "Bearer hf_demo" },
+    env: {},
+    enabled: true,
+    timeoutSeconds: 180,
+    cachedTools: [
+      {
+        name: "cinema_inpaint",
+        title: "Cinema Inpaint & Object Edit",
+        description: "Edit or replace masked canvas regions with cinematic color & lens coherence.",
+        inputSchema: {
+          type: "object",
+          required: ["image", "mask", "prompt"],
+          properties: {
+            image: { type: "string", description: "Source canvas region." },
+            mask: { type: "string", description: "White-on-black selection mask." },
+            prompt: { type: "string", description: "What to generate inside the masked region." },
+            guidance: { type: "number", minimum: 1, maximum: 20, default: 7.5 },
+          },
+        },
+      },
+    ],
+    lastConnectedMs: Date.now() - 360000,
+  },
+];
+
 export const App: React.FC = () => {
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
   const [worker, setWorker] = useState<WorkerStatus | null>(null);
@@ -265,6 +411,12 @@ export const App: React.FC = () => {
   });
   const [assistJobs, setAssistJobs] = useState<AssistJob[]>([]);
   const [assistOpen, setAssistOpen] = useState(false);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpInitialTarget, setMcpInitialTarget] = useState<{
+    serverId: string;
+    toolName?: string;
+  } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -1800,6 +1952,7 @@ export const App: React.FC = () => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) {
+      setMcpServers(BROWSER_PREVIEW_MCP_SERVERS);
       return;
     }
     void getSafeModeStatus()
@@ -1824,6 +1977,9 @@ export const App: React.FC = () => {
       .catch(() => {});
     void getAssistConfig()
       .then((cfg) => setAssistConfig(cfg))
+      .catch(() => {});
+    void listMcpServers()
+      .then((srvs) => setMcpServers(srvs))
       .catch(() => {});
     void docCommand<{ fonts: string[] }>("text.listFonts")
       .then((res) => {
@@ -3073,6 +3229,81 @@ export const App: React.FC = () => {
       }
     },
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleInsertMcpAssetAsLayer = useCallback(
+    async (job: McpRunJob, asset: McpOutputAsset, masked: boolean) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        if (masked && job.capturedRegion?.maskPath) {
+          const region = job.capturedRegion;
+          const env = await docCommand<{
+            layerId: string;
+            maskId: string;
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("assist.insertCandidate", {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: {
+              candidatePath: asset.path,
+              maskPath: region.maskPath,
+              x: region.x,
+              y: region.y,
+              width: region.width,
+              height: region.height,
+              name: `${job.serverName}: ${job.toolName}`.slice(0, 48),
+              ...(region.sourceLayerId ? { sourceLayerId: region.sourceLayerId } : {}),
+              expectedRevision: doc.revision,
+              allowStalePlacement: true,
+            },
+          });
+          recordCommandTiming("assist.insertCandidate", env);
+          if (env.ok && env.data?.snapshot) {
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+              layerId: env.data.layerId,
+              component: "layer",
+            });
+            announce(`Inserted ${job.toolName} result as masked layer`);
+          } else {
+            handleProtocolFailure("assist.insertCandidate", env);
+          }
+          return;
+        }
+
+        const env = await docCommand<{
+          layerId: string;
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.placeLinked", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          baseRevision: doc.revision,
+          arguments: { path: asset.path, x: 0, y: 0 },
+        });
+        recordCommandTiming("layer.placeLinked", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+            layerId: env.data.layerId,
+            component: "layer",
+          });
+          announce(`Inserted ${job.toolName} output as new layer`);
+        } else {
+          handleProtocolFailure("layer.placeLinked", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleOpenMcpAssetAsDocument = useCallback(
+    async (asset: McpOutputAsset) => {
+      await openAnyPath(asset.path);
+    },
+    [openAnyPath]
   );
 
   const handleCloseDoc = useCallback(
@@ -5065,6 +5296,55 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: "mcp.studio",
+        label: "Open AI & MCP Studio (Hedra, Magnific, Higgsfield, Any MCP)…",
+        category: "AI · MCP",
+        synonyms: [
+          "ai",
+          "mcp",
+          "hedra",
+          "magnific",
+          "freepik",
+          "higgsfield",
+          "scenario",
+          "fal",
+          "replicate",
+          "upscale",
+          "generate",
+          "inpaint",
+          "relight",
+          "flux",
+        ],
+        enabled: true,
+        run: () => {
+          setMcpInitialTarget(null);
+          setMcpOpen(true);
+        },
+      },
+      ...mcpServers.flatMap((srv) =>
+        srv.cachedTools.map((toolSpec) => ({
+          id: `mcp.tool.${srv.id}.${toolSpec.name}`,
+          label: `${srv.name}: ${toolSpec.title || toolSpec.name}`,
+          category: "AI · MCP",
+          hint: toolSpec.description || `Run ${toolSpec.name} via ${srv.name}`,
+          synonyms: [
+            "ai",
+            "mcp",
+            srv.name.toLowerCase(),
+            srv.providerHint ?? "",
+            toolSpec.name.toLowerCase(),
+            ...(toolSpec.description
+              ? toolSpec.description.toLowerCase().split(/\s+/).slice(0, 12)
+              : []),
+          ].filter(Boolean),
+          enabled: true,
+          run: () => {
+            setMcpInitialTarget({ serverId: srv.id, toolName: toolSpec.name });
+            setMcpOpen(true);
+          },
+        }))
+      ),
+      {
         id: "view.fit",
         label: "Zoom to Fit Window",
         category: "View",
@@ -5165,6 +5445,7 @@ export const App: React.FC = () => {
       handleToggleShowMask,
       handleToggleSplitCompare,
       handleUndo,
+      mcpServers,
       prefs.theme,
       selectedIds.length,
       showTelemetry,
@@ -5201,7 +5482,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen || aboutOpen) return;
+      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen || aboutOpen || mcpOpen) return;
 
       if (e.key === "F6") {
         e.preventDefault();
@@ -5448,6 +5729,7 @@ export const App: React.FC = () => {
     handleGroupSelected,
     handleRedo,
     handleSaveCopy,
+    mcpOpen,
     handleSaveProject,
     handleSelectAction,
     handleToggleSplitCompare,
@@ -5532,6 +5814,10 @@ export const App: React.FC = () => {
       } else if (id === "effect.curves" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });
       } else if (id === "effect.assist") setAssistOpen(true);
+      else if (id === "effect.mcp") {
+        setMcpInitialTarget(null);
+        setMcpOpen(true);
+      }
       else if (id === "view.fit") controllerRef.current?.fitToViewport();
       else if (id === "view.actual") controllerRef.current?.setActualPixels();
       else if (id === "view.resetWorkspace") handleResetWorkspace();
@@ -5604,6 +5890,7 @@ export const App: React.FC = () => {
     handlePlaceLinked,
     handleRedo,
     handleSaveCopy,
+    mcpOpen,
     handleSaveProject,
     handleSelectAction,
     handleStartEffectPreview,
@@ -5766,6 +6053,11 @@ export const App: React.FC = () => {
                   )
                 }
                 onOpenBatch={() => setAutomationOpen(true)}
+                onOpenMcpStudio={() => {
+                  setMcpInitialTarget(null);
+                  setMcpOpen(true);
+                }}
+                mcpServerCount={mcpServers.length}
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
                 onOpenAbout={() => setAboutOpen(true)}
               />
@@ -5976,6 +6268,22 @@ export const App: React.FC = () => {
                     )}
                   </>
                 )}
+
+                <button
+                  type="button"
+                  className={`ai-mcp-trigger ${mcpOpen ? "is-active" : ""}`}
+                  onClick={() => {
+                    setMcpInitialTarget(null);
+                    setMcpOpen(true);
+                  }}
+                  title="AI & MCP Studio — Connect Hedra, Magnific, Higgsfield, Scenario, or any MCP server"
+                >
+                  <Sparkle size={14} weight="duotone" aria-hidden="true" />
+                  <span>AI / MCP</span>
+                  {mcpServers.length > 0 && (
+                    <span className="mcp-count tabular">{mcpServers.length}</span>
+                  )}
+                </button>
 
                 <div className="workspace-trigger-wrap">
                   <button
@@ -7906,6 +8214,22 @@ export const App: React.FC = () => {
           void listAssistJobs().then(setAssistJobs).catch(() => {});
         }}
         onAcceptCandidate={handleAcceptAssistCandidate}
+      />
+
+      <McpStudioDialog
+        open={mcpOpen}
+        doc={doc}
+        activeLayer={activeLayer}
+        servers={mcpServers}
+        initialServerId={mcpInitialTarget?.serverId}
+        initialToolName={mcpInitialTarget?.toolName}
+        onClose={() => setMcpOpen(false)}
+        onServersChanged={setMcpServers}
+        onInsertAssetAsLayer={(job, asset, masked) =>
+          void handleInsertMcpAssetAsLayer(job, asset, masked)
+        }
+        onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
+        onOpenLocalComfy={() => setAssistOpen(true)}
       />
     </div>
   );
