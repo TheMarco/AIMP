@@ -6664,3 +6664,280 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* --- Easy 1-Click Connect & Authenticate MCP Studio --- */
+.mcp-auth-live-card {
+  padding: 13px 15px;
+  border-radius: 12px;
+  background: light-dark(
+    linear-gradient(135deg, rgba(124, 58, 237, 0.08), rgba(37, 99, 235, 0.08)),
+    linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(59, 130, 246, 0.16))
+  );
+  border: 1px solid light-dark(rgba(109, 40, 217, 0.3), rgba(167, 139, 250, 0.44));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-auth-live-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.mcp-auth-live-head strong {
+  display: block;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.mcp-auth-live-head p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.mcp-auth-pulse {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #8b5cf6;
+  box-shadow: 0 0 0 0 rgba(139, 92, 246, 0.65);
+  animation: mcp-pulse-ring 1.5s ease-out infinite;
+}
+
+@keyframes mcp-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(139, 92, 246, 0.65);
+  }
+  70% {
+    box-shadow: 0 0 0 10px rgba(139, 92, 246, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(139, 92, 246, 0);
+  }
+}
+
+.mcp-auth-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.mcp-apikey-card {
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--surface-well);
+  border: 1px solid light-dark(rgba(37, 99, 235, 0.28), rgba(94, 163, 255, 0.36));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-apikey-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcp-apikey-input-wrap {
+  position: relative;
+  flex: 1 1 auto;
+}
+
+.mcp-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.mcp-autodiscover-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: light-dark(
+    linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(59, 130, 246, 0.06)),
+    linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(59, 130, 246, 0.11))
+  );
+  border: 1px solid light-dark(rgba(5, 150, 105, 0.24), rgba(52, 211, 153, 0.3));
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mcp-autodiscover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcp-autodiscover-head strong {
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.mcp-autodiscover-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-discovered-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid light-dark(rgba(5, 150, 105, 0.28), rgba(52, 211, 153, 0.35));
+  background: light-dark(rgba(255, 255, 255, 0.8), rgba(15, 20, 28, 0.65));
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+
+.mcp-discovered-pill:hover:not(:disabled) {
+  border-color: light-dark(#059669, #34d399);
+  background: light-dark(#ffffff, rgba(22, 30, 42, 0.9));
+}
+
+.mcp-source-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-well);
+}
+
+.mcp-hero-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 780px) {
+  .mcp-hero-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.mcp-hero-card {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-well);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 11px;
+  transition: border-color 130ms ease, background 130ms ease, transform 100ms ease;
+}
+
+.mcp-hero-card:hover {
+  border-color: light-dark(rgba(109, 40, 217, 0.36), rgba(167, 139, 250, 0.42));
+  background: var(--surface-raised);
+}
+
+.mcp-hero-card.is-connected {
+  border-color: light-dark(rgba(5, 150, 105, 0.34), rgba(52, 211, 153, 0.34));
+  background: light-dark(
+    linear-gradient(180deg, rgba(16, 185, 129, 0.05), rgba(255, 255, 255, 0.85)),
+    linear-gradient(180deg, rgba(16, 185, 129, 0.08), rgba(22, 26, 36, 0.82))
+  );
+}
+
+.mcp-hero-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mcp-provider-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 760;
+  letter-spacing: -0.02em;
+}
+
+.mcp-hero-card-top .mcp-preset-desc {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.38;
+  color: var(--ink-secondary);
+}
+
+.mcp-connected-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 650;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: light-dark(rgba(16, 185, 129, 0.14), rgba(16, 185, 129, 0.2));
+  color: light-dark(#047857, #6ee7b7);
+}
+
+.mcp-oauth-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+}
+
+.mcp-hero-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mcp-signin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mcp-magic-bar-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-well);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-magic-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcp-power-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+  font-size: 11.5px;
+}

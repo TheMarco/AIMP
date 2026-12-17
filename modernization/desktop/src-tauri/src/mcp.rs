@@ -41,6 +41,25 @@ fn default_input_schema() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthState {
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -62,6 +81,8 @@ pub struct McpServerConfig {
     pub url: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub oauth: Option<McpOAuthState>,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
     #[serde(default)]
@@ -132,6 +153,12 @@ pub struct McpConnectResult {
     pub server_info: String,
     pub tools: Vec<McpToolSpec>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default)]
+    pub oauth_supported: bool,
+    #[serde(default)]
+    pub auth_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,9 +284,14 @@ impl McpManager {
 
         let jobs_arc = Arc::clone(&self.jobs);
         let jid = job_id.clone();
+        let cfg_dir_owned = config_dir.to_path_buf();
         thread::spawn(move || {
             let started = Instant::now();
-            let outcome = invoke_mcp_tool(&server, &tool_name, arguments, &job_dir);
+            let mut active_server = server;
+            if active_server.transport != "stdio" {
+                let _ = crate::mcp_auth::maybe_refresh_oauth_token(&cfg_dir_owned, &mut active_server, false);
+            }
+            let outcome = invoke_mcp_tool(&active_server, &tool_name, arguments, &job_dir);
             let elapsed = started.elapsed().as_millis() as u64;
             let done_ms = now_ms();
 
@@ -287,7 +319,7 @@ impl McpManager {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -357,9 +389,15 @@ pub fn parse_mcp_servers_json(raw_json: &str) -> Result<Vec<McpServerConfig>, St
         .ok_or_else(|| "Expected a JSON object containing mcpServers or a server definition".to_string())?;
 
     let mut out = Vec::new();
-    if let Some(map) = obj.get("mcpServers").and_then(Value::as_object) {
+    if let Some(map) = obj
+        .get("mcpServers")
+        .or_else(|| obj.get("servers"))
+        .and_then(Value::as_object)
+    {
         for (key, entry) in map {
-            out.push(parse_single_mcp_entry(key, entry)?);
+            if let Ok(parsed) = parse_single_mcp_entry(key, entry) {
+                out.push(parsed);
+            }
         }
     } else if obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl") {
         let name = obj
@@ -387,7 +425,7 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         .as_object()
         .ok_or_else(|| format!("Entry '{key}' must be a JSON object"))?;
 
-    let url = obj
+    let mut url = obj
         .get("url")
         .or_else(|| obj.get("serverUrl"))
         .or_else(|| obj.get("endpoint"))
@@ -395,7 +433,7 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         .unwrap_or("")
         .trim()
         .to_string();
-    let command = obj
+    let mut command = obj
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -408,8 +446,7 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         ));
     }
 
-    let transport = if !command.is_empty() { "stdio" } else { "http" }.to_string();
-    let args = obj
+    let mut args: Vec<String> = obj
         .get("args")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -422,25 +459,27 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
     let env = extract_string_map(obj.get("env"));
     let headers = extract_string_map(obj.get("headers"));
 
-    let lower = format!("{key} {url} {command}").to_ascii_lowercase();
-    let provider_hint = if lower.contains("magnific") || lower.contains("freepik") {
-        "magnific"
-    } else if lower.contains("hedra") {
-        "hedra"
-    } else if lower.contains("higgsfield") {
-        "higgsfield"
-    } else if lower.contains("scenario") {
-        "scenario"
-    } else if lower.contains("fal") {
-        "fal"
-    } else if lower.contains("replicate") {
-        "replicate"
-    } else if lower.contains("comfy") {
-        "comfyui"
-    } else {
-        "custom"
+    // Unwrap simple `npx -y mcp-remote https://...` bridges into native HTTP MCP with OAuth 2.1!
+    if url.is_empty() && (command == "npx" || command.ends_with("/npx")) {
+        let has_mcp_remote = args.iter().any(|a| a == "mcp-remote" || a.starts_with("mcp-remote@"));
+        let remote_url = args
+            .iter()
+            .find(|a| a.starts_with("https://") || a.starts_with("http://"))
+            .cloned();
+        let has_extra_flags = args.iter().any(|a| a.starts_with("--header") || a.starts_with("--static"));
+        if has_mcp_remote && !has_extra_flags {
+            if let Some(u) = remote_url {
+                url = u;
+                command.clear();
+                args.clear();
+            }
+        }
     }
-    .to_string();
+
+    let transport = if !command.is_empty() { "stdio" } else { "http" }.to_string();
+
+    let lower = format!("{key} {url} {command}").to_ascii_lowercase();
+    let provider_hint = detect_provider_hint(&lower);
 
     let display_name = obj
         .get("name")
@@ -459,6 +498,7 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         env,
         url,
         headers,
+        oauth: None,
         timeout_seconds: obj
             .get("timeoutSeconds")
             .and_then(Value::as_u64)
@@ -469,6 +509,27 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         last_error: None,
     }
     .sanitized())
+}
+
+pub(crate) fn detect_provider_hint(lower: &str) -> String {
+    if lower.contains("magnific") || lower.contains("freepik") {
+        "magnific"
+    } else if lower.contains("hedra") {
+        "hedra"
+    } else if lower.contains("higgsfield") {
+        "higgsfield"
+    } else if lower.contains("scenario") {
+        "scenario"
+    } else if lower.contains("fal.") || lower.contains("fal-") || lower == "fal" || lower.contains("fal.ai") {
+        "fal"
+    } else if lower.contains("replicate") {
+        "replicate"
+    } else if lower.contains("comfy") {
+        "comfyui"
+    } else {
+        "custom"
+    }
+    .to_string()
 }
 
 fn extract_string_map(val: Option<&Value>) -> HashMap<String, String> {
@@ -485,7 +546,7 @@ fn extract_string_map(val: Option<&Value>) -> HashMap<String, String> {
     map
 }
 
-fn title_case(s: &str) -> String {
+pub(crate) fn title_case(s: &str) -> String {
     s.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -500,18 +561,36 @@ fn title_case(s: &str) -> String {
 }
 
 /// Connects to an MCP server, performs initialize + tools/list, and returns updated config.
+/// Automatically refreshes expired OAuth tokens and detects whether 1-click Browser OAuth or API key auth is needed.
 pub fn connect_and_list_tools(
     config_dir: &Path,
     server: McpServerConfig,
 ) -> McpConnectResult {
     let mut updated = server.sanitized();
-    let res = if updated.transport == "stdio" {
+
+    if updated.transport != "stdio" {
+        let _ = crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut updated, false);
+    }
+
+    let first_attempt = if updated.transport == "stdio" {
         run_stdio_exchange(&updated, "tools/list", json!({}))
+            .map_err(|msg| HttpExchangeError::Other(msg))
     } else {
-        run_http_exchange(&updated, "tools/list", json!({}))
+        run_http_exchange_detailed(&updated, "tools/list", json!({}))
     };
 
-    match res {
+    // If 401 and we hold a refresh token, attempt one forced refresh and retry seamlessly
+    let final_attempt = match first_attempt {
+        Err(HttpExchangeError::Unauthorized { .. })
+            if updated.transport != "stdio"
+                && crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut updated, true) =>
+        {
+            run_http_exchange_detailed(&updated, "tools/list", json!({}))
+        }
+        other => other,
+    };
+
+    match final_attempt {
         Ok((server_info, payload)) => {
             let tools = parse_tools_list(&payload);
             updated.cached_tools = tools.clone();
@@ -525,9 +604,42 @@ pub fn connect_and_list_tools(
                 server_info,
                 tools,
                 error: None,
+                auth_required: false,
+                oauth_supported: false,
+                auth_hint: None,
             }
         }
-        Err(err) => {
+        Err(HttpExchangeError::Unauthorized {
+            status,
+            www_authenticate,
+            preview,
+        }) => {
+            let meta = crate::mcp_auth::discover_oauth_metadata(
+                &updated.url,
+                www_authenticate.as_deref(),
+            );
+            let oauth_supported = meta.is_ok();
+            let friendly = if oauth_supported {
+                format!("Sign in with {} in your browser to connect.", updated.name)
+            } else if !preview.is_empty() {
+                format!("Authentication required (HTTP {status}): {preview}")
+            } else {
+                format!("Authentication required (HTTP {status}). Enter an API key or sign in.")
+            };
+            updated.last_error = Some(friendly.clone());
+            let _ = upsert_mcp_server(config_dir, updated.clone());
+            McpConnectResult {
+                ok: false,
+                server: updated,
+                server_info: String::new(),
+                tools: Vec::new(),
+                error: Some(friendly),
+                auth_required: true,
+                oauth_supported,
+                auth_hint: www_authenticate,
+            }
+        }
+        Err(HttpExchangeError::Other(err)) => {
             updated.last_error = Some(err.clone());
             let _ = upsert_mcp_server(config_dir, updated.clone());
             McpConnectResult {
@@ -536,6 +648,9 @@ pub fn connect_and_list_tools(
                 server_info: String::new(),
                 tools: Vec::new(),
                 error: Some(err),
+                auth_required: false,
+                oauth_supported: false,
+                auth_hint: None,
             }
         }
     }
@@ -585,7 +700,8 @@ fn invoke_mcp_tool(
     let (_, result) = if server.transport == "stdio" {
         run_stdio_exchange(server, "tools/call", params)?
     } else {
-        run_http_exchange(server, "tools/call", params)?
+        run_http_exchange_detailed(server, "tools/call", params)
+            .map_err(|e| e.into_message())?
     };
 
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -784,14 +900,66 @@ fn read_jsonrpc_response(
     }
 }
 
-fn run_http_exchange(
+#[derive(Debug)]
+pub(crate) enum HttpExchangeError {
+    Unauthorized {
+        status: u16,
+        www_authenticate: Option<String>,
+        preview: String,
+    },
+    Other(String),
+}
+
+impl HttpExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            HttpExchangeError::Unauthorized { status, preview, .. } => {
+                if preview.is_empty() {
+                    format!("HTTP {status} Unauthorized — please sign in or update your API key.")
+                } else {
+                    format!("HTTP {status} Unauthorized: {preview}")
+                }
+            }
+            HttpExchangeError::Other(m) => m,
+        }
+    }
+}
+
+pub(crate) fn effective_headers(server: &McpServerConfig) -> HashMap<String, String> {
+    let mut map = server.headers.clone();
+    let has_auth = map
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("authorization"));
+    if !has_auth {
+        if let Some(tok) = server
+            .oauth
+            .as_ref()
+            .and_then(|o| o.access_token.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
+            map.insert("Authorization".to_string(), format!("Bearer {}", tok.trim()));
+        }
+    }
+    map
+}
+
+fn run_http_exchange_detailed(
     server: &McpServerConfig,
     method: &str,
     params: Value,
-) -> Result<(String, Value), String> {
+) -> Result<(String, Value), HttpExchangeError> {
     let url = server.url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("HTTP MCP server URL must start with https:// or http://".to_string());
+        return Err(HttpExchangeError::Other(
+            "HTTP MCP server URL must start with https:// or http://".to_string(),
+        ));
+    }
+
+    let headers = effective_headers(server);
+
+    // Explicit legacy HTTP+SSE endpoints (e.g. https://mcp.replicate.com/sse)
+    if url.trim_end_matches('/').ends_with("/sse") {
+        return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds);
     }
 
     let init_req = json!({
@@ -804,8 +972,18 @@ fn run_http_exchange(
             "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let (init_val, session_id) =
-        http_post_jsonrpc(url, &server.headers, None, &init_req, 1, server.timeout_seconds)?;
+
+    let init_res = http_post_jsonrpc_detailed(url, &headers, None, &init_req, 1, server.timeout_seconds);
+    let (init_val, session_id) = match init_res {
+        Ok(v) => v,
+        Err(HttpExchangeError::Other(msg))
+            if msg.starts_with("HTTP 405 ") || msg.starts_with("HTTP 404 ") =>
+        {
+            // Fallback to legacy HTTP+SSE GET stream if server rejects Streamable HTTP POST
+            return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds);
+        }
+        Err(e) => return Err(e),
+    };
     let server_info = format_server_info(&init_val);
 
     // Best-effort initialized notification (some servers return 202/204 with empty body)
@@ -814,13 +992,7 @@ fn run_http_exchange(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_raw(
-        url,
-        &server.headers,
-        session_id.as_deref(),
-        &notif.to_string(),
-        15,
-    );
+    let _ = http_post_raw(url, &headers, session_id.as_deref(), &notif.to_string(), 15);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -828,9 +1000,9 @@ fn run_http_exchange(
         "method": method,
         "params": params
     });
-    let (call_val, _) = http_post_jsonrpc(
+    let (call_val, _) = http_post_jsonrpc_detailed(
         url,
-        &server.headers,
+        &headers,
         session_id.as_deref(),
         &call_req,
         2,
@@ -839,48 +1011,18 @@ fn run_http_exchange(
     Ok((server_info, call_val))
 }
 
-fn http_post_jsonrpc(
-    url: &str,
+/// Legacy MCP HTTP+SSE transport (`GET /sse` -> `event: endpoint` -> POST JSON-RPC messages).
+fn run_legacy_sse_exchange(
+    sse_url: &str,
     headers: &HashMap<String, String>,
-    session_id: Option<&str>,
-    body: &Value,
-    expected_id: u64,
+    method: &str,
+    params: Value,
     timeout_secs: u64,
-) -> Result<(Value, Option<String>), String> {
-    let (status, resp_headers, resp_body) =
-        http_post_raw(url, headers, session_id, &body.to_string(), timeout_secs)?;
-    if !(200..300).contains(&status) {
-        let preview: String = resp_body.chars().take(280).collect();
-        return Err(format!("HTTP {status} from MCP server: {preview}"));
-    }
-    let next_session = extract_header(&resp_headers, "mcp-session-id");
-    let parsed = parse_json_or_sse_response(&resp_body, expected_id)?;
-    Ok((parsed, next_session))
-}
-
-/// Sends an HTTP POST via system `curl` passing auth headers strictly over stdin (`--config -`)
-/// so secret tokens never appear in process argument lists.
-fn http_post_raw(
-    url: &str,
-    headers: &HashMap<String, String>,
-    session_id: Option<&str>,
-    body_json: &str,
-    timeout_secs: u64,
-) -> Result<(u16, String, String), String> {
-    let stamp = format!("{}-{}", now_ms(), std::process::id());
-    let hdr_file = std::env::temp_dir().join(format!("aimp-mcp-hdr-{stamp}.txt"));
-    let body_file = std::env::temp_dir().join(format!("aimp-mcp-body-{stamp}.json"));
-    fs::write(&body_file, body_json.as_bytes())
-        .map_err(|e| format!("Failed to stage MCP request payload: {e}"))?;
-
+) -> Result<(String, Value), HttpExchangeError> {
     let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(url)));
-    cfg.push_str("request = \"POST\"\n");
-    cfg.push_str("header = \"Content-Type: application/json\"\n");
-    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
-    if let Some(sid) = session_id {
-        cfg.push_str(&format!("header = \"Mcp-Session-Id: {}\"\n", escape_curl(sid)));
-    }
+    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(sse_url)));
+    cfg.push_str("request = \"GET\"\n");
+    cfg.push_str("header = \"Accept: text/event-stream\"\n");
     for (k, v) in headers {
         let clean_k = k.trim();
         let clean_v = v.trim();
@@ -896,13 +1038,405 @@ fn http_post_raw(
     let mut child = Command::new("/usr/bin/curl")
         .arg("--silent")
         .arg("--show-error")
+        .arg("--no-buffer")
+        .arg("--location")
+        .arg("--include")
+        .arg("--max-time")
+        .arg(timeout_secs.clamp(15, 600).to_string())
+        .arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HttpExchangeError::Other(format!("Cannot open SSE stream: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| HttpExchangeError::Other("Missing SSE stdout".to_string()))?;
+
+    enum SseEvent {
+        HttpAuthError { status: u16, www_auth: Option<String>, preview: String },
+        HttpError(String),
+        Endpoint(String),
+        Message(Value),
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<SseEvent>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut raw_headers = String::new();
+        let mut line = String::new();
+        // Consume HTTP response header block(s) — curl --location may print redirect headers first
+        loop {
+            raw_headers.clear();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                raw_headers.push_str(&line);
+            }
+            let status = parse_http_status(&raw_headers).unwrap_or(200);
+            if (300..400).contains(&status) {
+                continue;
+            }
+            if status == 401 || status == 403 {
+                let mut rest = String::new();
+                let _ = reader.read_line(&mut rest);
+                let _ = tx.send(SseEvent::HttpAuthError {
+                    status,
+                    www_auth: extract_header(&raw_headers, "www-authenticate"),
+                    preview: rest.trim().chars().take(240).collect(),
+                });
+                return;
+            }
+            if !(200..300).contains(&status) {
+                let mut rest = String::new();
+                let _ = reader.read_line(&mut rest);
+                let _ = tx.send(SseEvent::HttpError(format!(
+                    "HTTP {status} opening SSE stream: {}",
+                    rest.trim()
+                )));
+                return;
+            }
+            break;
+        }
+
+        let mut cur_event = String::new();
+        let mut cur_data: Vec<String> = Vec::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                if !cur_data.is_empty() {
+                    let payload = cur_data.join("\n");
+                    if cur_event == "endpoint" {
+                        let _ = tx.send(SseEvent::Endpoint(payload.trim().to_string()));
+                    } else if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
+                        let _ = tx.send(SseEvent::Message(val));
+                    }
+                    cur_data.clear();
+                }
+                cur_event.clear();
+                continue;
+            }
+            if let Some(ev) = trimmed.strip_prefix("event:") {
+                cur_event = ev.trim().to_string();
+            } else if let Some(d) = trimmed.strip_prefix("data:") {
+                cur_data.push(d.trim_start().to_string());
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(15, 600));
+    let endpoint_deadline = Instant::now() + Duration::from_secs(15);
+
+    // 1. Wait for `event: endpoint`
+    let post_url = loop {
+        let now = Instant::now();
+        if now >= endpoint_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HttpExchangeError::Other(
+                "Timed out waiting for SSE session endpoint".to_string(),
+            ));
+        }
+        match rx.recv_timeout(endpoint_deadline - now) {
+            Ok(SseEvent::HttpAuthError { status, www_auth, preview }) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpExchangeError::Unauthorized {
+                    status,
+                    www_authenticate: www_auth,
+                    preview,
+                });
+            }
+            Ok(SseEvent::HttpError(msg)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpExchangeError::Other(msg));
+            }
+            Ok(SseEvent::Endpoint(ep)) => {
+                break resolve_relative_url(sse_url, &ep);
+            }
+            Ok(SseEvent::Message(_)) => continue,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpExchangeError::Other(
+                    "SSE stream closed before providing session endpoint".to_string(),
+                ));
+            }
+        }
+    };
+
+    let wait_sse_rpc = |expected_id: u64| -> Result<Value, HttpExchangeError> {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HttpExchangeError::Other(
+                    "Timed out waiting for SSE MCP response".to_string(),
+                ));
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(SseEvent::Message(val)) => {
+                    if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                        if let Some(err) = val.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("MCP JSON-RPC error");
+                            return Err(HttpExchangeError::Other(msg.to_string()));
+                        }
+                        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Ok(SseEvent::HttpAuthError { status, www_auth, preview }) => {
+                    return Err(HttpExchangeError::Unauthorized {
+                        status,
+                        www_authenticate: www_auth,
+                        preview,
+                    });
+                }
+                Ok(SseEvent::HttpError(m)) => return Err(HttpExchangeError::Other(m)),
+                Ok(SseEvent::Endpoint(_)) => continue,
+                Err(_) => {
+                    return Err(HttpExchangeError::Other(
+                        "SSE stream ended before response arrived".to_string(),
+                    ));
+                }
+            }
+        }
+    };
+
+    let send_and_read = |body: &Value, id: u64| -> Result<Value, HttpExchangeError> {
+        let (status, resp_hdrs, resp_body) =
+            http_post_raw(&post_url, headers, None, &body.to_string(), timeout_secs)
+                .map_err(HttpExchangeError::Other)?;
+        if status == 401 || status == 403 {
+            return Err(HttpExchangeError::Unauthorized {
+                status,
+                www_authenticate: extract_header(&resp_hdrs, "www-authenticate"),
+                preview: resp_body.chars().take(240).collect(),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(HttpExchangeError::Other(format!(
+                "HTTP {status} posting SSE message: {}",
+                resp_body.chars().take(240).collect::<String>()
+            )));
+        }
+        if !resp_body.trim().is_empty() && resp_body.trim().starts_with('{') {
+            if let Ok(parsed) = parse_json_or_sse_response(&resp_body, id) {
+                return Ok(parsed);
+            }
+        }
+        wait_sse_rpc(id)
+    };
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let init_val = match send_and_read(&init_req, 1) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let server_info = format_server_info(&init_val);
+
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = http_post_raw(&post_url, headers, None, &notif.to_string(), 15);
+
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params
+    });
+    let call_val = send_and_read(&call_req, 2);
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok((server_info, call_val?))
+}
+
+pub(crate) fn url_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let after_scheme = &url[scheme_end + 3..];
+    let host_len = after_scheme.find('/').unwrap_or(after_scheme.len());
+    Some(url[..scheme_end + 3 + host_len].to_string())
+}
+
+fn resolve_relative_url(base_url: &str, relative: &str) -> String {
+    let rel = relative.trim();
+    if rel.starts_with("https://") || rel.starts_with("http://") {
+        return rel.to_string();
+    }
+    if let Some(origin) = url_origin(base_url) {
+        if rel.starts_with('/') {
+            return format!("{origin}{rel}");
+        }
+        return format!("{origin}/{rel}");
+    }
+    rel.to_string()
+}
+
+fn http_post_jsonrpc_detailed(
+    url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: &Value,
+    expected_id: u64,
+    timeout_secs: u64,
+) -> Result<(Value, Option<String>), HttpExchangeError> {
+    let (status, resp_headers, resp_body) =
+        http_post_raw(url, headers, session_id, &body.to_string(), timeout_secs)
+            .map_err(HttpExchangeError::Other)?;
+    if status == 401 || status == 403 {
+        return Err(HttpExchangeError::Unauthorized {
+            status,
+            www_authenticate: extract_header(&resp_headers, "www-authenticate"),
+            preview: resp_body.chars().take(280).collect(),
+        });
+    }
+    if !(200..300).contains(&status) {
+        let preview: String = resp_body.chars().take(280).collect();
+        return Err(HttpExchangeError::Other(format!(
+            "HTTP {status} from MCP server: {preview}"
+        )));
+    }
+    let next_session = extract_header(&resp_headers, "mcp-session-id");
+    let parsed = parse_json_or_sse_response(&resp_body, expected_id)
+        .map_err(HttpExchangeError::Other)?;
+    Ok((parsed, next_session))
+}
+
+/// Sends an HTTP POST via system `curl` passing auth headers strictly over stdin (`--config -`)
+/// so secret tokens never appear in process argument lists.
+pub(crate) fn http_post_raw(
+    url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body_json: &str,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    http_request_raw(
+        "POST",
+        url,
+        headers,
+        session_id,
+        Some(("application/json", body_json.as_bytes())),
+        timeout_secs,
+    )
+}
+
+pub(crate) fn http_get_raw(
+    url: &str,
+    headers: &HashMap<String, String>,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    http_request_raw("GET", url, headers, None, None, timeout_secs)
+}
+
+pub(crate) fn http_post_form_raw(
+    url: &str,
+    headers: &HashMap<String, String>,
+    form_body: &str,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    http_request_raw(
+        "POST",
+        url,
+        headers,
+        None,
+        Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
+        timeout_secs,
+    )
+}
+
+fn http_request_raw(
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: Option<(&str, &[u8])>,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    let stamp = format!("{}-{}-{:?}", now_ms(), std::process::id(), thread::current().id());
+    let clean_stamp: String = stamp
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let hdr_file = std::env::temp_dir().join(format!("aimp-mcp-hdr-{clean_stamp}.txt"));
+    let body_file = std::env::temp_dir().join(format!("aimp-mcp-body-{clean_stamp}.bin"));
+
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(url)));
+    cfg.push_str(&format!("request = \"{}\"\n", escape_curl(method)));
+    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
+    if let Some((content_type, bytes)) = body {
+        fs::write(&body_file, bytes)
+            .map_err(|e| format!("Failed to stage MCP request payload: {e}"))?;
+        cfg.push_str(&format!("header = \"Content-Type: {}\"\n", escape_curl(content_type)));
+    }
+    if let Some(sid) = session_id {
+        cfg.push_str(&format!("header = \"Mcp-Session-Id: {}\"\n", escape_curl(sid)));
+    }
+    for (k, v) in headers {
+        let clean_k = k.trim();
+        let clean_v = v.trim();
+        if !clean_k.is_empty() && !clean_k.contains(['\r', '\n']) && !clean_v.contains(['\r', '\n']) {
+            cfg.push_str(&format!(
+                "header = \"{}: {}\"\n",
+                escape_curl(clean_k),
+                escape_curl(clean_v)
+            ));
+        }
+    }
+
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.arg("--silent")
+        .arg("--show-error")
         .arg("--location")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("--dump-header")
-        .arg(&hdr_file)
-        .arg("--data-binary")
-        .arg(format!("@{}", body_file.display()))
+        .arg(&hdr_file);
+    if body.is_some() {
+        cmd.arg("--data-binary")
+            .arg(format!("@{}", body_file.display()));
+    }
+    let mut child = cmd
         .arg("--config")
         .arg("-")
         .stdin(Stdio::piped())
@@ -921,7 +1455,9 @@ fn http_post_raw(
 
     let raw_headers = fs::read_to_string(&hdr_file).unwrap_or_default();
     let _ = fs::remove_file(&hdr_file);
-    let _ = fs::remove_file(&body_file);
+    if body.is_some() {
+        let _ = fs::remove_file(&body_file);
+    }
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -955,7 +1491,7 @@ fn parse_http_status(raw_headers: &str) -> Option<u16> {
     last_code
 }
 
-fn extract_header(raw_headers: &str, name_lower: &str) -> Option<String> {
+pub(crate) fn extract_header(raw_headers: &str, name_lower: &str) -> Option<String> {
     let mut found = None;
     for line in raw_headers.lines() {
         if let Some((k, v)) = line.split_once(':') {
@@ -1452,6 +1988,7 @@ for line in sys.stdin:
             env: HashMap::new(),
             url: String::new(),
             headers: HashMap::new(),
+            oauth: None,
             timeout_seconds: 20,
             cached_tools: Vec::new(),
             last_connected_ms: None,
@@ -1589,6 +2126,7 @@ for line in sys.stdin:
             env: HashMap::new(),
             url: format!("http://{addr}/mcp"),
             headers: HashMap::from([("Authorization".to_string(), "Bearer secret".to_string())]),
+            oauth: None,
             timeout_seconds: 15,
             cached_tools: Vec::new(),
             last_connected_ms: None,

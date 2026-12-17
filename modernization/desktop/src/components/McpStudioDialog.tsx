@@ -2,17 +2,26 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowClockwise,
+  ArrowSquareOut,
   CheckCircle,
   Code,
+  DownloadSimple,
+  Eye,
+  EyeSlash,
   FileImage,
   FolderOpen,
+  GearSix,
+  Globe,
   Image as ImageIcon,
+  Key,
   Lightning,
   LinkSimple,
   MagnifyingGlass,
   Play,
   PlugsConnected,
   Plus,
+  SignIn,
+  SignOut,
   Sparkle,
   Stack,
   TerminalWindow,
@@ -21,22 +30,34 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  DiscoveredLocalMcp,
   DocumentSnapshot,
   LayerNode,
   McpCanvasBinding,
   McpCanvasSource,
+  McpConnectResult,
   McpImageFormat,
+  McpOAuthSession,
   McpOutputAsset,
   McpRunJob,
   McpServerConfig,
   McpToolSpec,
+  cancelMcpOAuth,
   connectMcpServer,
   deleteMcpServer,
   discardMcpJob,
+  getMcpOAuthStatus,
+  importLocalMcpApps,
   importMcpServersJson,
   listMcpJobs,
+  listMcpServers,
+  openExternalUrl,
+  quickAddMcpInput,
   readMcpAsset,
   runMcpTool,
+  scanLocalMcpApps,
+  signOutMcpOAuth,
+  startMcpOAuth,
   upsertMcpServer,
 } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
@@ -55,49 +76,52 @@ interface McpStudioDialogProps {
   onOpenLocalComfy?: () => void;
 }
 
-interface ProviderTemplate {
+interface ProviderPreset {
   id: string;
   name: string;
   providerHint: McpServerConfig["providerHint"];
   tagline: string;
   transport: "http" | "stdio";
   url: string;
-  command: string;
-  args: string[];
-  headerKey?: string;
-  headerPrefix?: string;
-  envKey?: string;
+  authMode: "oauth" | "apikey";
+  keysUrl: string;
+  headerKey: string;
+  headerPrefix: string;
   placeholderKey: string;
   accent: string;
+  monogram: string;
 }
 
-const PROVIDER_TEMPLATES: ProviderTemplate[] = [
+const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: "magnific",
-    name: "Magnific / Freepik",
+    name: "Magnific",
     providerHint: "magnific",
     tagline: "4× Creative Upscaler, Relight & Mystic Gen",
     transport: "http",
-    url: "https://api.freepik.com/mcp",
-    command: "",
-    args: [],
-    headerKey: "x-freepik-api-key",
+    url: "https://mcp.magnific.com",
+    authMode: "oauth",
+    keysUrl: "https://www.magnific.com",
+    headerKey: "x-magnific-api-key",
     headerPrefix: "",
     placeholderKey: "FPSX...",
     accent: "#f59e0b",
+    monogram: "M",
   },
   {
     id: "hedra",
-    name: "Hedra Studio",
+    name: "Hedra",
     providerHint: "hedra",
     tagline: "Character Portraits, Relighting & Motion",
-    transport: "stdio",
-    url: "",
-    command: "npx",
-    args: ["-y", "hedra-mcp-server"],
-    envKey: "HEDRA_API_KEY",
+    transport: "http",
+    url: "https://mcp.hedra.com",
+    authMode: "oauth",
+    keysUrl: "https://www.hedra.com/app/settings",
+    headerKey: "X-API-Key",
+    headerPrefix: "",
     placeholderKey: "sk-hedra-...",
     accent: "#ec4899",
+    monogram: "H",
   },
   {
     id: "higgsfield",
@@ -106,79 +130,91 @@ const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     tagline: "Editorial Photo & Cinematic Motion Studio",
     transport: "http",
     url: "https://mcp.higgsfield.ai/mcp",
-    command: "",
-    args: [],
+    authMode: "oauth",
+    keysUrl: "https://higgsfield.ai",
     headerKey: "Authorization",
     headerPrefix: "Bearer ",
     placeholderKey: "hf_live_...",
     accent: "#a855f7",
+    monogram: "Hf",
   },
   {
     id: "scenario",
     name: "Scenario",
     providerHint: "scenario",
-    tagline: "Custom LoRA Models, Game Art & Inpainting",
+    tagline: "Custom Trained Models, Flux & Game Art",
     transport: "http",
     url: "https://mcp.scenario.com/mcp",
-    command: "",
-    args: [],
+    authMode: "oauth",
+    keysUrl: "https://app.scenario.com/settings/api-keys",
     headerKey: "Authorization",
     headerPrefix: "Bearer ",
     placeholderKey: "api_...",
     accent: "#3b82f6",
+    monogram: "S",
   },
   {
     id: "fal",
-    name: "Fal.ai",
+    name: "fal.ai",
     providerHint: "fal",
     tagline: "Flux Pro, Kontext Edit, Recraft & Upscalers",
-    transport: "stdio",
-    url: "",
-    command: "npx",
-    args: ["-y", "@fal-ai/mcp-server"],
-    envKey: "FAL_KEY",
+    transport: "http",
+    url: "https://mcp.fal.ai/mcp-relay",
+    authMode: "oauth",
+    keysUrl: "https://fal.ai/dashboard/keys",
+    headerKey: "Authorization",
+    headerPrefix: "Key ",
     placeholderKey: "fal_...",
     accent: "#06b6d4",
+    monogram: "f",
   },
   {
     id: "replicate",
     name: "Replicate",
     providerHint: "replicate",
-    tagline: "Thousands of Image, Edit & ControlNet Models",
+    tagline: "Thousands of Open-Source Vision & Image Models",
     transport: "http",
-    url: "https://mcp.replicate.com/mcp",
-    command: "",
-    args: [],
+    url: "https://mcp.replicate.com/sse",
+    authMode: "oauth",
+    keysUrl: "https://replicate.com/account/api-tokens",
     headerKey: "Authorization",
     headerPrefix: "Bearer ",
     placeholderKey: "r8_...",
     accent: "#10b981",
+    monogram: "R",
+  },
+];
+
+const DEMO_DISCOVERED_LOCAL: DiscoveredLocalMcp[] = [
+  {
+    sourceApp: "Antigravity",
+    configPath: "~/.gemini/antigravity/mcp_config.json",
+    serverId: "scenario",
+    name: "Scenario",
+    providerHint: "scenario",
+    transport: "http",
+    endpointPreview: "https://mcp.scenario.com/mcp",
+    alreadyConfigured: false,
   },
   {
-    id: "comfyui-mcp",
-    name: "Local Stdio MCP",
-    providerHint: "comfyui",
-    tagline: "ComfyUI, Local Flux, Python or Custom CLI MCP",
-    transport: "stdio",
-    url: "",
-    command: "uvx",
-    args: ["comfyui-mcp-server"],
-    envKey: "COMFYUI_URL",
-    placeholderKey: "http://127.0.0.1:8188",
-    accent: "#64748b",
+    sourceApp: "Cursor",
+    configPath: "~/.cursor/mcp.json",
+    serverId: "fal",
+    name: "fal.ai",
+    providerHint: "fal",
+    transport: "http",
+    endpointPreview: "https://mcp.fal.ai/mcp-relay",
+    alreadyConfigured: false,
   },
 ];
 
 const JSON_PASTE_PLACEHOLDER = `{
   "mcpServers": {
     "magnific": {
-      "url": "https://api.freepik.com/mcp",
-      "headers": { "x-freepik-api-key": "YOUR_API_KEY" }
+      "url": "https://mcp.magnific.com"
     },
     "hedra": {
-      "command": "npx",
-      "args": ["-y", "hedra-mcp-server"],
-      "env": { "HEDRA_API_KEY": "YOUR_API_KEY" }
+      "url": "https://mcp.hedra.com"
     }
   }
 }`;
@@ -278,17 +314,23 @@ const AssetPreviewThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) {
+      setUrl(asset.path);
       return;
     }
+    let alive = true;
     let objUrl: string | null = null;
     void readMcpAsset(asset.path)
       .then((bytes) => {
-        const blob = new Blob([bytes.slice().buffer], { type: asset.mimeType || "image/png" });
+        if (!alive) return;
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const blob = new Blob([copy], { type: asset.mimeType || "image/png" });
         objUrl = URL.createObjectURL(blob);
         setUrl(objUrl);
       })
       .catch(() => {});
     return () => {
+      alive = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
   }, [asset.mimeType, asset.path]);
@@ -296,13 +338,68 @@ const AssetPreviewThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
   if (!url) {
     return (
       <div className="mcp-asset-placeholder">
-        <FileImage size={24} weight="duotone" aria-hidden="true" />
-        <span className="tabular">{Math.max(1, Math.round(asset.bytes / 1024))} KB</span>
+        <ImageIcon size={20} weight="duotone" aria-hidden="true" />
       </div>
     );
   }
-  return <img src={url} alt={`Generated output ${asset.index + 1}`} className="mcp-asset-img" />;
+  return <img src={url} alt={asset.sourceLabel} className="mcp-asset-img" />;
 };
+
+interface ApiKeyPromptState {
+  server: McpServerConfig;
+  headerKey: string;
+  headerPrefix: string;
+  keysUrl?: string;
+  placeholder: string;
+  keyValue: string;
+  showSecret: boolean;
+}
+
+interface EditorDraft {
+  id: string;
+  name: string;
+  providerHint: string;
+  transport: "http" | "stdio";
+  url: string;
+  command: string;
+  argsText: string;
+  headersText: string;
+  envText: string;
+  timeoutSeconds: number;
+}
+
+function mapToLines(map: Record<string, string>): string {
+  return Object.entries(map)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+function linesToMap(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    const colon = line.indexOf(":");
+    const sep =
+      eq >= 0 && (colon < 0 || eq < colon) ? eq : colon >= 0 ? colon : -1;
+    if (sep > 0) {
+      const k = line.slice(0, sep).trim();
+      const v = line.slice(sep + 1).trim();
+      if (k) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function findPresetForServer(srv: McpServerConfig): ProviderPreset | undefined {
+  return PROVIDER_PRESETS.find(
+    (p) =>
+      p.id === srv.id ||
+      p.providerHint === srv.providerHint ||
+      (srv.url && p.url.replace(/\/$/, "") === srv.url.replace(/\/$/, ""))
+  );
+}
 
 export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   open,
@@ -317,56 +414,177 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   onOpenAssetAsDocument,
   onOpenLocalComfy,
 }) => {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [tab, setTab] = useState<"run" | "servers" | "jobs">("run");
-  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
-  const [selectedToolName, setSelectedToolName] = useState<string | null>(null);
-  const [toolFilter, setToolFilter] = useState("");
-  const [argValues, setArgValues] = useState<Record<string, unknown>>({});
+  const ref = useRef<HTMLDialogElement | null>(null);
+  const isTauri =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  const hasReadyServer = servers.some((s) => s.cachedTools.length > 0);
+  const [tab, setTab] = useState<"connect" | "run" | "jobs">(
+    hasReadyServer ? "run" : "connect"
+  );
+  const [selectedServerId, setSelectedServerId] = useState<string>("");
+  const [selectedToolName, setSelectedToolName] = useState<string>("");
+  const [toolSearch, setToolSearch] = useState("");
+  const [jobs, setJobs] = useState<McpRunJob[]>([]);
+  const [busyServerId, setBusyServerId] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{
+    tone: "info" | "ok" | "err";
+    text: string;
+  } | null>(null);
+
+  // Easy-connect states
+  const [discoveredLocal, setDiscoveredLocal] = useState<DiscoveredLocalMcp[]>([]);
+  const [importingLocal, setImportingLocal] = useState(false);
+  const [quickInput, setQuickInput] = useState("");
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [oauthSession, setOauthSession] = useState<McpOAuthSession | null>(null);
+  const [apiKeyPrompt, setApiKeyPrompt] = useState<ApiKeyPromptState | null>(null);
+
+  // Power-user disclosure states (hidden by default!)
+  const [showJsonPaste, setShowJsonPaste] = useState(false);
+  const [jsonPasteText, setJsonPasteText] = useState("");
+  const [editingServer, setEditingServer] = useState<EditorDraft | null>(null);
+
+  // Dynamic tool form state
+  const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [bindings, setBindings] = useState<Record<string, McpCanvasBinding>>({});
   const [rawJsonMode, setRawJsonMode] = useState(false);
-  const [rawArgsDraft, setRawArgsDraft] = useState("{}");
+  const [rawArgsText, setRawArgsText] = useState("{}");
+  const [submitting, setSubmitting] = useState(false);
 
-  const [jobs, setJobs] = useState<McpRunJob[]>([]);
-  const [connectingId, setConnectingId] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<{ tone: "info" | "ok" | "error"; text: string } | null>(null);
-
-  // Server editor & JSON paste states
-  const [showJsonPaste, setShowJsonPaste] = useState(false);
-  const [jsonPasteDraft, setJsonPasteDraft] = useState("");
-  const [editingServer, setEditingServer] = useState<McpServerConfig | null>(null);
-  const [kvPairsDraft, setKvPairsDraft] = useState("");
-  const [argsDraft, setArgsDraft] = useState("");
-
-  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const hasSelection = Boolean(doc?.selection && !doc.selection.empty);
 
+  const activeServer = useMemo(
+    () => servers.find((s) => s.id === selectedServerId) ?? servers[0] ?? null,
+    [selectedServerId, servers]
+  );
+
+  const activeTools = activeServer?.cachedTools ?? [];
+
+  const filteredTools = useMemo(() => {
+    const q = toolSearch.trim().toLowerCase();
+    if (!q) return activeTools;
+    return activeTools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.title ?? "").toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q)
+    );
+  }, [activeTools, toolSearch]);
+
+  const activeTool: McpToolSpec | null = useMemo(
+    () =>
+      activeTools.find((t) => t.name === selectedToolName) ??
+      activeTools[0] ??
+      null,
+    [activeTools, selectedToolName]
+  );
+
+  const schemaProps = useMemo(
+    () => (activeTool ? classifySchemaProperties(activeTool.inputSchema) : []),
+    [activeTool]
+  );
+
+  const unimportedLocal = useMemo(
+    () => discoveredLocal.filter((d) => !d.alreadyConfigured),
+    [discoveredLocal]
+  );
+
+  const openBrowserUrl = useCallback(
+    async (url: string) => {
+      if (isTauri) {
+        await openExternalUrl(url).catch((e) =>
+          setStatusMsg({ tone: "err", text: String(e) })
+        );
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    },
+    [isTauri]
+  );
+
+  // Sync dialog open/close + scan local AI apps for 1-click import
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) {
-      dialog.showModal();
+    const el = ref.current;
+    if (!el) return;
+    if (open) {
+      if (!el.open) el.showModal();
       setStatusMsg(null);
       if (initialServerId) {
         setSelectedServerId(initialServerId);
         setTab("run");
-        if (initialToolName) setSelectedToolName(initialToolName);
-      } else if (servers.length === 0) {
-        setTab("servers");
-      } else if (!selectedServerId) {
-        setSelectedServerId(servers[0].id);
-        setSelectedToolName(servers[0].cachedTools[0]?.name ?? null);
+      } else if (servers.some((s) => s.cachedTools.length > 0)) {
+        setTab("run");
+        if (!selectedServerId && servers[0]) {
+          setSelectedServerId(servers[0].id);
+        }
+      } else {
+        setTab("connect");
+      }
+      if (initialToolName) {
+        setSelectedToolName(initialToolName);
       }
       if (isTauri) {
         void listMcpJobs().then(setJobs).catch(() => {});
+        void scanLocalMcpApps().then(setDiscoveredLocal).catch(() => {});
+      } else {
+        setDiscoveredLocal(DEMO_DISCOVERED_LOCAL);
       }
-    } else if (!open && dialog.open) {
-      dialog.close();
+    } else if (el.open) {
+      el.close();
     }
-  }, [initialServerId, initialToolName, isTauri, open, selectedServerId, servers]);
+  }, [initialServerId, initialToolName, isTauri, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Poll running MCP jobs while dialog is open
+  // Keep selected server/tool valid when server list mutates
+  useEffect(() => {
+    if (!activeServer) return;
+    if (selectedServerId !== activeServer.id) {
+      setSelectedServerId(activeServer.id);
+    }
+    if (
+      activeServer.cachedTools.length > 0 &&
+      !activeServer.cachedTools.some((t) => t.name === selectedToolName)
+    ) {
+      setSelectedToolName(activeServer.cachedTools[0].name);
+    }
+  }, [activeServer, selectedServerId, selectedToolName]);
+
+  // Reset form defaults + smart Canvas Source Binders when active tool changes
+  useEffect(() => {
+    if (!activeTool) {
+      setFormValues({});
+      setBindings({});
+      setRawArgsText("{}");
+      return;
+    }
+    const defaults: Record<string, unknown> = {};
+    const autoBind: Record<string, McpCanvasBinding> = {};
+    for (const prop of schemaProps) {
+      if (prop.isMaskLike && doc && hasSelection) {
+        autoBind[prop.key] = { source: "selection-mask", format: "data-uri" };
+      } else if (prop.isImageLike && doc) {
+        autoBind[prop.key] = {
+          source: hasSelection ? "selection-crop" : "full-canvas",
+          format: "data-uri",
+        };
+      } else if (prop.defaultValue !== undefined) {
+        defaults[prop.key] = prop.defaultValue;
+      } else if (prop.enumValues && prop.enumValues.length > 0) {
+        defaults[prop.key] = prop.enumValues[0];
+      } else if (prop.type === "boolean") {
+        defaults[prop.key] = false;
+      } else if (prop.type === "number" || prop.type === "integer") {
+        defaults[prop.key] = prop.minimum ?? 1;
+      } else {
+        defaults[prop.key] = "";
+      }
+    }
+    setFormValues(defaults);
+    setBindings(autoBind);
+    setRawArgsText(JSON.stringify(defaults, null, 2));
+  }, [activeTool?.name, activeServer?.id, doc?.document, hasSelection]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Poll background MCP generation jobs while running
   useEffect(() => {
     if (!open || !isTauri) return;
     const anyRunning = jobs.some((j) => j.state === "running");
@@ -377,266 +595,564 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     return () => window.clearInterval(id);
   }, [isTauri, jobs, open]);
 
-  const activeServer = useMemo(
-    () => servers.find((s) => s.id === selectedServerId) ?? servers[0] ?? null,
-    [selectedServerId, servers]
-  );
-
-  const activeTool: McpToolSpec | null = useMemo(() => {
-    if (!activeServer) return null;
-    return (
-      activeServer.cachedTools.find((t) => t.name === selectedToolName) ??
-      activeServer.cachedTools[0] ??
-      null
-    );
-  }, [activeServer, selectedToolName]);
-
-  const schemaProps = useMemo(
-    () => (activeTool ? classifySchemaProperties(activeTool.inputSchema) : []),
-    [activeTool]
-  );
-
-  // Initialize sensible defaults & smart canvas source bindings whenever selected tool changes
+  // Poll active browser OAuth sign-in session until approved/failed/canceled
   useEffect(() => {
-    if (!activeTool || !activeServer) return;
-    const nextArgs: Record<string, unknown> = {};
-    const nextBindings: Record<string, McpCanvasBinding> = {};
-    const defaultFormat: McpImageFormat =
-      activeServer.transport === "stdio" ? "file-path" : "data-uri";
+    if (!open || !isTauri || !oauthSession) return;
+    const activeStates = ["discovering", "waiting_for_browser", "exchanging"];
+    if (!activeStates.includes(oauthSession.state)) return;
 
-    for (const p of schemaProps) {
-      if (p.defaultValue !== undefined) {
-        nextArgs[p.key] = p.defaultValue;
-      } else if (p.enumValues && p.enumValues.length > 0) {
-        nextArgs[p.key] = p.enumValues[0];
-      } else if (p.type === "boolean") {
-        nextArgs[p.key] = false;
-      } else if (p.type === "number" || p.type === "integer") {
-        nextArgs[p.key] = p.minimum ?? 1;
-      } else {
-        nextArgs[p.key] = "";
-      }
+    const id = window.setInterval(() => {
+      void getMcpOAuthStatus()
+        .then(async (fresh) => {
+          if (!fresh || fresh.sessionId !== oauthSession.sessionId) return;
+          setOauthSession(fresh);
+          if (fresh.state === "completed") {
+            const refreshed = await listMcpServers().catch(() => servers);
+            onServersChanged(refreshed);
+            setSelectedServerId(fresh.serverId);
+            if (fresh.connectResult?.ok) {
+              setStatusMsg({
+                tone: "ok",
+                text: `Signed in to ${fresh.serverName} — ${fresh.connectResult.tools.length} tools ready!`,
+              });
+              setOauthSession(null);
+              if (fresh.connectResult.tools.length > 0) {
+                setSelectedToolName(fresh.connectResult.tools[0].name);
+                setTab("run");
+              }
+            } else {
+              setStatusMsg({
+                tone: "err",
+                text: fresh.error || "Sign-in finished, but tool discovery failed.",
+              });
+            }
+          } else if (fresh.state === "failed") {
+            // If server doesn't advertise OAuth, seamlessly offer 1-field API Key fallback!
+            const targetSrv = servers.find((s) => s.id === fresh.serverId);
+            if (
+              targetSrv &&
+              (fresh.error ?? "").toLowerCase().includes("does not advertise browser oauth")
+            ) {
+              openApiKeyFallback(targetSrv);
+              setOauthSession(null);
+            }
+            setStatusMsg({
+              tone: "err",
+              text: fresh.error || "Browser sign-in did not complete.",
+            });
+          }
+        })
+        .catch(() => {});
+    }, 450);
 
-      if (p.isMaskLike && doc) {
-        nextBindings[p.key] = {
-          source: hasSelection ? "selection-mask" : "active-layer",
-          format: defaultFormat,
-        };
-      } else if (p.isImageLike && doc) {
-        nextBindings[p.key] = {
-          source: hasSelection ? "selection-crop" : "full-canvas",
-          format: defaultFormat,
-        };
-      }
-    }
-    setArgValues(nextArgs);
-    setBindings(nextBindings);
-    setRawArgsDraft(JSON.stringify(nextArgs, null, 2));
-  }, [activeServer, activeTool, doc, hasSelection, schemaProps]);
+    return () => window.clearInterval(id);
+  }, [isTauri, oauthSession, onServersChanged, open, servers]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const startFromTemplate = useCallback((tpl: ProviderTemplate) => {
-    const hdrs: Record<string, string> = {};
-    const env: Record<string, string> = {};
-    if (tpl.transport === "http" && tpl.headerKey) {
-      hdrs[tpl.headerKey] = `${tpl.headerPrefix ?? ""}${tpl.placeholderKey}`;
-    }
-    if (tpl.transport === "stdio" && tpl.envKey) {
-      env[tpl.envKey] = tpl.placeholderKey;
-    }
-    const cfg: McpServerConfig = {
-      id: tpl.id,
-      name: tpl.name,
-      providerHint: tpl.providerHint,
-      transport: tpl.transport,
-      enabled: true,
-      command: tpl.command,
-      args: [...tpl.args],
-      env,
-      url: tpl.url,
-      headers: hdrs,
-      timeoutSeconds: 180,
-      cachedTools: [],
-    };
-    setEditingServer(cfg);
-    setArgsDraft(cfg.args.join(" "));
-    const map = cfg.transport === "http" ? cfg.headers : cfg.env;
-    setKvPairsDraft(
-      Object.entries(map)
-        .map(([k, v]) => `${k}=${v}`)
-        .join("\n")
-    );
-    setShowJsonPaste(false);
+  const openApiKeyFallback = useCallback((srv: McpServerConfig) => {
+    const preset = findPresetForServer(srv);
+    setApiKeyPrompt({
+      server: srv,
+      headerKey: preset?.headerKey ?? "Authorization",
+      headerPrefix: preset?.headerPrefix ?? "Bearer ",
+      keysUrl: preset?.keysUrl,
+      placeholder: preset?.placeholderKey ?? "Paste your API key or token…",
+      keyValue: "",
+      showSecret: false,
+    });
   }, []);
 
-  const openEditorForServer = useCallback((srv: McpServerConfig) => {
-    setEditingServer({ ...srv });
-    setArgsDraft(srv.args.join(" "));
-    const map = srv.transport === "http" ? srv.headers : srv.env;
-    setKvPairsDraft(
-      Object.entries(map)
-        .map(([k, v]) => `${k}=${v}`)
-        .join("\n")
-    );
-    setShowJsonPaste(false);
-  }, []);
+  const beginBrowserSignIn = useCallback(
+    async (srv: McpServerConfig) => {
+      setApiKeyPrompt(null);
+      setEditingServer(null);
+      setShowJsonPaste(false);
+      if (!isTauri) {
+        setOauthSession({
+          sessionId: "demo-oauth",
+          serverId: srv.id,
+          serverName: srv.name,
+          state: "waiting_for_browser",
+          authorizeUrl: srv.url,
+          statusMessage: `Approve ${srv.name} in your browser — AIMP will automatically connect and discover tools.`,
+        });
+        return;
+      }
+      try {
+        setStatusMsg({
+          tone: "info",
+          text: `Opening ${srv.name} sign-in in your browser…`,
+        });
+        const sess = await startMcpOAuth(srv.id);
+        setOauthSession(sess);
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      }
+    },
+    [isTauri]
+  );
 
-  const handleSaveServer = async (alsoConnect: boolean) => {
-    if (!editingServer) return;
-    const map: Record<string, string> = {};
-    for (const rawLine of kvPairsDraft.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || !line.includes("=")) continue;
-      const idx = line.indexOf("=");
-      const k = line.slice(0, idx).trim();
-      const v = line.slice(idx + 1).trim();
-      if (k) map[k] = v;
+  const handleConnectOutcome = useCallback(
+    async (res: McpConnectResult, srvList: McpServerConfig[]) => {
+      const next = srvList.map((s) => (s.id === res.server.id ? res.server : s));
+      onServersChanged(next);
+      setSelectedServerId(res.server.id);
+
+      if (res.ok) {
+        setStatusMsg({
+          tone: "ok",
+          text: `Connected to ${res.server.name} · ${res.tools.length} tool${
+            res.tools.length === 1 ? "" : "s"
+          } ready.`,
+        });
+        setApiKeyPrompt(null);
+        if (res.tools.length > 0) {
+          setSelectedToolName(res.tools[0].name);
+          setTab("run");
+        }
+        return;
+      }
+
+      if (res.authRequired && res.oauthSupported) {
+        // Automatic 1-click transition straight into Browser Sign-In!
+        await beginBrowserSignIn(res.server);
+        return;
+      }
+
+      if (res.authRequired) {
+        openApiKeyFallback(res.server);
+        setStatusMsg({
+          tone: "info",
+          text: `${res.server.name} requires an API key — paste it below to connect.`,
+        });
+        return;
+      }
+
+      setStatusMsg({
+        tone: "err",
+        text: res.error || `Could not connect to ${res.server.name}`,
+      });
+    },
+    [beginBrowserSignIn, onServersChanged, openApiKeyFallback]
+  );
+
+  // 1-Click Provider Card Click → Auto-save + Authenticate in Browser (or jump straight to Tools if already connected!)
+  const handleOneClickProvider = useCallback(
+    async (preset: ProviderPreset) => {
+      const existing = servers.find(
+        (s) =>
+          s.id === preset.id ||
+          (s.url && s.url.replace(/\/$/, "") === preset.url.replace(/\/$/, ""))
+      );
+
+      if (existing && existing.cachedTools.length > 0) {
+        setSelectedServerId(existing.id);
+        setSelectedToolName(existing.cachedTools[0].name);
+        setTab("run");
+        return;
+      }
+
+      const target: McpServerConfig = existing ?? {
+        id: preset.id,
+        name: preset.name,
+        providerHint: preset.providerHint,
+        transport: preset.transport,
+        enabled: true,
+        command: "",
+        args: [],
+        env: {},
+        url: preset.url,
+        headers: {},
+        oauth: null,
+        timeoutSeconds: 180,
+        cachedTools: [],
+      };
+
+      if (!isTauri) {
+        if (!existing) {
+          onServersChanged([...servers, target]);
+        }
+        await beginBrowserSignIn(target);
+        return;
+      }
+
+      setBusyServerId(target.id);
+      try {
+        const updatedList = await upsertMcpServer(target);
+        onServersChanged(updatedList);
+        if (preset.authMode === "oauth" && !target.oauth?.accessToken) {
+          // Go straight to 1-click browser sign-in!
+          await beginBrowserSignIn(target);
+        } else {
+          const res = await connectMcpServer(target.id);
+          await handleConnectOutcome(res, updatedList);
+        }
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      } finally {
+        setBusyServerId(null);
+      }
+    },
+    [beginBrowserSignIn, handleConnectOutcome, isTauri, onServersChanged, servers]
+  );
+
+  // 1-Click Connect / Refresh on an existing configured server
+  const handleConnectExisting = useCallback(
+    async (srv: McpServerConfig) => {
+      if (!isTauri) {
+        setSelectedServerId(srv.id);
+        if (srv.cachedTools.length > 0) setTab("run");
+        return;
+      }
+      setBusyServerId(srv.id);
+      setStatusMsg({ tone: "info", text: `Connecting to ${srv.name}…` });
+      try {
+        const res = await connectMcpServer(srv.id);
+        await handleConnectOutcome(res, servers);
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      } finally {
+        setBusyServerId(null);
+      }
+    },
+    [handleConnectOutcome, isTauri, servers]
+  );
+
+  // Save API Key from the clean 1-field fallback sheet and connect immediately!
+  const handleSubmitApiKey = useCallback(async () => {
+    if (!apiKeyPrompt) return;
+    const cleanKey = apiKeyPrompt.keyValue.trim();
+    if (!cleanKey) {
+      setStatusMsg({ tone: "err", text: "Paste your API key first." });
+      return;
     }
-    const parsedArgs = argsDraft
-      .trim()
-      .split(/\s+/)
-      .filter((s) => s.length > 0);
+    const headerVal =
+      apiKeyPrompt.headerPrefix &&
+      !cleanKey.toLowerCase().startsWith(apiKeyPrompt.headerPrefix.toLowerCase())
+        ? `${apiKeyPrompt.headerPrefix}${cleanKey}`
+        : cleanKey;
 
-    const finalCfg: McpServerConfig = {
-      ...editingServer,
-      args: editingServer.transport === "stdio" ? parsedArgs : [],
-      env: editingServer.transport === "stdio" ? map : {},
-      headers: editingServer.transport === "http" ? map : {},
+    const updatedSrv: McpServerConfig = {
+      ...apiKeyPrompt.server,
+      headers: {
+        ...apiKeyPrompt.server.headers,
+        [apiKeyPrompt.headerKey]: headerVal,
+      },
+      lastError: null,
     };
 
     if (!isTauri) {
-      const next = [
-        ...servers.filter((s) => s.id !== finalCfg.id),
-        finalCfg,
-      ];
-      onServersChanged(next);
-      setSelectedServerId(finalCfg.id);
-      setEditingServer(null);
-      setStatusMsg({ tone: "ok", text: `Saved ${finalCfg.name} (preview mode)` });
+      onServersChanged(
+        servers.map((s) => (s.id === updatedSrv.id ? updatedSrv : s))
+      );
+      setApiKeyPrompt(null);
+      setStatusMsg({ tone: "ok", text: `Saved API key for ${updatedSrv.name}.` });
       return;
     }
 
+    setBusyServerId(updatedSrv.id);
+    setStatusMsg({ tone: "info", text: `Authenticating ${updatedSrv.name}…` });
     try {
-      const nextList = await upsertMcpServer(finalCfg);
-      onServersChanged(nextList);
-      const saved = nextList.find((s) => s.name === finalCfg.name) ?? nextList[nextList.length - 1];
-      setEditingServer(null);
-      setStatusMsg({ tone: "ok", text: `Saved ${finalCfg.name}` });
-      if (saved) {
-        setSelectedServerId(saved.id);
-        if (alsoConnect) {
-          await handleConnect(saved.id);
-        }
+      const list = await upsertMcpServer(updatedSrv);
+      onServersChanged(list);
+      const res = await connectMcpServer(updatedSrv.id);
+      await handleConnectOutcome(res, list);
+    } catch (err) {
+      setStatusMsg({ tone: "err", text: String(err) });
+    } finally {
+      setBusyServerId(null);
+    }
+  }, [apiKeyPrompt, handleConnectOutcome, isTauri, onServersChanged, servers]);
+
+  // 1-Click Magic Bar: URL, `claude mcp add ...`, `npx ...`, or JSON!
+  const handleQuickConnect = useCallback(async () => {
+    const raw = quickInput.trim();
+    if (!raw) return;
+    if (!isTauri) {
+      setStatusMsg({
+        tone: "info",
+        text: "Run inside desktop AIMP.app to auto-connect live MCP URLs.",
+      });
+      return;
+    }
+    setQuickBusy(true);
+    setStatusMsg({ tone: "info", text: "Connecting…" });
+    try {
+      const beforeIds = new Set(servers.map((s) => s.id));
+      const updated = await quickAddMcpInput(raw);
+      onServersChanged(updated);
+      setQuickInput("");
+      const newest =
+        updated.find((s) => !beforeIds.has(s.id)) ?? updated[updated.length - 1];
+      if (newest) {
+        const res = await connectMcpServer(newest.id);
+        await handleConnectOutcome(res, updated);
       }
     } catch (err) {
-      setStatusMsg({ tone: "error", text: String(err) });
+      setStatusMsg({ tone: "err", text: String(err) });
+    } finally {
+      setQuickBusy(false);
     }
-  };
+  }, [handleConnectOutcome, isTauri, onServersChanged, quickInput, servers]);
 
-  const handleConnect = async (serverId: string) => {
-    setConnectingId(serverId);
-    setStatusMsg({ tone: "info", text: "Connecting & discovering MCP tools…" });
-    try {
+  // 1-Click Auto-Import from Claude Desktop / Antigravity / Cursor / Windsurf / VS Code
+  const handleImportDiscovered = useCallback(
+    async (items: DiscoveredLocalMcp[]) => {
+      if (items.length === 0) return;
       if (!isTauri) {
-        setStatusMsg({ tone: "ok", text: "Discovered tools (browser preview)" });
-        return;
-      }
-      const res = await connectMcpServer(serverId);
-      const next = servers.map((s) => (s.id === res.server.id ? res.server : s));
-      onServersChanged(next);
-      if (res.ok) {
-        setSelectedServerId(res.server.id);
-        setSelectedToolName(res.tools[0]?.name ?? null);
+        setDiscoveredLocal((prev) =>
+          prev.map((d) =>
+            items.some((x) => x.serverId === d.serverId)
+              ? { ...d, alreadyConfigured: true }
+              : d
+          )
+        );
         setStatusMsg({
           tone: "ok",
-          text: `Connected to ${res.serverInfo} — discovered ${res.tools.length} tool${
-            res.tools.length === 1 ? "" : "s"
-          }.`,
+          text: `Imported ${items.length} MCP server${items.length === 1 ? "" : "s"} from local apps.`,
         });
-        setTab("run");
-      } else {
-        setStatusMsg({
-          tone: "error",
-          text: res.error || "Connection failed",
-        });
-      }
-    } catch (err) {
-      setStatusMsg({ tone: "error", text: String(err) });
-    } finally {
-      setConnectingId(null);
-    }
-  };
-
-  const handleImportJson = async () => {
-    if (!jsonPasteDraft.trim()) return;
-    try {
-      if (!isTauri) {
-        setStatusMsg({ tone: "ok", text: "JSON validated (run inside AIMP.app to persist & connect)" });
         return;
       }
-      const next = await importMcpServersJson(jsonPasteDraft);
-      onServersChanged(next);
-      setJsonPasteDraft("");
+      setImportingLocal(true);
+      setStatusMsg({
+        tone: "info",
+        text: `Importing ${items.length} server${items.length === 1 ? "" : "s"}…`,
+      });
+      try {
+        const list = await importLocalMcpApps(
+          items.map((i) => ({ configPath: i.configPath, serverId: i.serverId }))
+        );
+        onServersChanged(list);
+        const refreshedScan = await scanLocalMcpApps().catch(() => []);
+        setDiscoveredLocal(refreshedScan);
+        // Auto-connect the first imported server immediately!
+        if (items.length === 1) {
+          const target = list.find((s) => s.id === items[0].serverId);
+          if (target) {
+            const res = await connectMcpServer(target.id);
+            await handleConnectOutcome(res, list);
+          }
+        } else {
+          setStatusMsg({
+            tone: "ok",
+            text: `Imported ${items.length} MCP servers — click any server to connect or sign in!`,
+          });
+        }
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      } finally {
+        setImportingLocal(false);
+      }
+    },
+    [handleConnectOutcome, isTauri, onServersChanged]
+  );
+
+  const handleImportJson = useCallback(async () => {
+    const raw = jsonPasteText.trim();
+    if (!raw) return;
+    if (!isTauri) {
+      setStatusMsg({
+        tone: "info",
+        text: "JSON import saves directly inside desktop AIMP.app.",
+      });
+      return;
+    }
+    try {
+      const updated = await importMcpServersJson(raw);
+      onServersChanged(updated);
+      setJsonPasteText("");
       setShowJsonPaste(false);
       setStatusMsg({
         tone: "ok",
-        text: `Imported MCP configuration (${next.length} total server${next.length === 1 ? "" : "s"}). Click Connect to discover tools.`,
+        text: `Imported MCP config (${updated.length} total server${
+          updated.length === 1 ? "" : "s"
+        }).`,
       });
     } catch (err) {
-      setStatusMsg({ tone: "error", text: String(err) });
+      setStatusMsg({ tone: "err", text: String(err) });
     }
-  };
+  }, [isTauri, jsonPasteText, onServersChanged]);
 
-  const handleDelete = async (serverId: string) => {
-    if (!isTauri) {
-      onServersChanged(servers.filter((s) => s.id !== serverId));
-      return;
-    }
-    try {
-      const next = await deleteMcpServer(serverId);
-      onServersChanged(next);
-      if (selectedServerId === serverId) {
-        setSelectedServerId(next[0]?.id ?? null);
+  const openEditorForServer = useCallback((srv: McpServerConfig) => {
+    setApiKeyPrompt(null);
+    setShowJsonPaste(false);
+    setEditingServer({
+      id: srv.id,
+      name: srv.name,
+      providerHint: srv.providerHint,
+      transport: srv.transport,
+      url: srv.url,
+      command: srv.command,
+      argsText: srv.args.join(" "),
+      headersText: mapToLines(srv.headers),
+      envText: mapToLines(srv.env),
+      timeoutSeconds: srv.timeoutSeconds || 120,
+    });
+  }, []);
+
+  const handleSaveAdvancedServer = useCallback(
+    async (autoConnect: boolean) => {
+      if (!editingServer) return;
+      const existing = servers.find((s) => s.id === editingServer.id);
+      const cfg: McpServerConfig = {
+        id:
+          editingServer.id.trim() ||
+          editingServer.name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "") ||
+          `mcp-${Date.now()}`,
+        name: editingServer.name.trim() || "Custom MCP",
+        providerHint: editingServer.providerHint || "custom",
+        transport: editingServer.transport,
+        enabled: true,
+        url: editingServer.url.trim(),
+        command: editingServer.command.trim(),
+        args: editingServer.argsText
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean),
+        headers: linesToMap(editingServer.headersText),
+        env: linesToMap(editingServer.envText),
+        oauth: existing?.oauth ?? null,
+        timeoutSeconds: editingServer.timeoutSeconds,
+        cachedTools: existing?.cachedTools ?? [],
+        lastConnectedMs: existing?.lastConnectedMs ?? null,
+        lastServerInfo: existing?.lastServerInfo ?? null,
+        lastError: null,
+      };
+      if (!isTauri) {
+        const next = [
+          ...servers.filter((s) => s.id !== cfg.id),
+          cfg,
+        ];
+        onServersChanged(next);
+        setEditingServer(null);
+        return;
       }
-    } catch (err) {
-      setStatusMsg({ tone: "error", text: String(err) });
-    }
-  };
+      try {
+        const updated = await upsertMcpServer(cfg);
+        onServersChanged(updated);
+        setEditingServer(null);
+        if (autoConnect) {
+          setBusyServerId(cfg.id);
+          const res = await connectMcpServer(cfg.id);
+          setBusyServerId(null);
+          await handleConnectOutcome(res, updated);
+        }
+      } catch (err) {
+        setBusyServerId(null);
+        setStatusMsg({ tone: "err", text: String(err) });
+      }
+    },
+    [editingServer, handleConnectOutcome, isTauri, onServersChanged, servers]
+  );
 
-  const handleRunActiveTool = async () => {
+  const handleSignOut = useCallback(
+    async (srv: McpServerConfig) => {
+      if (!isTauri) return;
+      try {
+        const next = await signOutMcpOAuth(srv.id);
+        onServersChanged(next);
+        setStatusMsg({ tone: "info", text: `Signed out of ${srv.name}.` });
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      }
+    },
+    [isTauri, onServersChanged]
+  );
+
+  const handleDelete = useCallback(
+    async (serverId: string) => {
+      if (!isTauri) {
+        onServersChanged(servers.filter((s) => s.id !== serverId));
+        return;
+      }
+      try {
+        const updated = await deleteMcpServer(serverId);
+        onServersChanged(updated);
+        const refreshedScan = await scanLocalMcpApps().catch(() => []);
+        setDiscoveredLocal(refreshedScan);
+        setStatusMsg({ tone: "info", text: "Removed MCP server." });
+      } catch (err) {
+        setStatusMsg({ tone: "err", text: String(err) });
+      }
+    },
+    [isTauri, onServersChanged, servers]
+  );
+
+  const handleBindDiskFile = useCallback(
+    async (propKey: string) => {
+      if (!isTauri) return;
+      const picked = await openDialog({
+        multiple: false,
+        filters: [
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"],
+          },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      setBindings((prev) => ({
+        ...prev,
+        [propKey]: {
+          source: "disk-file",
+          format: prev[propKey]?.format ?? "data-uri",
+          diskPath: picked,
+        },
+      }));
+    },
+    [isTauri]
+  );
+
+  const handleRunTool = useCallback(async () => {
     if (!activeServer || !activeTool) return;
-    let payload: Record<string, unknown> = { ...argValues };
+    let payloadArgs: Record<string, unknown> = {};
     if (rawJsonMode) {
       try {
-        payload = JSON.parse(rawArgsDraft) as Record<string, unknown>;
+        const parsed = JSON.parse(rawArgsText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payloadArgs = parsed as Record<string, unknown>;
+        } else {
+          setStatusMsg({ tone: "err", text: "Raw JSON arguments must be an object { … }" });
+          return;
+        }
       } catch (err) {
-        setStatusMsg({ tone: "error", text: `Invalid JSON arguments: ${String(err)}` });
+        setStatusMsg({ tone: "err", text: `Invalid JSON: ${String(err)}` });
         return;
+      }
+    } else {
+      for (const prop of schemaProps) {
+        if (bindings[prop.key]) continue;
+        const val = formValues[prop.key];
+        if (val === "" && !prop.required) continue;
+        if (val !== undefined) {
+          payloadArgs[prop.key] = val;
+        }
       }
     }
 
-    // Filter out empty optional unbound strings
-    const cleanArgs: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(payload)) {
-      if (bindings[k]) continue;
-      if (v === "" && !schemaProps.find((p) => p.key === k)?.required) continue;
-      cleanArgs[k] = v;
+    if (!isTauri) {
+      setStatusMsg({
+        tone: "info",
+        text: `Preview mode: would run "${activeTool.name}" on ${activeServer.name} with ${
+          Object.keys(bindings).length
+        } canvas binding(s).`,
+      });
+      return;
     }
 
-    setRunning(true);
-    setStatusMsg({ tone: "info", text: `Running ${activeServer.name} → ${activeTool.name}…` });
+    setSubmitting(true);
+    setStatusMsg({
+      tone: "info",
+      text: `Running ${activeTool.title || activeTool.name} on ${activeServer.name}…`,
+    });
     try {
-      if (!isTauri) {
-        setStatusMsg({
-          tone: "info",
-          text: `Ready to invoke ${activeServer.name} → ${activeTool.name} in native AIMP.app.`,
-        });
-        return;
-      }
       const job = await runMcpTool({
         serverId: activeServer.id,
         toolName: activeTool.name,
-        arguments: cleanArgs,
-        bindings: Object.keys(bindings).length > 0 ? bindings : undefined,
+        arguments: payloadArgs,
+        bindings,
         document: doc?.document ?? null,
         incarnation: doc?.incarnation ?? null,
         activeLayerId: activeLayer?.id ?? null,
@@ -644,31 +1160,33 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
       setStatusMsg({
         tone: "ok",
-        text: `Dispatched ${activeTool.name} in background — keep editing while it renders!`,
+        text: `Started ${activeTool.title || activeTool.name} — watch progress below or in Results.`,
       });
     } catch (err) {
-      setStatusMsg({ tone: "error", text: String(err) });
+      setStatusMsg({ tone: "err", text: String(err) });
     } finally {
-      setRunning(false);
+      setSubmitting(false);
     }
-  };
-
-  const filteredTools = useMemo(() => {
-    if (!activeServer) return [];
-    const q = toolFilter.trim().toLowerCase();
-    if (!q) return activeServer.cachedTools;
-    return activeServer.cachedTools.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q)
-    );
-  }, [activeServer, toolFilter]);
+  }, [
+    activeLayer?.id,
+    activeServer,
+    activeTool,
+    bindings,
+    doc?.document,
+    doc?.incarnation,
+    formValues,
+    isTauri,
+    rawArgsText,
+    rawJsonMode,
+    schemaProps,
+  ]);
 
   const runningCount = jobs.filter((j) => j.state === "running").length;
+  const connectedCount = servers.filter((s) => s.cachedTools.length > 0).length;
 
   return (
     <dialog
-      ref={dialogRef}
+      ref={ref}
       className="native-dialog mcp-studio-dialog"
       aria-labelledby="mcp-studio-title"
       onCancel={(e) => {
@@ -676,23 +1194,33 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         onClose();
       }}
     >
+      {/* Top Studio Header */}
       <div className="mcp-header">
         <div className="mcp-header-left">
-          <span className="mcp-header-badge">
-            <Sparkle size={15} weight="fill" aria-hidden="true" />
-          </span>
+          <div className="mcp-header-badge">
+            <Sparkle size={18} weight="duotone" aria-hidden="true" />
+          </div>
           <div>
             <h2 id="mcp-studio-title" className="dialog-title">
               AI &amp; MCP Studio
             </h2>
             <p className="mcp-subtitle">
-              Connect Hedra, Magnific, Higgsfield, Scenario, Fal, Replicate, or any stdio / HTTP MCP
+              Click any studio provider to sign in &amp; connect — or paste any MCP URL
             </p>
           </div>
         </div>
-
         <div className="mcp-header-right">
           <div className="segmented-mini" role="tablist" aria-label="AI Studio views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "connect"}
+              className={tab === "connect" ? "is-active" : ""}
+              onClick={() => setTab("connect")}
+            >
+              Connect
+              {connectedCount > 0 ? ` (${connectedCount})` : ""}
+            </button>
             <button
               type="button"
               role="tab"
@@ -700,16 +1228,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               className={tab === "run" ? "is-active" : ""}
               onClick={() => setTab("run")}
             >
-              Run Tool
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "servers"}
-              className={tab === "servers" ? "is-active" : ""}
-              onClick={() => setTab("servers")}
-            >
-              Servers ({servers.length})
+              Use Tools
             </button>
             <button
               type="button"
@@ -718,7 +1237,12 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               className={tab === "jobs" ? "is-active" : ""}
               onClick={() => setTab("jobs")}
             >
-              Results ({jobs.length}){runningCount > 0 ? " •" : ""}
+              Results
+              {runningCount > 0
+                ? ` (${runningCount} live)`
+                : jobs.length > 0
+                ? ` (${jobs.length})`
+                : ""}
             </button>
           </div>
           <button
@@ -732,155 +1256,862 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         </div>
       </div>
 
+      {/* Live Status Banner */}
       {statusMsg && (
         <div className={`mcp-status-strip is-${statusMsg.tone}`} role="status">
-          {statusMsg.tone === "error" ? (
+          {statusMsg.tone === "ok" ? (
+            <CheckCircle size={14} weight="fill" aria-hidden="true" />
+          ) : statusMsg.tone === "err" ? (
             <WarningCircle size={14} weight="fill" aria-hidden="true" />
           ) : (
-            <CheckCircle size={14} weight="fill" aria-hidden="true" />
+            <Lightning size={14} weight="fill" aria-hidden="true" />
           )}
-          <span>{statusMsg.text}</span>
+          <span style={{ flex: 1 }}>{statusMsg.text}</span>
           <button
             type="button"
             className="icon-btn mini-btn"
             aria-label="Dismiss status"
             onClick={() => setStatusMsg(null)}
           >
-            <X size={11} />
+            <X size={11} aria-hidden="true" />
           </button>
         </div>
       )}
 
-      {/* TAB 1: RUN DISCOVERED MCP TOOLS WITH LIVE CANVAS BINDING */}
+      {/* TAB 1: EFFORTLESS 1-CLICK CONNECT & AUTHENTICATE */}
+      {tab === "connect" && (
+        <div className="mcp-servers-pane scroller">
+          {/* Active Browser OAuth Waiting Card */}
+          {oauthSession &&
+            ["discovering", "waiting_for_browser", "exchanging"].includes(
+              oauthSession.state
+            ) && (
+              <div className="mcp-auth-live-card" role="status">
+                <div className="mcp-auth-live-head">
+                  <div className="mcp-auth-pulse" aria-hidden="true" />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <strong>Signing in to {oauthSession.serverName}…</strong>
+                    <p>{oauthSession.statusMessage}</p>
+                  </div>
+                </div>
+                <div className="mcp-auth-live-actions">
+                  {oauthSession.authorizeUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() =>
+                        oauthSession.authorizeUrl &&
+                        void openBrowserUrl(oauthSession.authorizeUrl)
+                      }
+                    >
+                      <ArrowSquareOut size={12} style={{ marginRight: 4 }} />
+                      Open Sign-In Page
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => {
+                      const srv = servers.find((s) => s.id === oauthSession.serverId);
+                      if (isTauri) void cancelMcpOAuth().catch(() => {});
+                      setOauthSession(null);
+                      if (srv) openApiKeyFallback(srv);
+                    }}
+                  >
+                    <Key size={12} style={{ marginRight: 4 }} />
+                    Use API Key Instead
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => {
+                      if (isTauri) void cancelMcpOAuth().catch(() => {});
+                      setOauthSession(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {/* Simple 1-Field API Key Fallback Sheet (only shown when needed) */}
+          {apiKeyPrompt && (
+            <div className="mcp-apikey-card">
+              <div className="mcp-rail-head" style={{ marginBottom: 2 }}>
+                <span>
+                  <Key size={12} style={{ marginRight: 5, verticalAlign: "-2px" }} />
+                  Connect {apiKeyPrompt.server.name} with API Key
+                </span>
+                {apiKeyPrompt.keysUrl && (
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() =>
+                      apiKeyPrompt.keysUrl && void openBrowserUrl(apiKeyPrompt.keysUrl)
+                    }
+                  >
+                    Get API Key ↗
+                  </button>
+                )}
+              </div>
+              <p className="mcp-field-help">
+                Stored locally on your Mac only — never shared in XCF files or diagnostics.
+              </p>
+              <div className="mcp-apikey-row">
+                <div className="mcp-apikey-input-wrap">
+                  <input
+                    type={apiKeyPrompt.showSecret ? "text" : "password"}
+                    className="text-input tabular"
+                    style={{ width: "100%", paddingRight: 30 }}
+                    autoFocus
+                    value={apiKeyPrompt.keyValue}
+                    placeholder={apiKeyPrompt.placeholder}
+                    onChange={(e) =>
+                      setApiKeyPrompt((p) =>
+                        p ? { ...p, keyValue: e.target.value } : null
+                      )
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleSubmitApiKey();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn mini-btn mcp-eye-btn"
+                    aria-label={apiKeyPrompt.showSecret ? "Hide API key" : "Show API key"}
+                    onClick={() =>
+                      setApiKeyPrompt((p) =>
+                        p ? { ...p, showSecret: !p.showSecret } : null
+                      )
+                    }
+                  >
+                    {apiKeyPrompt.showSecret ? (
+                      <EyeSlash size={13} aria-hidden="true" />
+                    ) : (
+                      <Eye size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyServerId === apiKeyPrompt.server.id}
+                  onClick={() => void handleSubmitApiKey()}
+                >
+                  <PlugsConnected size={13} style={{ marginRight: 5 }} />
+                  {busyServerId === apiKeyPrompt.server.id ? "Connecting…" : "Connect"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setApiKeyPrompt(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 1-Click Auto-Import from Already-Configured Local AI Apps */}
+          {unimportedLocal.length > 0 && (
+            <div className="mcp-autodiscover-card">
+              <div className="mcp-autodiscover-head">
+                <div>
+                  <strong>
+                    <DownloadSimple
+                      size={14}
+                      weight="bold"
+                      style={{ marginRight: 5, verticalAlign: "-2px" }}
+                      aria-hidden="true"
+                    />
+                    Found {unimportedLocal.length} MCP server
+                    {unimportedLocal.length === 1 ? "" : "s"} already on your Mac
+                  </strong>
+                  <p className="mcp-field-help">
+                    Detected from{" "}
+                    {Array.from(new Set(unimportedLocal.map((d) => d.sourceApp))).join(", ")} — import in one click.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  disabled={importingLocal}
+                  onClick={() => void handleImportDiscovered(unimportedLocal)}
+                >
+                  {importingLocal ? "Importing…" : `Import All (${unimportedLocal.length})`}
+                </button>
+              </div>
+              <div className="mcp-autodiscover-pills">
+                {unimportedLocal.map((item) => (
+                  <button
+                    key={`${item.configPath}:${item.serverId}`}
+                    type="button"
+                    className="mcp-discovered-pill"
+                    disabled={importingLocal}
+                    onClick={() => void handleImportDiscovered([item])}
+                    title={`Import ${item.name} from ${item.sourceApp}`}
+                  >
+                    <Plus size={11} weight="bold" aria-hidden="true" />
+                    <span>{item.name}</span>
+                    <span className="mcp-source-tag">{item.sourceApp}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Hero 1-Click Creative Provider Grid */}
+          <div className="mcp-section-block">
+            <div className="mcp-rail-head">
+              <span>One-Click Creative AI Studios</span>
+              <span className="meta-dim">Sign in with your account in browser — zero API keys to copy</span>
+            </div>
+            <div className="mcp-hero-grid">
+              {PROVIDER_PRESETS.map((preset) => {
+                const existing = servers.find(
+                  (s) =>
+                    s.id === preset.id ||
+                    (s.url && s.url.replace(/\/$/, "") === preset.url.replace(/\/$/, ""))
+                );
+                const isConnected = Boolean(existing && existing.cachedTools.length > 0);
+                const isBusy = busyServerId === preset.id || oauthSession?.serverId === preset.id;
+
+                return (
+                  <div
+                    key={preset.id}
+                    className={`mcp-hero-card ${isConnected ? "is-connected" : ""}`}
+                  >
+                    <div className="mcp-hero-card-top">
+                      <div
+                        className="mcp-provider-avatar"
+                        style={{
+                          background: `linear-gradient(135deg, ${preset.accent}33, ${preset.accent}18)`,
+                          borderColor: `${preset.accent}55`,
+                          color: preset.accent,
+                        }}
+                      >
+                        {preset.monogram}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="mcp-tool-title-row">
+                          <strong>{preset.name}</strong>
+                          {isConnected ? (
+                            <span className="mcp-connected-pill">
+                              <CheckCircle size={11} weight="fill" aria-hidden="true" />
+                              {existing!.cachedTools.length} tool
+                              {existing!.cachedTools.length === 1 ? "" : "s"}
+                            </span>
+                          ) : (
+                            <span className="mcp-oauth-tag">
+                              <Globe size={10} aria-hidden="true" /> Browser Sign-In
+                            </span>
+                          )}
+                        </div>
+                        <p className="mcp-preset-desc">{preset.tagline}</p>
+                      </div>
+                    </div>
+
+                    <div className="mcp-hero-card-foot">
+                      {isConnected ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            style={{ flex: 1 }}
+                            onClick={() => {
+                              setSelectedServerId(existing!.id);
+                              setSelectedToolName(existing!.cachedTools[0].name);
+                              setTab("run");
+                            }}
+                          >
+                            <Sparkle size={12} style={{ marginRight: 4 }} />
+                            Use Tools
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            aria-label={`Refresh ${preset.name} tools`}
+                            title="Refresh tools"
+                            disabled={isBusy}
+                            onClick={() => existing && void handleConnectExisting(existing)}
+                          >
+                            <ArrowClockwise size={12} aria-hidden="true" />
+                          </button>
+                          {existing?.oauth?.accessToken && (
+                            <button
+                              type="button"
+                              className="icon-btn mini-btn"
+                              aria-label={`Sign out of ${preset.name}`}
+                              title="Sign out"
+                              onClick={() => void handleSignOut(existing)}
+                            >
+                              <SignOut size={12} aria-hidden="true" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            aria-label={`Remove ${preset.name}`}
+                            title="Remove"
+                            onClick={() => existing && void handleDelete(existing.id)}
+                          >
+                            <Trash size={12} aria-hidden="true" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs mcp-signin-btn"
+                            style={{ flex: 1 }}
+                            disabled={isBusy}
+                            onClick={() => void handleOneClickProvider(preset)}
+                          >
+                            <SignIn size={12} style={{ marginRight: 5 }} />
+                            {isBusy ? "Waiting for Browser…" : `Connect ${preset.name}`}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn mini-btn"
+                            aria-label={`Use API key for ${preset.name}`}
+                            title="Connect with API key instead"
+                            onClick={() => {
+                              const srv: McpServerConfig = existing ?? {
+                                id: preset.id,
+                                name: preset.name,
+                                providerHint: preset.providerHint,
+                                transport: preset.transport,
+                                enabled: true,
+                                command: "",
+                                args: [],
+                                env: {},
+                                url: preset.url,
+                                headers: {},
+                                oauth: null,
+                                timeoutSeconds: 180,
+                                cachedTools: [],
+                              };
+                              openApiKeyFallback(srv);
+                            }}
+                          >
+                            <Key size={12} aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Universal 1-Bar "Connect Any MCP" Input */}
+          <div className="mcp-magic-bar-card">
+            <div className="mcp-rail-head" style={{ marginBottom: 4 }}>
+              <span>Connect Any Other MCP Server</span>
+              <span className="meta-dim">Paste a URL, claude mcp add, or npx command</span>
+            </div>
+            <div className="mcp-magic-bar-row">
+              <input
+                type="text"
+                className="text-input"
+                style={{ flex: 1 }}
+                placeholder="https://mcp.example.ai/mcp  or  claude mcp add --transport http …  or  npx -y …"
+                value={quickInput}
+                onChange={(e) => setQuickInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleQuickConnect();
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={quickBusy || !quickInput.trim()}
+                onClick={() => void handleQuickConnect()}
+              >
+                <PlugsConnected size={13} style={{ marginRight: 5 }} />
+                {quickBusy ? "Connecting…" : "Connect"}
+              </button>
+            </div>
+          </div>
+
+          {/* Custom / Additional Connected Servers (outside the 6 hero presets) */}
+          {servers.filter((s) => !findPresetForServer(s)).length > 0 && (
+            <div className="mcp-section-block">
+              <div className="mcp-rail-head">
+                <span>Custom MCP Servers</span>
+              </div>
+              <div className="mcp-configured-list">
+                {servers
+                  .filter((s) => !findPresetForServer(s))
+                  .map((srv) => (
+                    <div key={srv.id} className="mcp-configured-row">
+                      <div className="mcp-configured-meta">
+                        <div className="mcp-tool-title-row">
+                          <strong>{srv.name}</strong>
+                          <span className="mcp-transport-badge">
+                            {srv.transport === "stdio" ? (
+                              <>
+                                <TerminalWindow size={10} aria-hidden="true" /> stdio
+                              </>
+                            ) : (
+                              <>
+                                <LinkSimple size={10} aria-hidden="true" /> HTTP
+                              </>
+                            )}
+                          </span>
+                          <span className="meta-dim tabular">
+                            {srv.cachedTools.length} tool
+                            {srv.cachedTools.length === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <span className="meta-dim truncate">
+                          {srv.transport === "stdio"
+                            ? `${srv.command} ${srv.args.join(" ")}`
+                            : srv.url}
+                        </span>
+                      </div>
+                      <div className="btn-group">
+                        {srv.transport !== "stdio" && !srv.cachedTools.length && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            onClick={() => void beginBrowserSignIn(srv)}
+                          >
+                            Sign In
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={busyServerId === srv.id}
+                          onClick={() => void handleConnectExisting(srv)}
+                        >
+                          {busyServerId === srv.id ? "Connecting…" : "Connect"}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn mini-btn"
+                          aria-label={`Edit ${srv.name}`}
+                          onClick={() => openEditorForServer(srv)}
+                        >
+                          <GearSix size={12} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn mini-btn"
+                          aria-label={`Delete ${srv.name}`}
+                          onClick={() => void handleDelete(srv.id)}
+                        >
+                          <Trash size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quiet Power-User Footer (hidden unless clicked!) */}
+          <div className="mcp-power-footer">
+            <div className="btn-group">
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => {
+                  setEditingServer(null);
+                  setShowJsonPaste((v) => !v);
+                }}
+              >
+                <Code size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                {showJsonPaste ? "Hide JSON Import" : "Paste mcpServers JSON"}
+              </button>
+              <span className="meta-dim">·</span>
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => {
+                  setShowJsonPaste(false);
+                  setEditingServer((prev) =>
+                    prev
+                      ? null
+                      : {
+                          id: "",
+                          name: "",
+                          providerHint: "custom",
+                          transport: "http",
+                          url: "",
+                          command: "",
+                          argsText: "",
+                          headersText: "",
+                          envText: "",
+                          timeoutSeconds: 120,
+                        }
+                  );
+                }}
+              >
+                <GearSix size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                {editingServer ? "Hide Advanced Config" : "Advanced Manual Setup"}
+              </button>
+            </div>
+            {onOpenLocalComfy && (
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenLocalComfy();
+                }}
+              >
+                Offline Local ComfyUI Bridge →
+              </button>
+            )}
+          </div>
+
+          {/* Optional Paste mcpServers JSON Box */}
+          {showJsonPaste && (
+            <div className="mcp-paste-box">
+              <div className="mcp-rail-head">
+                <span>Paste standard Claude Desktop / Cursor / Vendor MCP JSON</span>
+                <button
+                  type="button"
+                  className="text-btn"
+                  onClick={() => setJsonPasteText(JSON_PASTE_PLACEHOLDER)}
+                >
+                  Insert Example
+                </button>
+              </div>
+              <textarea
+                className="text-area-input mcp-json-editor tabular"
+                rows={7}
+                placeholder={JSON_PASTE_PLACEHOLDER}
+                value={jsonPasteText}
+                onChange={(e) => setJsonPasteText(e.target.value)}
+              />
+              <div className="btn-group" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowJsonPaste(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!jsonPasteText.trim()}
+                  onClick={() => void handleImportJson()}
+                >
+                  Import MCP Servers
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Optional Power-User Manual Config Editor */}
+          {editingServer && (
+            <div className="mcp-editor-box">
+              <div className="mcp-rail-head">
+                <span>Advanced Server Configuration</span>
+                <div className="segmented-mini">
+                  <button
+                    type="button"
+                    className={editingServer.transport === "http" ? "is-active" : ""}
+                    onClick={() =>
+                      setEditingServer((s) => (s ? { ...s, transport: "http" } : s))
+                    }
+                  >
+                    Remote HTTP / SSE
+                  </button>
+                  <button
+                    type="button"
+                    className={editingServer.transport === "stdio" ? "is-active" : ""}
+                    onClick={() =>
+                      setEditingServer((s) => (s ? { ...s, transport: "stdio" } : s))
+                    }
+                  >
+                    Local Stdio CLI
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-grid">
+                <label className="field-label" htmlFor="mcp-ed-name">
+                  Name
+                </label>
+                <input
+                  id="mcp-ed-name"
+                  className="text-input"
+                  value={editingServer.name}
+                  placeholder="My Image MCP"
+                  onChange={(e) =>
+                    setEditingServer((s) => (s ? { ...s, name: e.target.value } : s))
+                  }
+                />
+
+                {editingServer.transport === "http" ? (
+                  <>
+                    <label className="field-label" htmlFor="mcp-ed-url">
+                      URL
+                    </label>
+                    <input
+                      id="mcp-ed-url"
+                      className="text-input tabular"
+                      value={editingServer.url}
+                      placeholder="https://mcp.example.ai/mcp"
+                      onChange={(e) =>
+                        setEditingServer((s) => (s ? { ...s, url: e.target.value } : s))
+                      }
+                    />
+                    <label className="field-label" htmlFor="mcp-ed-hdrs">
+                      Headers
+                    </label>
+                    <textarea
+                      id="mcp-ed-hdrs"
+                      className="text-area-input tabular"
+                      rows={2}
+                      placeholder="Authorization=Bearer YOUR_TOKEN"
+                      value={editingServer.headersText}
+                      onChange={(e) =>
+                        setEditingServer((s) =>
+                          s ? { ...s, headersText: e.target.value } : s
+                        )
+                      }
+                    />
+                  </>
+                ) : (
+                  <>
+                    <label className="field-label" htmlFor="mcp-ed-cmd">
+                      Command
+                    </label>
+                    <input
+                      id="mcp-ed-cmd"
+                      className="text-input tabular"
+                      value={editingServer.command}
+                      placeholder="npx / uvx / python3"
+                      onChange={(e) =>
+                        setEditingServer((s) => (s ? { ...s, command: e.target.value } : s))
+                      }
+                    />
+                    <label className="field-label" htmlFor="mcp-ed-args">
+                      Args
+                    </label>
+                    <input
+                      id="mcp-ed-args"
+                      className="text-input tabular"
+                      value={editingServer.argsText}
+                      placeholder="-y @vendor/mcp-server"
+                      onChange={(e) =>
+                        setEditingServer((s) =>
+                          s ? { ...s, argsText: e.target.value } : s
+                        )
+                      }
+                    />
+                    <label className="field-label" htmlFor="mcp-ed-env">
+                      Env Vars
+                    </label>
+                    <textarea
+                      id="mcp-ed-env"
+                      className="text-area-input tabular"
+                      rows={2}
+                      placeholder="API_KEY=..."
+                      value={editingServer.envText}
+                      onChange={(e) =>
+                        setEditingServer((s) => (s ? { ...s, envText: e.target.value } : s))
+                      }
+                    />
+                  </>
+                )}
+
+                <label className="field-label">Timeout</label>
+                <StudioSlider
+                  label=""
+                  min={15}
+                  max={600}
+                  step={15}
+                  unit="s"
+                  compact
+                  value={editingServer.timeoutSeconds}
+                  onChange={(v) =>
+                    setEditingServer((s) =>
+                      s ? { ...s, timeoutSeconds: Math.round(v) } : s
+                    )
+                  }
+                />
+              </div>
+
+              <div className="btn-group" style={{ justifyContent: "flex-end", marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setEditingServer(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleSaveAdvancedServer(true)}
+                >
+                  <PlugsConnected size={13} style={{ marginRight: 5 }} />
+                  Save &amp; Connect
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: RUN TOOLS (CANVAS-TO-MCP STUDIO) */}
       {tab === "run" && (
         <div className="mcp-run-layout">
-          {/* Left Rail: Connected Servers & Tool List */}
+          {/* Left Rail: Connected Servers + Tools */}
           <aside className="mcp-rail scroller">
             <div className="mcp-rail-head">
               <span>Connected MCPs</span>
               <button
                 type="button"
                 className="text-btn"
-                onClick={() => setTab("servers")}
+                onClick={() => setTab("connect")}
               >
-                + Manage
+                + Add
               </button>
             </div>
 
             {servers.length === 0 ? (
               <div className="mcp-empty-rail">
-                <p>No MCP servers connected yet.</p>
+                <p>No MCP studios connected yet.</p>
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => setTab("servers")}
+                  onClick={() => setTab("connect")}
                 >
-                  <Plus size={13} weight="bold" style={{ marginRight: 4 }} />
-                  Add Hedra / Magnific / Any MCP
+                  Connect a Studio
                 </button>
               </div>
             ) : (
-              <>
-                <div className="mcp-server-pills">
-                  {servers.map((srv) => (
-                    <button
-                      key={srv.id}
-                      type="button"
-                      className={`mcp-server-pill ${activeServer?.id === srv.id ? "is-active" : ""}`}
-                      onClick={() => {
-                        setSelectedServerId(srv.id);
-                        setSelectedToolName(srv.cachedTools[0]?.name ?? null);
-                      }}
-                    >
-                      <span
-                        className={`mcp-dot ${
-                          srv.lastError
-                            ? "is-err"
-                            : srv.cachedTools.length > 0
-                            ? "is-ok"
-                            : ""
-                        }`}
-                      />
-                      <span className="truncate">{srv.name}</span>
-                      <span className="mcp-count tabular">{srv.cachedTools.length}</span>
-                    </button>
-                  ))}
+              <div className="mcp-server-pills">
+                {servers.map((srv) => (
+                  <button
+                    key={srv.id}
+                    type="button"
+                    className={`mcp-server-pill ${
+                      activeServer?.id === srv.id ? "is-active" : ""
+                    }`}
+                    onClick={() => {
+                      setSelectedServerId(srv.id);
+                      setToolSearch("");
+                    }}
+                  >
+                    <span
+                      className={`mcp-dot ${
+                        srv.cachedTools.length > 0
+                          ? "is-ready"
+                          : srv.lastError
+                          ? "is-err"
+                          : "is-idle"
+                      }`}
+                    />
+                    <span className="truncate">{srv.name}</span>
+                    <span className="mcp-count tabular">{srv.cachedTools.length}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {activeServer && (
+              <div className="mcp-tools-section">
+                <div className="mcp-tools-bar">
+                  <div className="layer-search-input-wrap" style={{ flex: 1 }}>
+                    <MagnifyingGlass size={12} aria-hidden="true" />
+                    <input
+                      type="text"
+                      className="layer-search-input"
+                      placeholder="Filter tools…"
+                      value={toolSearch}
+                      onChange={(e) => setToolSearch(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn mini-btn"
+                    aria-label="Reconnect and refresh tool schemas"
+                    title="Reconnect & refresh tool schemas"
+                    disabled={busyServerId === activeServer.id}
+                    onClick={() => void handleConnectExisting(activeServer)}
+                  >
+                    <ArrowClockwise size={13} aria-hidden="true" />
+                  </button>
                 </div>
 
-                {activeServer && (
-                  <div className="mcp-tools-section">
-                    <div className="mcp-tools-bar">
-                      <div className="layer-search-input-wrap" style={{ flex: 1 }}>
-                        <MagnifyingGlass size={12} aria-hidden="true" />
-                        <input
-                          type="text"
-                          className="layer-search-input"
-                          placeholder="Filter tools…"
-                          value={toolFilter}
-                          onChange={(e) => setToolFilter(e.target.value)}
-                        />
-                      </div>
+                {activeTools.length === 0 ? (
+                  <div className="mcp-empty-rail">
+                    <p>
+                      {activeServer.lastError
+                        ? activeServer.lastError
+                        : `Sign in to ${activeServer.name} to load its AI tools.`}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busyServerId === activeServer.id}
+                      onClick={() => {
+                        setTab("connect");
+                        if (activeServer.transport !== "stdio") {
+                          void beginBrowserSignIn(activeServer);
+                        } else {
+                          void handleConnectExisting(activeServer);
+                        }
+                      }}
+                    >
+                      <SignIn size={13} style={{ marginRight: 5 }} />
+                      {activeServer.transport !== "stdio" ? "Sign in in Browser" : "Connect"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mcp-tool-list">
+                    {filteredTools.map((tool) => (
                       <button
+                        key={tool.name}
                         type="button"
-                        className="icon-btn mini-btn"
-                        aria-label="Reconnect and refresh tool schemas"
-                        title="Reconnect & refresh tool schemas"
-                        disabled={connectingId === activeServer.id}
-                        onClick={() => void handleConnect(activeServer.id)}
+                        className={`mcp-tool-item ${
+                          activeTool?.name === tool.name ? "is-active" : ""
+                        }`}
+                        onClick={() => setSelectedToolName(tool.name)}
                       >
-                        <ArrowClockwise size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-
-                    {filteredTools.length === 0 ? (
-                      <div className="mcp-empty-rail">
-                        <p>
-                          {activeServer.cachedTools.length === 0
-                            ? "No tools discovered yet. Click below to query tools/list."
-                            : "No tools match your search."}
-                        </p>
-                        {activeServer.cachedTools.length === 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            disabled={connectingId === activeServer.id}
-                            onClick={() => void handleConnect(activeServer.id)}
-                          >
-                            <PlugsConnected size={13} style={{ marginRight: 5 }} />
-                            {connectingId === activeServer.id
-                              ? "Connecting…"
-                              : "Discover Tools"}
-                          </button>
+                        <strong className="truncate">{tool.title || tool.name}</strong>
+                        {tool.description && (
+                          <span className="meta-dim">{tool.description}</span>
                         )}
-                      </div>
-                    ) : (
-                      <div className="mcp-tool-list" role="listbox" aria-label="Discovered MCP tools">
-                        {filteredTools.map((tl) => (
-                          <button
-                            key={tl.name}
-                            type="button"
-                            role="option"
-                            aria-selected={activeTool?.name === tl.name}
-                            className={`mcp-tool-item ${
-                              activeTool?.name === tl.name ? "is-active" : ""
-                            }`}
-                            onClick={() => setSelectedToolName(tl.name)}
-                          >
-                            <strong>{tl.title || tl.name}</strong>
-                            {tl.description && <span>{tl.description}</span>}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                      </button>
+                    ))}
                   </div>
                 )}
-              </>
+              </div>
             )}
           </aside>
 
           {/* Right Stage: Auto-Generated Dynamic Form + Canvas Source Binders */}
           <div className="mcp-stage scroller">
-            {activeServer && activeTool ? (
+            {!activeServer || !activeTool ? (
+              <div className="mcp-empty-stage">
+                <PlugsConnected size={28} weight="duotone" aria-hidden="true" />
+                <h3>Connect any AI image studio in 1 click</h3>
+                <p>
+                  Sign in to Magnific, Hedra, Higgsfield, Scenario, fal.ai, or Replicate in
+                  your browser — AIMP automatically discovers every tool and binds your live
+                  canvas, layer, or selection.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setTab("connect")}
+                >
+                  Choose a Provider
+                </button>
+              </div>
+            ) : (
               <>
                 <div className="mcp-tool-header">
                   <div>
@@ -897,51 +2128,77 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                     className={`pill-toggle ${rawJsonMode ? "is-active" : ""}`}
                     onClick={() => {
                       if (!rawJsonMode) {
-                        setRawArgsDraft(JSON.stringify(argValues, null, 2));
+                        setRawArgsText(JSON.stringify(formValues, null, 2));
                       }
                       setRawJsonMode((v) => !v);
                     }}
-                    title="Edit raw JSON tool arguments"
+                    title="Edit raw JSON arguments directly"
                   >
                     <Code size={12} aria-hidden="true" />
-                    JSON
+                    <span>JSON</span>
                   </button>
                 </div>
 
                 {rawJsonMode ? (
-                  <textarea
-                    className="text-area-input mcp-json-editor tabular"
-                    rows={10}
-                    value={rawArgsDraft}
-                    onChange={(e) => setRawArgsDraft(e.target.value)}
-                  />
+                  <div className="mcp-form-fields">
+                    <label className="field-label" htmlFor="mcp-raw-args">
+                      Raw JSON Arguments (canvas bindings still override bound keys)
+                    </label>
+                    <textarea
+                      id="mcp-raw-args"
+                      className="text-area-input mcp-json-editor tabular"
+                      rows={10}
+                      value={rawArgsText}
+                      onChange={(e) => setRawArgsText(e.target.value)}
+                    />
+                  </div>
                 ) : (
                   <div className="mcp-form-fields">
                     {schemaProps.length === 0 && (
                       <p className="field-hint">
-                        This MCP tool takes no parameters. Click Run to execute.
+                        This tool takes no input parameters — click Run to invoke it directly.
                       </p>
                     )}
 
                     {schemaProps.map((prop) => {
-                      const bound = bindings[prop.key];
-                      const val = argValues[prop.key];
-
-                      // 1. Smart Canvas Image / Mask Binder Field
                       if (prop.isImageLike || prop.isMaskLike) {
+                        const bound = bindings[prop.key];
+                        const sourceOpts: Array<{
+                          id: McpCanvasSource;
+                          label: string;
+                          disabled?: boolean;
+                        }> = [
+                          { id: "full-canvas", label: "Full Canvas", disabled: !doc },
+                          {
+                            id: "active-layer",
+                            label: "Active Layer",
+                            disabled: !doc || !activeLayer,
+                          },
+                          {
+                            id: "selection-crop",
+                            label: "Selection Crop",
+                            disabled: !doc || !hasSelection,
+                          },
+                          {
+                            id: "selection-mask",
+                            label: "Selection Mask",
+                            disabled: !doc || !hasSelection,
+                          },
+                        ];
                         return (
                           <div key={prop.key} className="mcp-field-card is-image-binder">
                             <div className="mcp-field-head">
-                              <label className="mcp-field-label">
-                                <ImageIcon size={13} weight="fill" aria-hidden="true" />
+                              <span className="mcp-field-label">
+                                <ImageIcon size={13} weight="duotone" aria-hidden="true" />
                                 {prop.title}
                                 {prop.required && <span className="mcp-req">*</span>}
-                              </label>
-                              <div className="mcp-bind-format">
-                                {bound && (
+                              </span>
+                              {bound && (
+                                <div className="mcp-bind-format">
+                                  <span>Send as:</span>
                                   <select
+                                    aria-label={`Format for ${prop.title}`}
                                     className="select-input mcp-mini-select"
-                                    aria-label={`Encoding format for ${prop.title}`}
                                     value={bound.format}
                                     onChange={(e) =>
                                       setBindings((prev) => ({
@@ -953,83 +2210,55 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                       }))
                                     }
                                   >
-                                    <option value="data-uri">Data URI (PNG)</option>
+                                    <option value="data-uri">Data URI</option>
                                     <option value="base64">Raw Base64</option>
                                     <option value="file-path">Local File Path</option>
                                   </select>
-                                )}
-                              </div>
+                                </div>
+                              )}
                             </div>
 
-                            <div className="mcp-source-chips" role="group" aria-label={`Canvas source for ${prop.title}`}>
-                              {(
-                                [
-                                  ["full-canvas", "Full Canvas"],
-                                  ["active-layer", activeLayer ? `Layer: ${activeLayer.name}` : "Active Layer"],
-                                  ["selection-crop", "Selection Crop"],
-                                  ["selection-mask", "Selection Mask"],
-                                  ["disk-file", "File…"],
-                                ] as Array<[McpCanvasSource, string]>
-                              ).map(([src, lbl]) => {
-                                const disabledSrc =
-                                  (src === "full-canvas" && !doc) ||
-                                  (src === "active-layer" && !activeLayer) ||
-                                  ((src === "selection-crop" || src === "selection-mask") &&
-                                    !hasSelection);
-                                const isSel = bound?.source === src;
+                            <div className="mcp-source-chips">
+                              {sourceOpts.map((opt) => {
+                                const isSel = bound?.source === opt.id;
                                 return (
                                   <button
-                                    key={src}
+                                    key={opt.id}
                                     type="button"
-                                    disabled={disabledSrc}
+                                    disabled={opt.disabled}
                                     className={`mcp-src-chip ${isSel ? "is-active" : ""}`}
-                                    onClick={async () => {
-                                      const fmt =
-                                        bound?.format ??
-                                        (activeServer.transport === "stdio"
-                                          ? "file-path"
-                                          : "data-uri");
-                                      if (src === "disk-file" && isTauri) {
-                                        const picked = await openDialog({
-                                          multiple: false,
-                                          title: `Choose image for ${prop.title}`,
-                                          filters: [
-                                            {
-                                              name: "Images",
-                                              extensions: ["png", "jpg", "jpeg", "webp"],
-                                            },
-                                          ],
-                                        });
-                                        if (typeof picked === "string") {
-                                          setBindings((prev) => ({
-                                            ...prev,
-                                            [prop.key]: {
-                                              source: "disk-file",
-                                              format: fmt,
-                                              diskPath: picked,
-                                            },
-                                          }));
-                                        }
-                                        return;
-                                      }
+                                    onClick={() =>
                                       setBindings((prev) => ({
                                         ...prev,
-                                        [prop.key]: { source: src, format: fmt },
-                                      }));
-                                    }}
+                                        [prop.key]: {
+                                          source: opt.id,
+                                          format: prev[prop.key]?.format ?? "data-uri",
+                                        },
+                                      }))
+                                    }
                                   >
-                                    {lbl}
+                                    {opt.label}
                                   </button>
                                 );
                               })}
                               <button
                                 type="button"
+                                className={`mcp-src-chip ${
+                                  bound?.source === "disk-file" ? "is-active" : ""
+                                }`}
+                                onClick={() => void handleBindDiskFile(prop.key)}
+                              >
+                                <FileImage size={11} aria-hidden="true" />
+                                File…
+                              </button>
+                              <button
+                                type="button"
                                 className={`mcp-src-chip ${!bound ? "is-active" : ""}`}
                                 onClick={() =>
                                   setBindings((prev) => {
-                                    const copy = { ...prev };
-                                    delete copy[prop.key];
-                                    return copy;
+                                    const next = { ...prev };
+                                    delete next[prop.key];
+                                    return next;
                                   })
                                 }
                               >
@@ -1037,114 +2266,194 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               </button>
                             </div>
 
-                            {!bound ? (
+                            {bound ? (
+                              <div className="mcp-bound-note">
+                                <Sparkle size={12} weight="fill" aria-hidden="true" />
+                                <span>
+                                  {bound.source === "full-canvas" &&
+                                    `Captures full composited canvas (${doc?.width}×${doc?.height} PNG)`}
+                                  {bound.source === "active-layer" &&
+                                    `Captures active layer "${activeLayer?.name}" with transparency`}
+                                  {bound.source === "selection-crop" &&
+                                    "Captures active selection bounding box (auto-aligned for masked insert)"}
+                                  {bound.source === "selection-mask" &&
+                                    "Captures white-on-black inpaint selection mask"}
+                                  {bound.source === "disk-file" &&
+                                    `Bound file: ${bound.diskPath ?? "none"}`}
+                                </span>
+                              </div>
+                            ) : (
                               <input
                                 type="text"
                                 className="text-input"
                                 placeholder="https://… or data:image/png;base64,…"
-                                value={String(val ?? "")}
+                                value={String(formValues[prop.key] ?? "")}
                                 onChange={(e) =>
-                                  setArgValues((prev) => ({ ...prev, [prop.key]: e.target.value }))
+                                  setFormValues((prev) => ({
+                                    ...prev,
+                                    [prop.key]: e.target.value,
+                                  }))
                                 }
                               />
-                            ) : (
-                              <div className="mcp-bound-note">
-                                <LinkSimple size={12} aria-hidden="true" />
-                                <span>
-                                  {bound.source === "disk-file"
-                                    ? bound.diskPath || "Select file"
-                                    : `Auto-captures ${bound.source.replace("-", " ")} from AIMP as ${bound.format}`}
-                                </span>
-                              </div>
                             )}
                             {prop.description && (
-                              <span className="mcp-field-help">{prop.description}</span>
+                              <p className="mcp-field-help">{prop.description}</p>
                             )}
                           </div>
                         );
                       }
 
-                      // 2. Enum Picker
                       if (prop.enumValues && prop.enumValues.length > 0) {
+                        const cur = String(formValues[prop.key] ?? prop.enumValues[0]);
                         return (
                           <div key={prop.key} className="mcp-field-row">
-                            <label className="mcp-field-label">
+                            <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
                               {prop.title}
                               {prop.required && <span className="mcp-req">*</span>}
                             </label>
                             {prop.enumValues.length <= 5 ? (
                               <div className="segmented-mini">
-                                {prop.enumValues.map((opt) => (
+                                {prop.enumValues.map((v) => (
                                   <button
-                                    key={opt}
+                                    key={v}
                                     type="button"
-                                    className={String(val) === opt ? "is-active" : ""}
+                                    className={cur === v ? "is-active" : ""}
                                     onClick={() =>
-                                      setArgValues((prev) => ({ ...prev, [prop.key]: opt }))
+                                      setFormValues((prev) => ({ ...prev, [prop.key]: v }))
                                     }
                                   >
-                                    {opt}
+                                    {v}
                                   </button>
                                 ))}
                               </div>
                             ) : (
                               <select
+                                id={`mcp-f-${prop.key}`}
                                 className="select-input"
-                                value={String(val ?? prop.enumValues[0])}
+                                value={cur}
                                 onChange={(e) =>
-                                  setArgValues((prev) => ({ ...prev, [prop.key]: e.target.value }))
+                                  setFormValues((prev) => ({
+                                    ...prev,
+                                    [prop.key]: e.target.value,
+                                  }))
                                 }
                               >
-                                {prop.enumValues.map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
+                                {prop.enumValues.map((v) => (
+                                  <option key={v} value={v}>
+                                    {v}
                                   </option>
                                 ))}
                               </select>
                             )}
                             {prop.description && (
-                              <span className="mcp-field-help">{prop.description}</span>
+                              <p className="mcp-field-help">{prop.description}</p>
                             )}
                           </div>
                         );
                       }
 
-                      // 3. Number / Integer with StudioSlider when bounded
-                      if (prop.type === "number" || prop.type === "integer") {
-                        const num = Number(val ?? prop.minimum ?? 0);
-                        if (prop.minimum !== undefined && prop.maximum !== undefined) {
-                          return (
-                            <div key={prop.key} className="mcp-field-row">
-                              <StudioSlider
-                                label={prop.title}
-                                min={prop.minimum}
-                                max={prop.maximum}
-                                step={prop.type === "integer" ? 1 : 0.05}
-                                value={Number.isFinite(num) ? num : prop.minimum}
-                                onChange={(next) =>
-                                  setArgValues((prev) => ({
+                      if (prop.type === "boolean") {
+                        return (
+                          <div key={prop.key} className="mcp-field-bool">
+                            <label className="checkbox-label">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(formValues[prop.key])}
+                                onChange={(e) =>
+                                  setFormValues((prev) => ({
                                     ...prev,
-                                    [prop.key]: prop.type === "integer" ? Math.round(next) : next,
+                                    [prop.key]: e.target.checked,
                                   }))
                                 }
                               />
-                              {prop.description && (
-                                <span className="mcp-field-help">{prop.description}</span>
-                              )}
-                            </div>
-                          );
-                        }
+                              <span>{prop.title}</span>
+                            </label>
+                            {prop.description && (
+                              <span className="meta-dim">{prop.description}</span>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      if (prop.type === "number" || prop.type === "integer") {
+                        const numVal = Number(formValues[prop.key] ?? prop.minimum ?? 0);
+                        const hasRange =
+                          prop.minimum !== undefined &&
+                          prop.maximum !== undefined &&
+                          prop.maximum > prop.minimum;
                         return (
                           <div key={prop.key} className="mcp-field-row">
-                            <label className="mcp-field-label">{prop.title}</label>
-                            <input
-                              type="number"
-                              className="text-input tabular"
-                              value={Number.isFinite(num) ? num : 0}
+                            {hasRange ? (
+                              <StudioSlider
+                                label={prop.title}
+                                min={prop.minimum!}
+                                max={prop.maximum!}
+                                step={
+                                  prop.type === "integer"
+                                    ? 1
+                                    : (prop.maximum! - prop.minimum!) / 100
+                                }
+                                value={numVal}
+                                onChange={(v) =>
+                                  setFormValues((prev) => ({
+                                    ...prev,
+                                    [prop.key]:
+                                      prop.type === "integer"
+                                        ? Math.round(v)
+                                        : Number(v.toFixed(3)),
+                                  }))
+                                }
+                              />
+                            ) : (
+                              <>
+                                <label
+                                  className="mcp-field-label"
+                                  htmlFor={`mcp-f-${prop.key}`}
+                                >
+                                  {prop.title}
+                                  {prop.required && <span className="mcp-req">*</span>}
+                                </label>
+                                <input
+                                  id={`mcp-f-${prop.key}`}
+                                  type="number"
+                                  className="text-input tabular"
+                                  value={Number.isFinite(numVal) ? numVal : 0}
+                                  onChange={(e) =>
+                                    setFormValues((prev) => ({
+                                      ...prev,
+                                      [prop.key]:
+                                        prop.type === "integer"
+                                          ? Math.round(Number(e.target.value) || 0)
+                                          : Number(e.target.value) || 0,
+                                    }))
+                                  }
+                                />
+                              </>
+                            )}
+                            {prop.description && (
+                              <p className="mcp-field-help">{prop.description}</p>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      if (prop.isPromptLike) {
+                        return (
+                          <div key={prop.key} className="mcp-field-row">
+                            <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
+                              {prop.title}
+                              {prop.required && <span className="mcp-req">*</span>}
+                            </label>
+                            <textarea
+                              id={`mcp-f-${prop.key}`}
+                              className="text-area-input"
+                              rows={3}
+                              placeholder={prop.description || `Enter ${prop.title.toLowerCase()}…`}
+                              value={String(formValues[prop.key] ?? "")}
                               onChange={(e) =>
-                                setArgValues((prev) => ({
+                                setFormValues((prev) => ({
                                   ...prev,
-                                  [prop.key]: parseFloat(e.target.value) || 0,
+                                  [prop.key]: e.target.value,
                                 }))
                               }
                             />
@@ -1152,502 +2461,134 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         );
                       }
 
-                      // 4. Boolean Toggle
-                      if (prop.type === "boolean") {
-                        return (
-                          <div key={prop.key} className="mcp-field-bool">
-                            <label className="checkbox-label">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(val)}
-                                onChange={(e) =>
-                                  setArgValues((prev) => ({ ...prev, [prop.key]: e.target.checked }))
-                                }
-                              />
-                              <span>{prop.title}</span>
-                            </label>
-                            {prop.description && (
-                              <span className="mcp-field-help">{prop.description}</span>
-                            )}
-                          </div>
-                        );
-                      }
-
-                      // 5. Prompt Textarea or Text Input
                       return (
                         <div key={prop.key} className="mcp-field-row">
-                          <label className="mcp-field-label">
+                          <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
                             {prop.title}
                             {prop.required && <span className="mcp-req">*</span>}
                           </label>
-                          {prop.isPromptLike ? (
-                            <textarea
-                              className="text-area-input"
-                              rows={3}
-                              placeholder={prop.description || `Enter ${prop.title.toLowerCase()}…`}
-                              value={String(val ?? "")}
-                              onChange={(e) =>
-                                setArgValues((prev) => ({ ...prev, [prop.key]: e.target.value }))
-                              }
-                            />
-                          ) : (
-                            <input
-                              type="text"
-                              className="text-input"
-                              placeholder={prop.description || ""}
-                              value={String(val ?? "")}
-                              onChange={(e) =>
-                                setArgValues((prev) => ({ ...prev, [prop.key]: e.target.value }))
-                              }
-                            />
-                          )}
+                          <input
+                            id={`mcp-f-${prop.key}`}
+                            type="text"
+                            className="text-input"
+                            placeholder={prop.description || ""}
+                            value={String(formValues[prop.key] ?? "")}
+                            onChange={(e) =>
+                              setFormValues((prev) => ({
+                                ...prev,
+                                [prop.key]: e.target.value,
+                              }))
+                            }
+                          />
                         </div>
                       );
                     })}
                   </div>
                 )}
 
-                <div className="mcp-run-footer">
-                  <span className="meta-dim">
-                    {doc
-                      ? `Target doc: ${doc.name} (${doc.width}×${doc.height})`
-                      : "No open canvas — results can open as a new document"}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary mcp-run-btn"
-                    disabled={running}
-                    onClick={() => void handleRunActiveTool()}
-                  >
-                    <Play size={13} weight="fill" aria-hidden="true" />
-                    {running ? "Dispatching…" : `Run ${activeTool.title || activeTool.name}`}
-                  </button>
-                </div>
-
-                {/* Inline Recent Outputs for quick 1-click insertion */}
-                {jobs.length > 0 && (
+                {/* Inline Recent Outputs for this Server */}
+                {jobs.filter((j) => j.serverId === activeServer.id).slice(0, 2).length > 0 && (
                   <div className="mcp-inline-results">
                     <div className="mcp-rail-head">
-                      <span>Latest Output</span>
-                      <button type="button" className="text-btn" onClick={() => setTab("jobs")}>
-                        All Jobs ({jobs.length})
+                      <span>Recent Output</span>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        onClick={() => setTab("jobs")}
+                      >
+                        All Results ({jobs.length})
                       </button>
                     </div>
-                    {jobs.slice(0, 1).map((job) => (
-                      <div key={job.jobId} className="mcp-job-card">
-                        <div className="mcp-job-head">
-                          <strong>
-                            {job.serverName} · {job.toolName}
-                          </strong>
-                          <span className={`mcp-job-badge is-${job.state}`}>{job.state}</span>
-                        </div>
-                        {job.error && <p className="mcp-job-error">{job.error}</p>}
-                        {job.assets.length > 0 && (
-                          <div className="mcp-asset-grid">
-                            {job.assets.map((asset) => (
-                              <div key={asset.path} className="mcp-asset-card">
-                                <AssetPreviewThumb asset={asset} />
-                                <div className="mcp-asset-actions">
-                                  {doc && (
+                    {jobs
+                      .filter((j) => j.serverId === activeServer.id)
+                      .slice(0, 2)
+                      .map((job) => (
+                        <div key={job.jobId} className="mcp-job-card">
+                          <div className="mcp-job-head">
+                            <strong>{job.toolName}</strong>
+                            <span className={`mcp-job-badge is-${job.state}`}>
+                              {job.state === "running"
+                                ? "Running…"
+                                : job.state === "completed"
+                                ? `${job.assets.length} image${
+                                    job.assets.length === 1 ? "" : "s"
+                                  }`
+                                : job.state}
+                            </span>
+                          </div>
+                          {job.error && <p className="mcp-job-error">{job.error}</p>}
+                          {job.assets.length > 0 && (
+                            <div className="mcp-asset-grid">
+                              {job.assets.map((asset) => (
+                                <div key={asset.path} className="mcp-asset-card">
+                                  <AssetPreviewThumb asset={asset} />
+                                  <div className="mcp-asset-actions">
+                                    {doc && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-xs"
+                                        onClick={() => {
+                                          onInsertAssetAsLayer(
+                                            job,
+                                            asset,
+                                            Boolean(job.capturedRegion?.maskPath)
+                                          );
+                                          onClose();
+                                        }}
+                                      >
+                                        <Stack size={11} style={{ marginRight: 3 }} />
+                                        {job.capturedRegion?.maskPath
+                                          ? "Insert Masked"
+                                          : "Insert Layer"}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      className="btn btn-primary btn-xs"
+                                      className="btn btn-secondary btn-xs"
                                       onClick={() => {
-                                        onInsertAssetAsLayer(
-                                          job,
-                                          asset,
-                                          Boolean(job.capturedRegion?.maskPath)
-                                        );
+                                        onOpenAssetAsDocument(asset);
                                         onClose();
                                       }}
                                     >
-                                      <Stack size={11} style={{ marginRight: 3 }} />
-                                      {job.capturedRegion?.maskPath
-                                        ? "Insert Masked"
-                                        : "Insert Layer"}
+                                      <FolderOpen size={11} style={{ marginRight: 3 }} />
+                                      New Doc
                                     </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary btn-xs"
-                                    onClick={() => {
-                                      onOpenAssetAsDocument(asset);
-                                      onClose();
-                                    }}
-                                  >
-                                    <FolderOpen size={11} style={{ marginRight: 3 }} />
-                                    New Doc
-                                  </button>
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        {job.textOutput && job.assets.length === 0 && (
-                          <pre className="diag-pre">{job.textOutput}</pre>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="mcp-empty-stage">
-                <Sparkle size={28} weight="duotone" aria-hidden="true" />
-                <h3>Plug in any AI Creative MCP</h3>
-                <p>
-                  Connect <strong>Magnific</strong>, <strong>Hedra</strong>,{" "}
-                  <strong>Higgsfield</strong>, <strong>Scenario</strong>,{" "}
-                  <strong>Fal.ai</strong>, <strong>Replicate</strong>, or any custom
-                  stdio / HTTP MCP server. AIMP discovers its tools automatically and
-                  lets you pipe your canvas, active layer, or selection mask right in.
-                </p>
-                <div className="btn-group">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => setTab("servers")}
-                  >
-                    <Lightning size={13} weight="fill" style={{ marginRight: 5 }} />
-                    Browse Presets &amp; Connect
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => {
-                      setTab("servers");
-                      setShowJsonPaste(true);
-                    }}
-                  >
-                    <Code size={13} style={{ marginRight: 5 }} />
-                    Paste mcpServers JSON
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: SERVERS, QUICK-ADD PRESETS & PASTE mcpServers JSON */}
-      {tab === "servers" && (
-        <div className="mcp-servers-pane scroller">
-          <div className="mcp-servers-toolbar">
-            <div className="btn-group">
-              <button
-                type="button"
-                className={`btn ${showJsonPaste ? "btn-primary" : "btn-secondary"}`}
-                onClick={() => {
-                  setShowJsonPaste((v) => !v);
-                  setEditingServer(null);
-                }}
-              >
-                <Code size={13} style={{ marginRight: 5 }} />
-                Paste mcpServers JSON
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() =>
-                  startFromTemplate({
-                    id: `custom-${Date.now().toString().slice(-4)}`,
-                    name: "Custom MCP Server",
-                    providerHint: "custom",
-                    tagline: "",
-                    transport: "http",
-                    url: "https://",
-                    command: "",
-                    args: [],
-                    headerKey: "Authorization",
-                    headerPrefix: "Bearer ",
-                    placeholderKey: "",
-                    accent: "#5ea3ff",
-                  })
-                }
-              >
-                <Plus size={13} weight="bold" style={{ marginRight: 4 }} />
-                Custom Server
-              </button>
-            </div>
-            {onOpenLocalComfy && (
-              <button
-                type="button"
-                className="text-btn"
-                onClick={() => {
-                  onClose();
-                  onOpenLocalComfy();
-                }}
-              >
-                Direct ComfyUI Local Bridge →
-              </button>
-            )}
-          </div>
-
-          {showJsonPaste && (
-            <div className="mcp-paste-box">
-              <div className="mcp-rail-head">
-                <span>Paste standard Claude Desktop / Cursor / Vendor MCP JSON</span>
-                <button
-                  type="button"
-                  className="text-btn"
-                  onClick={() => setJsonPasteDraft(JSON_PASTE_PLACEHOLDER)}
-                >
-                  Insert Example
-                </button>
-              </div>
-              <textarea
-                className="text-area-input mcp-json-editor tabular"
-                rows={7}
-                placeholder={JSON_PASTE_PLACEHOLDER}
-                value={jsonPasteDraft}
-                onChange={(e) => setJsonPasteDraft(e.target.value)}
-              />
-              <div className="btn-group" style={{ justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setShowJsonPaste(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!jsonPasteDraft.trim()}
-                  onClick={() => void handleImportJson()}
-                >
-                  Import MCP Servers
-                </button>
-              </div>
-            </div>
-          )}
-
-          {editingServer && (
-            <div className="mcp-editor-box">
-              <div className="mcp-rail-head">
-                <strong>Configure {editingServer.name || "MCP Server"}</strong>
-                <div className="segmented-mini">
-                  <button
-                    type="button"
-                    className={editingServer.transport === "http" ? "is-active" : ""}
-                    onClick={() =>
-                      setEditingServer((s) => (s ? { ...s, transport: "http" } : s))
-                    }
-                  >
-                    Streamable HTTP / SSE
-                  </button>
-                  <button
-                    type="button"
-                    className={editingServer.transport === "stdio" ? "is-active" : ""}
-                    onClick={() =>
-                      setEditingServer((s) => (s ? { ...s, transport: "stdio" } : s))
-                    }
-                  >
-                    Local stdio (npx / uvx)
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-grid">
-                <label className="field-label">Display Name</label>
-                <input
-                  type="text"
-                  className="text-input"
-                  value={editingServer.name}
-                  onChange={(e) =>
-                    setEditingServer((s) => (s ? { ...s, name: e.target.value } : s))
-                  }
-                />
-
-                {editingServer.transport === "http" ? (
-                  <>
-                    <label className="field-label">Endpoint URL</label>
-                    <input
-                      type="text"
-                      className="text-input"
-                      placeholder="https://mcp.provider.com/mcp"
-                      value={editingServer.url}
-                      onChange={(e) =>
-                        setEditingServer((s) => (s ? { ...s, url: e.target.value } : s))
-                      }
-                    />
-                    <label className="field-label">HTTP Headers</label>
-                    <textarea
-                      className="text-area-input tabular"
-                      rows={3}
-                      placeholder={"Authorization=Bearer YOUR_API_KEY\nx-api-key=YOUR_KEY"}
-                      value={kvPairsDraft}
-                      onChange={(e) => setKvPairsDraft(e.target.value)}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <label className="field-label">Command</label>
-                    <input
-                      type="text"
-                      className="text-input tabular"
-                      placeholder="npx, uvx, python3, or /path/to/binary"
-                      value={editingServer.command}
-                      onChange={(e) =>
-                        setEditingServer((s) => (s ? { ...s, command: e.target.value } : s))
-                      }
-                    />
-                    <label className="field-label">Arguments</label>
-                    <input
-                      type="text"
-                      className="text-input tabular"
-                      placeholder="-y @vendor/mcp-server"
-                      value={argsDraft}
-                      onChange={(e) => setArgsDraft(e.target.value)}
-                    />
-                    <label className="field-label">Env Variables</label>
-                    <textarea
-                      className="text-area-input tabular"
-                      rows={3}
-                      placeholder={"HEDRA_API_KEY=sk-...\nFAL_KEY=..."}
-                      value={kvPairsDraft}
-                      onChange={(e) => setKvPairsDraft(e.target.value)}
-                    />
-                  </>
-                )}
-
-                <label className="field-label">Timeout (sec)</label>
-                <StudioSlider
-                  label="Generation Timeout"
-                  min={15}
-                  max={360}
-                  step={5}
-                  unit="s"
-                  compact
-                  value={editingServer.timeoutSeconds}
-                  onChange={(v) =>
-                    setEditingServer((s) =>
-                      s ? { ...s, timeoutSeconds: Math.round(v) } : s
-                    )
-                  }
-                />
-              </div>
-
-              <div className="btn-group" style={{ justifyContent: "flex-end", marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setEditingServer(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => void handleSaveServer(false)}
-                >
-                  Save Only
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleSaveServer(true)}
-                >
-                  <PlugsConnected size={13} style={{ marginRight: 5 }} />
-                  Save &amp; Discover Tools
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Configured Servers List */}
-          {servers.length > 0 && (
-            <div className="mcp-section-block">
-              <div className="mcp-rail-head">
-                <span>Configured MCP Servers ({servers.length})</span>
-              </div>
-              <div className="mcp-configured-list">
-                {servers.map((srv) => (
-                  <div key={srv.id} className="mcp-configured-row">
-                    <div className="mcp-configured-meta">
-                      <div className="mcp-tool-title-row">
-                        <strong>{srv.name}</strong>
-                        <span className="mcp-transport-badge">
-                          {srv.transport === "stdio" ? (
-                            <>
-                              <TerminalWindow size={10} /> stdio
-                            </>
-                          ) : (
-                            <>
-                              <LinkSimple size={10} /> HTTP
-                            </>
+                              ))}
+                            </div>
                           )}
-                        </span>
-                        <span className="meta-dim tabular">
-                          {srv.cachedTools.length} tool{srv.cachedTools.length === 1 ? "" : "s"}
-                        </span>
-                      </div>
-                      <span className="meta-dim truncate">
-                        {srv.transport === "stdio"
-                          ? `${srv.command} ${srv.args.join(" ")}`
-                          : srv.url}
-                      </span>
-                      {srv.lastError && (
-                        <span className="mcp-err-inline">{srv.lastError}</span>
-                      )}
-                    </div>
-                    <div className="btn-group">
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-xs"
-                        disabled={connectingId === srv.id}
-                        onClick={() => void handleConnect(srv.id)}
-                      >
-                        {connectingId === srv.id ? "Connecting…" : "Connect"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-xs"
-                        onClick={() => openEditorForServer(srv)}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn mini-btn"
-                        aria-label={`Delete ${srv.name}`}
-                        onClick={() => void handleDelete(srv.id)}
-                      >
-                        <Trash size={12} />
-                      </button>
-                    </div>
+                          {job.textOutput && job.assets.length === 0 && (
+                            <pre className="diag-pre">{job.textOutput}</pre>
+                          )}
+                        </div>
+                      ))}
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                )}
 
-          {/* Quick-Add Creative Provider Presets */}
-          <div className="mcp-section-block">
-            <div className="mcp-rail-head">
-              <span>Quick-Add Creative AI Providers</span>
-              <span className="meta-dim">Pre-configured templates — just add your key or URL</span>
-            </div>
-            <div className="mcp-preset-grid">
-              {PROVIDER_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  className="mcp-preset-card"
-                  onClick={() => startFromTemplate(tpl)}
-                >
-                  <div className="mcp-preset-head">
-                    <span
-                      className="mcp-preset-dot"
-                      style={{ backgroundColor: tpl.accent }}
-                    />
-                    <strong>{tpl.name}</strong>
-                    <span className="mcp-transport-badge">{tpl.transport}</span>
+                {/* Sticky Frosted Run Footer */}
+                <div className="mcp-run-footer">
+                  <div className="meta-dim">
+                    {doc
+                      ? `Target: ${doc.name} (${doc.width}×${doc.height})`
+                      : "No open canvas — results open as a new document"}
                   </div>
-                  <span className="mcp-preset-desc">{tpl.tagline}</span>
-                </button>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary mcp-run-btn"
+                    disabled={submitting}
+                    onClick={() => void handleRunTool()}
+                  >
+                    <Play size={13} weight="fill" aria-hidden="true" />
+                    <span>
+                      {submitting
+                        ? "Launching…"
+                        : `Run ${activeTool.title || activeTool.name}`}
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1660,8 +2601,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               <Stack size={26} weight="duotone" aria-hidden="true" />
               <h3>No generations yet</h3>
               <p>
-                Run any tool from a connected MCP server — results appear here so you
-                can compare and insert them non-destructively onto a new layer or document.
+                Run any tool from a connected MCP studio — results appear here so you can
+                compare and insert them non-destructively onto a new layer or document.
               </p>
             </div>
           ) : (
@@ -1687,14 +2628,18 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         onClick={() => {
                           if (isTauri) {
                             void discardMcpJob(job.jobId)
-                              .then(() => setJobs((prev) => prev.filter((j) => j.jobId !== job.jobId)))
+                              .then(() =>
+                                setJobs((prev) =>
+                                  prev.filter((j) => j.jobId !== job.jobId)
+                                )
+                              )
                               .catch(() => {});
                           } else {
                             setJobs((prev) => prev.filter((j) => j.jobId !== job.jobId));
                           }
                         }}
                       >
-                        <Trash size={12} />
+                        <Trash size={12} aria-hidden="true" />
                       </button>
                     </div>
                   </div>

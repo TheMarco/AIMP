@@ -935,6 +935,16 @@ export interface McpToolSpec {
   inputSchema: Record<string, unknown>;
 }
 
+export interface McpOAuthState {
+  accessToken?: string | null;
+  refreshToken?: string | null;
+  expiresAtMs?: number | null;
+  tokenEndpoint?: string | null;
+  clientId?: string | null;
+  clientSecret?: string | null;
+  scope?: string | null;
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -946,6 +956,7 @@ export interface McpServerConfig {
   env: Record<string, string>;
   url: string;
   headers: Record<string, string>;
+  oauth?: McpOAuthState | null;
   timeoutSeconds: number;
   cachedTools: McpToolSpec[];
   lastConnectedMs?: number | null;
@@ -959,6 +970,42 @@ export interface McpConnectResult {
   serverInfo: string;
   tools: McpToolSpec[];
   error?: string | null;
+  authRequired?: boolean;
+  oauthSupported?: boolean;
+  authHint?: string | null;
+}
+
+export interface McpOAuthSession {
+  sessionId: string;
+  serverId: string;
+  serverName: string;
+  state:
+    | "discovering"
+    | "waiting_for_browser"
+    | "exchanging"
+    | "completed"
+    | "failed"
+    | "canceled";
+  authorizeUrl?: string | null;
+  statusMessage: string;
+  error?: string | null;
+  connectResult?: McpConnectResult | null;
+}
+
+export interface DiscoveredLocalMcp {
+  sourceApp: string;
+  configPath: string;
+  serverId: string;
+  name: string;
+  providerHint: string;
+  transport: McpTransport | string;
+  endpointPreview: string;
+  alreadyConfigured: boolean;
+}
+
+export interface LocalMcpImportPick {
+  configPath: string;
+  serverId: string;
 }
 
 export type McpCanvasSource =
@@ -1070,4 +1117,38 @@ export async function discardMcpJob(jobId: string): Promise<void> {
 export async function readMcpAsset(path: string): Promise<Uint8Array> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("mcp_read_asset", { path });
   return raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+}
+
+export async function startMcpOAuth(serverId: string): Promise<McpOAuthSession> {
+  return invoke<McpOAuthSession>("mcp_start_oauth", { serverId });
+}
+
+export async function getMcpOAuthStatus(): Promise<McpOAuthSession | null> {
+  return invoke<McpOAuthSession | null>("mcp_oauth_status");
+}
+
+export async function cancelMcpOAuth(): Promise<void> {
+  return invoke<void>("mcp_cancel_oauth");
+}
+
+export async function signOutMcpOAuth(serverId: string): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_sign_out_oauth", { serverId });
+}
+
+export async function scanLocalMcpApps(): Promise<DiscoveredLocalMcp[]> {
+  return invoke<DiscoveredLocalMcp[]>("mcp_scan_local_apps");
+}
+
+export async function importLocalMcpApps(
+  picks: LocalMcpImportPick[]
+): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_import_local_apps", { picks });
+}
+
+export async function quickAddMcpInput(rawInput: string): Promise<McpServerConfig[]> {
+  return invoke<McpServerConfig[]>("mcp_quick_add", { rawInput });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
 }

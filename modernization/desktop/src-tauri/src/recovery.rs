@@ -278,8 +278,8 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     save_manifest_atomic(&root, &manifest)
 }
 
-/// Self-contained FIPS 180-4 SHA-256 (zero external crate additions).
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Self-contained FIPS 180-4 SHA-256 returning 32 raw digest bytes.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -354,9 +354,18 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut digest = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
     }
     out
 }

@@ -1,0 +1,1460 @@
+use crate::mcp::{
+    connect_and_list_tools, detect_provider_hint, extract_header, http_get_raw, http_post_form_raw,
+    http_post_raw, load_mcp_servers, now_ms, parse_mcp_servers_json, title_case, upsert_mcp_server,
+    url_origin, McpConnectResult, McpOAuthState, McpServerConfig,
+};
+use crate::recovery::sha256_bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthMetadata {
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: Option<String>,
+    pub scopes: Option<String>,
+    pub resource: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthSession {
+    pub session_id: String,
+    pub server_id: String,
+    pub server_name: String,
+    /// "discovering" | "waiting_for_browser" | "exchanging" | "completed" | "failed" | "canceled"
+    pub state: String,
+    pub authorize_url: Option<String>,
+    pub status_message: String,
+    pub error: Option<String>,
+    pub connect_result: Option<McpConnectResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredLocalMcp {
+    pub source_app: String,
+    pub config_path: String,
+    pub server_id: String,
+    pub name: String,
+    pub provider_hint: String,
+    pub transport: String,
+    pub endpoint_preview: String,
+    pub already_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMcpImportPick {
+    pub config_path: String,
+    pub server_id: String,
+}
+
+pub struct McpOAuthManager {
+    session: Arc<Mutex<Option<McpOAuthSession>>>,
+    cancel_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl McpOAuthManager {
+    pub fn new() -> Self {
+        Self {
+            session: Arc::new(Mutex::new(None)),
+            cancel_flag: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn current_session(&self) -> Option<McpOAuthSession> {
+        self.session.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(mut g) = self.cancel_flag.lock() {
+            if let Some(flag) = g.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Ok(mut g) = self.session.lock() {
+            if let Some(sess) = g.as_mut() {
+                if sess.state == "discovering" || sess.state == "waiting_for_browser" {
+                    sess.state = "canceled".to_string();
+                    sess.status_message = "Sign-in canceled.".to_string();
+                }
+            }
+        }
+    }
+
+    /// Starts a non-blocking MCP OAuth 2.1 + PKCE browser sign-in flow for `server`.
+    /// When `open_browser` is true, automatically launches the user's default browser.
+    pub fn start_sign_in(
+        &self,
+        config_dir: PathBuf,
+        server: McpServerConfig,
+        open_browser: bool,
+    ) -> Result<McpOAuthSession, String> {
+        if server.transport == "stdio" || server.url.trim().is_empty() {
+            return Err("Browser OAuth sign-in is only available for remote HTTP/SSE MCP servers."
+                .to_string());
+        }
+
+        // Cancel any previous in-flight OAuth wait cleanly
+        self.cancel();
+
+        let session_id = format!("oauth-{}-{}", now_ms(), std::process::id());
+        let initial = McpOAuthSession {
+            session_id: session_id.clone(),
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            state: "discovering".to_string(),
+            authorize_url: None,
+            status_message: format!("Discovering sign-in endpoint for {}…", server.name),
+            error: None,
+            connect_result: None,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.cancel_flag.lock() {
+            *g = Some(Arc::clone(&cancel));
+        }
+        if let Ok(mut g) = self.session.lock() {
+            *g = Some(initial.clone());
+        }
+
+        let sess_arc = Arc::clone(&self.session);
+        let sid_owned = session_id.clone();
+
+        thread::spawn(move || {
+            let outcome = run_oauth_browser_flow(
+                &config_dir,
+                server,
+                open_browser,
+                &cancel,
+                |state, auth_url, msg| {
+                    if let Ok(mut g) = sess_arc.lock() {
+                        if let Some(cur) = g.as_mut() {
+                            if cur.session_id == sid_owned {
+                                cur.state = state.to_string();
+                                if let Some(u) = auth_url {
+                                    cur.authorize_url = Some(u);
+                                }
+                                cur.status_message = msg;
+                            }
+                        }
+                    }
+                },
+            );
+
+            if let Ok(mut g) = sess_arc.lock() {
+                if let Some(cur) = g.as_mut() {
+                    if cur.session_id == sid_owned {
+                        match outcome {
+                            Ok(conn) => {
+                                cur.state = "completed".to_string();
+                                cur.status_message = if conn.ok {
+                                    format!(
+                                        "Signed in to {} — {} tool{} ready.",
+                                        cur.server_name,
+                                        conn.tools.len(),
+                                        if conn.tools.len() == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    conn.error
+                                        .clone()
+                                        .unwrap_or_else(|| "Signed in, but tool discovery failed.".to_string())
+                                };
+                                cur.error = if conn.ok { None } else { conn.error.clone() };
+                                cur.connect_result = Some(conn);
+                            }
+                            Err(err) => {
+                                if cancel.load(Ordering::SeqCst) {
+                                    cur.state = "canceled".to_string();
+                                    cur.status_message = "Sign-in canceled.".to_string();
+                                } else {
+                                    cur.state = "failed".to_string();
+                                    cur.status_message = err.clone();
+                                    cur.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(initial)
+    }
+}
+
+/// Discovers OAuth 2.1 authorization server metadata via RFC 9728 + RFC 8414 + OIDC fallback.
+pub fn discover_oauth_metadata(
+    server_url: &str,
+    www_authenticate: Option<&str>,
+) -> Result<OAuthMetadata, String> {
+    let url = server_url.trim();
+    let origin = url_origin(url)
+        .ok_or_else(|| "Invalid MCP server URL for OAuth discovery".to_string())?;
+    let empty_hdrs = HashMap::new();
+
+    // 1. Try RFC 9728 Protected Resource Metadata
+    let mut prm_candidates: Vec<String> = Vec::new();
+    if let Some(wa) = www_authenticate {
+        if let Some(rm) = extract_www_auth_param(wa, "resource_metadata") {
+            prm_candidates.push(rm);
+        }
+    }
+    let path_part = &url[origin.len()..];
+    let clean_path = path_part.split('?').next().unwrap_or("").trim_end_matches('/');
+    if !clean_path.is_empty() && clean_path != "/" {
+        prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource{clean_path}"));
+    }
+    prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+
+    let mut auth_server_bases: Vec<String> = Vec::new();
+    let mut resource_uri: Option<String> = None;
+    let mut prm_scopes: Option<String> = None;
+
+    for cand in &prm_candidates {
+        if let Ok((status, _, body)) = http_get_raw(cand, &empty_hdrs, 10) {
+            if (200..300).contains(&status) {
+                if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                    if let Some(res) = val.get("resource").and_then(Value::as_str) {
+                        resource_uri = Some(res.to_string());
+                    }
+                    if let Some(arr) = val.get("scopes_supported").and_then(Value::as_array) {
+                        let s: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                        if !s.is_empty() {
+                            prm_scopes = Some(s.join(" "));
+                        }
+                    }
+                    if let Some(arr) = val.get("authorization_servers").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(base) = item.as_str() {
+                                auth_server_bases.push(base.trim_end_matches('/').to_string());
+                            }
+                        }
+                    }
+                    if !auth_server_bases.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if auth_server_bases.is_empty() {
+        auth_server_bases.push(origin.clone());
+    }
+
+    // 2. Try RFC 8414 OAuth Authorization Server Metadata (+ OIDC fallback)
+    for base in &auth_server_bases {
+        let mut as_urls: Vec<String> = Vec::new();
+        if let Some(base_origin) = url_origin(base) {
+            let base_path = base[base_origin.len()..].trim_end_matches('/');
+            if !base_path.is_empty() && base_path != "/" {
+                as_urls.push(format!(
+                    "{base_origin}/.well-known/oauth-authorization-server{base_path}"
+                ));
+                as_urls.push(format!(
+                    "{base_origin}/.well-known/openid-configuration{base_path}"
+                ));
+                as_urls.push(format!("{base}/.well-known/openid-configuration"));
+            }
+        }
+        as_urls.push(format!("{base}/.well-known/oauth-authorization-server"));
+        as_urls.push(format!("{base}/.well-known/openid-configuration"));
+
+        for as_url in as_urls {
+            if let Ok((status, _, body)) = http_get_raw(&as_url, &empty_hdrs, 10) {
+                if (200..300).contains(&status) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        let auth_ep = val
+                            .get("authorization_endpoint")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        let tok_ep = val
+                            .get("token_endpoint")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        if let (Some(authorization_endpoint), Some(token_endpoint)) =
+                            (auth_ep, tok_ep)
+                        {
+                            let registration_endpoint = val
+                                .get("registration_endpoint")
+                                .and_then(Value::as_str)
+                                .map(|s| s.to_string());
+                            let as_scopes = val
+                                .get("scopes_supported")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                                .filter(|s| !s.is_empty());
+                            return Ok(OAuthMetadata {
+                                authorization_endpoint,
+                                token_endpoint,
+                                registration_endpoint,
+                                scopes: prm_scopes.or(as_scopes),
+                                resource: resource_uri,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err("This MCP server does not advertise browser OAuth discovery — use an API key or custom headers instead.".to_string())
+}
+
+fn run_oauth_browser_flow<F>(
+    config_dir: &Path,
+    mut server: McpServerConfig,
+    open_browser: bool,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<McpConnectResult, String>
+where
+    F: FnMut(&str, Option<String>, String),
+{
+    // 1. Lightweight probe to harvest any WWW-Authenticate header
+    let empty_hdrs = HashMap::new();
+    let probe_wa = if server.url.trim_end_matches('/').ends_with("/sse") {
+        http_get_raw(&server.url, &empty_hdrs, 8)
+            .ok()
+            .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
+    } else {
+        let init_probe = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        http_post_raw(&server.url, &empty_hdrs, None, &init_probe.to_string(), 8)
+            .ok()
+            .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
+    };
+
+    let meta = discover_oauth_metadata(&server.url, probe_wa.as_deref())?;
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Sign-in canceled".to_string());
+    }
+
+    // 2. Bind ephemeral loopback callback server
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Cannot bind local OAuth callback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Cannot inspect callback port: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+    // 3. Dynamic Client Registration (RFC 7591)
+    let mut client_id = server
+        .oauth
+        .as_ref()
+        .and_then(|o| o.client_id.clone())
+        .filter(|s| !s.trim().is_empty());
+    let mut client_secret = server
+        .oauth
+        .as_ref()
+        .and_then(|o| o.client_secret.clone());
+
+    if let Some(reg_ep) = &meta.registration_endpoint {
+        let reg_body = json!({
+            "client_name": "AIMP (AI Image Manipulation Program)",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        });
+        if let Ok((status, _, body)) =
+            http_post_raw(reg_ep, &empty_hdrs, None, &reg_body.to_string(), 15)
+        {
+            if (200..300).contains(&status) {
+                if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                    if let Some(cid) = val.get("client_id").and_then(Value::as_str) {
+                        client_id = Some(cid.to_string());
+                    }
+                    if let Some(csec) = val.get("client_secret").and_then(Value::as_str) {
+                        client_secret = Some(csec.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let final_client_id = client_id.unwrap_or_else(|| "aimp-desktop".to_string());
+
+    // 4. PKCE S256 verifier + challenge + CSRF state
+    let verifier = base64url_encode(&random_bytes(32));
+    let challenge = base64url_encode(&sha256_bytes(verifier.as_bytes()));
+    let state = base64url_encode(&random_bytes(16));
+
+    let sep = if meta.authorization_endpoint.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
+    let mut auth_url = format!(
+        "{}{sep}response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
+        meta.authorization_endpoint,
+        url_encode(&final_client_id),
+        url_encode(&redirect_uri),
+        url_encode(&challenge),
+        url_encode(&state)
+    );
+    if let Some(scope) = &meta.scopes {
+        if !scope.trim().is_empty() {
+            auth_url.push_str("&scope=");
+            auth_url.push_str(&url_encode(scope));
+        }
+    }
+    if let Some(res) = &meta.resource {
+        if !res.trim().is_empty() {
+            auth_url.push_str("&resource=");
+            auth_url.push_str(&url_encode(res));
+        }
+    }
+
+    on_progress(
+        "waiting_for_browser",
+        Some(auth_url.clone()),
+        format!(
+            "Approve {} in your browser — AIMP will connect automatically.",
+            server.name
+        ),
+    );
+
+    if open_browser {
+        open_external_url(&auth_url)?;
+    }
+
+    // 5. Wait for loopback callback (up to 180 seconds, cancelable)
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Cannot configure callback listener: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+
+    let auth_code = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Sign-in canceled".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for browser authorization (3 minutes).".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                if !target.starts_with("/callback") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let params = parse_query_string(query);
+
+                if let Some(err_code) = params.get("error") {
+                    let desc = params
+                        .get("error_description")
+                        .cloned()
+                        .unwrap_or_else(|| err_code.clone());
+                    write_oauth_html_response(&mut stream, false, &server.name, &desc);
+                    return Err(format!("Authorization denied: {desc}"));
+                }
+
+                let got_state = params.get("state").map(String::as_str).unwrap_or("");
+                if got_state != state {
+                    write_oauth_html_response(
+                        &mut stream,
+                        false,
+                        &server.name,
+                        "Security state mismatch — please try again from AIMP.",
+                    );
+                    return Err("OAuth state verification failed.".to_string());
+                }
+
+                let Some(code) = params.get("code").cloned().filter(|c| !c.is_empty()) else {
+                    write_oauth_html_response(
+                        &mut stream,
+                        false,
+                        &server.name,
+                        "No authorization code received.",
+                    );
+                    return Err("OAuth callback missing authorization code.".to_string());
+                };
+
+                write_oauth_html_response(
+                    &mut stream,
+                    true,
+                    &server.name,
+                    "You can close this tab and return to AIMP.",
+                );
+                break code;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(format!("Callback accept error: {e}")),
+        }
+    };
+
+    // 6. Exchange authorization code for Bearer token (+ refresh token)
+    on_progress(
+        "exchanging",
+        None,
+        format!("Completing secure sign-in with {}…", server.name),
+    );
+
+    let mut form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
+        url_encode(&auth_code),
+        url_encode(&redirect_uri),
+        url_encode(&final_client_id),
+        url_encode(&verifier)
+    );
+    if let Some(csec) = &client_secret {
+        if !csec.is_empty() {
+            form.push_str("&client_secret=");
+            form.push_str(&url_encode(csec));
+        }
+    }
+    if let Some(res) = &meta.resource {
+        if !res.trim().is_empty() {
+            form.push_str("&resource=");
+            form.push_str(&url_encode(res));
+        }
+    }
+
+    let (status, _, body) = http_post_form_raw(&meta.token_endpoint, &empty_hdrs, &form, 20)?;
+    if !(200..300).contains(&status) {
+        let preview: String = body.chars().take(260).collect();
+        return Err(format!("Token exchange failed (HTTP {status}): {preview}"));
+    }
+
+    let tok_json: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid token response JSON: {e}"))?;
+    let access_token = tok_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "OAuth token endpoint returned no access_token".to_string())?
+        .to_string();
+    let refresh_token = tok_json
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    let expires_at_ms = tok_json
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .map(|secs| now_ms().saturating_add(secs.saturating_mul(1000)));
+    let scope = tok_json
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .or(meta.scopes);
+
+    server.oauth = Some(McpOAuthState {
+        access_token: Some(access_token),
+        refresh_token,
+        expires_at_ms,
+        token_endpoint: Some(meta.token_endpoint),
+        client_id: Some(final_client_id),
+        client_secret,
+        scope,
+    });
+    server.last_error = None;
+    upsert_mcp_server(config_dir, server.clone())?;
+
+    // 7. Immediately discover all tools!
+    let conn = connect_and_list_tools(config_dir, server);
+    Ok(conn)
+}
+
+/// Refreshes an expired (or forced-refresh) OAuth access token transparently.
+pub fn maybe_refresh_oauth_token(
+    config_dir: &Path,
+    server: &mut McpServerConfig,
+    force: bool,
+) -> bool {
+    let Some(oauth) = server.oauth.clone() else {
+        return false;
+    };
+    let (Some(refresh_tok), Some(tok_ep)) = (oauth.refresh_token.clone(), oauth.token_endpoint.clone()) else {
+        return false;
+    };
+    if !force {
+        let Some(exp) = oauth.expires_at_ms else {
+            return false;
+        };
+        // Refresh 60s before expiry
+        if now_ms().saturating_add(60_000) < exp {
+            return false;
+        }
+    }
+
+    let mut form = format!(
+        "grant_type=refresh_token&refresh_token={}",
+        url_encode(&refresh_tok)
+    );
+    if let Some(cid) = &oauth.client_id {
+        if !cid.is_empty() {
+            form.push_str("&client_id=");
+            form.push_str(&url_encode(cid));
+        }
+    }
+    if let Some(csec) = &oauth.client_secret {
+        if !csec.is_empty() {
+            form.push_str("&client_secret=");
+            form.push_str(&url_encode(csec));
+        }
+    }
+
+    let empty = HashMap::new();
+    let Ok((status, _, body)) = http_post_form_raw(&tok_ep, &empty, &form, 15) else {
+        return false;
+    };
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return false;
+    };
+    let Some(new_access) = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+
+    let new_refresh = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .or(oauth.refresh_token);
+    let new_exp = val
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .map(|s| now_ms().saturating_add(s.saturating_mul(1000)))
+        .or(oauth.expires_at_ms);
+
+    server.oauth = Some(McpOAuthState {
+        access_token: Some(new_access.to_string()),
+        refresh_token: new_refresh,
+        expires_at_ms: new_exp,
+        token_endpoint: Some(tok_ep),
+        client_id: oauth.client_id,
+        client_secret: oauth.client_secret,
+        scope: oauth.scope,
+    });
+    let _ = upsert_mcp_server(config_dir, server.clone());
+    true
+}
+
+pub fn sign_out_oauth(config_dir: &Path, server_id: &str) -> Result<Vec<McpServerConfig>, String> {
+    let mut list = load_mcp_servers(config_dir);
+    if let Some(srv) = list.iter_mut().find(|s| s.id == server_id) {
+        srv.oauth = None;
+        srv.last_error = None;
+        return upsert_mcp_server(config_dir, srv.clone());
+    }
+    Ok(list)
+}
+
+/// Scans well-known local AI desktop apps on macOS for existing MCP configs (zero secrets exposed).
+pub fn scan_local_mcp_apps(config_dir: &Path) -> Vec<DiscoveredLocalMcp> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let home_path = PathBuf::from(&home);
+    let candidates: Vec<(&str, PathBuf)> = vec![
+        (
+            "Antigravity",
+            home_path.join(".gemini/antigravity/mcp_config.json"),
+        ),
+        (
+            "Claude Desktop",
+            home_path.join("Library/Application Support/Claude/claude_desktop_config.json"),
+        ),
+        ("Cursor", home_path.join(".cursor/mcp.json")),
+        (
+            "Windsurf",
+            home_path.join(".codeium/windsurf/mcp_config.json"),
+        ),
+        ("Claude Code", home_path.join(".claude.json")),
+        (
+            "VS Code",
+            home_path.join("Library/Application Support/Code/User/mcp.json"),
+        ),
+    ];
+
+    scan_local_mcp_paths(config_dir, &candidates)
+}
+
+pub(crate) fn scan_local_mcp_paths(
+    config_dir: &Path,
+    candidates: &[(&str, PathBuf)],
+) -> Vec<DiscoveredLocalMcp> {
+    let existing = load_mcp_servers(config_dir);
+    let mut found = Vec::new();
+
+    for (app_name, path) in candidates {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(parsed) = parse_mcp_servers_json(&raw) else {
+            continue;
+        };
+        for srv in parsed {
+            let already_configured = existing.iter().any(|e| {
+                e.id == srv.id
+                    || (!srv.url.is_empty()
+                        && e.url.trim_end_matches('/') == srv.url.trim_end_matches('/'))
+            });
+            let preview = if srv.transport == "stdio" {
+                format!("{} {}", srv.command, srv.args.join(" ")).trim().to_string()
+            } else {
+                srv.url.clone()
+            };
+            found.push(DiscoveredLocalMcp {
+                source_app: (*app_name).to_string(),
+                config_path: path.display().to_string(),
+                server_id: srv.id,
+                name: srv.name,
+                provider_hint: srv.provider_hint,
+                transport: srv.transport,
+                endpoint_preview: preview,
+                already_configured,
+            });
+        }
+    }
+    found
+}
+
+/// Imports selected servers directly from discovered local app config files into AIMP.
+pub fn import_local_mcp_servers(
+    config_dir: &Path,
+    picks: &[LocalMcpImportPick],
+) -> Result<Vec<McpServerConfig>, String> {
+    let mut imported_any = false;
+    for pick in picks {
+        let raw = fs::read_to_string(&pick.config_path)
+            .map_err(|e| format!("Cannot read {}: {e}", pick.config_path))?;
+        let parsed = parse_mcp_servers_json(&raw)?;
+        if let Some(srv) = parsed.into_iter().find(|s| s.id == pick.server_id) {
+            upsert_mcp_server(config_dir, srv)?;
+            imported_any = true;
+        }
+    }
+    if !imported_any && !picks.is_empty() {
+        return Err("Selected MCP server was no longer found in the source config.".to_string());
+    }
+    Ok(load_mcp_servers(config_dir))
+}
+
+/// Universal smart parser: accepts bare `https://...` URL, `claude mcp add ...` CLI snippet,
+/// `npx ...`/`uvx ...` command, or full `mcpServers` JSON!
+pub fn parse_quick_connect_input(raw: &str) -> Result<Vec<McpServerConfig>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste an MCP URL, a command, or mcpServers JSON.".to_string());
+    }
+
+    // 1. JSON snippet
+    if trimmed.starts_with('{') {
+        return parse_mcp_servers_json(trimmed);
+    }
+
+    // 2. `claude mcp add ...` one-liner (commonly copied from provider docs!)
+    if trimmed.starts_with("claude mcp add") {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if let Some(url) = tokens
+            .iter()
+            .find(|t| t.starts_with("https://") || t.starts_with("http://"))
+        {
+            let clean_url = url.trim_matches(|c| c == '"' || c == '\'');
+            let mut explicit_name: Option<String> = None;
+            let mut i = 3;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok == "--transport" || tok == "-t" || tok == "--scope" || tok == "-s" {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') || tok == *url {
+                    i += 1;
+                    continue;
+                }
+                explicit_name = Some(tok.trim_matches(|c| c == '"' || c == '\'').to_string());
+                break;
+            }
+            return Ok(vec![build_url_server(clean_url, explicit_name.as_deref())]);
+        }
+    }
+
+    // 3. Bare URL (`https://mcp.magnific.com`, `https://mcp.hedra.com`, etc.)
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let first_url = trimmed.split_whitespace().next().unwrap_or(trimmed);
+        return Ok(vec![build_url_server(first_url, None)]);
+    }
+
+    // 4. Local stdio command (`npx -y some-mcp`, `uvx ...`, `python3 ...`)
+    let parts: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\'').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("Could not parse MCP input.".to_string());
+    }
+
+    // Unwrap `npx -y mcp-remote https://...`
+    if (parts[0] == "npx" || parts[0].ends_with("/npx"))
+        && parts.iter().any(|a| a == "mcp-remote" || a.starts_with("mcp-remote@"))
+    {
+        if let Some(u) = parts
+            .iter()
+            .find(|a| a.starts_with("https://") || a.starts_with("http://"))
+        {
+            return Ok(vec![build_url_server(u, None)]);
+        }
+    }
+
+    let command = parts[0].clone();
+    let args = parts[1..].to_vec();
+    let pkg_hint = args
+        .iter()
+        .rev()
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| command.clone());
+    let slug = pkg_hint
+        .split('/')
+        .last()
+        .unwrap_or(&pkg_hint)
+        .trim_start_matches('@')
+        .replace("mcp-server-", "")
+        .replace("-mcp-server", "")
+        .replace("-mcp", "");
+    let name = title_case(if slug.is_empty() { "Local MCP" } else { &slug });
+    let lower = trimmed.to_ascii_lowercase();
+
+    Ok(vec![McpServerConfig {
+        id: if slug.is_empty() {
+            format!("mcp-{}", now_ms())
+        } else {
+            slug
+        },
+        name,
+        provider_hint: detect_provider_hint(&lower),
+        transport: "stdio".to_string(),
+        enabled: true,
+        command,
+        args,
+        env: HashMap::new(),
+        url: String::new(),
+        headers: HashMap::new(),
+        oauth: None,
+        timeout_seconds: 120,
+        cached_tools: Vec::new(),
+        last_connected_ms: None,
+        last_server_info: None,
+        last_error: None,
+    }
+    .sanitized()])
+}
+
+fn build_url_server(url: &str, explicit_name: Option<&str>) -> McpServerConfig {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("custom")
+        .split(':')
+        .next()
+        .unwrap_or("custom");
+    let clean_host = host
+        .trim_start_matches("mcp.")
+        .trim_start_matches("api.")
+        .trim_start_matches("www.");
+    let base_slug = clean_host.split('.').next().unwrap_or("custom");
+    let id = explicit_name.unwrap_or(base_slug).to_string();
+    let display = explicit_name
+        .map(title_case)
+        .unwrap_or_else(|| title_case(base_slug));
+    let lower = format!("{id} {url}").to_ascii_lowercase();
+
+    McpServerConfig {
+        id,
+        name: display,
+        provider_hint: detect_provider_hint(&lower),
+        transport: "http".to_string(),
+        enabled: true,
+        command: String::new(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        url: url.to_string(),
+        headers: HashMap::new(),
+        oauth: None,
+        timeout_seconds: 120,
+        cached_tools: Vec::new(),
+        last_connected_ms: None,
+        last_server_info: None,
+        last_error: None,
+    }
+    .sanitized()
+}
+
+/// Safely opens an http/https URL in the user's default browser without shell execution.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs can be opened in the browser.".to_string());
+    }
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return Err("Invalid URL characters.".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
+fn write_oauth_html_response(
+    stream: &mut std::net::TcpStream,
+    ok: bool,
+    server_name: &str,
+    subtitle: &str,
+) {
+    let esc_name = escape_html(server_name);
+    let esc_sub = escape_html(subtitle);
+    let (badge_bg, badge_fg, icon, title) = if ok {
+        (
+            "rgba(16,185,129,0.16)",
+            "#34d399",
+            "✓",
+            format!("Connected to {esc_name}"),
+        )
+    } else {
+        (
+            "rgba(239,68,68,0.16)",
+            "#f87171",
+            "!",
+            format!("Could not connect to {esc_name}"),
+        )
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>AIMP — {title}</title>
+<style>
+  body {{ margin:0; min-height:100vh; display:grid; place-items:center; background:#0d1017;
+          color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif; }}
+  .card {{ max-width:420px; padding:34px 32px; border-radius:20px; text-align:center;
+           background:linear-gradient(180deg,#181c26,#12151e);
+           border:1px solid rgba(255,255,255,0.1); box-shadow:0 28px 80px rgba(0,0,0,0.65); }}
+  .badge {{ width:54px; height:54px; border-radius:16px; margin:0 auto 18px; display:grid;
+            place-items:center; font-size:26px; font-weight:700; background:{badge_bg}; color:{badge_fg}; }}
+  h1 {{ margin:0 0 8px; font-size:20px; font-weight:680; letter-spacing:-0.02em; }}
+  p {{ margin:0; font-size:14px; line-height:1.5; color:#94a3b8; }}
+  .brand {{ margin-top:22px; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:#64748b; }}
+</style></head>
+<body><div class="card">
+  <div class="badge">{icon}</div>
+  <h1>{title}</h1>
+  <p>{esc_sub}</p>
+  <div class="brand">AIMP · AI Image Manipulation Program</div>
+</div></body></html>"#
+    );
+
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn extract_www_auth_param(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let lower = header.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    let rest = &header[idx + needle.len()..];
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        Some(after_quote[..end].to_string())
+    } else {
+        let end = rest.find([',', ' ']).unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    // Fallback deterministic-free mix if /dev/urandom unavailable
+    let mut seed = now_ms() ^ ((std::process::id() as u64) << 32);
+    for b in &mut buf {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (seed >> 24) as u8;
+    }
+    buf
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    crate::mcp::base64_encode(input)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query_string(q: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(url_decode(k), url_decode(v));
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_2_1_pkce_dynamic_registration_and_token_refresh_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_for_srv = base.clone();
+
+        // Shared expected PKCE challenge stored when /authorize is hit
+        let challenge_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let challenge_srv = Arc::clone(&challenge_slot);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+
+        let server_thread = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = vec![0u8; 16384];
+                let n = stream.read(&mut raw).unwrap_or(0);
+                let req = String::from_utf8_lossy(&raw[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if target == "/.well-known/oauth-protected-resource/mcp"
+                    || target == "/.well-known/oauth-protected-resource"
+                {
+                    let payload = json!({
+                        "resource": format!("{base_for_srv}/mcp"),
+                        "authorization_servers": [base_for_srv],
+                        "scopes_supported": ["images:write"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if target == "/.well-known/oauth-authorization-server" {
+                    let payload = json!({
+                        "issuer": base_for_srv,
+                        "authorization_endpoint": format!("{base_for_srv}/authorize"),
+                        "token_endpoint": format!("{base_for_srv}/token"),
+                        "registration_endpoint": format!("{base_for_srv}/register")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && target == "/register" {
+                    let payload = json!({ "client_id": "dyn-client-42" }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "GET" && target.starts_with("/authorize?") {
+                    let q = target.split_once('?').unwrap().1;
+                    let p = parse_query_string(q);
+                    assert_eq!(p.get("client_id").map(String::as_str), Some("dyn-client-42"));
+                    assert_eq!(p.get("code_challenge_method").map(String::as_str), Some("S256"));
+                    *challenge_srv.lock().unwrap() = p.get("code_challenge").cloned();
+                    let redirect = format!(
+                        "{}?code=authcode-999&state={}",
+                        p.get("redirect_uri").unwrap(),
+                        p.get("state").unwrap()
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && target == "/token" {
+                    let p = parse_query_string(body.trim());
+                    let grant = p.get("grant_type").map(String::as_str).unwrap_or("");
+                    let payload = if grant == "authorization_code" {
+                        let verifier = p.get("code_verifier").unwrap();
+                        let computed = base64url_encode(&sha256_bytes(verifier.as_bytes()));
+                        let expected = challenge_srv.lock().unwrap().clone().unwrap();
+                        assert_eq!(computed, expected, "PKCE S256 verifier must match challenge");
+                        json!({
+                            "access_token": "tok-initial-1",
+                            "refresh_token": "ref-1",
+                            "expires_in": 3600
+                        })
+                    } else {
+                        assert_eq!(grant, "refresh_token");
+                        assert_eq!(p.get("refresh_token").map(String::as_str), Some("ref-1"));
+                        json!({
+                            "access_token": "tok-refreshed-2",
+                            "refresh_token": "ref-2",
+                            "expires_in": 3600
+                        })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if target == "/mcp" {
+                    let has_tok1 = req.contains("Bearer tok-initial-1");
+                    let has_tok2 = req.contains("Bearer tok-refreshed-2");
+                    if !has_tok1 && !has_tok2 {
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{base_for_srv}/.well-known/oauth-protected-resource/mcp\"\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    let parsed: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                    let rpc_m = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    if rpc_m == "notifications/initialized" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if rpc_m == "initialize" {
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": "2025-03-26", "serverInfo": { "name": "MockOAuthMCP", "version": "1.0" } }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if rpc_m == "tools/list" {
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [{ "name": "magnific_upscale", "description": "4x Upscale" }] }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("aimp-mcp-oauth-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = build_url_server(&format!("{base}/mcp"), Some("MagnificMock"));
+
+        // 1. First unauthenticated connect must report auth_required + oauth_supported!
+        let unauth = connect_and_list_tools(&tmp, cfg.clone());
+        assert!(!unauth.ok);
+        assert!(unauth.auth_required, "must detect 401 auth required");
+        assert!(unauth.oauth_supported, "must discover OAuth 2.1 metadata");
+
+        // 2. Start OAuth flow without launching real OS browser, then simulate browser redirect
+        let mgr = McpOAuthManager::new();
+        let _ = mgr.start_sign_in(tmp.clone(), unauth.server.clone(), false).unwrap();
+
+        let auth_url = loop {
+            if let Some(s) = mgr.current_session() {
+                if let Some(u) = s.authorize_url {
+                    break u;
+                }
+                assert_ne!(s.state, "failed", "OAuth discovery failed: {:?}", s.error);
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+
+        // Simulate user approving in browser (curl follows 302 redirect to loopback callback!)
+        let (cb_status, _, cb_html) = http_get_raw(&auth_url, &HashMap::new(), 10).unwrap();
+        assert_eq!(cb_status, 200);
+        assert!(cb_html.contains("Connected to"));
+
+        // Wait for background OAuth thread to complete token exchange + tool discovery
+        let done_sess = loop {
+            let s = mgr.current_session().unwrap();
+            if s.state == "completed" || s.state == "failed" {
+                break s;
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(done_sess.state, "completed", "OAuth failed: {:?}", done_sess.error);
+        let conn = done_sess.connect_result.unwrap();
+        assert!(conn.ok);
+        assert_eq!(conn.tools.len(), 1);
+        assert_eq!(conn.tools[0].name, "magnific_upscale");
+
+        // 3. Test transparent refresh_token rotation!
+        let mut srv = conn.server;
+        assert!(maybe_refresh_oauth_token(&tmp, &mut srv, true));
+        assert_eq!(
+            srv.oauth.as_ref().and_then(|o| o.access_token.as_deref()),
+            Some("tok-refreshed-2")
+        );
+
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_sse_mcp_endpoint_discovers_tools() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (sse_tx, sse_rx) = std::sync::mpsc::channel::<String>();
+
+        let server_thread = thread::spawn(move || {
+            // Connection 1: GET /sse stays open streaming events
+            let (mut sse_stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sse_stream.read(&mut buf);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages?sid=abc\n\n";
+            let _ = sse_stream.write_all(hdr.as_bytes());
+            let _ = sse_stream.flush();
+
+            // Forward responses pushed by POST handler onto SSE stream
+            let sse_writer = thread::spawn(move || {
+                while let Ok(msg) = sse_rx.recv() {
+                    let frame = format!("event: message\ndata: {msg}\n\n");
+                    if sse_stream.write_all(frame.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = sse_stream.flush();
+                }
+            });
+
+            // Handle POST /messages?sid=abc for initialize, initialized, tools/list
+            for _ in 0..3 {
+                let Ok((mut post_stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut pbuf = vec![0u8; 8192];
+                let n = post_stream.read(&mut pbuf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&pbuf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = val.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let _ = post_stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                if method == "initialize" {
+                    let _ = sse_tx.send(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"ReplicateMockSSE","version":"1.0"}}})
+                            .to_string(),
+                    );
+                } else if method == "tools/list" {
+                    let _ = sse_tx.send(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"flux_pro","description":"Run Flux Pro"}]}})
+                            .to_string(),
+                    );
+                }
+            }
+            drop(sse_tx);
+            let _ = sse_writer.join();
+        });
+
+        let tmp = std::env::temp_dir().join(format!("aimp-mcp-sse-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = build_url_server(&format!("http://{addr}/sse"), Some("ReplicateMock"));
+        let conn = connect_and_list_tools(&tmp, cfg);
+        assert!(conn.ok, "legacy SSE failed: {:?}", conn.error);
+        assert_eq!(conn.tools.len(), 1);
+        assert_eq!(conn.tools[0].name, "flux_pro");
+
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_app_scanner_and_quick_connect_parser() {
+        let tmp = std::env::temp_dir().join(format!("aimp-mcp-scan-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let claude_cfg = tmp.join("claude_desktop_config.json");
+        fs::write(
+            &claude_cfg,
+            r#"{
+              "mcpServers": {
+                "magnific": {
+                  "command": "npx",
+                  "args": ["-y", "mcp-remote", "https://mcp.magnific.com"]
+                },
+                "hedra": {
+                  "url": "https://mcp.hedra.com",
+                  "headers": { "Authorization": "Bearer super-secret-do-not-leak" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let discovered = scan_local_mcp_paths(&tmp, &[("Claude Desktop", claude_cfg.clone())]);
+        assert_eq!(discovered.len(), 2);
+        let mag = discovered.iter().find(|d| d.server_id == "magnific").unwrap();
+        // Verify mcp-remote was unwrapped cleanly into native HTTP!
+        assert_eq!(mag.transport, "http");
+        assert_eq!(mag.endpoint_preview, "https://mcp.magnific.com");
+        // Verify no secret leaked into preview JSON!
+        let serialized = serde_json::to_string(&discovered).unwrap();
+        assert!(!serialized.contains("super-secret-do-not-leak"));
+
+        // Verify `claude mcp add` one-liner parsing!
+        let parsed = parse_quick_connect_input(
+            "claude mcp add --transport http --scope user fal https://mcp.fal.ai/mcp-relay",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "fal");
+        assert_eq!(parsed[0].url, "https://mcp.fal.ai/mcp-relay");
+        assert_eq!(parsed[0].provider_hint, "fal");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

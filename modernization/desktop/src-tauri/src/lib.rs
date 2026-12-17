@@ -1,6 +1,7 @@
 mod assist;
 mod automation;
 mod mcp;
+mod mcp_auth;
 mod prefs;
 mod recipes;
 mod recovery;
@@ -17,6 +18,11 @@ use mcp::{
     base64_encode, connect_and_list_tools, delete_mcp_server, load_mcp_servers,
     parse_mcp_servers_json, upsert_mcp_server, McpCapturedRegion, McpConnectResult, McpManager,
     McpRunJob, McpServerConfig,
+};
+use mcp_auth::{
+    import_local_mcp_servers, open_external_url as open_url_in_browser, parse_quick_connect_input,
+    scan_local_mcp_apps, sign_out_oauth, DiscoveredLocalMcp, LocalMcpImportPick, McpOAuthManager,
+    McpOAuthSession,
 };
 use prefs::{
     evaluate_startup_safe_mode, load_prefs, mark_startup_healthy_on_disk,
@@ -42,6 +48,7 @@ struct AppState {
     worker: Mutex<WorkerHost>,
     assist: AssistJobManager,
     mcp: McpManager,
+    mcp_oauth: McpOAuthManager,
     batch: BatchCoordinator,
     safe_mode: Mutex<Option<SafeModeStatus>>,
 }
@@ -576,6 +583,70 @@ fn mcp_read_asset(app: AppHandle, path: String) -> Result<Response, String> {
     }
     let bytes = std::fs::read(&canon_file).map_err(|e| format!("Cannot read MCP asset: {e}"))?;
     Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+fn mcp_start_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<McpOAuthSession, String> {
+    let config_dir = resolve_config_dir(&app);
+    let server = load_mcp_servers(&config_dir)
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+    state.mcp_oauth.start_sign_in(config_dir, server, true)
+}
+
+#[tauri::command]
+fn mcp_oauth_status(state: State<'_, AppState>) -> Option<McpOAuthSession> {
+    state.mcp_oauth.current_session()
+}
+
+#[tauri::command]
+fn mcp_cancel_oauth(state: State<'_, AppState>) {
+    state.mcp_oauth.cancel();
+}
+
+#[tauri::command]
+fn mcp_sign_out_oauth(
+    app: AppHandle,
+    server_id: String,
+) -> Result<Vec<McpServerConfig>, String> {
+    let config_dir = resolve_config_dir(&app);
+    sign_out_oauth(&config_dir, &server_id)
+}
+
+#[tauri::command]
+fn mcp_scan_local_apps(app: AppHandle) -> Vec<DiscoveredLocalMcp> {
+    let config_dir = resolve_config_dir(&app);
+    scan_local_mcp_apps(&config_dir)
+}
+
+#[tauri::command]
+fn mcp_import_local_apps(
+    app: AppHandle,
+    picks: Vec<LocalMcpImportPick>,
+) -> Result<Vec<McpServerConfig>, String> {
+    let config_dir = resolve_config_dir(&app);
+    import_local_mcp_servers(&config_dir, &picks)
+}
+
+#[tauri::command]
+fn mcp_quick_add(app: AppHandle, raw_input: String) -> Result<Vec<McpServerConfig>, String> {
+    let config_dir = resolve_config_dir(&app);
+    let parsed = parse_quick_connect_input(&raw_input)?;
+    let mut updated = Vec::new();
+    for srv in parsed {
+        updated = upsert_mcp_server(&config_dir, srv)?;
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    open_url_in_browser(&url)
 }
 
 struct BatchRunGuard<'a>(&'a BatchCoordinator);
@@ -1194,6 +1265,7 @@ pub fn run() {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
+            mcp_oauth: McpOAuthManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
         })
@@ -1224,6 +1296,14 @@ pub fn run() {
             mcp_list_jobs,
             mcp_discard_job,
             mcp_read_asset,
+            mcp_start_oauth,
+            mcp_oauth_status,
+            mcp_cancel_oauth,
+            mcp_sign_out_oauth,
+            mcp_scan_local_apps,
+            mcp_import_local_apps,
+            mcp_quick_add,
+            open_external_url,
             automation_plan_batch,
             automation_run_batch,
             automation_cancel_batch,
@@ -2034,6 +2114,7 @@ mod m3_recovery_rehearsal {
             worker: Mutex::new(WorkerHost::new()),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
+            mcp_oauth: McpOAuthManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
         };

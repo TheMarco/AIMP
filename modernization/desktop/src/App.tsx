@@ -212,15 +212,16 @@ interface EffectPreviewState {
 
 const BROWSER_PREVIEW_MCP_SERVERS: McpServerConfig[] = [
   {
-    id: "demo-magnific",
-    name: "Magnific / Freepik",
+    id: "magnific",
+    name: "Magnific",
     providerHint: "magnific",
     transport: "http",
-    url: "https://api.freepik.com/mcp",
+    url: "https://mcp.magnific.com",
     command: "",
     args: [],
-    headers: { "x-freepik-api-key": "FPSX-demo" },
+    headers: {},
     env: {},
+    oauth: { accessToken: "demo-oauth-token" },
     enabled: true,
     timeoutSeconds: 180,
     cachedTools: [
@@ -288,15 +289,16 @@ const BROWSER_PREVIEW_MCP_SERVERS: McpServerConfig[] = [
     lastConnectedMs: Date.now() - 120000,
   },
   {
-    id: "demo-hedra",
-    name: "Hedra Studio",
+    id: "hedra",
+    name: "Hedra",
     providerHint: "hedra",
-    transport: "stdio",
-    url: "",
-    command: "npx",
-    args: ["-y", "hedra-mcp-server"],
+    transport: "http",
+    url: "https://mcp.hedra.com",
+    command: "",
+    args: [],
     headers: {},
-    env: { HEDRA_API_KEY: "sk-hedra-demo" },
+    env: {},
+    oauth: { accessToken: "demo-oauth-token" },
     enabled: true,
     timeoutSeconds: 180,
     cachedTools: [
@@ -318,15 +320,16 @@ const BROWSER_PREVIEW_MCP_SERVERS: McpServerConfig[] = [
     lastConnectedMs: Date.now() - 240000,
   },
   {
-    id: "demo-higgsfield",
+    id: "higgsfield",
     name: "Higgsfield",
     providerHint: "higgsfield",
     transport: "http",
     url: "https://mcp.higgsfield.ai/mcp",
     command: "",
     args: [],
-    headers: { Authorization: "Bearer hf_demo" },
+    headers: {},
     env: {},
+    oauth: { accessToken: "demo-oauth-token" },
     enabled: true,
     timeoutSeconds: 180,
     cachedTools: [
@@ -6057,7 +6060,7 @@ export const App: React.FC = () => {
                   setMcpInitialTarget(null);
                   setMcpOpen(true);
                 }}
-                mcpServerCount={mcpServers.length}
+                mcpServerCount={mcpServers.filter((s) => s.cachedTools.length > 0).length}
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
                 onOpenAbout={() => setAboutOpen(true)}
               />
@@ -6280,8 +6283,10 @@ export const App: React.FC = () => {
                 >
                   <Sparkle size={14} weight="duotone" aria-hidden="true" />
                   <span>AI / MCP</span>
-                  {mcpServers.length > 0 && (
-                    <span className="mcp-count tabular">{mcpServers.length}</span>
+                  {mcpServers.filter((s) => s.cachedTools.length > 0).length > 0 && (
+                    <span className="mcp-count tabular">
+                      {mcpServers.filter((s) => s.cachedTools.length > 0).length}
+                    </span>
                   )}
                 </button>
 
