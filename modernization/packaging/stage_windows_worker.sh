@@ -122,7 +122,7 @@ clean_env = {
     "FONTCONFIG_PATH": fc_path,
 }
 proc = subprocess.Popen([worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env)
-payload = json.dumps({"v": 1, "id": "smoke-win-1", "cmd": "session.ping", "args": {}}).encode("utf-8")
+payload = json.dumps({"protocol": 1, "requestId": "smoke-win-1", "session": "smoke", "command": "session.ping", "arguments": {}}).encode("utf-8")
 proc.stdin.write(struct.pack("<II", len(payload), 0) + payload)
 proc.stdin.flush()
 hdr = proc.stdout.read(8)
