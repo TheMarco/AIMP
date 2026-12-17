@@ -67,13 +67,13 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
     <dialog
       ref={dialogRef}
       className="native-dialog about-dialog"
-      aria-labelledby="about-aimp-title"
+      aria-labelledby="about-neuralchroma-title"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
     >
-      {/* Full-Bleed Cinema Optics Hero Artwork Banner */}
+      {/* Full-Bleed AI-Age Photonics Splash Artwork Banner */}
       <div className="about-hero">
         <img
           src={aboutHeroUrl}
@@ -86,40 +86,57 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
         <button
           type="button"
           className="about-close-btn"
-          aria-label="Close About AIMP"
+          aria-label="Close About NeuralChroma"
           onClick={onClose}
         >
           <X size={14} weight="bold" aria-hidden="true" />
         </button>
 
+        <div className="about-hero-top">
+          <span className="about-ai-kicker">
+            <Sparkle size={11} weight="fill" aria-hidden="true" />
+            <span>Image Studio for the AI Age</span>
+          </span>
+        </div>
+
         <div className="about-hero-content">
           <img
             src={appIconUrl}
-            alt="AIMP application icon"
+            alt="NeuralChroma application icon"
             className="about-app-icon"
-            width={68}
-            height={68}
+            width={72}
+            height={72}
           />
           <div className="about-hero-copy">
             <div className="about-title-row">
-              <h2 id="about-aimp-title" className="about-title">
-                AIMP
+              <h2 id="about-neuralchroma-title" className="about-title">
+                NeuralChroma
               </h2>
-              <span className="about-ver-pill tabular">v1.0.1</span>
+              <span className="about-ver-pill tabular">v1.1.0</span>
               <span className="about-gpl-pill">GPL-3.0-or-later</span>
             </div>
-            <p className="about-fullname">AI Image Manipulation Program</p>
+            <p className="about-fullname">The AI-Age Image Studio</p>
             <p className="about-tagline">
-              Built to beat every image editing program in the world — unapologetically AI-first.
+              Optical color science fused with native neural intelligence — built to beat every image editor on Earth.
             </p>
           </div>
+        </div>
+
+        <div className="about-splash-strip" aria-label="Core studio capabilities">
+          <span>WebGL2 32-Bit HDR</span>
+          <span className="about-strip-dot" aria-hidden="true">·</span>
+          <span>2-Way MCP &amp; Vision-LLM</span>
+          <span className="about-strip-dot" aria-hidden="true">·</span>
+          <span>8/16-Bit Layered PSD, PSB &amp; XCF</span>
+          <span className="about-strip-dot" aria-hidden="true">·</span>
+          <span>Zero-GTK Core</span>
         </div>
       </div>
 
       {/* Body & Tabs */}
       <div className="about-body">
         <div className="about-tabs-bar">
-          <div className="segmented-mini" role="tablist" aria-label="About AIMP sections">
+          <div className="segmented-mini" role="tablist" aria-label="About NeuralChroma sections">
             <button
               type="button"
               role="tab"
@@ -178,7 +195,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
             {/* Origin Story & Commit Quote */}
             <div className="about-origin-card">
               <div className="about-origin-head">
-                <span className="about-origin-badge">Why AIMP Exists</span>
+                <span className="about-origin-badge">Why NeuralChroma Exists</span>
                 <a
                   href={GIMP_COMMIT_URL}
                   className="about-commit-link"
@@ -230,8 +247,8 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                   <Stack size={14} weight="fill" aria-hidden="true" />
                   <span>Pro Engine</span>
                 </div>
-                <strong>WebGL2 + XCF / PSD</strong>
-                <span>22+ Live FX · Liquify &amp; 3D Depth · 8/16/32-bit · ICC Proof</span>
+                <strong>WebGL2 + XCF / PSD / PSB</strong>
+                <span>8/16-bit Layered PSD/PSB · 22+ Live FX · 32-bit HDR · CMYK</span>
               </div>
             </div>
           </div>
@@ -265,7 +282,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               >
                 ai-created.com
               </a>
-              ) and AIMP Contributors (AI-first studio shell, zero-GTK worker adapter,
+              ) and NeuralChroma Contributors (AI-first studio shell, zero-GTK worker adapter,
               WebGL2 engine, Universal MCP Studio, Local MCP Server, and Vision-LLM Art
               Director).
               <br />
@@ -277,7 +294,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               This program is free software: you can redistribute it and/or modify it
               under the terms of the <strong>GNU General Public License</strong> as
               published by the Free Software Foundation, either version 3 of the
-              License, or (at your option) any later version. AIMP is an independent
+              License, or (at your option) any later version. NeuralChroma is an independent
               open-source fork and does not imply official endorsement by the GIMP
               project or the GNOME Foundation.
             </p>
@@ -287,7 +304,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               <strong>WITHOUT ANY WARRANTY</strong>; without even the implied warranty
               of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
               General Public License (<code>COPYING</code> bundled inside{" "}
-              <code>AIMP.app/Contents/Resources/COPYING</code>) for full details.
+              <code>NeuralChroma.app/Contents/Resources/COPYING</code>) for full details.
             </p>
 
             <p>

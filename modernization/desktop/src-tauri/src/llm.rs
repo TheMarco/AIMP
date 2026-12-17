@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Multi-provider Multimodal Vision-LLM Engine for AIMP
+// Multi-provider Multimodal Vision-LLM Engine for NeuralChroma
 // Supports OpenAI (and OpenAI-compatible), Anthropic Claude, Google Gemini, and local Ollama / LM Studio.
 // Zero extra Cargo dependencies — uses mcp::http_post_raw (curl --config - over stdin) so API keys never leak to ps.
 
@@ -370,7 +370,7 @@ pub fn extract_json_value(raw: &str) -> Result<Value, String> {
     ))
 }
 
-pub const ART_DIRECTOR_SYSTEM_PROMPT: &str = r##"You are the built-in Multimodal Art Director inside AIMP (AI Image Manipulation Program, powered by GNU GIMP 3.2.8).
+pub const ART_DIRECTOR_SYSTEM_PROMPT: &str = r##"You are the built-in Multimodal Art Director inside NeuralChroma (The AI-Age Image Studio, powered by GNU GIMP 3.2.8).
 You are given a Set-of-Mark annotated preview of the user's open canvas and a compact JSON scene graph with exact layer IDs, bounds, opacity, blend modes, and active filters.
 Return ONLY valid JSON with this exact schema:
 {
@@ -379,7 +379,7 @@ Return ONLY valid JSON with this exact schema:
   "steps": [
     {
       "label": "Human-readable step description",
-      "command": "<valid AIMP command>",
+      "command": "<valid NeuralChroma command>",
       "arguments": { ... }
     }
   ]
@@ -412,7 +412,7 @@ Prefer NON-DESTRUCTIVE edits using exact layer IDs from the scene graph. Valid c
 - vision.autoEnhance: { "layerId": "..." }
 Keep plans focused (1 to 6 crisp, high-impact steps). Never invent nonexistent commands."##;
 
-pub const VISUAL_VERIFY_SYSTEM_PROMPT: &str = r#"You are the Visual Self-Verification Critic inside AIMP.
+pub const VISUAL_VERIFY_SYSTEM_PROMPT: &str = r#"You are the Visual Self-Verification Critic inside NeuralChroma.
 You are shown a side-by-side Before (left) | After (right) composite PNG separated by a cyan line, along with the user's goal and changed-pixel statistics.
 Evaluate whether the edit achieved the user's visual goal cleanly without artifacts, clipping, or unintended damage.
 Return ONLY valid JSON:
@@ -424,9 +424,9 @@ Return ONLY valid JSON:
     { "label": "...", "command": "...", "arguments": { ... } }
   ]
 }
-If satisfied is true, return an empty refinementSteps array []. If false, provide 1-2 targeted corrective AIMP steps."#;
+If satisfied is true, return an empty refinementSteps array []. If false, provide 1-2 targeted corrective NeuralChroma steps."#;
 
-pub const SEMANTIC_GROUNDING_SYSTEM_PROMPT: &str = r#"You are a precise object-grounding Vision model inside AIMP.
+pub const SEMANTIC_GROUNDING_SYSTEM_PROMPT: &str = r#"You are a precise object-grounding Vision model inside NeuralChroma.
 Given an image and a natural-language object description (e.g. "the red coffee mug on the left"), locate the tight bounding box of ONLY that object.
 Return ONLY valid JSON:
 {
@@ -437,7 +437,7 @@ Return ONLY valid JSON:
 }
 Coordinates x, y, width, height MUST be normalized floats in [0.0, 1.0] relative to image width and height, where (0,0) is top-left."#;
 
-pub const AUTO_NAME_LAYERS_SYSTEM_PROMPT: &str = r#"You are a studio layer-organization assistant inside AIMP.
+pub const AUTO_NAME_LAYERS_SYSTEM_PROMPT: &str = r#"You are a studio layer-organization assistant inside NeuralChroma.
 You are given a Set-of-Mark annotated canvas (layers are marked with numbered colored bounding boxes) and the JSON layer list.
 Propose clean, short, human-readable studio layer names (e.g. "Hero Portrait", "Sky Backdrop", "Headline Title", "Warm Vignette", "Soft Shadow").
 Return ONLY valid JSON:
@@ -448,7 +448,7 @@ Return ONLY valid JSON:
 }
 Only include layers whose current name is generic or unclear (like "Layer", "Layer 1", "Pasted Layer", "Background copy", etc.), or rename all if requested."#;
 
-pub const REFERENCE_LOOK_SYSTEM_PROMPT: &str = r#"You are a Senior Colorist inside AIMP.
+pub const REFERENCE_LOOK_SYSTEM_PROMPT: &str = r#"You are a Senior Colorist inside NeuralChroma.
 You are given TWO images:
 - Image 1: The user's CURRENT photo/canvas.
 - Image 2: The TARGET REFERENCE look whose color grading, contrast, warmth, film grain, and mood the user wants to recreate non-destructively.

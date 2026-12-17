@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Native macOS Apple Neural Engine (Vision) + Metal (CoreImage) + Window Capture helper for AIMP.
+// Native macOS Apple Neural Engine (Vision) + Metal (CoreImage) + Window Capture helper for NeuralChroma.
 
 import Foundation
 import CoreGraphics
@@ -10,7 +10,7 @@ import Vision
 import AppKit
 
 func fail(_ msg: String) -> Never {
-    fputs("aimp-macos-helper error: \(msg)\n", stderr)
+    fputs("neuralchroma-macos-helper error: \(msg)\n", stderr)
     exit(1)
 }
 
@@ -516,7 +516,7 @@ func cmdFaceLandmarks(_ inPath: String) {
 
 let args = CommandLine.arguments
 if args.count < 2 {
-    fail("Usage: aimp-macos-helper <lift-subject|select-sky|super-res|auto-enhance|depth-map|capture-windows> ...")
+    fail("Usage: neuralchroma-macos-helper <lift-subject|select-sky|super-res|auto-enhance|depth-map|capture-windows> ...")
 }
 switch args[1] {
 case "lift-subject":

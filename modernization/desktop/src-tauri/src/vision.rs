@@ -37,7 +37,7 @@ pub struct AbrBrushTip {
 }
 
 pub fn find_macos_helper() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("AIMP_MACOS_HELPER") {
+    if let Ok(env_path) = std::env::var("NEURALCHROMA_MACOS_HELPER") {
         let p = PathBuf::from(env_path);
         if p.is_file() {
             return Some(p);
@@ -45,20 +45,20 @@ pub fn find_macos_helper() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let bundled = dir.join("aimp-macos-helper");
+            let bundled = dir.join("neuralchroma-macos-helper");
             if bundled.is_file() {
                 return Some(bundled);
             }
             // Walk up from target/debug or target/release into repo _build-ref/modernization
             for anc in dir.ancestors().take(6) {
-                let dev = anc.join("_build-ref/modernization/aimp-macos-helper");
+                let dev = anc.join("_build-ref/modernization/neuralchroma-macos-helper");
                 if dev.is_file() {
                     return Some(dev);
                 }
             }
         }
     }
-    let fallback = PathBuf::from("/Users/marcovhv/projects/GIT/gimp/gimp-3.2.8/_build-ref/modernization/aimp-macos-helper");
+    let fallback = PathBuf::from("/Users/marcovhv/projects/GIT/gimp/gimp-3.2.8/_build-ref/modernization/neuralchroma-macos-helper");
     if fallback.is_file() {
         return Some(fallback);
     }
@@ -67,19 +67,19 @@ pub fn find_macos_helper() -> Option<PathBuf> {
 
 pub fn run_macos_helper(args: &[&str]) -> Result<Value, String> {
     let helper = find_macos_helper().ok_or_else(|| {
-        "Apple Vision / Metal helper (aimp-macos-helper) not found in bundle".to_string()
+        "Apple Vision / Metal helper (neuralchroma-macos-helper) not found in bundle".to_string()
     })?;
     let out = Command::new(&helper)
         .args(args)
         .output()
-        .map_err(|e| format!("Failed launching aimp-macos-helper: {e}"))?;
+        .map_err(|e| format!("Failed launching neuralchroma-macos-helper: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("aimp-macos-helper failed: {}", stderr.trim()));
+        return Err(format!("neuralchroma-macos-helper failed: {}", stderr.trim()));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     serde_json::from_str::<Value>(stdout.trim())
-        .map_err(|e| format!("Invalid JSON from aimp-macos-helper: {e} ({stdout})"))
+        .map_err(|e| format!("Invalid JSON from neuralchroma-macos-helper: {e} ({stdout})"))
 }
 
 // --- Pure-Rust CIE L*a*b* Reinhard Match Color ---
@@ -1519,7 +1519,7 @@ mod tests {
         abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
         abr.extend_from_slice(&body);
 
-        let tmp = std::env::temp_dir().join("aimp-test-v1.abr");
+        let tmp = std::env::temp_dir().join("neuralchroma-test-v1.abr");
         std::fs::write(&tmp, &abr).unwrap();
         let tips = parse_abr_brushes(&tmp).expect("parse abr");
         let _ = std::fs::remove_file(&tmp);

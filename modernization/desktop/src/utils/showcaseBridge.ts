@@ -1,6 +1,6 @@
 // Browser-only Showcase Bridge used exclusively when `?showcase=1` is present
 // outside of Tauri, allowing real WebGL2 canvas + dialog screenshots to be captured
-// deterministically at 1440x900 for the AIMP Complete Manual.
+// deterministically at 1440x900 for the NeuralChroma Complete Manual.
 
 function packBinaryFrame(meta: Record<string, unknown>, pixels: Uint8Array): ArrayBuffer {
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
@@ -250,10 +250,10 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
     }
   };
 
-  (window as unknown as Record<string, unknown>).__AIMP_EMIT_MENU__ = (menuId: string) => {
+  (window as unknown as Record<string, unknown>).__NeuralChroma_EMIT_MENU__ = (menuId: string) => {
     emitEvent("menu-action", menuId);
   };
-  (window as unknown as Record<string, unknown>).__AIMP_SET_SHOWCASE_STATE__ = (patch: {
+  (window as unknown as Record<string, unknown>).__NeuralChroma_SET_SHOWCASE_STATE__ = (patch: {
     sel?: boolean;
     hdr?: boolean;
     cmyk?: boolean;
@@ -557,9 +557,9 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
           running: true,
           crashed: false,
           pid: 48210,
-          session: "aimp-showcase",
+          session: "neuralchroma-showcase",
           gimpVersion: "3.2.8",
-          workerPath: "AIMP.app/Contents/MacOS/gimp-next-worker",
+          workerPath: "NeuralChroma.app/Contents/MacOS/gimp-next-worker",
           spawnCount: 1,
           lastExitNote: null,
           recentStderr: [],
@@ -567,7 +567,7 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
       }
       if (cmd === "get_default_fixtures") {
         return {
-          repoRoot: "/Users/marco/AIMP",
+          repoRoot: "/Users/marco/NeuralChroma",
           f0Path: "/Users/marco/Studio/iceland-pavilion-editorial.xcf",
           f0MissingOpPath: "",
           defaultSaveDir: "/Users/marco/Studio",
@@ -610,7 +610,7 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
           running: true,
           endpoint: "http://127.0.0.1:47321/mcp",
           port: 47321,
-          authToken: "aimp-demo-token-9f3c7e2b",
+          authToken: "neuralchroma-demo-token-9f3c7e2b",
           requestCount: 18,
           skillCount: savedSkills.length,
           activeDocument: "doc-showcase-1",

@@ -11,11 +11,11 @@ export interface BrandKit {
   styleLockEnabled: boolean;
 }
 
-const STORAGE_KEY = "aimp.brand_kits.v1";
+const STORAGE_KEY = "neuralchroma.brand_kits.v1";
 
 export const DEFAULT_BRAND_KITS: BrandKit[] = [
   {
-    id: "kit-aimp-editorial",
+    id: "kit-neuralchroma-editorial",
     name: "Nordic Studio Editorial",
     swatches: [
       { name: "Cobalt Accent", hex: "#2563EB" },

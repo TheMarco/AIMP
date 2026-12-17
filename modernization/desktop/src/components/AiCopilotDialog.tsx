@@ -619,7 +619,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
       <div className="dialog-header">
         <h2 id="copilot-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Sparkle size={17} weight="duotone" aria-hidden="true" />
-          AIMP Vision-LLM Art Director &amp; Copilot
+          NeuralChroma Vision-LLM Art Director &amp; Copilot
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Vision-LLM Copilot" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -860,7 +860,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
         {tab === "reference" && (
           <div className="enhance-card" style={{ gap: 10 }}>
             <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-              Pick any reference photograph or film still. The Vision-LLM compares your active canvas against the reference and reverse-engineers an <strong>editable non-destructive AIMP filter &amp; 3D LUT recipe</strong>.
+              Pick any reference photograph or film still. The Vision-LLM compares your active canvas against the reference and reverse-engineers an <strong>editable non-destructive NeuralChroma filter &amp; 3D LUT recipe</strong>.
             </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <button type="button" className="btn btn-secondary" onClick={() => void pickReferencePhoto()}>

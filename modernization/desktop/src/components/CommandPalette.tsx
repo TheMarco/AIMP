@@ -294,7 +294,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             <div className="palette-cli-head">
               <span className="palette-cli-badge">
                 <TerminalWindow size={13} weight="bold" aria-hidden="true" />
-                AIMP CLI SCRIPT STRIP
+                NeuralChroma CLI SCRIPT STRIP
               </span>
               <span className="palette-cli-hint">
                 Press <kbd className="kbd-chip">Enter</kbd> to run {parsedScriptParts.length || 0} command{parsedScriptParts.length === 1 ? "" : "s"}

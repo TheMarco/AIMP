@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-linux}" && pwd)"
 STAGE_DIR="${2:-${REPO_ROOT}/modernization/desktop/src-tauri/resources/worker}"
-DEPS_PREFIX="${3:-/opt/aimp-deps}"
+DEPS_PREFIX="${3:-/opt/neuralchroma-deps}"
 
 WORKER_SRC="${BUILD_DIR}/modernization/adapter/gimp-next-worker"
 if [[ ! -f "${WORKER_SRC}" ]]; then

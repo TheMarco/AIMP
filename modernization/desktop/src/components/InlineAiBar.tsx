@@ -68,7 +68,7 @@ interface InlineAiBarProps {
   onLiveProgressChange?: (progress: InlineAiLiveProgress | null) => void;
 }
 
-const LAST_TARGET_KEY = "aimp:inline-ai-target:v1";
+const LAST_TARGET_KEY = "neuralchroma:inline-ai-target:v1";
 
 const DEMO_PREVIEW_DATA_URI =
   "data:image/svg+xml;utf8," +

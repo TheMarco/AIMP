@@ -249,7 +249,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
     <dialog
       ref={dialogRef}
       className="native-dialog manual-dialog"
-      aria-labelledby="aimp-manual-title"
+      aria-labelledby="neuralchroma-manual-title"
       onCancel={(e) => {
         e.preventDefault();
         if (lightbox) setLightbox(null);
@@ -267,11 +267,11 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
         <div className="manual-brand">
           <BookOpenText size={19} weight="duotone" color="#60a5fa" aria-hidden="true" />
           <div>
-            <h2 id="aimp-manual-title" className="manual-title">
-              AIMP Complete Manual
+            <h2 id="neuralchroma-manual-title" className="manual-title">
+              NeuralChroma Complete Manual
             </h2>
             <div className="manual-subtitle">
-              v1.0.1 · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
+              v1.1.0 · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
             </div>
           </div>
         </div>
@@ -285,7 +285,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search everything: CMYK, PatchMatch, MCP, Blend-If, shortcuts, Photoshop terms…"
-            aria-label="Search AIMP Complete Manual"
+            aria-label="Search NeuralChroma Complete Manual"
           />
           {query && (
             <button
@@ -302,7 +302,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
         <button
           type="button"
           className="icon-btn"
-          aria-label="Close AIMP Complete Manual"
+          aria-label="Close NeuralChroma Complete Manual"
           onClick={onClose}
         >
           <X size={16} aria-hidden="true" />

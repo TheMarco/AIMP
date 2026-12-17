@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AIMP Website Interactive Controller
+   NeuralChroma Website Interactive Controller
    - Studio Deck switcher (7 flagship studios + keyboard arrow navigation)
    - UX Redesign proof switcher
    - Cross-Platform OS install switcher + Clipboard copy
@@ -14,7 +14,7 @@
   const STUDIOS = {
     relight: {
       src: 'manual/images/19-relight-3d-rig.jpg',
-      alt: 'AIMP Real-Time 3D WebGL2 Relighting Rig illuminating an architectural twilight photograph with draggable 3D Key, Rim, and Fill light orbs.',
+      alt: 'NeuralChroma Real-Time 3D WebGL2 Relighting Rig illuminating an architectural twilight photograph with draggable 3D Key, Rim, and Fill light orbs.',
       title: 'Real-Time 3D WebGL2 Relighting Rig',
       summary:
         'Synthesizes multi-scale surface normal maps from any 2D photograph so you can drag Key, Rim, and Fill light orbs across 3D elevation at 60fps and commit directly as a non-destructive layer.',
@@ -22,15 +22,15 @@
     },
     nodes: {
       src: 'manual/images/20-node-graph-compositor.jpg',
-      alt: 'AIMP Visual Node-Graph Compositor wiring ML Auto-Enhance, Exposure Grade, and Micro-Sharpen nodes into Live Canvas Output.',
+      alt: 'NeuralChroma Visual Node-Graph Compositor wiring ML Auto-Enhance, Exposure Grade, and Micro-Sharpen nodes into Live Canvas Output.',
       title: 'Visual Node-Graph Compositor & AI Pipeline',
       summary:
-        'Drag and connect GEGL filters, neural cutouts, and tone nodes with live Bézier noodles, adjust parameters non-destructively, and save reusable .aimp-graph.json studio pipelines.',
-      specs: ['GEGL + AI Nodes', '.aimp-graph.json', 'Live Canvas DAG'],
+        'Drag and connect GEGL filters, neural cutouts, and tone nodes with live Bézier noodles, adjust parameters non-destructively, and save reusable .neuralchroma-graph.json studio pipelines.',
+      specs: ['GEGL + AI Nodes', '.neuralchroma-graph.json', 'Live Canvas DAG'],
     },
     develop: {
       src: 'manual/images/06-develop-studio.jpg',
-      alt: 'AIMP Camera RAW and Develop Studio displaying 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
+      alt: 'NeuralChroma Camera RAW and Develop Studio displaying 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
       title: 'Camera RAW & 32-Bit Develop Studio',
       summary:
         'Precision photo grading with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, Gradient Map, and ACES Filmic / Reinhard / Drago HDR tone mapping on wide-gamut displays.',
@@ -38,7 +38,7 @@
     },
     cmyk: {
       src: 'manual/images/07-channels-cmyk-prepress.jpg',
-      alt: 'AIMP Channels and CMYK Prepress Studio showing C/M/Y/K ink plates, Total Area Coverage heatmap, and Photoshop-style Blend-If sliders.',
+      alt: 'NeuralChroma Channels and CMYK Prepress Studio showing C/M/Y/K ink plates, Total Area Coverage heatmap, and Photoshop-style Blend-If sliders.',
       title: 'Channels, CMYK Prepress & Blend-If Studio',
       summary:
         'Inspect individual R/G/B/A and C/M/Y/K ink separations, monitor live Total Area Coverage (TAC %) limits with GPU out-of-gamut alerts, and dial split-handle Blend-If luminosity compositing.',
@@ -46,7 +46,7 @@
     },
     mockup: {
       src: 'manual/images/23-smart-mockup.jpg',
-      alt: 'AIMP Live Smart Mockup Studio warping editorial artwork in perspective onto hardware and packaging surfaces.',
+      alt: 'NeuralChroma Live Smart Mockup Studio warping editorial artwork in perspective onto hardware and packaging surfaces.',
       title: 'Live Smart-Object Mockups & Brand Kit',
       summary:
         'Corner-pin perspective warp maps any live artwork layer onto displays, packaging, and posters with shadow/specular blending, paired with a persistent Brand Kit & AI Style-Lock drawer.',
@@ -54,15 +54,15 @@
     },
     animation: {
       src: 'manual/images/25-animation-timeline.jpg',
-      alt: 'AIMP Animation and Motion Timeline showing onion skinning, keyframe tween tracks, and pure-Rust GIF89a export.',
+      alt: 'NeuralChroma Animation and Motion Timeline showing onion skinning, keyframe tween tracks, and pure-Rust GIF89a export.',
       title: 'Animation Timeline & Pure-Rust GIF89a',
       summary:
-        'Animate frame-by-frame or keyframe layer transforms and opacity with translucent onion-skinning overlays, then export crisp looping GIF89a files using AIMP’s built-in Rust encoder.',
+        'Animate frame-by-frame or keyframe layer transforms and opacity with translucent onion-skinning overlays, then export crisp looping GIF89a files using NeuralChroma’s built-in Rust encoder.',
       specs: ['Onion Skinning', 'Keyframe Tweens', 'Pure-Rust GIF89a'],
     },
     fx: {
       src: 'manual/images/27-creative-fx-plugins.jpg',
-      alt: 'AIMP Pro Creative FX Suite showing 10 curated optical/analog effects alongside the custom JavaScript Pixel-Kernel Plugin Sandbox.',
+      alt: 'NeuralChroma Pro Creative FX Suite showing 10 curated optical/analog effects alongside the custom JavaScript Pixel-Kernel Plugin Sandbox.',
       title: '10 Pro Creative FX & JS Plugin Sandbox',
       summary:
         'Includes Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Dither, CRT Scanlines, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, and Aerochrome — plus a live JavaScript pixel-kernel editor.',
@@ -73,69 +73,69 @@
   const UX_PROOFS = {
     marching: {
       src: 'manual/images/03-selection-marching-ants.jpg',
-      alt: 'AIMP selection marquee with animated marching ants and contextual Generative Fill and Mask Background action bar.',
+      alt: 'NeuralChroma selection marquee with animated marching ants and contextual Generative Fill and Mask Background action bar.',
       title: 'Animated Marching Ants & Contextual Selection Bar',
       caption:
         'Photoshop-style marching ants with a floating contextual bar for Generative Fill (⇧⌘G), Mask Background, Feather, and single-click deselect.',
     },
     palette: {
       src: 'manual/images/04-command-palette.jpg',
-      alt: 'AIMP natural-language Command Palette searching tools, filters, and agent commands with keyboard shortcuts.',
+      alt: 'NeuralChroma natural-language Command Palette searching tools, filters, and agent commands with keyboard shortcuts.',
       title: 'Natural-Language Command Palette (⌘K)',
       caption:
         'Search any tool, filter, studio, or setting using plain-English synonyms (“magic wand”, “outline”, “3D light”) — or prefix with > to run deterministic CLI agent scripts.',
     },
     export: {
       src: 'manual/images/15-export-studio.jpg',
-      alt: 'AIMP Export Studio offering native XCF, layered PSD, 4-channel CMYK TIFF, 32-bit Float HDR TIFF, WebP, HEIC, and PDF exports.',
-      title: 'Honest Save vs. Pro Print & HDR Export Studio',
+      alt: 'NeuralChroma Export Studio offering native XCF, layered 8/16-bit PSD & PSB, 4-channel CMYK TIFF, 32-bit Float HDR TIFF, WebP, HEIC, and PDF exports.',
+      title: 'Honest Save vs. Layered PSD/PSB & Print Export Studio',
       caption:
-        'Export native .xcf, multi-layer .psd, genuine 4-channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .hdr, WebP, HEIC, or PDF without cryptic warnings.',
+        'Read & write native .xcf, multi-layer 8/16-bit .psd (Lr16) & 64-bit .psb with nested groups, masks & clipping, 4-channel CMYK TIFF/JPEG, 32-bit HDR TIFF, Radiance .hdr, WebP, HEIC, or PDF.',
     },
   };
 
   const OS_INSTALLS = {
     macos: {
-      note: 'Signed with Developer ID, <strong>Apple-notarized &amp; stapled</strong> <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> (standalone — zero Homebrew required) with native Apple Vision &amp; Metal acceleration.',
+      note: 'Signed with Developer ID, <strong>Apple-notarized &amp; stapled</strong> <code>NeuralChroma.app</code> drag-to-Applications <code>.dmg</code> (standalone — zero Homebrew required) with native Apple Vision &amp; Metal acceleration.',
       label: 'macOS · Signed & Notarized DMG / Homebrew',
       primaryText: 'Download macOS .dmg',
-      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP-1.0.0-macos-arm64.dmg',
-      secondaryText: 'All v1.0.0 Binaries',
-      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/tag/v1.0.0',
-      code: `# Download AIMP-1.0.0-macos-arm64.dmg or install via Homebrew Cask
-git clone https://github.com/TheMarco/AIMP.git
-brew install --cask AIMP/modernization/packaging/homebrew/aimp.rb`,
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma-1.1.0-macos-arm64.dmg',
+      secondaryText: 'All v1.1.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.1.0',
+      code: `# Download NeuralChroma-1.1.0-macos-arm64.dmg or install via Homebrew Cask
+git clone https://github.com/TheMarco/NeuralChroma.git
+brew install --cask NeuralChroma/modernization/packaging/homebrew/neuralchroma.rb`,
     },
     linux: {
       note: 'Standalone x86_64 <code>.AppImage</code> and Debian/Ubuntu <code>.deb</code> bundles with zero-GTK worker, portable GEGL/Babl plugins, and pure-Rust local AI fallbacks.',
       label: 'Shell · Linux AppImage / DEB',
       primaryText: 'Download Linux .AppImage',
-      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_amd64.AppImage',
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_amd64.AppImage',
       secondaryText: 'Download .deb Package',
-      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_amd64.deb',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_amd64.deb',
       code: `# Run portable AppImage or install .deb on Ubuntu / Debian
-chmod +x AIMP_1.0.0_amd64.AppImage && ./AIMP_1.0.0_amd64.AppImage
-# Or: sudo apt install ./AIMP_1.0.0_amd64.deb`,
+chmod +x NeuralChroma_1.1.0_amd64.AppImage && ./NeuralChroma_1.1.0_amd64.AppImage
+# Or: sudo apt install ./NeuralChroma_1.1.0_amd64.deb`,
     },
     windows: {
       note: 'Standalone Windows x64 NSIS (<code>.exe</code>) and MSI (<code>.msi</code>) installers bundling zero-GTK <code>gimp-next-worker.exe</code>, GEGL/Babl plugins, WebGL2 HDR, CMYK export, and two-way MCP.',
       label: 'Windows · NSIS .exe / MSI Installer',
       primaryText: 'Download Windows .exe',
-      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64-setup.exe',
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64-setup.exe',
       secondaryText: 'Download .msi Installer',
-      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64_en-US.msi',
-      code: `# Download & run AIMP_1.0.0_x64-setup.exe (or AIMP_1.0.0_x64_en-US.msi)
-curl -LO https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64-setup.exe
-.\\AIMP_1.0.0_x64-setup.exe`,
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64_en-US.msi',
+      code: `# Download & run NeuralChroma_1.1.0_x64-setup.exe (or NeuralChroma_1.1.0_x64_en-US.msi)
+curl -LO https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64-setup.exe
+.\\NeuralChroma_1.1.0_x64-setup.exe`,
     },
     source: {
-      note: 'Upstream GNU GIMP 3.2.8 C/H files stay untouched. Build the zero-GTK C worker, run 48 Rust + 12 Meson tests, and bundle the desktop app locally.',
+      note: 'Upstream GNU GIMP 3.2.8 C/H files stay untouched. Build the zero-GTK C worker, run 51 Rust + 12 Meson tests, and bundle the desktop app locally.',
       label: 'Shell · Build & Package from Source',
       primaryText: 'Browse Source on GitHub',
-      primaryHref: 'https://github.com/TheMarco/AIMP',
-      secondaryText: 'All v1.0.0 Binaries',
-      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/tag/v1.0.0',
-      code: `git clone https://github.com/TheMarco/AIMP.git && cd AIMP
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma',
+      secondaryText: 'All v1.1.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.1.0',
+      code: `git clone https://github.com/TheMarco/NeuralChroma.git && cd NeuralChroma
 ninja -C _build-ref modernization/adapter/gimp-next-worker
 (cd modernization/desktop/src-tauri && cargo test)
 bash modernization/packaging/build_macos_release.sh _build-ref`,
@@ -322,8 +322,8 @@ bash modernization/packaging/build_macos_release.sh _build-ref`,
     if (!src) return;
 
     lightboxImg.src = src;
-    lightboxImg.alt = trigger.dataset.lightboxTitle || 'AIMP screenshot';
-    lightboxTitle.textContent = trigger.dataset.lightboxTitle || 'AIMP Screenshot';
+    lightboxImg.alt = trigger.dataset.lightboxTitle || 'NeuralChroma screenshot';
+    lightboxTitle.textContent = trigger.dataset.lightboxTitle || 'NeuralChroma Screenshot';
     lightboxCaption.textContent = trigger.dataset.lightboxCaption || '';
 
     if (typeof lightbox.showModal === 'function') {

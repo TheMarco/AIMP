@@ -177,7 +177,7 @@ export const VectorPathfinderDialog: React.FC<VectorPathfinderDialogProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `aimp-vector-${boolOp}.svg`;
+    a.download = `neuralchroma-vector-${boolOp}.svg`;
     a.click();
     URL.revokeObjectURL(url);
   };

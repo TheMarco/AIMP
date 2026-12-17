@@ -132,7 +132,7 @@ function buildDefaultArtworkCanvas(label: string): HTMLCanvasElement {
   ctx.fill();
   ctx.fillStyle = "#ffffff";
   ctx.font = "800 54px -apple-system, BlinkMacSystemFont, sans-serif";
-  ctx.fillText(label || "AIMP PRO", 48, 195);
+  ctx.fillText(label || "NeuralChroma PRO", 48, 195);
   ctx.font = "500 22px -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.fillStyle = "rgba(255,255,255,0.84)";
   ctx.fillText("LIVE SMART OBJECT · PERSPECTIVE MOCKUP", 48, 240);
@@ -178,7 +178,7 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
   const [opacity, setOpacity] = useState(0.92);
   const [bend, setBend] = useState(0);
   const [sheen, setSheen] = useState(0.38);
-  const [artworkLabel, setArtworkLabel] = useState("AIMP STUDIO");
+  const [artworkLabel, setArtworkLabel] = useState("NeuralChroma STUDIO");
   const [sourceFileLabel, setSourceFileLabel] = useState("Built-in Live Smart Card");
   const [renderTick, setRenderTick] = useState(0);
 

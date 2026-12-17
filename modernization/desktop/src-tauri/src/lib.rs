@@ -345,7 +345,7 @@ fn photo_merge_files(
     };
 
     let ts = now_millis();
-    let stem = output_name.unwrap_or_else(|| format!("aimp-merge-{mode}-{ts}"));
+    let stem = output_name.unwrap_or_else(|| format!("neuralchroma-merge-{mode}-{ts}"));
     let out_png = work_dir.join(format!("{stem}.png"));
     let png = formats::encode_rgba_png(out_w as u32, out_h as u32, &out_rgba);
     std::fs::write(&out_png, png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
@@ -445,7 +445,7 @@ fn plugins_save(app: AppHandle, plugin: UserPluginSpec) -> Result<Vec<UserPlugin
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    let dest = dir.join(format!("{safe_id}.aimp-plugin.json"));
+    let dest = dir.join(format!("{safe_id}.neuralchroma-plugin.json"));
     let body = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
     std::fs::write(&dest, body).map_err(|e| format!("Failed saving plugin: {e}"))?;
     Ok(plugins_list(app))
@@ -458,7 +458,7 @@ fn plugins_delete(app: AppHandle, id: String) -> Vec<UserPluginSpec> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    let _ = std::fs::remove_file(dir.join(format!("{safe_id}.aimp-plugin.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{safe_id}.neuralchroma-plugin.json")));
     plugins_list(app)
 }
 
@@ -1436,7 +1436,7 @@ fn mcp_run_tool(
             .get_mut("parameters")
             .and_then(Value::as_object_mut),
     ) {
-        if params_obj.remove("__aimp_match_aspect__").is_some() {
+        if params_obj.remove("__nc_match_aspect__").is_some() {
             let rw = (region.width.max(1)) as f64;
             let rh = (region.height.max(1)) as f64;
             let min_side = rw.min(rh);
@@ -1926,7 +1926,7 @@ fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<
         .map_err(|_| "Worker host lock poisoned".to_string())?;
     let status = host.status();
     Ok(json!({
-        "appName": "AIMP (AI Image Manipulation Program)",
+        "appName": "NeuralChroma",
         "appVersion": env!("CARGO_PKG_VERSION"),
         "channel": channel,
         "frozenSchemaVersion": 1,
@@ -3031,7 +3031,7 @@ fn local_ocr_derasterize_text(
         }
     }
 
-    // 2. Spawn live editable AIMP Text Layers at each block's exact location, size, and sampled hex color!
+    // 2. Spawn live editable NeuralChroma Text Layers at each block's exact location, size, and sampled hex color!
     let mut latest_snap: Option<Value> = None;
     let mut created = 0usize;
     {
@@ -4351,7 +4351,7 @@ fn execute_agent_steps_impl(
     }))
 }
 
-fn handle_aimp_mcp_rpc(
+fn handle_neuralchroma_mcp_rpc(
     app: &AppHandle,
     worker: &Arc<Mutex<WorkerHost>>,
     agent: &Arc<agent_server::AgentServerManager>,
@@ -4367,8 +4367,8 @@ fn handle_aimp_mcp_rpc(
             "application/json".into(),
             json!({
                 "ok": true,
-                "server": "aimp-mcp",
-                "version": "1.0.1",
+                "server": "neuralchroma-mcp",
+                "version": "1.1.0",
                 "activeDocument": st.active_document,
                 "skillCount": st.skill_count
             })
@@ -4407,7 +4407,7 @@ fn handle_aimp_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "aimp-local-mcp", "version": "1.0.1" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.1.0" },
                 "capabilities": { "tools": { "listChanged": true } }
             }
         }),
@@ -4433,17 +4433,17 @@ fn handle_aimp_mcp_rpc(
                     .and_then(|g| g.clone());
                 match active {
                     Some(ptr) => Ok((ptr.document, ptr.incarnation)),
-                    None => Err("No open document in AIMP. Open or create a canvas first.".into()),
+                    None => Err("No open document in NeuralChroma. Open or create a canvas first.".into()),
                 }
             };
 
             let tool_res: Result<Vec<Value>, String> = match tool_name {
-                "aimp_scene_graph" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_scene_graph" | "aimp_scene_graph" => resolve_doc().and_then(|(doc, inc)| {
                     let snap = fetch_document_snapshot(worker, &doc, inc)?;
                     let graph = agent_server::compact_scene_graph(&snap);
                     Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&graph).unwrap_or_default() })])
                 }),
-                "aimp_render_annotated" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_render_annotated" | "aimp_render_annotated" => resolve_doc().and_then(|(doc, inc)| {
                     let max_edge = args.get("maxEdge").and_then(Value::as_u64).unwrap_or(1024) as u32;
                     let annotate = args.get("annotateLayers").and_then(Value::as_bool).unwrap_or(true);
                     let snap = fetch_document_snapshot(worker, &doc, inc)?;
@@ -4456,7 +4456,7 @@ fn handle_aimp_mcp_rpc(
                         json!({ "type": "text", "text": json!({ "width": ow, "height": oh, "sourceWidth": w, "sourceHeight": h, "legend": legend }).to_string() }),
                     ])
                 }),
-                "aimp_batch_execute" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_batch_execute" | "aimp_batch_execute" => resolve_doc().and_then(|(doc, inc)| {
                     let steps = args
                         .get("steps")
                         .and_then(Value::as_array)
@@ -4464,7 +4464,7 @@ fn handle_aimp_mcp_rpc(
                     let out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, steps, "external-agent")?;
                     Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
                 }),
-                "aimp_visual_diff" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_visual_diff" | "aimp_visual_diff" => resolve_doc().and_then(|(doc, inc)| {
                     let steps = args
                         .get("steps")
                         .and_then(Value::as_array)
@@ -4490,7 +4490,7 @@ fn handle_aimp_mcp_rpc(
                         }).to_string() }),
                     ])
                 }),
-                "aimp_list_commands" => {
+                "neuralchroma_list_commands" | "aimp_list_commands" => {
                     let res = worker
                         .lock()
                         .map_err(|_| "Worker lock poisoned".to_string())
@@ -4502,7 +4502,7 @@ fn handle_aimp_mcp_rpc(
                         vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&env["data"]).unwrap_or_default() })]
                     })
                 }
-                "aimp_vision_action" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_vision_action" | "aimp_vision_action" => resolve_doc().and_then(|(doc, inc)| {
                     let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
                     let action = args.get("action").and_then(Value::as_str).ok_or("Missing action")?;
                     let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
@@ -4521,7 +4521,7 @@ fn handle_aimp_mcp_rpc(
                     }
                     Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "action": action }).to_string() })])
                 }),
-                "aimp_semantic_mask" => resolve_doc().and_then(|(doc, inc)| {
+                "neuralchroma_semantic_mask" | "aimp_semantic_mask" => resolve_doc().and_then(|(doc, inc)| {
                     let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
                     let box_arr = args.get("box").and_then(Value::as_array).ok_or("Missing box [x,y,w,h]")?;
                     if box_arr.len() != 4 {
@@ -4539,7 +4539,7 @@ fn handle_aimp_mcp_rpc(
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
                         actor: "external-agent".into(),
-                        action: "aimp_semantic_mask".into(),
+                        action: "neuralchroma_semantic_mask".into(),
                         detail: format!("Box [{:.2},{:.2},{:.2},{:.2}]", b[0], b[1], b[2], b[3]),
                         layer_id: Some(lid.into()),
                     });
@@ -4548,7 +4548,7 @@ fn handle_aimp_mcp_rpc(
                     }
                     Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "box": b }).to_string() })])
                 }),
-                "aimp_provenance_report" => {
+                "neuralchroma_provenance_report" | "aimp_provenance_report" => {
                     let doc_filter = agent
                         .active_doc
                         .lock()
@@ -4582,7 +4582,7 @@ fn handle_aimp_mcp_rpc(
                             })
                         })
                 }
-                _ => Err(format!("Unknown AIMP MCP tool '{tool_name}'")),
+                _ => Err(format!("Unknown NeuralChroma MCP tool '{tool_name}'")),
             };
 
             match tool_res {
@@ -4620,7 +4620,7 @@ fn agent_server_start(
     let agent_clone = Arc::clone(&state.agent);
     let running_flag = Arc::clone(&state.agent.running);
     let handler = Arc::new(move |method: &str, path: &str, body: &str| {
-        handle_aimp_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_dir, method, path, body)
+        handle_neuralchroma_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_dir, method, path, body)
     });
     agent_server::spawn_mcp_http_server(listen_port, running_flag, handler)?;
     Ok(state.agent.status())
@@ -4736,8 +4736,8 @@ fn agent_export_provenance(
 ) -> Result<String, String> {
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
-        "schema": "org.aimp.c2pa-provenance/v1",
-        "generator": "AIMP 1.0.1 (GNU GIMP 3.2.8 Engine)",
+        "schema": "org.neuralchroma.c2pa-provenance/v1",
+        "generator": "NeuralChroma 1.1.0 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -4831,7 +4831,7 @@ fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
     let reply = llm::call_vision_llm(
         &cfg,
         "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
-        "Ping from AIMP Vision-LLM Studio",
+        "Ping from NeuralChroma Vision-LLM Studio",
         &[],
     )?;
     Ok(json!({
@@ -4867,7 +4867,7 @@ fn llm_art_director_plan(
     }
     let img_refs: Vec<&str> = img_holder.iter().map(String::as_str).collect();
     let user_msg = format!(
-        "User request: {prompt}\n\nActive AIMP Scene Graph:\n{}",
+        "User request: {prompt}\n\nActive NeuralChroma Scene Graph:\n{}",
         serde_json::to_string_pretty(&graph).unwrap_or_default()
     );
     let raw = llm::call_vision_llm(&cfg, llm::ART_DIRECTOR_SYSTEM_PROMPT, &user_msg, &img_refs)?;
@@ -5082,7 +5082,7 @@ fn llm_reverse_engineer_look(
     let ref_b64 = agent_server::encode_base64_str(&ref_png);
 
     let msg = format!(
-        "Target active layerId: \"{layer_id}\". Analyze Image 1 (current) vs Image 2 (reference look) and output non-destructive AIMP steps to recreate the reference look on layer \"{layer_id}\"."
+        "Target active layerId: \"{layer_id}\". Analyze Image 1 (current) vs Image 2 (reference look) and output non-destructive NeuralChroma steps to recreate the reference look on layer \"{layer_id}\"."
     );
     let raw = llm::call_vision_llm(
         &cfg,
@@ -5107,8 +5107,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         b.build(app)
     };
 
-    let app_menu = SubmenuBuilder::new(app, "AIMP")
-        .item(&item("help.about", "About AIMP", None)?)
+    let app_menu = SubmenuBuilder::new(app, "NeuralChroma")
+        .item(&item("help.about", "About NeuralChroma", None)?)
         .item(&item("help.diagnostics", "Engine Diagnostics & Inventory…", None)?)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
@@ -5282,7 +5282,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.meshWarp", "Perspective & Bézier Mesh Warp…", None)?)
         .item(&item("effect.depthStudio", "3D Depth Studio (Optical Bokeh, Fog & Relighting)…", None)?)
         .separator()
-        .item(&item("effect.copilot", "AIMP Vision-LLM Art Director & Copilot…", Some("CmdOrCtrl+Shift+P"))?)
+        .item(&item("effect.copilot", "NeuralChroma Vision-LLM Art Director & Copilot…", Some("CmdOrCtrl+Shift+P"))?)
         .item(&item("effect.autoPolish", "Autonomous Iterative Auto-Polish Loop…", None)?)
         .item(&item("effect.variants", "A/B Visual Variant Contact Sheet…", None)?)
         .item(&item("effect.agentHub", "Agent Hub, Local MCP Server & Skills…", None)?)
@@ -5329,9 +5329,9 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let help_menu = SubmenuBuilder::new(app, "Help")
-        .item(&item("help.manual", "AIMP Complete Manual (18 Chapters & Index)…", Some("F1"))?)
+        .item(&item("help.manual", "NeuralChroma Complete Manual (18 Chapters & Index)…", Some("F1"))?)
         .separator()
-        .item(&item("help.about", "About AIMP (GNU GPLv3)", None)?)
+        .item(&item("help.about", "About NeuralChroma (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
         .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)
         .build()?;
@@ -5486,7 +5486,7 @@ pub fn run() {
             llm_reverse_engineer_look
         ])
         .build(tauri::generate_context!())
-        .expect("error while building AIMP Tauri application");
+        .expect("error while building NeuralChroma Tauri application");
 
     app.run(|app_handle, event| {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -6386,7 +6386,7 @@ mod m3_recovery_rehearsal {
     #[test]
     fn host_psd_roundtrip_preserves_groups_masks_and_clipping() {
         let _bin = locate_worker_binary().expect("gimp-next-worker must be built");
-        let work_dir = std::env::temp_dir().join("aimp-host-psd-roundtrip");
+        let work_dir = std::env::temp_dir().join("neuralchroma-host-psd-roundtrip");
         let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&work_dir).expect("mkdir");
 

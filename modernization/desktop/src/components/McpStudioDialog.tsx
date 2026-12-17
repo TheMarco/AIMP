@@ -793,7 +793,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           serverName: srv.name,
           state: "waiting_for_browser",
           authorizeUrl: srv.url,
-          statusMessage: `Approve ${srv.name} in your browser — AIMP will automatically connect and discover tools.`,
+          statusMessage: `Approve ${srv.name} in your browser — NeuralChroma will automatically connect and discover tools.`,
         });
         return;
       }
@@ -990,7 +990,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     if (!isTauri) {
       setStatusMsg({
         tone: "info",
-        text: "Run inside desktop AIMP.app to auto-connect live MCP URLs.",
+        text: "Run inside desktop NeuralChroma.app to auto-connect live MCP URLs.",
       });
       return;
     }
@@ -1072,7 +1072,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     if (!isTauri) {
       setStatusMsg({
         tone: "info",
-        text: "JSON import saves directly inside desktop AIMP.app.",
+        text: "JSON import saves directly inside desktop NeuralChroma.app.",
       });
       return;
     }
@@ -2369,7 +2369,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                 <h3>Connect any AI image studio in 1 click</h3>
                 <p>
                   Sign in to Magnific, Hedra, Higgsfield, Scenario, fal.ai, or Replicate in
-                  your browser — AIMP automatically discovers every tool and binds your live
+                  your browser — NeuralChroma automatically discovers every tool and binds your live
                   canvas, layer, or selection.
                 </p>
                 <button

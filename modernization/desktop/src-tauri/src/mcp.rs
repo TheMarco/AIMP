@@ -1002,7 +1002,7 @@ pub fn upload_scenario_asset(
             break;
         }
         let chunk_file = std::env::temp_dir().join(format!(
-            "aimp-s3-part-{}-{}-{idx}.bin",
+            "neuralchroma-s3-part-{}-{}-{idx}.bin",
             now_ms(),
             std::process::id()
         ));
@@ -1420,7 +1420,7 @@ fn run_stdio_exchange(
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     writeln!(stdin, "{init_req}").map_err(|e| format!("Failed writing initialize: {e}"))?;
@@ -1581,7 +1581,7 @@ fn run_http_exchange_detailed(
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
         }
     });
 
@@ -1870,7 +1870,7 @@ fn run_legacy_sse_exchange(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let init_val = match send_and_read(&init_req, 1) {
@@ -2009,8 +2009,8 @@ fn http_request_raw(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
-    let hdr_file = std::env::temp_dir().join(format!("aimp-mcp-hdr-{clean_stamp}.txt"));
-    let body_file = std::env::temp_dir().join(format!("aimp-mcp-body-{clean_stamp}.bin"));
+    let hdr_file = std::env::temp_dir().join(format!("neuralchroma-mcp-hdr-{clean_stamp}.txt"));
+    let body_file = std::env::temp_dir().join(format!("neuralchroma-mcp-body-{clean_stamp}.bin"));
 
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", escape_curl(url)));
@@ -2566,7 +2566,7 @@ mod tests {
 
     #[test]
     fn end_to_end_stdio_mcp_discovers_tools_and_extracts_png_image() {
-        let tmp = std::env::temp_dir().join(format!("aimp-mcp-stdio-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-stdio-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -2727,7 +2727,7 @@ for line in sys.stdin:
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("aimp-mcp-http-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-http-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -2775,7 +2775,7 @@ for line in sys.stdin:
 
     #[test]
     fn converts_white_on_black_mask_png_to_alpha_transparency_png() {
-        let tmp = std::env::temp_dir().join(format!("aimp-alpha-mask-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-alpha-mask-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -2882,7 +2882,7 @@ for line in sys.stdin:
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("aimp-scenario-up-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-scenario-up-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let big_png = tmp.join("canvas.png");
@@ -2921,7 +2921,7 @@ for line in sys.stdin:
 
     #[test]
     fn fits_generated_image_to_exact_selection_png_dimensions() {
-        let tmp = std::env::temp_dir().join(format!("aimp-fit-png-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-fit-png-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let src = tmp.join("raw_1x1.png");

@@ -1,23 +1,23 @@
-# AIMP — AI Image Manipulation Program
+# NeuralChroma — The AI-Age Image Studio
 
 **The AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8.**
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
 > [!WARNING]
-> **Super Experimental — Work in Progress:** AIMP is still **very early and super experimental**. There will almost certainly be rough edges and bugs — keep backups of important files, report issues you hit, and expect frequent updates as I keep actively working on and refining it.
+> **Super Experimental — Work in Progress:** NeuralChroma is still **very early and super experimental**. There will almost certainly be rough edges and bugs — keep backups of important files, report issues you hit, and expect frequent updates as I keep actively working on and refining it.
 
-> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 194-Entry A–Z Index):**
-> - **Live Website:** [https://themarco.github.io/AIMP/](https://themarco.github.io/AIMP/) (source in [`website/`](website/), auto-deployed via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml))
-> - **Live Web Manual:** [https://themarco.github.io/AIMP/manual/](https://themarco.github.io/AIMP/manual/)
-> - **In-App Interactive Manual:** Press **`F1`** or open **`Help → AIMP Complete Manual…`** inside AIMP
+> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 195-Entry A–Z Index):**
+> - **Live Website:** [https://themarco.github.io/NeuralChroma/](https://themarco.github.io/NeuralChroma/) (source in [`website/`](website/), auto-deployed via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml))
+> - **Live Web Manual:** [https://themarco.github.io/NeuralChroma/manual/](https://themarco.github.io/NeuralChroma/manual/)
+> - **In-App Interactive Manual:** Press **`F1`** or open **`Help → NeuralChroma Complete Manual…`** inside NeuralChroma
 > - **GitHub Illustrated Manual:** [docs/manual/MANUAL.md](docs/manual/MANUAL.md)
 
 ---
 
-## Why AIMP Exists
+## Why NeuralChroma Exists
 
-Two things sparked AIMP:
+Two things sparked NeuralChroma:
 
 1. **I canceled my Adobe plan** and wanted a genuinely modern, fast, AI-capable image editor I actually enjoy using every day without a monthly subscription.
 2. **Reading [this remarkably arrogant GIMP commit message (`75be47e8`)](https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7):**
@@ -46,7 +46,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **OCR De-Rasterize Text → Live Editable Text Layers**: Apple Vision (`VNRecognizeTextRequest`) on macOS, automatically degrading to `tesseract` CLI or your configured Vision-LLM on Linux/Windows, with background inpainting!
   - **1-Click "Explode Flat Image into Layers"**: Separates Clean Inpainted BG + Sky + Subject + Editable OCR Text Layers.
   - **Smart Portrait & Face Landmarks Studio**: Edge-preserving skin smoothing, eye catchlight brightening, and natural lip vibrance on a non-destructive layer (`VNDetectFaceLandmarksRequest` on macOS, pure-Rust / Vision-LLM fallback on Linux/Windows).
-  - **Local Neural Masking & Super-Resolution**: Lift Subject, Select Sky, ML Auto-Enhance, 2×/4× Super-Resolution, Depth Map Bokeh/Fog/Relighting, and Color Match — accelerated via native Apple Vision/Metal (`aimp-macos-helper`) on Apple Silicon with automatic pure-Rust fallbacks everywhere else.
+  - **Local Neural Masking & Super-Resolution**: Lift Subject, Select Sky, ML Auto-Enhance, 2×/4× Super-Resolution, Depth Map Bokeh/Fog/Relighting, and Color Match — accelerated via native Apple Vision/Metal (`neuralchroma-macos-helper`) on Apple Silicon with automatic pure-Rust fallbacks everywhere else.
 - **Macro Skill Recorder, AI Batch Folder Studio, Push-to-Talk Voice Studio (`⇧⌘V`), A/B Variant Contact Sheet, and C2PA Edit Provenance Ledger**.
 
 ### 3. Pro Photo, Print Prepress, Wide-Gamut & 32-Bit HDR
@@ -55,7 +55,14 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **WebGL2 HDR Viewport EV Scrubber (`-4.0 EV` to `+4.0 EV`)** + **Real-Time GPU CMYK Out-of-Gamut Neon Warning**.
 - **Camera RAW & Develop Studio**: 8-Channel HSL Color Mixer, Dehaze, Clarity, Split Toning, Gradient Map, and HDR Tone Mapping (ACES Filmic, Reinhard, Drago).
 - **Channels, CMYK Prepress & Photoshop Blend-If Studio**: Inspect R/G/B/A & C/M/Y/K ink plates, live **Total Area Coverage (TAC %)** ink-limit heatmap, and split-handle luminosity Blend-If sliders.
-- **Pro Exports**: Native `.xcf`, multi-layer 8/16-bit `.psd` (`8BIMLr16`) & `.psb` (64-bit Large Document) import & export with nested groups, masks, and clipping masks, genuine 4-channel **CMYK TIFF** (ColorSync on macOS + pure-Rust CMYK TIFF writer on Linux/Windows) & **CMYK JPEG**, **32-bit Float HDR TIFF**, **Radiance `.hdr`**, HEIC, WebP, PNG, JPEG, and PDF.
+- **Layered Project & Pro Export Formats**: Full read & write for native **`.xcf`**, multi-layer **8-bit & 16-bit `.psd`** (`8BIMLr16`), and **8-bit & 16-bit `.psb`** (64-bit Photoshop Large Document up to `300,000 × 300,000 px`) preserving nested layer groups, layer masks, clipping masks, blend modes, opacity, visibility, Unicode layer names, and DPI — plus genuine 4-channel **CMYK TIFF** (ColorSync on macOS + pure-Rust CMYK TIFF writer on Linux/Windows) & **CMYK JPEG**, **32-bit Float HDR TIFF**, **Radiance `.hdr`**, HEIC, WebP, PNG, JPEG, and PDF.
+
+#### Layered Format Read & Write Matrix
+| Format | Read (Layered) | Write (Layered) |
+|---|---|---|
+| **`.xcf`** (GIMP 3.2.8 native) | Full native read (layers, groups, masks, channels, paths, vectors, text, 8/16/32-bit, live GEGL filters) | Full native write via `gimp-next-worker` (verified bi-directional round-trip with stock GNU GIMP 3.2.8) |
+| **`.psd`** (Photoshop) | 8 / 16 / 32-bit, RGB / Grayscale / CMYK, nested groups, layer masks, clipping masks, Unicode names, DPI, PackBits RLE & ZIP/ZIP-Predicted, `Lr16`/`Lr32` blocks | **8-bit & 16-bit (`8BIMLr16`)** with layers, nested groups (`lsct`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, Unicode names (`luni`), DPI (`1005`), and merged composite |
+| **`.psb`** (Photoshop Large Document) | Full layered reader with 64-bit section/layer/channel lengths & `u32` RLE scanline tables | **8-bit & 16-bit (`8BIMLr16`)** with 64-bit headers/lengths & `u32` RLE scanline tables (up to `300,000 × 300,000 px`) |
 
 ### 4. Creative, Painting & Procedural Tools
 - **WebGL2 Liquify Persona (`⇧⌘X`)** and **Perspective / Bézier Mesh Warp**.
@@ -65,28 +72,28 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **Creative & Next-Gen GPU Studios**:
   - **Crop-Tool Generative Expand (`C`)**: Drag handles beyond canvas bounds for instant pure-Rust offline outpainting or MCP AI prompt expansion.
   - **Real-Time 3D WebGL2 Relighting Rig**: Multi-scale surface normal maps + 3 draggable colored 3D lights at 60fps.
-  - **Visual Node-Graph Compositor**: Drag & wire GEGL filters + Local AI nodes with Bézier noodles and save `.aimp-graph.json` pipelines.
+  - **Visual Node-Graph Compositor**: Drag & wire GEGL filters + Local AI nodes with Bézier noodles and save `.neuralchroma-graph.json` pipelines.
   - **Autonomous "Auto-Polish" Agent Loop**: Multi-round Plan → Execute → Diff → Vision-LLM Self-Critique → Refine loop.
   - **Bézier Vector Boolean Pathfinder (`Union / Subtract / Intersect / Exclude`) & True `.svg` Export**.
   - **Live Smart-Object Perspective & Packaging Mockup Studio** + **Brand Kit & AI Style-Lock Drawer**.
   - **Animation & Motion Timeline** (Onion Skinning + Keyframe Motion → pure-Rust looping **GIF89a**).
   - **Photo Merge Studio** (32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, Auto Panorama Stitch) + **New from Clipboard (`⌥⌘V`)** + **Live Tether Watch Folder**.
   - **Pro Creative FX Suite (10 Effects)** (Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Pixel Dither, CRT, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, Aerochrome) + **Custom JS Pixel-Kernel Plugin Sandbox**.
-  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Cask** (`modernization/packaging/homebrew/aimp.rb`).
+  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Cask** (`modernization/packaging/homebrew/neuralchroma.rb`).
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
 ---
 
 ## Cross-Platform Graceful Degradation
 
-AIMP runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Windows**:
+NeuralChroma runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Windows**:
 
 | Capability | macOS (Apple Silicon) | Linux & Windows |
 |---|---|---|
 | Core GEGL / Babl / WebGL2 Editor | Native Zero-GTK Worker | Native Zero-GTK Worker |
 | Content-Aware Fill (`⇧⌫`) | Pure-Rust PatchMatch | Pure-Rust PatchMatch |
 | OCR De-Rasterize Text | Apple Vision (`VNRecognizeTextRequest`) | `tesseract` CLI → Vision-LLM fallback |
-| Subject / Sky / Enhance / 2× Super-Res / Depth | Apple Vision & CoreImage (`aimp-macos-helper`) | Pure-Rust image processing fallbacks |
+| Subject / Sky / Enhance / 2× Super-Res / Depth | Apple Vision & CoreImage (`neuralchroma-macos-helper`) | Pure-Rust image processing fallbacks |
 | 4-Channel CMYK TIFF Export | ColorSync ICC (`sips`) + Rust fallback | Pure-Rust 4-Channel CMYK TIFF encoder |
 | Vision-LLM Copilot, Local & External MCPs | Full Support | Full Support |
 | Develop Studio, Channels/TAC, Mesh Gradient, Text Warp, Liquify | Full WebGL2 / Canvas | Full WebGL2 / Canvas |
@@ -104,10 +111,10 @@ AIMP runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Window
 ┌───────────────────────────▼──────────────────────────────────┐
 │  Thin Rust Host (src-tauri)                                  │
 │  Local MCP Server · External MCP + OAuth 2.1 · Vision-LLM    │
-│  PatchMatch Inpaint · PSD/CMYK/HDR I/O · AI Batch Engine     │
+│  PatchMatch Inpaint · PSD/PSB/CMYK/HDR I/O · AI Batch Engine │
 ├───────────────────────────┬──────────────────────────────────┤
 │  Zero-GTK Persistent C    │  Optional macOS Native Helper    │
-│  Worker (gimp-next-worker)│  (aimp-macos-helper, Swift)      │
+│  Worker (gimp-next-worker)│  (neuralchroma-macos-helper, Swift)      │
 │  libgimp + GEGL + Babl    │  Apple Vision / CoreImage / Metal│
 └───────────────────────────┴──────────────────────────────────┘
 ```
@@ -126,14 +133,14 @@ ninja -C _build-ref modernization/adapter/gimp-next-worker
 (cd modernization/desktop/src-tauri && cargo test)
 meson test -C _build-ref --suite modernization
 
-# 3. Package signed AIMP.app + drag-to-Applications .dmg installer
+# 3. Package signed NeuralChroma.app + drag-to-Applications .dmg installer
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`AIMP-1.0.1-macos-arm64.dmg`, `AIMP-1.0.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.1.0-macos-arm64.dmg`, `NeuralChroma-1.1.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 ---
 
 ## License
 
-AIMP is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`), in full compliance with upstream GNU GIMP 3.2.8. See [COPYING](COPYING) and [LICENSE](LICENSE).
+NeuralChroma is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`), in full compliance with upstream GNU GIMP 3.2.8. See [COPYING](COPYING) and [LICENSE](LICENSE).

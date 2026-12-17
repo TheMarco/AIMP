@@ -86,7 +86,7 @@ export const TetherStudioDialog: React.FC<TetherStudioDialogProps> = ({
 
       <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-          Point AIMP at a DSLR tether folder, iPhone Continuity Camera folder, or local ComfyUI output directory. Every newly saved shot opens onto your canvas automatically within 1.5 seconds.
+          Point NeuralChroma at a DSLR tether folder, iPhone Continuity Camera folder, or local ComfyUI output directory. Every newly saved shot opens onto your canvas automatically within 1.5 seconds.
         </div>
 
         <div style={{ display: "flex", gap: 8 }}>

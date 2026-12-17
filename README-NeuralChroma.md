@@ -1,13 +1,13 @@
-# AIMP — AI Image Manipulation Program (v1.0.0)
+# NeuralChroma — The AI-Age Image Studio (v1.1.0)
 
-**AIMP** (*AI Image Manipulation Program*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
+**NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
 
 ## License — GNU GPLv3+ (`GPL-3.0-or-later`)
 
-As a fork and derivative work of GNU GIMP 3.2.8, **AIMP** is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
+As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 - Full license text: [`COPYING`](COPYING) and [`LICENSE`](LICENSE)
 - Third-party attributions, modification notice (December 2026), and Bill of Materials: [`modernization/packaging/THIRD_PARTY_NOTICES.md`](modernization/packaging/THIRD_PARTY_NOTICES.md)
-- Upstream credit: Spencer Kimball, Peter Mattis, and the GNU GIMP Development Team. AIMP is an independent community project and is not endorsed by the GIMP project or the GNOME Foundation.
+- Upstream credit: Spencer Kimball, Peter Mattis, and the GNU GIMP Development Team. NeuralChroma is an independent community project and is not endorsed by the GIMP project or the GNOME Foundation.
 
 ## Highlights
 
@@ -27,6 +27,6 @@ meson test -C _build-ref --suite modernization --repeat=2
 # 2. Run Rust Tauri host & MCP integration test suite (29 tests)
 cargo test --manifest-path modernization/desktop/src-tauri/Cargo.toml
 
-# 3. Build, sign & verify standalone AIMP.app + SHA256SUMS + BOM
+# 3. Build, sign & verify standalone NeuralChroma.app + SHA256SUMS + BOM
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```

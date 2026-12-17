@@ -75,7 +75,7 @@ const PALETTE_LIBRARIES: Record<Exclude<PaletteKey, "saved">, { label: string; c
   },
 };
 
-const SAVED_STORAGE_KEY = "aimp-saved-swatches-v1";
+const SAVED_STORAGE_KEY = "neuralchroma-saved-swatches-v1";
 
 function loadSavedSwatches(): string[] {
   try {
@@ -286,7 +286,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
       ref={panelRef}
       className="color-popover color-studio-pro"
       role="dialog"
-      aria-label="AIMP Pro Color Studio"
+      aria-label="NeuralChroma Pro Color Studio"
     >
       {/* Header + Mode Switch */}
       <div className="color-popover-head">

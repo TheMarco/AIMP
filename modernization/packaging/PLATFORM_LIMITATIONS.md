@@ -1,6 +1,6 @@
-# GIMP-next 1.0.0 — Platform Support, Feature Matrix & Published Limitations
+# NeuralChroma 1.1.0 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.0.0`, `org.gimpnext.desktop`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1 frozen at 69 commands).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.1.0`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
 
 ## 1. Platform & WebView Support Matrix
 
@@ -10,9 +10,10 @@
 | **Linux** | `x86_64` (Ubuntu 22.04+ / Debian 12+) | WebKitGTK 4.1 | Meson build & zero-GTK adapter supported (CI-defined) | **CI UI/Rust verified · interactive WebKitGTK & tablet QA pending hardware run** |
 | **Windows** | `x86_64` (Windows 10/11) | Microsoft Edge WebView2 | MSYS2/UCRT64 Meson build target planned | **CI UI/Rust verified · native Win32 worker & `FlushFileBuffers` QA pending hardware run** |
 
-## 2. XCF Compatibility & Tested Codecs / Live Filters
+## 2. XCF, PSD & PSB Compatibility & Tested Codecs / Live Filters
 
 - **XCF producer & round-trip compatibility:** Full read/write native GIMP 3.2.8 XCF (including 8/16/32-bit precision, embedded ICC profiles such as `Adobe RGB (1998)`, layer groups, layer masks, live text layers, native `GimpLinkLayer` retained transforms, native `GimpPath` vector paths, and live non-destructive filters). Verified bi-directionally with stock `_build-ref/app/gimp-console-3.2`.
+- **Photoshop `.psd` & Large Document `.psb` layered compatibility:** Full read & write support for layered 8-bit and 16-bit (`8BIMLr16`) `.psd` and 64-bit `.psb` files (up to `300,000 × 300,000 px`), preserving discrete layers, nested layer groups (`8BIMlsct`/`lsdk`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, UTF-16BE Unicode layer names (`8BIMluni`), DPI (`1005`), PackBits RLE & ZIP/ZIP-Predicted decompression (read), RGB/Grayscale/CMYK modes (read), and merged composite fallback.
 - **Protected-open safety (W6 / A13):** Files referencing missing GEGL operations or unfaithful dependencies open in Protected mode: ordinary `Save` refuses with `PROTECTED_DOCUMENT`, presenting a layer-grouped Compatibility Report and explicit `Save Converted Copy` or `Close` exits.
 - **Tested raster codecs (`session.inventory`):** `xcf` (`gimp:xcf`), `png` (`gegl:png`, 8/16-bit + `pHYs` DPI), `jpeg` (`gegl:jpg`, sRGB + matte), `webp` (`gegl:webp`, alpha), `tiff` (`gegl:tiff`, 8/16-bit + DPI + alpha).
 - **Tested native live non-destructive filters:** `gegl:gaussian-blur`, `gegl:exposure`, `gegl:levels`, `gegl:unsharp-mask`, `gimp:curves` (`GimpCurvesConfig`).

@@ -139,12 +139,12 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               type="button"
               className="welcome-icon-trigger"
               onClick={onOpenAbout}
-              title="About AIMP — AI Image Manipulation Program"
-              aria-label="About AIMP"
+              title="About NeuralChroma — The AI-Age Image Studio"
+              aria-label="About NeuralChroma"
             >
               <img
                 src={appIconUrl}
-                alt="AIMP icon"
+                alt="NeuralChroma icon"
                 className="welcome-app-icon"
                 width={60}
                 height={60}
@@ -152,11 +152,11 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
             </button>
             <div>
               <div className="welcome-title-row">
-                <h1 className="welcome-title">AIMP</h1>
+                <h1 className="welcome-title">NeuralChroma</h1>
                 <span className="welcome-gpl-tag">GPL-3.0</span>
               </div>
               <p className="welcome-subtitle">
-                AI Image Manipulation Program · Non-destructive XCF studio forked from GNU GIMP 3.2.8
+                The AI-Age Image Studio · Non-destructive XCF studio forked from GNU GIMP 3.2.8
               </p>
             </div>
           </div>
@@ -254,7 +254,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               </button>{" "}
               ·{" "}
               <button type="button" className="inline-link-btn" onClick={onOpenAbout}>
-                About AIMP
+                About NeuralChroma
               </button>
             </span>
           </div>

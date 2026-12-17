@@ -5674,7 +5674,7 @@ export const App: React.FC = () => {
         setBanner({
           severity: "warning",
           message:
-            "No capturable macOS windows returned. Grant Screen Recording permission to AIMP in System Settings → Privacy & Security.",
+            "No capturable macOS windows returned. Grant Screen Recording permission to NeuralChroma in System Settings → Privacy & Security.",
         });
         return;
       }
@@ -7952,7 +7952,7 @@ export const App: React.FC = () => {
       },
       {
         id: "help.manual",
-        label: "AIMP Complete Manual (18 Chapters, 27 Screenshots & A–Z Index)…",
+        label: "NeuralChroma Complete Manual (18 Chapters, 27 Screenshots & A–Z Index)…",
         category: "Help",
         synonyms: ["manual", "documentation", "docs", "guide", "handbook", "tutorial", "index", "reference", "how to", "help"],
         shortcut: "F1",
@@ -7961,9 +7961,9 @@ export const App: React.FC = () => {
       },
       {
         id: "help.about",
-        label: "About AIMP (AI Image Manipulation Program · GPL-3.0)",
+        label: "About NeuralChroma (The AI-Age Image Studio · GPL-3.0)",
         category: "Help",
-        synonyms: ["about", "aimp", "license", "gpl", "gnu", "gimp", "credits", "version"],
+        synonyms: ["about", "neuralchroma", "license", "gpl", "gnu", "gimp", "credits", "version"],
         enabled: true,
         run: () => setAboutOpen(true),
       },
@@ -8796,7 +8796,7 @@ export const App: React.FC = () => {
       },
       {
         id: "ai.copilot",
-        label: "AIMP Vision-LLM Art Director & Copilot…",
+        label: "NeuralChroma Vision-LLM Art Director & Copilot…",
         category: "AI",
         synonyms: ["copilot", "vision llm", "art director", "semantic mask", "auto name", "reference look", "natural language"],
         shortcut: "⇧⌘P",
@@ -10007,7 +10007,7 @@ export const App: React.FC = () => {
     controllerRef.current?.setGamutWarning(gamutWarning);
   }, [gamutWarning]);
 
-  // Detect platform capabilities & handle OS "Open With -> AIMP" / startup CLI paths
+  // Detect platform capabilities & handle OS "Open With -> NeuralChroma" / startup CLI paths
   useEffect(() => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -10607,7 +10607,7 @@ export const App: React.FC = () => {
             {dragHover && (
               <div className="drop-overlay" aria-hidden="true">
                 <div className="drop-overlay-pill">
-                  Drop XCF or image to open in AIMP
+                  Drop XCF or image to open in NeuralChroma
                 </div>
               </div>
             )}
@@ -10626,12 +10626,12 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About AIMP — AI Image Manipulation Program (v1.0.1 · GPL-3.0-or-later)"
-                  aria-label="About AIMP"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.1.0 · GPL-3.0-or-later)"
+                  aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
                   <img src={appIconUrl} alt="" className="brand-icon" width={22} height={22} />
-                  {tabs.length === 0 && <span className="brand-mark">AIMP</span>}
+                  {tabs.length === 0 && <span className="brand-mark">NeuralChroma</span>}
                 </button>
 
                 <div
@@ -10996,9 +10996,9 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="icon-btn header-icon-btn"
-                  aria-label="Open AIMP Complete Manual"
+                  aria-label="Open NeuralChroma Complete Manual"
                   onClick={() => setManualOpen(true)}
-                  title="AIMP Complete Manual — 18 Chapters, 27 Screenshots & A–Z Index (F1)"
+                  title="NeuralChroma Complete Manual — 18 Chapters, 27 Screenshots & A–Z Index (F1)"
                 >
                   <BookOpenText size={16} weight="duotone" aria-hidden="true" />
                 </button>
@@ -13969,7 +13969,7 @@ export const App: React.FC = () => {
       )}
 
       {printBlobUrl && (
-        <div className="aimp-print-sheet" aria-hidden="true">
+        <div className="neuralchroma-print-sheet" aria-hidden="true">
           <img src={printBlobUrl} alt="" />
         </div>
       )}

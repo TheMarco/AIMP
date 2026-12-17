@@ -113,7 +113,7 @@ export const AiBatchFolderDialog: React.FC<AiBatchFolderDialogProps> = ({
       <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
           Process up to 200 images (PNG, JPEG, WebP, TIFF, PSD, HEIC, XCF) using{" "}
-          <strong>{caps?.engineLabel ?? "Local Neural / Native Rust"}</strong> or any saved AIMP Macro Skill.
+          <strong>{caps?.engineLabel ?? "Local Neural / Native Rust"}</strong> or any saved NeuralChroma Macro Skill.
         </div>
 
         <div className="enhance-card" style={{ gap: 10 }}>
@@ -170,7 +170,7 @@ export const AiBatchFolderDialog: React.FC<AiBatchFolderDialogProps> = ({
           </label>
         ) : (
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-            <span>Recorded AIMP Macro Skill</span>
+            <span>Recorded NeuralChroma Macro Skill</span>
             {skills.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--ink-secondary)", padding: 8, borderRadius: 6, border: "1px solid var(--border)" }}>
                 No Macro Skills saved yet. Record one in Agent Hub → Macro Skills, or switch back to a Built-in AI Preset.

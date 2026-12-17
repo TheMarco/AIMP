@@ -484,7 +484,7 @@ export async function executeInlineAiTarget(params: {
           };
         }
         if (mapping.supportsWidthHeight) {
-          modelParams["__aimp_match_aspect__"] = true;
+          modelParams["__nc_match_aspect__"] = true;
         }
       } else if (scope === "layer" && activeLayerId) {
         bindings[`parameters.${mapping.imageKey}`] = {

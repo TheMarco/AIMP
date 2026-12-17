@@ -143,7 +143,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
   const handleExportGif = async () => {
     const dest = await saveDialog({
       title: "Export Looping Animated GIF89a",
-      defaultPath: `${(doc?.name ?? "aimp-animation").replace(/\.[^.]+$/, "")}.gif`,
+      defaultPath: `${(doc?.name ?? "neuralchroma-animation").replace(/\.[^.]+$/, "")}.gif`,
       filters: [{ name: "Animated GIF", extensions: ["gif"] }],
     });
     if (!dest) return;

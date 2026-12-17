@@ -7141,7 +7141,7 @@ gradient_cmd (Request   *r,
   else
     return invalid (r, "shape");
 
-  grad = GIMP_GRADIENT (gimp_gradient_new (context, "AIMP Gradient"));
+  grad = GIMP_GRADIENT (gimp_gradient_new (context, "NeuralChroma Gradient"));
   c_left = gegl_color_new (fg_hex);
   if (g_str_equal (mode_str, "fg-transparent"))
     {

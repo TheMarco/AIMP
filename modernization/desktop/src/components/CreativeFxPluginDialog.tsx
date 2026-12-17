@@ -406,7 +406,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     const updated = await pluginsSave({
       id,
       name: pluginName.trim() || "Custom Plugin",
-      description: "Custom AIMP sandboxed pixel kernel plugin",
+      description: "Custom NeuralChroma sandboxed pixel kernel plugin",
       author: "Local Studio",
       paramLabel: "Intensity",
       paramMin: 0,
@@ -552,7 +552,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                 aria-label="Sandboxed JS pixel kernel"
               />
               <button type="button" className="btn-ghost" onClick={() => void handleSavePlugin()}>
-                <Plus size={12} aria-hidden="true" /> Save .aimp-plugin.json
+                <Plus size={12} aria-hidden="true" /> Save .neuralchroma-plugin.json
               </button>
             </>
           )}

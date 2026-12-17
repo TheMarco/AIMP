@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 AIMP 1.0.1 release bundle
-# (AI Image Manipulation Program — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
+# Packages a self-contained, verified macOS arm64 NeuralChroma 1.1.0 release bundle
+# (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
 
@@ -9,11 +9,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.0.1"
+VERSION="1.1.0"
 ARCH="$(uname -m)"
-DIST_NAME="AIMP-${VERSION}-macos-${ARCH}"
+DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
-APP_DIR="${OUT_DIR}/AIMP.app"
+APP_DIR="${OUT_DIR}/NeuralChroma.app"
 DESKTOP_DIR="${REPO_ROOT}/modernization/desktop"
 
 echo "==> [1/6] Building zero-GTK gimp-next-worker in ${BUILD_DIR}"
@@ -45,13 +45,13 @@ cp "${DESKTOP_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
 cp "${WORKER_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 chmod 755 "${APP_DIR}/Contents/MacOS/gimp-next-desktop" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 
-if [[ -f "${REPO_ROOT}/modernization/macos-helper/aimp_macos_helper.swift" ]]; then
-  echo "==> Compiling native Apple Vision / Metal helper (aimp-macos-helper)"
+if [[ -f "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" ]]; then
+  echo "==> Compiling native Apple Vision / Metal helper (neuralchroma-macos-helper)"
   swiftc -O -framework Vision -framework CoreImage -framework CoreGraphics -framework ImageIO -framework AppKit \
-    "${REPO_ROOT}/modernization/macos-helper/aimp_macos_helper.swift" \
-    -o "${BUILD_DIR}/modernization/aimp-macos-helper"
-  cp "${BUILD_DIR}/modernization/aimp-macos-helper" "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
-  chmod 755 "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
+    "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" \
+    -o "${BUILD_DIR}/modernization/neuralchroma-macos-helper"
+  cp "${BUILD_DIR}/modernization/neuralchroma-macos-helper" "${APP_DIR}/Contents/MacOS/neuralchroma-macos-helper"
+  chmod 755 "${APP_DIR}/Contents/MacOS/neuralchroma-macos-helper"
 fi
 
 GIMP_LIBS=(
@@ -89,7 +89,7 @@ if [[ -d "${BABL_PREFIX}/babl-0.1" ]]; then
 fi
 
 # Recursively bundle all non-system (Homebrew / build-tree) dylibs into Contents/Frameworks
-# so AIMP.app runs on clean macOS machines with zero Homebrew dependencies installed.
+# so NeuralChroma.app runs on clean macOS machines with zero Homebrew dependencies installed.
 python3 - "${APP_DIR}" "${BUILD_DIR}" <<'PY'
 import os, shutil, subprocess, sys
 from pathlib import Path
@@ -232,17 +232,17 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>AIMP</string>
+  <string>NeuralChroma</string>
   <key>CFBundleExecutable</key>
   <string>gimp-next-desktop</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>org.aimp.studio</string>
+  <string>org.neuralchroma.studio</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>AIMP</string>
+  <string>NeuralChroma</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -257,7 +257,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <array>
     <dict>
       <key>CFBundleTypeName</key>
-      <string>AIMP / GIMP Project</string>
+      <string>NeuralChroma / GIMP Project</string>
       <key>CFBundleTypeRole</key>
       <string>Editor</string>
       <key>LSHandlerRank</key>
@@ -326,8 +326,8 @@ while IFS= read -r -d '' dylib; do
 done < <(find "${APP_DIR}/Contents/Frameworks" "${APP_DIR}/Contents/Resources/gegl-modules" "${APP_DIR}/Contents/Resources/babl-modules" -type f -name '*.dylib' -print0 2>/dev/null)
 
 sign_macho "${APP_DIR}/Contents/MacOS/gimp-next-worker"
-if [[ -f "${APP_DIR}/Contents/MacOS/aimp-macos-helper" ]]; then
-  sign_macho "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
+if [[ -f "${APP_DIR}/Contents/MacOS/neuralchroma-macos-helper" ]]; then
+  sign_macho "${APP_DIR}/Contents/MacOS/neuralchroma-macos-helper"
 fi
 sign_macho "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
 
@@ -352,7 +352,7 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
 
 echo "==> [6/6] Archiving tarball, drag-to-Applications .dmg, SHA256SUMS.txt, and RELEASE_BOM.json"
 if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
-  echo "==> Notarizing AIMP.app via Apple notarytool (profile: ${NOTARY_PROFILE})"
+  echo "==> Notarizing NeuralChroma.app via Apple notarytool (profile: ${NOTARY_PROFILE})"
   NOTARY_ZIP="${BUILD_DIR}/release/${DIST_NAME}-notary.zip"
   rm -f "${NOTARY_ZIP}"
   ditto -c -k --keepParent "${APP_DIR}" "${NOTARY_ZIP}"
@@ -364,15 +364,15 @@ if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
 fi
 
 TARBALL="${BUILD_DIR}/release/${DIST_NAME}.tar.gz"
-tar -C "${OUT_DIR}" -czf "${TARBALL}" AIMP.app
+tar -C "${OUT_DIR}" -czf "${TARBALL}" NeuralChroma.app
 
 DMG_PATH="${BUILD_DIR}/release/${DIST_NAME}.dmg"
 DMG_STAGE="${BUILD_DIR}/release/dmg-stage-${DIST_NAME}"
 rm -rf "${DMG_STAGE}" "${DMG_PATH}"
 mkdir -p "${DMG_STAGE}"
-cp -R "${APP_DIR}" "${DMG_STAGE}/AIMP.app"
+cp -R "${APP_DIR}" "${DMG_STAGE}/NeuralChroma.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
-hdiutil create -volname "AIMP ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+hdiutil create -volname "NeuralChroma ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
 rm -rf "${DMG_STAGE}"
 
 if [[ "${SIGNING_IDENTITY}" != "-" ]]; then
@@ -390,8 +390,8 @@ fi
   shasum -a 256 \
     "${DIST_NAME}.tar.gz" \
     "${DIST_NAME}.dmg" \
-    "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-desktop" \
-    "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-worker" \
+    "${DIST_NAME}/NeuralChroma.app/Contents/MacOS/gimp-next-desktop" \
+    "${DIST_NAME}/NeuralChroma.app/Contents/MacOS/gimp-next-worker" \
     > "${OUT_DIR}/SHA256SUMS.txt"
   shasum -a 256 -c "${OUT_DIR}/SHA256SUMS.txt"
 )
@@ -407,11 +407,11 @@ from pathlib import Path
 out, ver, arch, rev, rust, clang, node, app_dir = sys.argv[1:9]
 dylibs = subprocess.check_output(["otool", "-L", f"{app_dir}/Contents/MacOS/gimp-next-worker"], text=True).splitlines()[1:]
 bom = {
-    "product": "AIMP",
-    "fullName": "AI Image Manipulation Program",
+    "product": "NeuralChroma",
+    "fullName": "The AI-Age Image Studio",
     "license": "GPL-3.0-or-later",
     "version": ver,
-    "identifier": "org.aimp.studio",
+    "identifier": "org.neuralchroma.studio",
     "platform": f"macos-{arch}",
     "upstreamBaseline": "upstream/gimp-3.2.8",
     "gitRevision": rev,

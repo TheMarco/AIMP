@@ -371,9 +371,9 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
                 dir.join(bin_name),
                 dir.join("worker").join(bin_name),
                 dir.join("resources").join("worker").join(bin_name),
-                dir.join("../lib/AIMP/worker").join(bin_name),
+                dir.join("../lib/NeuralChroma/worker").join(bin_name),
                 dir.join("../lib/gimp-next-desktop/worker").join(bin_name),
-                dir.join("../share/AIMP/worker").join(bin_name),
+                dir.join("../share/NeuralChroma/worker").join(bin_name),
             ] {
                 if candidate.is_file() {
                     return Ok(candidate);
@@ -407,7 +407,7 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
     }
 
     Err(format!(
-        "Could not locate {bin_name} binary. Reinstall AIMP, build `_build-ref/modernization/adapter/{bin_name}`, or set GIMP_NEXT_WORKER_BIN."
+        "Could not locate {bin_name} binary. Reinstall NeuralChroma, build `_build-ref/modernization/adapter/{bin_name}`, or set GIMP_NEXT_WORKER_BIN."
     ))
 }
 

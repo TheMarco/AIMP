@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AIMP Local MCP Server (Streamable HTTP JSON-RPC 2.0 on 127.0.0.1) + Set-of-Mark Annotated Renderer,
+// NeuralChroma Local MCP Server (Streamable HTTP JSON-RPC 2.0 on 127.0.0.1) + Set-of-Mark Annotated Renderer,
 // Visual Diff Self-Verification, Reusable Macro Skills Registry, and C2PA-style AI Provenance Ledger.
 
 use serde::{Deserialize, Serialize};
@@ -74,9 +74,9 @@ impl AgentServerManager {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tok = format!("aimp-{:x}", ts & 0xFFFF_FFFF_FFFF);
+        let tok = format!("neuralchroma-{:x}", ts & 0xFFFF_FFFF_FFFF);
         Self {
-            config_dir: Mutex::new(std::env::temp_dir().join("aimp-agent")),
+            config_dir: Mutex::new(std::env::temp_dir().join("neuralchroma-agent")),
             port: Mutex::new(47321),
             token: Mutex::new(tok),
             running: Arc::new(AtomicBool::new(false)),
@@ -127,7 +127,7 @@ impl AgentServerManager {
             .config_dir
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| std::env::temp_dir().join("aimp-agent"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("neuralchroma-agent"));
         base.join("skills")
     }
 
@@ -519,12 +519,12 @@ pub fn encode_base64_str(input: &[u8]) -> String {
 pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
     let mut tools = vec![
         json!({
-            "name": "aimp_scene_graph",
-            "description": "Returns a compact JSON scene graph of the active AIMP document (layers, bounds, text, filters, masks, selection, precision, color profile).",
+            "name": "neuralchroma_scene_graph",
+            "description": "Returns a compact JSON scene graph of the active NeuralChroma document (layers, bounds, text, filters, masks, selection, precision, color profile).",
             "inputSchema": { "type": "object", "properties": { "document": { "type": "string" } } }
         }),
         json!({
-            "name": "aimp_render_annotated",
+            "name": "neuralchroma_render_annotated",
             "description": "Renders a Set-of-Mark annotated preview PNG of the active canvas with numbered layer bounding boxes so Vision-LLMs see exact layer IDs and layout.",
             "inputSchema": {
                 "type": "object",
@@ -535,8 +535,8 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aimp_batch_execute",
-            "description": "Executes an ordered array of native AIMP/GIMP protocol v1 commands live against the open document, syncing the GUI immediately and preserving full undo.",
+            "name": "neuralchroma_batch_execute",
+            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, syncing the GUI immediately and preserving full undo.",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -556,7 +556,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aimp_visual_diff",
+            "name": "neuralchroma_visual_diff",
             "description": "Executes a batch of edits and returns a side-by-side Before|After PNG composite plus exact changed-pixel % and changed bounding box for visual self-verification.",
             "inputSchema": {
                 "type": "object",
@@ -565,12 +565,12 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aimp_list_commands",
-            "description": "Returns the complete schema inventory of all 118 native GIMP 3.2.8 C worker commands supported by aimp_batch_execute.",
+            "name": "neuralchroma_list_commands",
+            "description": "Returns the complete schema inventory of all 118 native GIMP 3.2.8 C worker commands supported by neuralchroma_batch_execute.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "aimp_vision_action",
+            "name": "neuralchroma_vision_action",
             "description": "Runs local Apple Neural Engine / Metal CoreImage operations on the active layer (lift-subject, select-sky, auto-enhance, super-res).",
             "inputSchema": {
                 "type": "object",
@@ -584,7 +584,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aimp_semantic_mask",
+            "name": "neuralchroma_semantic_mask",
             "description": "Creates a crisp foreground matte restricted to a Vision-LLM normalized bounding box [x, y, width, height] in 0..1 coordinates to isolate a specific named object.",
             "inputSchema": {
                 "type": "object",
@@ -597,7 +597,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aimp_provenance_report",
+            "name": "neuralchroma_provenance_report",
             "description": "Returns the C2PA-style non-destructive edit and AI provenance ledger for the active document.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
@@ -607,7 +607,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
     for sk in skills {
         tools.push(json!({
             "name": format!("skill_{}", sk.id),
-            "description": format!("Reusable AIMP Skill '{}': {} ({} steps)", sk.name, sk.description, sk.steps.len()),
+            "description": format!("Reusable NeuralChroma Skill '{}': {} ({} steps)", sk.name, sk.description, sk.steps.len()),
             "inputSchema": { "type": "object", "properties": {} }
         }));
     }
@@ -624,7 +624,7 @@ where
     F: Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("Failed binding AIMP MCP Server on 127.0.0.1:{port}: {e}"))?;
+        .map_err(|e| format!("Failed binding NeuralChroma MCP Server on 127.0.0.1:{port}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
@@ -789,7 +789,7 @@ mod tests {
             let id = req.get("id").cloned().unwrap_or(json!(1));
             let m = req.get("method").and_then(Value::as_str).unwrap_or("");
             let res = match m {
-                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"aimp-mcp","version":"1.0.1"},"capabilities":{"tools":{}}}}),
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"neuralchroma-mcp","version":"1.1.0"},"capabilities":{"tools":{}}}}),
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools": build_mcp_tools_list(&[])}}),
                 _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"not found"}}),
             };
@@ -812,9 +812,9 @@ mod tests {
         running.store(false, Ordering::SeqCst);
 
         assert!(resp.contains("200 OK"), "resp={resp}");
-        assert!(resp.contains("aimp_scene_graph"), "resp={resp}");
-        assert!(resp.contains("aimp_render_annotated"), "resp={resp}");
-        assert!(resp.contains("aimp_batch_execute"), "resp={resp}");
-        assert!(resp.contains("aimp_visual_diff"), "resp={resp}");
+        assert!(resp.contains("neuralchroma_scene_graph"), "resp={resp}");
+        assert!(resp.contains("neuralchroma_render_annotated"), "resp={resp}");
+        assert!(resp.contains("neuralchroma_batch_execute"), "resp={resp}");
+        assert!(resp.contains("neuralchroma_visual_diff"), "resp={resp}");
     }
 }

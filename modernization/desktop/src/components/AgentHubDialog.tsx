@@ -48,14 +48,14 @@ interface AgentHubDialogProps {
 }
 
 const CORE_MCP_TOOLS = [
-  { name: "aimp_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
-  { name: "aimp_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
-  { name: "aimp_batch_execute", desc: "Execute multi-step native GIMP 3.2.8 commands live with GUI sync" },
-  { name: "aimp_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
-  { name: "aimp_vision_action", desc: "Run local Apple Neural Engine (lift-subject, select-sky, super-res)" },
-  { name: "aimp_semantic_mask", desc: "Ground a normalized [x,y,w,h] object box onto foreground matting" },
-  { name: "aimp_list_commands", desc: "List all 118 supported GIMP protocol v1 engine commands" },
-  { name: "aimp_provenance_report", desc: "Fetch C2PA-style edit & AI provenance ledger" },
+  { name: "neuralchroma_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
+  { name: "neuralchroma_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
+  { name: "neuralchroma_batch_execute", desc: "Execute multi-step native GIMP 3.2.8 commands live with GUI sync" },
+  { name: "neuralchroma_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
+  { name: "neuralchroma_vision_action", desc: "Run local Apple Neural Engine (lift-subject, select-sky, super-res)" },
+  { name: "neuralchroma_semantic_mask", desc: "Ground a normalized [x,y,w,h] object box onto foreground matting" },
+  { name: "neuralchroma_list_commands", desc: "List all 118 supported GIMP protocol v1 engine commands" },
+  { name: "neuralchroma_provenance_report", desc: "Fetch C2PA-style edit & AI provenance ledger" },
 ];
 
 export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
@@ -126,7 +126,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   const claudeConfig = JSON.stringify(
     {
       mcpServers: {
-        aimp: {
+        neuralchroma: {
           type: "http",
           url: endpoint,
         },
@@ -139,7 +139,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   const cursorCodexConfig = JSON.stringify(
     {
       mcpServers: {
-        "aimp-studio": {
+        "neuralchroma-studio": {
           url: endpoint,
           transport: "streamable-http",
         },
@@ -162,7 +162,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       if (status?.running) {
         const next = await agentServerStop();
         setStatus(next);
-        setBanner({ kind: "ok", text: "AIMP Local MCP Server stopped." });
+        setBanner({ kind: "ok", text: "NeuralChroma Local MCP Server stopped." });
       } else {
         const port = Math.max(1024, Math.min(65535, Number(portInput) || 47321));
         const next = await agentServerStart(port);
@@ -210,7 +210,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       await agentSaveSkill({
         id: slug,
         name: skillName.trim(),
-        description: skillDesc.trim() || `Recorded ${recordedSteps.length}-step AIMP workflow`,
+        description: skillDesc.trim() || `Recorded ${recordedSteps.length}-step NeuralChroma workflow`,
         createdAtMs: Date.now(),
         steps: recordedSteps,
       });
@@ -262,7 +262,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   const handleExportProvenance = async () => {
     try {
       const dest = await saveFileDialog({
-        defaultPath: `aimp-provenance-${Date.now()}.c2pa.json`,
+        defaultPath: `neuralchroma-provenance-${Date.now()}.c2pa.json`,
         filters: [{ name: "C2PA Provenance JSON", extensions: ["json"] }],
       });
       if (typeof dest === "string" && dest) {
@@ -297,7 +297,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       <div className="dialog-header">
         <h2 id="agent-hub-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <PlugsConnected size={18} weight="duotone" aria-hidden="true" />
-          AIMP Agent Hub · Local MCP Server, Macro Skills &amp; Provenance
+          NeuralChroma Agent Hub · Local MCP Server, Macro Skills &amp; Provenance
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Agent Hub" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -449,7 +449,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
               {somPreviewB64 && (
                 <div className="agent-verify-card" style={{ marginTop: 6 }}>
                   <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                    What external Vision-LLM agents see via <code>aimp_render_annotated</code> ({somLegendCount} marked layers):
+                    What external Vision-LLM agents see via <code>neuralchroma_render_annotated</code> ({somLegendCount} marked layers):
                   </div>
                   <img
                     src={`data:image/png;base64,${somPreviewB64}`}
@@ -469,7 +469,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                 <div>
                   <strong style={{ fontSize: 13 }}>Macro Skill Recorder → Instant MCP Tool</strong>
                   <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    Record your edits on canvas, save as a named Skill, and AIMP automatically publishes it as <code>skill_&lt;name&gt;</code> on the Local MCP Server!
+                    Record your edits on canvas, save as a named Skill, and NeuralChroma automatically publishes it as <code>skill_&lt;name&gt;</code> on the Local MCP Server!
                   </div>
                 </div>
                 <button

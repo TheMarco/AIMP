@@ -40,7 +40,7 @@ function renderWarpedTextToCanvas(
   }
 ): void {
   ctx.clearRect(0, 0, w, h);
-  const chars = Array.from(opts.text || "AIMP STUDIO");
+  const chars = Array.from(opts.text || "NeuralChroma STUDIO");
   if (chars.length === 0) return;
 
   ctx.save();
@@ -157,7 +157,7 @@ export const TextWarpDialog: React.FC<TextWarpDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [text, setText] = useState("AIMP STUDIO");
+  const [text, setText] = useState("NeuralChroma STUDIO");
   const [style, setStyle] = useState<WarpStyle>("arc");
   const [fontIdx, setFontIdx] = useState(0);
   const [fontWeight, setFontWeight] = useState(800);

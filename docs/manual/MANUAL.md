@@ -1,14 +1,14 @@
-# AIMP — The Complete Manual (v1.0.1)
+# NeuralChroma — The Complete Manual (v1.1.0)
 
-**AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
+**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **18 Chapters · 27 Real High-Resolution Screenshots · 194 A–Z Master Index Entries**  
-> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside AIMP.
+> **18 Chapters · 27 Real High-Resolution Screenshots · 195 A–Z Master Index Entries**  
+> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.
 
 ## Table of Contents
 
-1. **[Welcome to AIMP & Architecture](#welcome-and-architecture)** — *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
-   - [What Is AIMP? (Origin Story & License)](#about-aimp-origin)
+1. **[Welcome to NeuralChroma & Architecture](#welcome-and-architecture)** — *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
+   - [What Is NeuralChroma? (Origin Story & License)](#about-neuralchroma-origin)
    - [Welcome Studio, Opening Files & OS File Associations](#welcome-and-opening-files) (`⌘N / ⌘O`)
    - [Drag-and-Drop Workflows, Protected Open & Crash Recovery](#drag-and-drop-and-recovery) (`⇧⌘S`)
 2. **[Interface, Workspaces & Command Palette](#interface-and-workspaces)** — *Floating glass chrome, WebGL2 GPU viewport, curated workspaces, canvas navigation, and ⌘K search + CLI bar*
@@ -47,11 +47,11 @@
 11. **[External AI & MCP Studio + Inline Generative Fill](#external-mcp-and-inline-ai)** — *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
    - [AI & MCP Studio: One-Click OAuth, Local App Import & Universal Connectors](#connecting-any-mcp-server)
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
-12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive AIMP over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
+12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
    - [Built-In Local MCP Server (127.0.0.1:47321/mcp), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
-13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, PSD / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
+13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
    - [Export Recipes, Multi-Artboards, Layered Window Capture & AI Batch Folder Studio](#recipes-artboards-window-capture-and-ai-batch)
 14. **[Generative Expand, 3D Relighting Rig, Node Graph & Auto-Polish](#next-gen-ai-and-3d-gpu)** — *Crop-tool outpainting, 60fps WebGL2 normal-map multi-light rigs, visual DAG node compositing, and autonomous Vision-LLM polish loops*
@@ -72,50 +72,50 @@
    - [Cross-Platform GitHub Releases (macOS, Linux, Windows) & Homebrew Cask](#cross-platform-ci-and-homebrew)
 18. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
-   - [Photoshop & Classic GIMP → AIMP Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
+   - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-19. **[A–Z Master Index (194 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (195 Entries)](#a-z-master-index)**
 
 ---
 
 <a id="welcome-and-architecture"></a>
-## Chapter 1: Welcome to AIMP & Architecture
+## Chapter 1: Welcome to NeuralChroma & Architecture
 
 *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
 
-<a id="about-aimp-origin"></a>
-### What Is AIMP? (Origin Story & License)
+<a id="about-neuralchroma-origin"></a>
+### What Is NeuralChroma? (Origin Story & License)
 
-**Menu:** `Help → About AIMP (GNU GPLv3)`
+**Menu:** `Help → About NeuralChroma (GNU GPLv3)`
 
 **An AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8 licensed under GPL-3.0-or-later.**
 
-AIMP (AI Image Manipulation Program) pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
+NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
 
-Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, AIMP was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up.
+Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up.
 
-AIMP is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources.
+NeuralChroma is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources.
 
-![AIMP About dialog showing custom editorial hero artwork, Marco van Hylckama Vlieg credits, and GPLv3 licensing.](images/17-about-origin-story.jpg)
-*About AIMP — Creator credits, origin story, GPL-3.0-or-later license, and quick links to Engine Diagnostics and Keyboard Shortcuts.*
+![NeuralChroma About dialog showing custom editorial hero artwork, Marco van Hylckama Vlieg credits, and GPLv3 licensing.](images/17-about-origin-story.jpg)
+*About NeuralChroma — Creator credits, origin story, GPL-3.0-or-later license, and quick links to Engine Diagnostics and Keyboard Shortcuts.*
 
 > [!TIP]
-> **Zero-GTK Worker Guarantee:** Upstream GIMP's GTK/GDK3 UI toolkit is completely absent from AIMP's persistent C engine (gimp-next-worker). Every release build verifies zero GTK/GDK3 dynamic library linkage via otool before signing.
+> **Zero-GTK Worker Guarantee:** Upstream GIMP's GTK/GDK3 UI toolkit is completely absent from NeuralChroma's persistent C engine (gimp-next-worker). Every release build verifies zero GTK/GDK3 dynamic library linkage via otool before signing.
 
 <a id="welcome-and-opening-files"></a>
 ### Welcome Studio, Opening Files & OS File Associations · `⌘N / ⌘O`
 
 **Menu:** `File → New Document… (⌘N) · File → Open Project or Image… (⌘O)`
 
-**Create calibrated projects, open native XCF/PSD/HDR/HEIC/RAW files, or double-click directly from Finder.**
+**Create calibrated projects, open native XCF/PSD/PSB/HDR/HEIC/RAW files, or double-click directly from Finder.**
 
-When no document is open, AIMP greets you with the Welcome Studio: one-click recent projects, curated canvas templates (HD 1920×1080, 4K UHD, Square Social, Print 300 PPI, Wide-Gamut Display P3, and 32-bit Float HDR), and quick access to AI & MCP Studio, Agent Hub, and this Manual.
+When no document is open, NeuralChroma greets you with the Welcome Studio: one-click recent projects, curated canvas templates (HD 1920×1080, 4K UHD, Square Social, Print 300 PPI, Wide-Gamut Display P3, and 32-bit Float HDR), and quick access to AI & MCP Studio, Agent Hub, and this Manual.
 
-AIMP registers native OS file associations (CFBundleDocumentTypes on macOS) for .xcf, .psd, .hdr, .png, .jpg, .jpeg, .webp, .heic, .heif, .tif, .tiff, .svg, and .pdf. Double-clicking any associated file in Finder or passing a file path on the command line launches AIMP and opens the document automatically.
+NeuralChroma registers native OS file associations (CFBundleDocumentTypes on macOS) for .xcf, .psd, .psb, .hdr, .png, .jpg, .jpeg, .webp, .heic, .heif, .tif, .tiff, .svg, and .pdf. Double-clicking any associated file in Finder or passing a file path on the command line launches NeuralChroma and opens the document automatically.
 
-Multi-layer Photoshop .psd files preserve individual layers, blend modes, opacity, offsets, and visibility. Native .xcf files open with full non-destructive GEGL filter stacks and exact compatibility checks.
+Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discrete layers, nested layer groups, layer masks, clipping masks, blend modes, opacity, offsets, visibility, Unicode layer names, DPI, PackBits RLE & ZIP/ZIP-Predicted channels, 8/16/32-bit depth (including Adobe Lr16/Lr32 global layer blocks), and RGB/Grayscale/CMYK color modes. Native .xcf files open with full non-destructive GEGL filter stacks, vector paths, text layers, and exact compatibility checks.
 
-![AIMP Welcome Studio home screen showing recent files and new document presets.](images/01-welcome-studio.jpg)
+![NeuralChroma Welcome Studio home screen showing recent files and new document presets.](images/01-welcome-studio.jpg)
 *Welcome Studio — Recent projects, quick canvas presets, and instant access to studio workflows.*
 
 <a id="drag-and-drop-and-recovery"></a>
@@ -125,14 +125,14 @@ Multi-layer Photoshop .psd files preserve individual layers, blend modes, opacit
 
 **Drop images as Smart Linked Layers or New Tabs, protect legacy files, and survive crashes without data loss.**
 
-Dragging an image onto an empty AIMP window opens it immediately as a new document tab. Dragging one or more images onto an already-open canvas triggers the Drop Choice Overlay, letting you pick between Place as New Layer (retaining full resolution as a smart linked layer) or Open as New Tab.
+Dragging an image or layered project (.xcf, .psd, .psb) onto an empty NeuralChroma window opens it immediately as a new document tab. Dragging one or more images onto an already-open canvas triggers the Drop Choice Overlay, letting you pick between Place as New Layer (retaining full resolution as a smart linked layer) or Open as New Tab (preserving full layer hierarchy for .xcf, .psd, and .psb files).
 
-AIMP continuously writes atomic SHA-256 recovery checkpoints in the background without modifying your original source file on disk. If the worker or host exits unexpectedly, the next launch automatically offers one-click checkpoint recovery and warns if the original file was edited independently outside AIMP.
+NeuralChroma continuously writes atomic SHA-256 recovery checkpoints in the background without modifying your original source file on disk. If the worker or host exits unexpectedly, the next launch automatically offers one-click checkpoint recovery and warns if the original file was edited independently outside NeuralChroma.
 
-If a legacy .xcf file references an unavailable third-party GEGL operation, AIMP opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⇧⌘S) without ever overwriting the original.
+If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⇧⌘S) without ever overwriting the original.
 
 > [!IMPORTANT]
-> **Safe Mode Protection:** After repeated unclean startups, AIMP automatically engages Safe Mode (disabling optional background bridges and resetting workspace chrome cleanly) until startup completes healthy.
+> **Safe Mode Protection:** After repeated unclean startups, NeuralChroma automatically engages Safe Mode (disabling optional background bridges and resetting workspace chrome cleanly) until startup completes healthy.
 
 ---
 
@@ -148,13 +148,13 @@ If a legacy .xcf file references an unavailable third-party GEGL operation, AIMP
 
 **Five calm, high-contrast zones built around an unobstructed 60fps WebGL2 canvas.**
 
-AIMP replaces cluttered multi-window floating palettes with five cohesive dark-glass surfaces: (1) Top Floating Tab & Action Bar (open documents, Undo/Redo, Histogram, Save, Export, AI/MCP status, Agent Hub, Voice Studio, Workspace Switcher, Search ⌘K, and Help), (2) Left Vertical Tool Rail with single-letter shortcuts, (3) Center Hardware-Accelerated WebGL2 Tile Viewport, (4) Right Unified Properties + Layers/Paths/History Inspector, and (5) Bottom Contextual Bar & Zoom/Document Telemetry Pill.
+NeuralChroma replaces cluttered multi-window floating palettes with five cohesive dark-glass surfaces: (1) Top Floating Tab & Action Bar (open documents, Undo/Redo, Histogram, Save, Export, AI/MCP status, Agent Hub, Voice Studio, Workspace Switcher, Search ⌘K, and Help), (2) Left Vertical Tool Rail with single-letter shortcuts, (3) Center Hardware-Accelerated WebGL2 Tile Viewport, (4) Right Unified Properties + Layers/Paths/History Inspector, and (5) Bottom Contextual Bar & Zoom/Document Telemetry Pill.
 
 Press Tab to enter Focus Mode (hiding side chrome so your image commands 100% of the display). Switch between Comfortable and Compact Pro density from View → Toggle Compact Pro Mode, or choose a curated Workspace Preset (Essentials, Photography, Graphic Design, Illustration, Retouching) from the top bar.
 
 Need a fresh start? Choose View → Reset Workspace & Panels to restore every panel width, split ratio, and dock immediately — never lose a tool panel again.
 
-![AIMP main studio workspace showing an Icelandic twilight architectural photograph with layers, blend modes, and floating toolbars.](images/02-main-workspace.jpg)
+![NeuralChroma main studio workspace showing an Icelandic twilight architectural photograph with layers, blend modes, and floating toolbars.](images/02-main-workspace.jpg)
 *Full Studio Workspace — Floating tab bar, left tool rail, 60fps WebGL2 canvas, unified Properties & Color/Effects quick-launchers, and hierarchical Layer Stack with thumbnails and live filter pills.*
 
 <a id="command-palette-and-cli"></a>
@@ -164,13 +164,13 @@ Need a fresh start? Choose View → Reset Workspace & Panels to restore every pa
 
 **Find any tool, filter, color mode, or studio in milliseconds using plain English — or prefix with > to script directly.**
 
-Press ⌘K (or click Search ⌘K in the top bar) to open AIMP's central nervous system. Unlike rigid menu searches, the Command Palette understands natural-language synonyms: type 'magic wand', 'fuzzy', 'remove background', 'lightroom', 'cmyk', 'ink limit', 'arc text', 'merge', or 'patchmatch' and the exact tool rises to the top with its shortcut badge.
+Press ⌘K (or click Search ⌘K in the top bar) to open NeuralChroma's central nervous system. Unlike rigid menu searches, the Command Palette understands natural-language synonyms: type 'magic wand', 'fuzzy', 'remove background', 'lightroom', 'cmyk', 'ink limit', 'arc text', 'merge', or 'patchmatch' and the exact tool rises to the top with its shortcut badge.
 
-At the top of the palette, AIMP displays Context-Sensitive Suggested Next Actions based on your current state (for example, lifting or masking when a selection is active, or expanding a cropped layer to canvas size).
+At the top of the palette, NeuralChroma displays Context-Sensitive Suggested Next Actions based on your current state (for example, lifting or masking when a selection is active, or expanding a cropped layer to canvas size).
 
 Power users and AI agents can type a leading '>' character inside ⌘K to switch into the deterministic CLI Script Bar — executing direct worker commands such as `> blur 6`, `> opacity 75`, `> mode multiply`, or raw JSON protocol envelopes with instant feedback.
 
-![AIMP Command Palette open over the workspace listing categorized actions and shortcuts.](images/04-command-palette.jpg)
+![NeuralChroma Command Palette open over the workspace listing categorized actions and shortcuts.](images/04-command-palette.jpg)
 *⌘K Command Palette — Natural-language fuzzy search, Suggested Next Actions, shortcut hints, and the > CLI Script Bar.*
 
 **Example ⌘K > CLI Script Bar Commands**
@@ -220,7 +220,7 @@ Toggle Rulers (⌘R) and drag from any ruler edge to place horizontal or vertica
 
 **Hover outlines, resize/rotate handles, explicit Move Target modes, and Figma-style magenta Smart Guides with pixel gap badges.**
 
-GIMP's #1 historical usability pain point was unpredictable dragging and hidden transform modes. AIMP's Move & Transform tool (V) makes manipulation completely transparent: hovering any visible layer displays a crisp blue outline and name tag; selecting a layer reveals 8 transform handles plus corner rotation zones outside each corner.
+GIMP's #1 historical usability pain point was unpredictable dragging and hidden transform modes. NeuralChroma's Move & Transform tool (V) makes manipulation completely transparent: hovering any visible layer displays a crisp blue outline and name tag; selecting a layer reveals 8 transform handles plus corner rotation zones outside each corner.
 
 While dragging a layer, Live Smart Guides automatically snap edges and centers to the canvas boundaries, canvas midpoints, user guides, and every visible sibling layer. Active snap axes glow in crisp magenta hairlines, accompanied by live magenta distance pills showing the exact pixel gap to neighboring layers. Hold Alt while dragging to temporarily bypass snapping, or hold Shift to constrain movement horizontally/vertically.
 
@@ -236,13 +236,13 @@ The bottom contextual pill exposes explicit Move Target Modes: Auto (clicks dire
 
 **Rectangular, Elliptical, Freehand & Polygonal Lasso, Magic Wand, animated marching ants, and Photoshop click-to-deselect.**
 
-AIMP includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with adjustable Tolerance and Sample Merged).
+NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with adjustable Tolerance and Sample Merged).
 
 Every active selection renders with classic dual-contrast animated Marching Ants that smoothly march along exact rectangular, elliptical, or polygonal contours. Just like Photoshop, clicking once inside or outside an active selection without dragging immediately deselects it (you can also press ⌘D or Esc).
 
 Hold Shift while drawing to Add to selection, Alt to Subtract, and Shift+Alt to Intersect. Whenever a selection is active, the floating Selection Action Bar appears below the canvas with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect.
 
-![AIMP canvas with an active marching-ants selection around the cobalt coupe and the floating Selection Action Bar beneath.](images/03-selection-marching-ants.jpg)
+![NeuralChroma canvas with an active marching-ants selection around the cobalt coupe and the floating Selection Action Bar beneath.](images/03-selection-marching-ants.jpg)
 *Active Selection with Animated Marching Ants — Contextual Selection Bar offering one-click Generative Fill, Mask Background, Feather, Grow, Shrink, and Deselect.*
 
 <a id="neural-select-and-refine-edge"></a>
@@ -276,7 +276,7 @@ The right-hand Layers panel supports Raster Layers, Live Editable Text Layers, E
 
 Every core Photoshop muscle-memory action works natively: ⌘J duplicates the active layer (or lifts the active selection as Layer via Copy), ⇧⌘J performs Layer via Cut, ⌘G groups selected layers, ⌘E merges down or merges all multi-selected layers, ⇧⌘E merges all visible layers, and ⌥⇧⌘E stamps a merged composite onto a brand-new top layer while keeping all source layers intact.
 
-To eliminate GIMP's infamous cropped-layer boundary confusion, AIMP enables Automatic Layer Expansion by default and offers one-click Expand Layer to Canvas and Enable Transparency (Add Alpha Channel) right inside the Properties panel and Layer menu.
+To eliminate GIMP's infamous cropped-layer boundary confusion, NeuralChroma enables Automatic Layer Expansion by default and offers one-click Expand Layer to Canvas and Enable Transparency (Add Alpha Channel) right inside the Properties panel and Layer menu.
 
 | Action | Shortcut | Behavior |
 | --- | --- | --- |
@@ -329,7 +329,7 @@ Every GEGL filter applied from the Filter menu or Properties Quick-Effects grid 
 
 **Brush, Pencil, Eraser, Clone Stamp, Healing, Dodge/Burn, Smudge, Bucket, Gradient, Shapes, Eyedropper, and Pen.**
 
-AIMP ships a full raster & vector toolkit with standard single-letter shortcuts: Brush (B), Eraser (E), Pencil, Clone Stamp (S — Option-click anywhere to set the clone source reticle), Healing Brush (J), Dodge/Burn (O), Smudge, Paint Bucket (G, with Tolerance & Sample Merged), Gradient (Linear, Radial, Bilinear, Conical), First-Class Editable Shapes (U — Rectangle, Rounded Rectangle, Ellipse, Line, Arrow, Star/Polygon with live fill/stroke/corner radius), Pen/Vector Path (P — convert paths to selections or stroke them cleanly), and Eyedropper (I).
+NeuralChroma ships a full raster & vector toolkit with standard single-letter shortcuts: Brush (B), Eraser (E), Pencil, Clone Stamp (S — Option-click anywhere to set the clone source reticle), Healing Brush (J), Dodge/Burn (O), Smudge, Paint Bucket (G, with Tolerance & Sample Merged), Gradient (Linear, Radial, Bilinear, Conical), First-Class Editable Shapes (U — Rectangle, Rounded Rectangle, Ellipse, Line, Arrow, Star/Polygon with live fill/stroke/corner radius), Pen/Vector Path (P — convert paths to selections or stroke them cleanly), and Eyedropper (I).
 
 Press [ and ] to shrink or grow brush diameter instantly, X to swap Foreground/Background colors, and D to reset colors to pure Black & White. Click the foreground color swatch to open the Studio Color Picker with interactive HSV/HSL wheel, Hex/RGB/CMYK readouts, harmony swatches, and recent color history.
 
@@ -344,7 +344,7 @@ Press Q anywhere on the canvas to summon the Krita-style Radial Brush Palette ri
 
 Dial in Stroke Stabilizer (0%–92%) for ultra-clean vector-smooth inking with a mouse or stylus, choose Soft / Linear / Firm stylus pressure curves, and enable live Symmetry Guides (Vertical Mirror, Horizontal, 4-Way Quad, or 6/8/12-Axis Radial Mandala) so every brushstroke mirrors in real time.
 
-Import third-party Photoshop .abr brush packs directly via the Radial Palette or Brush Options (AIMP includes a native pure-Rust .abr v1/v2 sampled brush tip parser). For magazine-grade portrait skin retouching, run Filter → Frequency Separation to split High-Frequency texture (Linear Light) from Low-Frequency color/tone in one click.
+Import third-party Photoshop .abr brush packs directly via the Radial Palette or Brush Options (NeuralChroma includes a native pure-Rust .abr v1/v2 sampled brush tip parser). For magazine-grade portrait skin retouching, run Filter → Frequency Separation to split High-Frequency texture (Linear Light) from Low-Frequency color/tone in one click.
 
 ---
 
@@ -366,7 +366,7 @@ Color Modes include RGB Color (full color editing), CMYK Print (Live ICC Soft-Pr
 
 Bit Depths span 8-bit/ch (web & lightweight graphics), 16-bit Integer/ch (banding-free photography & print), 16-bit Half-Float Linear (HDR / EXR), and 32-bit Float Linear (unclamped VFX & cinema HDR). Assign or convert across 9 studio ICC profiles: sRGB, Display P3, DCI-P3 Cinema, Adobe RGB (1998), ProPhoto RGB, Rec.2020 HDR, ACEScg Linear, Coated FOGRA39 CMYK, and US Web Coated SWOP v2 CMYK.
 
-![AIMP Color Profile, HDR, and CMYK Soft-Proofing dialog open over a 32-bit HDR document.](images/05-color-modes-hdr.jpg)
+![NeuralChroma Color Profile, HDR, and CMYK Soft-Proofing dialog open over a 32-bit HDR document.](images/05-color-modes-hdr.jpg)
 *Color Mode, HDR & CMYK Profiles Studio — Switch color modes, bit depths up to 32-bit Float Linear, wide-gamut ICC spaces, and live CMYK press soft-proofing.*
 
 | Bit Depth / Mode | Precision Key | Best Used For |
@@ -386,7 +386,7 @@ Bit Depths span 8-bit/ch (web & lightweight graphics), 16-bit Integer/ch (bandin
 
 Whenever you edit a 16-bit Half-Float or 32-bit Float Linear HDR document (or toggle View → Toggle HDR Display EV Exposure Preview), a floating HDR EV HUD appears above the bottom bar. Drag the EV slider from -4.0 EV to +4.0 EV to inspect deep shadow detail or overbright specular highlights purely in the WebGL2 fragment shader without modifying a single pixel of your image.
 
-Click CMYK Gamut in the HUD (or View → Show CMYK Out-of-Gamut Neon Warning) to activate AIMP's real-time GPU gamut detector: luminous greens, electric blues, cyans, and hyper-saturated magentas that exceed physical CMYK press ink gamut flash in a clear magenta-gray zebra overlay.
+Click CMYK Gamut in the HUD (or View → Show CMYK Out-of-Gamut Neon Warning) to activate NeuralChroma's real-time GPU gamut detector: luminous greens, electric blues, cyans, and hyper-saturated magentas that exceed physical CMYK press ink gamut flash in a clear magenta-gray zebra overlay.
 
 Press ⇧J (View → Show Shadow / Highlight Clipping Warnings) to paint blown highlights red and crushed shadows blue, and open View → Live RGB Histogram & Scopes to monitor real-time RGB + Luminance distributions as you grade.
 
@@ -414,7 +414,7 @@ Open Filter → Camera RAW & Develop Studio for a unified Lightroom-style photog
 
 4. HDR Tone: Compress wide dynamic range into lush cinema highlights with ACES Filmic, Reinhard Photographic, or Drago Logarithmic tone mapping. Hold Compare Original at any time, then click Commit as New Layer (100% non-destructive) or Apply to Layer.
 
-![AIMP Camera RAW and Develop Studio dialog displaying Exposure, Contrast, Dehaze, Clarity, Vibrance, Temperature, and Tint controls alongside a live preview.](images/06-develop-studio.jpg)
+![NeuralChroma Camera RAW and Develop Studio dialog displaying Exposure, Contrast, Dehaze, Clarity, Vibrance, Temperature, and Tint controls alongside a live preview.](images/06-develop-studio.jpg)
 *Camera RAW & Develop Studio — Live preview over the Iceland Pavilion photo with Basic/Dehaze, 8-Channel HSL, Split Toning & Gradient Maps, and ACES/Reinhard/Drago HDR Tone Mapping.*
 
 <a id="luts-color-wheels-and-color-match"></a>
@@ -450,7 +450,7 @@ Open Filter → Channels, CMYK Prepress & Blend-If Studio… to inspect every in
 
 Slide the Press Total Ink Limit Alert threshold (220%–360%) to flag over-inked shadows in vivid red and read exact Peak Ink Coverage (%), Pixels Over Limit (%), and Out-of-CMYK-Gamut (%) telemetry. Click Extract Plate as Layer to turn any channel or TAC plate into a grayscale mask or layer.
 
-![AIMP Channels and CMYK Prepress dialog displaying a grayscale TAC ink coverage preview and C/M/Y/K/R/G/B/A plate buttons.](images/07-channels-cmyk-prepress.jpg)
+![NeuralChroma Channels and CMYK Prepress dialog displaying a grayscale TAC ink coverage preview and C/M/Y/K/R/G/B/A plate buttons.](images/07-channels-cmyk-prepress.jpg)
 *Channels, CMYK Prepress & Blend-If Studio — Inspecting the Ink TAC % coverage plate alongside live Peak TAC and Out-of-Gamut metrics.*
 
 <a id="photoshop-blend-if-sliders"></a>
@@ -483,7 +483,7 @@ Click Apply Blend-If to Layer (or Commit as New Layer) to bake the feathered alp
 
 **Sculpt pixels smoothly on GPU, map graphics onto 3D surfaces with Bézier meshes, and add optical bokeh, fog, and 3D relighting.**
 
-Press ⇧⌘X to enter AIMP's hardware-accelerated WebGL2 Liquify Persona: Push Forward, Bloat, Pinch, Twirl Clockwise/Counter-Clockwise, and Reconstruct brushes deform high-resolution imagery smoothly at 60fps before committing full-resolution pixels back to your layer.
+Press ⇧⌘X to enter NeuralChroma's hardware-accelerated WebGL2 Liquify Persona: Push Forward, Bloat, Pinch, Twirl Clockwise/Counter-Clockwise, and Reconstruct brushes deform high-resolution imagery smoothly at 60fps before committing full-resolution pixels back to your layer.
 
 Use Filter → Perspective & Bézier Mesh Warp… to drag 4-corner perspective pins (great for placing posters on billboards or screens on laptops) or multi-node Bézier curvature grids for wrapping labels around bottles and fabrics.
 
@@ -500,7 +500,7 @@ Tab 1 — Organic Mesh Gradient: Drag glowing color orbs directly across the can
 
 Tab 2 — Halftone & Risograph Print Screen: Transform your active layer into authentic tactile print screens: CMYK Rosette (classic angled 4-plate offset dot matrix at 15°/75°/0°/45°), 2-Ink Risograph Duotone (customizable Paper + Ink A + Ink B multiply overprint), Pop-Art Mono Dots, or Print Scanlines — complete with live Screen Pitch, Angle, and Ink Density sliders.
 
-![AIMP Organic Mesh Gradient dialog with four draggable color orbs over a smooth purple-magenta-cyan gradient.](images/08-mesh-gradient.jpg)
+![NeuralChroma Organic Mesh Gradient dialog with four draggable color orbs over a smooth purple-magenta-cyan gradient.](images/08-mesh-gradient.jpg)
 *Organic Mesh Gradient Studio — Drag glowing aura orbs interactively with curated palettes and anti-banding film grain.*
 
 <a id="halftone-risograph-preview"></a>
@@ -514,7 +514,7 @@ Switching to the Halftone & Risograph tab samples your active layer immediately 
 
 Because every output commits as a brand-new non-destructive layer, you can blend a CMYK Rosette or Risograph print layer back over your original photograph using Soft Light, Multiply, or Overlay at 35% opacity for ultra-tactile editorial posters.
 
-![AIMP Halftone and Risograph tab rendering CMYK rosette dots of the Iceland Pavilion photo.](images/09-halftone-risograph.jpg)
+![NeuralChroma Halftone and Risograph tab rendering CMYK rosette dots of the Iceland Pavilion photo.](images/09-halftone-risograph.jpg)
 *Halftone & Risograph Print Screen — CMYK Rosette angled screen preview computed live from the Iceland Pavilion layer.*
 
 <a id="typography-and-text-warp"></a>
@@ -524,11 +524,11 @@ Because every output commits as a brand-new non-destructive layer, you can blend
 
 **Persistent editable text layers plus Arc, Arch, Circular Emblem, Flag, Wave, Bulge, and Rise curved path typography.**
 
-Press T and click anywhere on canvas to create a persistent, non-destructive editable Text Layer. Unlike classic GIMP's fragmented floating text toolbar and Tool Options conflicts, AIMP provides one Unified Typography Inspector in the right panel: Font Search & Picker, Size, Weight, Line Height, Letter Tracking, Alignment, Color, and direct canvas editing (double-click any text layer anytime to edit).
+Press T and click anywhere on canvas to create a persistent, non-destructive editable Text Layer. Unlike classic GIMP's fragmented floating text toolbar and Tool Options conflicts, NeuralChroma provides one Unified Typography Inspector in the right panel: Font Search & Picker, Size, Weight, Line Height, Letter Tracking, Alignment, Color, and direct canvas editing (double-click any text layer anytime to edit).
 
 For curved headlines, streetwear graphics, badges, and circular stamps, open Filter → Text Warp & Curved Path Type Studio…. Choose Arc, Arch, Circle Emblem, Flag, Wave, Bulge, or Rise, customize Bend/Curve (-100% to +100%), Font Size, Weight, Tracking, Outline Stroke, Drop Shadow, and Fill/Stroke colors, and place it onto your canvas as a razor-sharp transparent RGBA layer.
 
-![AIMP Text Warp dialog displaying curved white AIMP STUDIO text over a dark checkerboard with bend and stroke sliders.](images/10-text-warp-studio.jpg)
+![NeuralChroma Text Warp dialog displaying curved white NeuralChroma STUDIO text over a dark checkerboard with bend and stroke sliders.](images/10-text-warp-studio.jpg)
 *Text Warp & Curved Path Type Studio — Real-time curved typography preview with Arc, Arch, Circle Emblem, Flag, Wave, Bulge, and Rise styles.*
 
 ---
@@ -547,11 +547,11 @@ For curved headlines, streetwear graphics, badges, and circular stamps, open Fil
 
 Select any unwanted object, logo, sensor dust spot, or bystander using the Marquee (M) or Lasso (L) tool, then press ⇧⌫ (Shift+Backspace) or choose Edit → Content-Aware Fill.
 
-AIMP runs a native pure-Rust multi-scale harmonic diffusion + PatchMatch texture synthesis engine directly inside the host process — requiring zero internet connection, zero cloud credits, and zero API keys. It works identically across macOS, Linux, and Windows and commits as a single clean undo step.
+NeuralChroma runs a native pure-Rust multi-scale harmonic diffusion + PatchMatch texture synthesis engine directly inside the host process — requiring zero internet connection, zero cloud credits, and zero API keys. It works identically across macOS, Linux, and Windows and commits as a single clean undo step.
 
 1. Select the target layer in the Layers panel.
 2. Draw a selection slightly larger than the object you want to remove (M or L).
-3. Press ⇧⌫ (Shift+Backspace). AIMP synthesizes matching surrounding texture seamlessly into the region.
+3. Press ⇧⌫ (Shift+Backspace). NeuralChroma synthesizes matching surrounding texture seamlessly into the region.
 4. Press ⌘D to deselect (or ⌘Z anytime to undo).
 
 <a id="ocr-derasterize-and-explode-layers"></a>
@@ -561,12 +561,12 @@ AIMP runs a native pure-Rust multi-scale harmonic diffusion + PatchMatch texture
 
 **Turn flat PNGs, screenshots, or AI generations into live editable text layers and separated BG / Sky / Subject / Text stacks.**
 
-Ever receive a flat PNG screenshot, slide, or AI-generated poster with a typo baked into the pixels? Run Filter → OCR De-Rasterize Text → Editable Layers. AIMP detects every line of text, samples its foreground hex color and font size, inpaints the clean background behind the letters using PatchMatch, and spawns genuine editable AIMP Text Layers positioned at the exact pixel coordinates!
+Ever receive a flat PNG screenshot, slide, or AI-generated poster with a typo baked into the pixels? Run Filter → OCR De-Rasterize Text → Editable Layers. NeuralChroma detects every line of text, samples its foreground hex color and font size, inpaints the clean background behind the letters using PatchMatch, and spawns genuine editable NeuralChroma Text Layers positioned at the exact pixel coordinates!
 
-Want to dissect an entire flat image into editable parts? Run Filter → Explode Flat Image into Layers. In one click, AIMP separates the image into: (1) Clean Inpainted Background, (2) Sky Layer (masked), (3) Foreground Subject Layer (masked), and (4) Editable OCR Text Layers.
+Want to dissect an entire flat image into editable parts? Run Filter → Explode Flat Image into Layers. In one click, NeuralChroma separates the image into: (1) Clean Inpainted Background, (2) Sky Layer (masked), (3) Foreground Subject Layer (masked), and (4) Editable OCR Text Layers.
 
 > [!NOTE]
-> **Graceful Cross-Platform OCR Fallback:** On macOS, OCR runs locally on Apple Silicon via VNRecognizeTextRequest (aimp-macos-helper). On Linux and Windows, AIMP automatically uses local `tesseract` CLI if installed, or seamlessly falls back to your configured Vision-LLM provider!
+> **Graceful Cross-Platform OCR Fallback:** On macOS, OCR runs locally on Apple Silicon via VNRecognizeTextRequest (neuralchroma-macos-helper). On Linux and Windows, NeuralChroma automatically uses local `tesseract` CLI if installed, or seamlessly falls back to your configured Vision-LLM provider!
 
 <a id="portrait-retouch-and-cross-platform-matrix"></a>
 ### Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix
@@ -577,7 +577,7 @@ Want to dissect an entire flat image into editable parts? Run Filter → Explode
 
 Open Filter → Smart Portrait & Face Landmarks Retouch… to refine portraits non-destructively on a new layer: edge-preserving bilateral Skin Smoothing softens blemishes while keeping hair, eyebrows, and eyes razor sharp; Eye Catchlight & Brighten lifts irises naturally; and Natural Lip Vibrance adds subtle editorial polish.
 
-Every local AI feature in AIMP is engineered with clean cross-platform graceful degradation so Linux and Windows users never hit dead ends:
+Every local AI feature in NeuralChroma is engineered with clean cross-platform graceful degradation so Linux and Windows users never hit dead ends:
 
 | Feature | macOS (Apple Silicon) | Linux & Windows Fallback |
 | --- | --- | --- |
@@ -603,13 +603,13 @@ Every local AI feature in AIMP is engineered with clean cross-platform graceful 
 
 **Plug in any remote HTTP/SSE or local stdio MCP image server in seconds with OAuth 2.1 + PKCE and automatic tool discovery.**
 
-AIMP is the first image editor built natively around the Model Context Protocol (MCP). Click AI / MCP in the top bar (or Filter → AI & MCP Studio…) to connect any AI image/video/upscaling studio without writing glue scripts.
+NeuralChroma is the first image editor built natively around the Model Context Protocol (MCP). Click AI / MCP in the top bar (or Filter → AI & MCP Studio…) to connect any AI image/video/upscaling studio without writing glue scripts.
 
 Three effortless ways to connect: (1) One-Click Studio Presets (Scenario, Magnific, Hedra, Higgsfield, Replicate, fal.ai) with built-in OAuth 2.1 + PKCE browser sign-in, (2) One-Click Local App Importer that auto-discovers MCP configs already set up in Claude Desktop, Cursor, Windsurf, or Antigravity, or (3) Paste any MCP server URL, `npx` command, or `mcpServers` JSON snippet.
 
-Once connected, AIMP inspects each tool's JSON Schema automatically and presents a clean studio form with the Canvas Source Binder — letting you bind Full Canvas, Active Layer, Selection Crop, Selection Mask, or any disk file directly into the tool's image parameter as Data URI, Base64, File Path, or provider-native uploaded asset.
+Once connected, NeuralChroma inspects each tool's JSON Schema automatically and presents a clean studio form with the Canvas Source Binder — letting you bind Full Canvas, Active Layer, Selection Crop, Selection Mask, or any disk file directly into the tool's image parameter as Data URI, Base64, File Path, or provider-native uploaded asset.
 
-![AIMP AI and MCP Studio dialog showing connected Scenario and Magnific MCP servers with model_run prompt form and Canvas Source Binder pills.](images/11-mcp-studio.jpg)
+![NeuralChroma AI and MCP Studio dialog showing connected Scenario and Magnific MCP servers with model_run prompt form and Canvas Source Binder pills.](images/11-mcp-studio.jpg)
 *AI & MCP Studio — Connected Scenario, Magnific, and Hedra servers with automatic schema forms and the Canvas Source Binder (Full Canvas, Active Layer, Selection Crop, Selection Mask).*
 
 <a id="inline-generative-fill-and-live-sketch"></a>
@@ -621,7 +621,7 @@ Once connected, AIMP inspects each tool's JSON Schema automatically and presents
 
 Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⇧⌘G (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.
 
-AIMP automatically exports the cropped context + exact alpha mask, runs the MCP job asynchronously with live step-by-step progress (so you can keep editing or switch tabs), fits the output to the exact selection pixel dimensions, and inserts it live as a masked non-destructive layer with one-click Keep, Open as New Doc, Retry, or Discard buttons.
+NeuralChroma automatically exports the cropped context + exact alpha mask, runs the MCP job asynchronously with live step-by-step progress (so you can keep editing or switch tabs), fits the output to the exact selection pixel dimensions, and inserts it live as a masked non-destructive layer with one-click Keep, Open as New Doc, Retry, or Discard buttons.
 
 Prefer 100% local open-weight diffusion? Enable Filter → Local ComfyUI Repair… (strict loopback `127.0.0.1` trust boundary — disabled and offline by default!) or toggle Filter → Live AI Sketch to iterate interactively from rough brush strokes.
 
@@ -630,7 +630,7 @@ Prefer 100% local open-weight diffusion? Enable Filter → Local ComfyUI Repair�
 <a id="agent-native-copilot-and-voice"></a>
 ## Chapter 12: Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice
 
-*Let Claude, Codex, or Cursor drive AIMP over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
+*Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
 
 <a id="set-of-mark-computer-use"></a>
 ### Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A) · `⇧⌘A`
@@ -641,9 +641,9 @@ Prefer 100% local open-weight diffusion? Enable Filter → Local ComfyUI Repair�
 
 Press ⇧⌘A (or click the Agent icon in the top bar) to toggle Set-of-Mark Computer-Use Mode. Every tool on the left rail receives a crisp high-contrast yellow badge (T1–T19), every canvas layer renders a numbered color-coded bounding box (`[#1 NORDIC TWILIGHT]`, `[#2 Aurora Rim Glow]`, etc.), animated marching ants pause for flicker-free screenshots, and full deterministic JSON scene-graph data is exposed to external agents.
 
-Whether an AI agent operates AIMP visually via screenshots or programmatically via HTTP JSON-RPC, Set-of-Mark mode eliminates misclicks and ambiguity.
+Whether an AI agent operates NeuralChroma visually via screenshots or programmatically via HTTP JSON-RPC, Set-of-Mark mode eliminates misclicks and ambiguity.
 
-![AIMP workspace in Set-of-Mark Agent Mode showing yellow T1-T19 tool tags and numbered dashed bounding boxes around every layer.](images/12-set-of-mark-agent.jpg)
+![NeuralChroma workspace in Set-of-Mark Agent Mode showing yellow T1-T19 tool tags and numbered dashed bounding boxes around every layer.](images/12-set-of-mark-agent.jpg)
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
@@ -651,22 +651,22 @@ Whether an AI agent operates AIMP visually via screenshots or programmatically v
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
-**Expose AIMP itself as an authenticated local MCP server for Claude, Codex, Cursor, or Python scripts, record reusable Skills, and audit C2PA provenance.**
+**Expose NeuralChroma itself as an authenticated local MCP server for Claude, Codex, Cursor, or Python scripts, record reusable Skills, and audit C2PA provenance.**
 
-Open Filter → Agent Hub, Local MCP Server & Skills… to start AIMP's built-in loopback HTTP MCP Server (`http://127.0.0.1:47321/mcp`) protected by a per-session Bearer Auth Token. External coding and multimodal agents can call `aimp_get_scene_graph`, `aimp_render_annotated_preview` (returns Set-of-Mark PNG + legend), `aimp_run_command`, `aimp_execute_plan`, `aimp_semantic_mask`, and `aimp_run_skill`.
+Open Filter → Agent Hub, Local MCP Server & Skills… to start NeuralChroma's built-in loopback HTTP MCP Server (`http://127.0.0.1:47321/mcp`) protected by a per-session Bearer Auth Token. External coding and multimodal agents can call `neuralchroma_scene_graph`, `neuralchroma_render_annotated` (returns Set-of-Mark PNG + legend), `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_semantic_mask`, and saved `skill_*` macros.
 
 Switch to the Macro Skills tab to record any sequence of manual edits (`REC Skill`) and save it as a named, replayable Skill that also appears inside the AI Batch Folder Studio and MCP Server tool catalog.
 
 Switch to the C2PA Provenance tab to review an immutable edit ledger recording every human, Apple Vision, Vision-LLM, and external MCP action on your document, and export it as a structured JSON manifest for client transparency.
 
-![AIMP Agent Hub dialog displaying running Local MCP Server status, endpoint URL, auth token, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
+![NeuralChroma Agent Hub dialog displaying running Local MCP Server status, endpoint URL, auth token, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
 *Agent Hub — Built-in Local MCP Server (127.0.0.1:47321/mcp), copyable Claude/Cursor/Codex JSON snippet, Macro Skill Recorder, and C2PA Provenance Ledger.*
 
-**Connect Claude Desktop, Cursor, or Codex to AIMP's Local MCP Server**
+**Connect Claude Desktop, Cursor, or Codex to NeuralChroma's Local MCP Server**
 ```json
 {
   "mcpServers": {
-    "aimp": {
+    "neuralchroma": {
       "url": "http://127.0.0.1:47321/mcp",
       "headers": {
         "Authorization": "Bearer <COPY_TOKEN_FROM_AGENT_HUB>"
@@ -679,17 +679,17 @@ Switch to the C2PA Provenance tab to review an immutable edit ledger recording e
 <a id="vision-llm-copilot-variants-and-voice"></a>
 ### Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V) · `⇧⌘P · ⇧⌘V`
 
-**Menu:** `Filter → AIMP Vision-LLM Art Director & Copilot… (⇧⌘P) · A/B Visual Variant Contact Sheet… · Push-to-Talk Voice Studio (⇧⌘V)`
+**Menu:** `Filter → NeuralChroma Vision-LLM Art Director & Copilot… (⇧⌘P) · A/B Visual Variant Contact Sheet… · Push-to-Talk Voice Studio (⇧⌘V)`
 
 **Multimodal AI art direction with OpenAI, Anthropic, Gemini, or local Ollama — plus visual A/B grading sheets and hands-free voice commands.**
 
-Press ⇧⌘P to open the AIMP Vision-LLM Art Director & Copilot. Configure your preferred provider — OpenAI (GPT-4o / GPT-4.1), Anthropic (Claude), Google Gemini (Gemini 2.5 Pro/Flash), or 100% private local Ollama — and let the Copilot inspect your rendered canvas directly.
+Press ⇧⌘P to open the NeuralChroma Vision-LLM Art Director & Copilot. Configure your preferred provider — OpenAI (GPT-4o / GPT-4.1), Anthropic (Claude), Google Gemini (Gemini 2.5 Pro/Flash), or 100% private local Ollama — and let the Copilot inspect your rendered canvas directly.
 
 Ask for lighting critiques, execute multi-step non-destructive GEGL plans with automatic Execute & Verify pixel-diff self-checking, run Semantic Select ('select the cobalt coupe'), Auto-Name messy layers (`Layer 1`, `Copy 4` → descriptive names), or Reverse-Engineer Look from any reference photograph.
 
 Explore color directions visually with Filter → A/B Visual Variant Contact Sheet (side-by-side live look thumbnails; click any variant to promote it cleanly), or press ⇧⌘V for Push-to-Talk Voice Studio ('brush size 60', 'remove background', 'zoom fit', 'export png').
 
-![AIMP Vision-LLM Art Director and Copilot dialog configured with Gemini 2.5 Pro showing prompt box and one-click art direction tasks.](images/14-vision-llm-copilot.jpg)
+![NeuralChroma Vision-LLM Art Director and Copilot dialog configured with Gemini 2.5 Pro showing prompt box and one-click art direction tasks.](images/14-vision-llm-copilot.jpg)
 *Vision-LLM Art Director & Copilot (⇧⌘P) — Connects to Gemini, OpenAI, Anthropic, or local Ollama to critique your live canvas, execute non-destructive plans, and verify results.*
 
 ---
@@ -697,26 +697,27 @@ Explore color directions visually with Filter → A/B Visual Variant Contact She
 <a id="export-batch-artboards-and-print"></a>
 ## Chapter 13: Export Studio, Multi-Artboards, AI Batch Folder & Print
 
-*Clear Save vs Export workflows, PSD / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
+*Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
 
 <a id="save-vs-export-and-pro-formats"></a>
 ### Save Project vs Export Image & Complete Format Support · `⌘S · ⌥⇧⌘W · ⌘P`
 
 **Menu:** `File → Save Project (⌘S) · File → Export Image… (⌥⇧⌘W) · File → Print… (⌘P)`
 
-**Zero adversarial close warnings, real-time byte-size estimation, multi-layer PSD, genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.**
+**Zero adversarial close warnings, real-time byte-size estimation, layered XCF, 8/16-bit PSD & 64-bit PSB (groups, masks, clipping), genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.**
 
-AIMP preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image.
+NeuralChroma preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image.
 
 The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports every modern web, photography, cinema, and print press format: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD & Large Document .PSB (8-bit and 16-bit Lr16, preserving layers, nested groups, layer masks, clipping masks, Unicode names, DPI, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.
 
-![AIMP Export Image dialog showing format options, quality slider, bit depth, and live size readout.](images/15-export-studio.jpg)
-*Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer PSD, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.*
+![NeuralChroma Export Image dialog showing format options, quality slider, bit depth, and live size readout.](images/15-export-studio.jpg)
+*Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer 8/16-bit PSD & 64-bit PSB, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.*
 
 | Format | Channels / Depth | Notes |
 | --- | --- | --- |
-| AIMP / GIMP Project (.xcf) | Full lossless layers + live GEGL | 100% compatible with upstream GNU GIMP 3.2.8 |
-| Photoshop (.psd / .psb) | Multi-layer 8/16-bit RGBA (Lr16) | Read & write discrete layers, nested groups, masks, clipping, Unicode names & 64-bit PSB (>30,000px) |
+| NeuralChroma / GIMP Project (.xcf) | 8 / 16 / 32-bit lossless layers + live GEGL | Full native read & write — 100% round-trip verified with GNU GIMP 3.2.8 |
+| Photoshop (.psd) | Multi-layer 8-bit & 16-bit (8BIMLr16) | Read & write discrete layers, nested groups (lsct), layer masks, clipping masks, Unicode names, DPI & modes |
+| Photoshop Large Doc (.psb) | Multi-layer 8-bit & 16-bit (64-bit) | Read & write 64-bit lengths & u32 RLE scanlines for giant canvases up to 300,000 × 300,000 px |
 | CMYK Press TIFF (.tif) | 4-Channel CMYK (8-bit) | ColorSync ICC on macOS; pure-Rust CMYK TIFF on Linux/Windows |
 | CMYK Press JPEG (.jpg) | 4-Channel CMYK | Ready for magazine & commercial offset workflows |
 | 32-bit HDR TIFF / .HDR | 32-bit Float Linear | Preserves unclamped HDR lighting for VFX & 3D IBL |
@@ -731,11 +732,11 @@ The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports e
 
 Export Recipes (File → Export Recipes…) let UI and game designers bind a document, group, or layer to multi-scale outputs (`@1x`, `@2x`, `@3x`) with custom resampling (Nearest for pixel art, Cubic for photos) and export them all in one click.
 
-File → Multi-Artboards & Batch Export… turns a single canvas into multiple named frames (e.g. Instagram Story, YouTube Thumbnail, OpenGraph Banner) that batch-export into individual files cleanly. On macOS, File → Capture Layered macOS Windows… captures every open desktop window onto its own separate movable AIMP layer (Acorn-style).
+File → Multi-Artboards & Batch Export… turns a single canvas into multiple named frames (e.g. Instagram Story, YouTube Thumbnail, OpenGraph Banner) that batch-export into individual files cleanly. On macOS, File → Capture Layered macOS Windows… captures every open desktop window onto its own separate movable NeuralChroma layer (Acorn-style).
 
 Need to auto-enhance, remove backgrounds, 2× upscale, convert to 4-channel CMYK TIFF, or replay a recorded Macro Skill across an entire folder of up to 200 photos? Open File → AI Batch Folder Studio…, pick an Input Folder and Output Folder, select a built-in AI Preset or Saved Macro Skill, choose your output format, and watch the per-file completion report stream cleanly.
 
-![AIMP AI Batch Folder Studio dialog showing input/output folder pickers, Built-in AI Preset vs Saved Macro Skill selector, and output format controls.](images/16-ai-batch-folder.jpg)
+![NeuralChroma AI Batch Folder Studio dialog showing input/output folder pickers, Built-in AI Preset vs Saved Macro Skill selector, and output format controls.](images/16-ai-batch-folder.jpg)
 *AI Batch Folder Studio — Process up to 200 images per folder using cross-platform AI presets or saved Macro Skills into PNG, WebP, JPEG, or 4-Channel CMYK TIFF.*
 
 ---
@@ -754,7 +755,7 @@ Need to auto-enhance, remove backgrounds, 2× upscale, convert to 4-channel CMYK
 
 Activate the Crop Tool (`C`) and drag any corner or edge handle beyond the existing document boundaries. The crop frame immediately transforms into a luminous violet `✦ EXPAND · W × H px` overlay highlighting the newly added border zone.
 
-The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using AIMP's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⇧⌘G`) so any connected MCP model can paint creative new scenery.
+The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using NeuralChroma's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⇧⌘G`) so any connected MCP model can paint creative new scenery.
 
 1. Press C to select the Crop Tool and optionally pick an aspect preset (16:9, 4:3, 1:1).
 2. Drag handles outside the image edges until the luminous violet ✦ EXPAND badge shows your target dimensions.
@@ -769,11 +770,11 @@ The bottom contextual Crop Bar presents two one-click expansion engines: (1) Exp
 
 Open Filter → Real-Time 3D WebGL2 Relighting Rig… to turn any flat 2D photograph, illustration, or product render into a 2.5D physically-shaded scene.
 
-AIMP computes a multi-scale Sobel surface Normal Map and relief height estimate directly from your active layer, then shades it in real time via a WebGL2 Blinn-Phong + Rim PBR fragment shader with 3 independent draggable 3D point lights (`KEY`, `RIM`, `FILL`).
+NeuralChroma computes a multi-scale Sobel surface Normal Map and relief height estimate directly from your active layer, then shades it in real time via a WebGL2 Blinn-Phong + Rim PBR fragment shader with 3 independent draggable 3D point lights (`KEY`, `RIM`, `FILL`).
 
 Drag the glowing light orbs straight across your photograph to sweep shadows and specular highlights across wet pavement, metal, faces, or fabric. Tune each light's Color, Intensity, 3D Elevation (`Z Height`), and Falloff Radius — or jump straight into presets like Golden Hour Rim, Cyberpunk Dual Neon, Rembrandt Studio, and Moonlit Silver. Toggle Inspect Normal Map anytime to verify surface relief depth before committing as a new layer.
 
-![AIMP 3D WebGL2 Relighting Studio showing glowing amber key light, cyan rim light, and warm bounce light over the Iceland Pavilion photo.](images/19-relight-3d-rig.jpg)
+![NeuralChroma 3D WebGL2 Relighting Studio showing glowing amber key light, cyan rim light, and warm bounce light over the Iceland Pavilion photo.](images/19-relight-3d-rig.jpg)
 *Real-Time 3D WebGL2 Relighting Rig — Three draggable 3D colored point lights sculpting surface relief and specular reflections live at 60fps.*
 
 <a id="visual-node-graph-compositor"></a>
@@ -781,31 +782,31 @@ Drag the glowing light orbs straight across your photograph to sweep shadows and
 
 **Menu:** `Filter → Visual Node-Graph Compositor & AI Pipeline…`
 
-**Wire non-destructive GEGL filters and Local AI nodes together with Bézier noodles, execute topologically, and save .aimp-graph.json recipes.**
+**Wire non-destructive GEGL filters and Local AI nodes together with Bézier noodles, execute topologically, and save .neuralchroma-graph.json recipes.**
 
 Open Filter → Visual Node-Graph Compositor & AI Pipeline… to step beyond linear layer stacks into a visual DAG pipeline editor inspired by Blender Compositor, Nuke, and ComfyUI.
 
 Drag processing nodes (`ML Auto-Enhance`, `Neural Subject Cutout`, `Exposure Grade`, `Gaussian Blur`, `Micro-Sharpen`, `Studio Drop Shadow`, `Portrait Retouch AI`, `Cinema Vignette`), wire output ports to input ports with smooth Bézier noodles, tune per-node sliders in the right inspector, and click Run Graph Pipeline to execute every node in topological order with live green completion checkmarks.
 
-Click Save `.aimp-graph.json` to archive and share repeatable studio pipelines with teammates, or jumpstart from built-in templates (Cinema Editorial Grade, Product Cutout + Shadow, Portrait Studio Polish).
+Click Save `.neuralchroma-graph.json` to archive and share repeatable studio pipelines with teammates, or jumpstart from built-in templates (Cinema Editorial Grade, Product Cutout + Shadow, Portrait Studio Polish).
 
-![AIMP Visual Node-Graph Compositor showing five connected nodes from Active Layer Input through ML Auto-Enhance, Exposure Grade, and Micro-Sharpen to Live Canvas Output.](images/20-node-graph-compositor.jpg)
-*Visual Node-Graph Compositor — Draggable processing & AI nodes wired with luminous Bézier noodles and saveable .aimp-graph.json pipelines.*
+![NeuralChroma Visual Node-Graph Compositor showing five connected nodes from Active Layer Input through ML Auto-Enhance, Exposure Grade, and Micro-Sharpen to Live Canvas Output.](images/20-node-graph-compositor.jpg)
+*Visual Node-Graph Compositor — Draggable processing & AI nodes wired with luminous Bézier noodles and saveable .neuralchroma-graph.json pipelines.*
 
 <a id="autonomous-auto-polish-loop"></a>
 ### Autonomous Iterative “Auto-Polish” Vision-LLM Agent Loop
 
 **Menu:** `Filter → Autonomous Iterative Auto-Polish Loop…`
 
-**Hand AIMP a creative brief and watch it Plan → Execute → Render Pixel Diff → Self-Critique → Refine automatically across multiple rounds.**
+**Hand NeuralChroma a creative brief and watch it Plan → Execute → Render Pixel Diff → Self-Critique → Refine automatically across multiple rounds.**
 
-Open Filter → Autonomous Iterative Auto-Polish Loop… when you want AIMP to act as a relentless art director iterating on your document until it hits quality targets.
+Open Filter → Autonomous Iterative Auto-Polish Loop… when you want NeuralChroma to act as a relentless art director iterating on your document until it hits quality targets.
 
-Enter any creative brief (or click a starter preset), choose `1–4` maximum rounds, and click Start Auto-Polish Loop. In each round, AIMP sends your rendered canvas to your configured Vision-LLM (Gemini, OpenAI, Anthropic, or Ollama), executes the proposed non-destructive GEGL steps, captures a pixel-difference heatmap, asks the Vision-LLM to score the result (`1–10`), and automatically executes refinement passes until the score reaches `9/10` or you click Stop After Round.
+Enter any creative brief (or click a starter preset), choose `1–4` maximum rounds, and click Start Auto-Polish Loop. In each round, NeuralChroma sends your rendered canvas to your configured Vision-LLM (Gemini, OpenAI, Anthropic, or Ollama), executes the proposed non-destructive GEGL steps, captures a pixel-difference heatmap, asks the Vision-LLM to score the result (`1–10`), and automatically executes refinement passes until the score reaches `9/10` or you click Stop After Round.
 
 Every round is logged with its step count, pixel delta %, critique feedback, and diff thumbnail — and every change stays 100% undoable in your document history.
 
-![AIMP Autonomous Iterative Auto-Polish Agent Loop dialog with creative brief textarea, preset buttons, and max rounds selector.](images/21-auto-polish-loop.jpg)
+![NeuralChroma Autonomous Iterative Auto-Polish Agent Loop dialog with creative brief textarea, preset buttons, and max rounds selector.](images/21-auto-polish-loop.jpg)
 *Autonomous Iterative Auto-Polish Loop — Configure a creative brief and round budget to run automated Plan → Execute → Verify → Refine cycles.*
 
 ---
@@ -828,7 +829,7 @@ Drag handles `A` (Base Path) and `B` (Boolean Cutter) directly on the live previ
 
 Click Place Vector Layer to stamp a razor-sharp full-resolution transparent layer onto your canvas, or click Export True .SVG to download clean, resolution-independent SVG markup.
 
-![AIMP Vector Boolean Pathfinder dialog showing a circle subtracted by a star with interactive A and B handles and SVG export button.](images/22-vector-pathfinder.jpg)
+![NeuralChroma Vector Boolean Pathfinder dialog showing a circle subtracted by a star with interactive A and B handles and SVG export button.](images/22-vector-pathfinder.jpg)
 *Bézier Vector Boolean Pathfinder — Live draggable A/B boolean geometry with Union, Subtract, Intersect, Exclude, and standalone .SVG export.*
 
 <a id="live-smart-object-mockups"></a>
@@ -844,7 +845,7 @@ Drag the four cyan perspective corner pins directly onto any screen, storefront 
 
 Click Replace Mockup Image… anytime to drop in a fresh flat graphic without re-aligning your perspective pins.
 
-![AIMP Smart Mockup Studio dialog projecting an AIMP STUDIO card in perspective onto the Iceland Pavilion glass facade.](images/23-smart-mockup.jpg)
+![NeuralChroma Smart Mockup Studio dialog projecting an NeuralChroma STUDIO card in perspective onto the Iceland Pavilion glass facade.](images/23-smart-mockup.jpg)
 *Live Smart-Object Perspective Mockup Studio — Four draggable perspective pins projecting artwork onto glass architecture with Hard Light blending and specular sheen.*
 
 <a id="brand-kit-and-ai-style-lock"></a>
@@ -854,13 +855,13 @@ Click Replace Mockup Image… anytime to drop in a fresh flat graphic without re
 
 **Persist multi-brand swatch palettes and lock an AI Style Prompt that automatically keeps Generative Fill & Copilot outputs on-brand.**
 
-Open Filter → Brand Kit, Design Tokens & AI Style-Lock… to maintain multiple client or personal brand identities inside AIMP.
+Open Filter → Brand Kit, Design Tokens & AI Style-Lock… to maintain multiple client or personal brand identities inside NeuralChroma.
 
 Store named color tokens (click any swatch to load it immediately as your active brush/shape color) and author an AI Style Prompt Lock capturing your brand's exact lighting, camera aesthetic, color harmony, and art direction.
 
-When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and AIMP automatically appends your brand style guardrails to every Inline Generative Fill (`⇧⌘G`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns.
+When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and NeuralChroma automatically appends your brand style guardrails to every Inline Generative Fill (`⇧⌘G`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns.
 
-![AIMP Brand Kit dialog showing Nordic Studio Editorial swatches and the AI Style Prompt Lock textarea.](images/24-brand-kit-tokens.jpg)
+![NeuralChroma Brand Kit dialog showing Nordic Studio Editorial swatches and the AI Style Prompt Lock textarea.](images/24-brand-kit-tokens.jpg)
 *Brand Kit & AI Style-Lock Drawer — Manage brand color tokens and toggle active AI Style Prompt Locking across Generative Fill and Vision Copilot.*
 
 ---
@@ -877,15 +878,15 @@ When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator sta
 
 **Turn layered illustrations into onion-skinned frame animations or add smooth Ken Burns / Parallax motion — export looping .gif offline.**
 
-Open File → Animation & Motion Timeline Studio… to animate directly inside AIMP in two distinct modes:
+Open File → Animation & Motion Timeline Studio… to animate directly inside NeuralChroma in two distinct modes:
 
 1. Keyframe Motion Mode: Transform any static photo or poster into a smooth looping animation using built-in ease-in-out motion curves — Ken Burns Slow Pan + Zoom, Horizontal Parallax Sweep, Cinematic Push-In Zoom, Subtle Orbital Tilt, or Luminous Breathing Fade (`8–36` frames, `2–24 FPS`).
 
 2. Layer Frames + Onion Skinning Mode: Step sequentially through your document's visible layers as hand-drawn animation cels with adjustable Onion Skinning (ghosting the previous and next frames at subtle opacity).
 
-Click Export Animated .GIF to encode a genuine looping GIF89a file via AIMP's pure-Rust LZW encoder — requiring zero external binaries and running identically on macOS, Linux, and Windows.
+Click Export Animated .GIF to encode a genuine looping GIF89a file via NeuralChroma's pure-Rust LZW encoder — requiring zero external binaries and running identically on macOS, Linux, and Windows.
 
-![AIMP Animation and Motion Timeline dialog showing playback preview, timeline scrubber, Ken Burns preset, and Export Animated GIF button.](images/25-animation-timeline.jpg)
+![NeuralChroma Animation and Motion Timeline dialog showing playback preview, timeline scrubber, Ken Burns preset, and Export Animated GIF button.](images/25-animation-timeline.jpg)
 *Animation & Motion Timeline Studio — Real-time playback scrubber, Keyframe Motion presets, Layer Frames Onion Skinning, and pure-Rust GIF89a export.*
 
 <a id="photo-merge-hdr-focus-panorama"></a>
@@ -897,13 +898,13 @@ Click Export Animated .GIF to encode a genuine looping GIF89a file via AIMP's pu
 
 Open File → Photo Merge Studio… and add 2 to 7 source photographs (PNG, JPEG, TIFF, WebP, or HEIC) to run three pure-Rust computational photography pipelines:
 
-• 32-Bit HDR Bracket: Runs Mertens multi-exposure fusion weighting per-pixel local contrast, saturation, and Gaussian well-exposedness across dark, mid, and bright brackets — then opens the fused master directly as a 32-bit Float Linear HDR document in AIMP.
+• 32-Bit HDR Bracket: Runs Mertens multi-exposure fusion weighting per-pixel local contrast, saturation, and Gaussian well-exposedness across dark, mid, and bright brackets — then opens the fused master directly as a 32-bit Float Linear HDR document in NeuralChroma.
 
 • Macro Focus Stack: Computes smoothed Laplacian sharpness energy across every depth slice and blends the sharpest in-focus planes seamlessly from foreground to background.
 
 • Auto Panorama Stitch: Aligns overlapping horizontal frames via strip SSD cross-correlation and cosine-feathers seams smoothly into a wide panoramic document.
 
-![AIMP Photo Merge Studio dialog showing the three computational photography merge modes and photo picker.](images/26-photo-merge-studio.jpg)
+![NeuralChroma Photo Merge Studio dialog showing the three computational photography merge modes and photo picker.](images/26-photo-merge-studio.jpg)
 *Photo Merge Studio — Switch cleanly between 32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, and Auto Panorama Stitching.*
 
 <a id="clipboard-new-doc-and-tether"></a>
@@ -913,9 +914,9 @@ Open File → Photo Merge Studio… and add 2 to 7 source photographs (PNG, JPEG
 
 **Turn any system clipboard screenshot into an auto-sized document in one shortcut, or stream live camera shoots straight onto your canvas.**
 
-Copy any image from Safari, Preview, Figma, or take a macOS clipboard screenshot (`⌃⇧⌘4`), then press `⌥⌘V` (File → New Document from Clipboard). AIMP automatically reads the PNG/TIFF pasteboard and opens a brand-new document sized to the exact pixel dimensions.
+Copy any image from Safari, Preview, Figma, or take a macOS clipboard screenshot (`⌃⇧⌘4`), then press `⌥⌘V` (File → New Document from Clipboard). NeuralChroma automatically reads the PNG/TIFF pasteboard and opens a brand-new document sized to the exact pixel dimensions.
 
-Shooting tethered in a studio or generating assets into a local ComfyUI/Midjourney output folder? Open File → Tethered Camera Watch Folder…, select any directory, choose Open Each Shot as New Tab or Place Into Active Canvas, and click Start Live Tether. AIMP polls every 1.5 seconds in the background and streams newly arriving frames straight into your workspace even after you close the dialog.
+Shooting tethered in a studio or generating assets into a local ComfyUI/Midjourney output folder? Open File → Tethered Camera Watch Folder…, select any directory, choose Open Each Shot as New Tab or Place Into Active Canvas, and click Start Live Tether. NeuralChroma polls every 1.5 seconds in the background and streams newly arriving frames straight into your workspace even after you close the dialog.
 
 ---
 
@@ -933,12 +934,12 @@ Shooting tethered in a studio or generating assets into a local ComfyUI/Midjourn
 
 Open Filter → Pro Creative FX Suite & Custom Plugin Sandbox… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.
 
-Switch to the Plugin Sandbox tab to write, preview live, save, and share custom `.aimp-plugin.json` pixel-kernel filters (`(r, g, b, a, u, v, p) => [r, g, b, a]`) stored persistently in your AIMP config directory — zero C compilation or restart required.
+Switch to the Plugin Sandbox tab to write, preview live, save, and share custom `.neuralchroma-plugin.json` pixel-kernel filters (`(r, g, b, a, u, v, p) => [r, g, b, a]`) stored persistently in your NeuralChroma config directory — zero C compilation or restart required.
 
-![AIMP Pro Creative FX Suite dialog displaying all 10 built-in effects with Anamorphic Cinema Flare previewed live over the Iceland Pavilion.](images/27-creative-fx-plugins.jpg)
+![NeuralChroma Pro Creative FX Suite dialog displaying all 10 built-in effects with Anamorphic Cinema Flare previewed live over the Iceland Pavilion.](images/27-creative-fx-plugins.jpg)
 *Pro Creative FX Suite & Custom Plugin Sandbox — Live preview of 10 built-in creative effects plus a live-reloading custom JS pixel-kernel plugin studio.*
 
-**Example Custom .aimp-plugin.json Pixel Kernel**
+**Example Custom .neuralchroma-plugin.json Pixel Kernel**
 ```javascript
 // Inputs: r, g, b, a (0..255), u, v (0..1), p (slider 0..1)
 const boost = 1 + p * 0.85;
@@ -955,17 +956,17 @@ return [
 
 **Automated multi-OS builds (.dmg, .AppImage, .deb, .msi, .exe) on every version tag plus ready-to-publish Homebrew Cask installation.**
 
-AIMP ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
+NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
 
-macOS users can also install via the bundled Homebrew Cask definition (`modernization/packaging/homebrew/aimp.rb`).
+macOS users can also install via the bundled Homebrew Cask definition (`modernization/packaging/homebrew/neuralchroma.rb`).
 
 **Trigger a Full Cross-Platform Release & Install via Homebrew**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.1.0 && git push origin v1.1.0
 
 # Install on macOS via Homebrew Cask
-brew install --cask ./modernization/packaging/homebrew/aimp.rb
+brew install --cask ./modernization/packaging/homebrew/neuralchroma.rb
 ```
 
 ---
@@ -982,9 +983,9 @@ brew install --cask ./modernization/packaging/homebrew/aimp.rb
 
 **Every tool, layer, selection, view, and AI studio shortcut at a glance — press F1 or ? anytime.**
 
-AIMP aligns its primary shortcuts with universal creative-suite muscle memory so Photoshop, Affinity, Pixelmator, and Figma users feel productive in the first 60 seconds. Open Help → Keyboard Shortcuts & Accessibility anytime for the live quick card.
+NeuralChroma aligns its primary shortcuts with universal creative-suite muscle memory so Photoshop, Affinity, Pixelmator, and Figma users feel productive in the first 60 seconds. Open Help → Keyboard Shortcuts & Accessibility anytime for the live quick card.
 
-![AIMP Keyboard Shortcuts and Accessibility dialog showing grouped shortcuts for tools, canvas, layers, and AI studios.](images/18-keyboard-shortcuts.jpg)
+![NeuralChroma Keyboard Shortcuts and Accessibility dialog showing grouped shortcuts for tools, canvas, layers, and AI studios.](images/18-keyboard-shortcuts.jpg)
 *Keyboard Shortcuts & Accessibility Quick Card — Full reference accessible anytime from Help or ⌘K.*
 
 | Category | Shortcut | Action |
@@ -999,13 +1000,13 @@ AIMP aligns its primary shortcuts with universal creative-suite muscle memory so
 | View & Export | ⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W · ⌥⌘V | Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus · Export · New from Clipboard |
 
 <a id="photoshop-and-gimp-rosetta-stone"></a>
-### Photoshop & Classic GIMP → AIMP Terminology Rosetta Stone
+### Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone
 
-**Instant translation from classic GIMP internals and Adobe Photoshop menus to AIMP's plain-English UI.**
+**Instant translation from classic GIMP internals and Adobe Photoshop menus to NeuralChroma's plain-English UI.**
 
-AIMP deliberately replaces opaque internal GIMP engineering jargon (like 'Drawable', 'Anchor Floating Selection', or 'GEGL Operation') with clear creative language while keeping 100% of GIMP's underlying precision intact.
+NeuralChroma deliberately replaces opaque internal GIMP engineering jargon (like 'Drawable', 'Anchor Floating Selection', or 'GEGL Operation') with clear creative language while keeping 100% of GIMP's underlying precision intact.
 
-| Classic GIMP Term | Photoshop Term | AIMP Name & Location |
+| Classic GIMP Term | Photoshop Term | NeuralChroma Name & Location |
 | --- | --- | --- |
 | Drawable | Layer / Mask Target | Layer / Pixels or Layer / Mask (Breadcrumb in Properties) |
 | Fuzzy Select | Magic Wand | Magic Wand (W) |
@@ -1024,24 +1025,24 @@ AIMP deliberately replaces opaque internal GIMP engineering jargon (like 'Drawab
 
 **Menu:** `Help → Diagnostics & Engine Inventory…`
 
-**Why an action was blocked and how AIMP's actionable canvas banners resolve it in a single click.**
+**Why an action was blocked and how NeuralChroma's actionable canvas banners resolve it in a single click.**
 
-Classic GIMP infamously needed an entire manual chapter called 'What to do if you are stuck' because operations failed silently. In AIMP, every blocked edit surfaces an immediate glass Unstuck Banner directly on the canvas explaining the exact cause alongside a one-click fix button.
+Classic GIMP infamously needed an entire manual chapter called 'What to do if you are stuck' because operations failed silently. In NeuralChroma, every blocked edit surfaces an immediate glass Unstuck Banner directly on the canvas explaining the exact cause alongside a one-click fix button.
 
-| Symptom / Situation | Root Cause | Instant Fix in AIMP |
+| Symptom / Situation | Root Cause | Instant Fix in NeuralChroma |
 | --- | --- | --- |
 | Brush strokes don't appear where you paint | Active selection is elsewhere on canvas | Click 'Deselect' on the canvas Unstuck Banner (or press ⌘D / click once) |
 | Cannot paint, move, or filter a layer | Layer Content Lock or Group target active | Click 'Unlock Layer' on the Unstuck Banner or select a child raster layer |
 | Eraser paints background color instead of transparency | Layer lacks an alpha channel | Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency) |
 | Painting hides pixels instead of applying color | Editing Layer Mask instead of Pixels | Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels |
 | Colors look duller than expected on screen | CMYK Print Soft-Proofing is active | Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off) |
-| Exported JPEG didn't save layers | JPEG is a flat raster format | Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD to preserve layers |
+| Exported JPEG didn't save layers | JPEG is a flat raster format | Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD / .PSB (8/16-bit) to preserve layers, groups & masks |
 | External MCP server asks for authentication | OAuth token expired or API key missing | Open AI & MCP Studio → click Sign In (OAuth 2.1) or paste API key |
 
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (194 Entries)
+## A–Z Master Index (195 Entries)
 
 ### #
 
@@ -1055,7 +1056,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### A
 
 - **[A/B Visual Variant Contact Sheet](#vision-llm-copilot-variants-and-voice)** — Compare live grading variants side-by-side and promote winners
-- **[About AIMP & Origin Story](#about-aimp-origin)** — Marco van Hylckama Vlieg credits, commit 75be47e8 story & GPLv3
+- **[About NeuralChroma & Origin Story](#about-neuralchroma-origin)** — Marco van Hylckama Vlieg credits, commit 75be47e8 story & GPLv3
 - **[ABR Photoshop Brush Import (.abr)](#krita-engine-symmetry-and-abr)** — Native pure-Rust .abr sampled brush tip importer
 - **[ACEScg / ACES Filmic Tone Mapping](#develop-studio-panels)** — Cinema wide-gamut ICC profile and HDR filmic compression
 - **[Add Alpha Channel (Enable Transparency)](#layer-types-and-photoshop-operations)** — Enable transparency on opaque raster layers
@@ -1121,7 +1122,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Cross-Platform Graceful Degradation](#portrait-retouch-and-cross-platform-matrix)** — Exact Linux, Windows, and macOS engines for every AI & CMYK feature
 - **[CRT Phosphor Tube & Scanlines FX](#pro-creative-fx-and-plugin-sandbox)** — Barrel curvature, RGB phosphor triads, and retro scanlines
 - **[Curves, Levels & Exposure Filters](#adjustment-layers-styles-and-live-filters)** — Live editable non-destructive GEGL tonal adjustments
-- **[Custom Plugin Sandbox (.aimp-plugin.json)](#pro-creative-fx-and-plugin-sandbox)** — Write, live-preview, and save custom JS pixel-kernel plugins
+- **[Custom Plugin Sandbox (.neuralchroma-plugin.json)](#pro-creative-fx-and-plugin-sandbox)** — Write, live-preview, and save custom JS pixel-kernel plugins
 ### D
 
 - **[De-Rasterize Text (OCR → Live Text)](#ocr-derasterize-and-explode-layers)** — Convert flat raster text back into editable text layers + clean BG
@@ -1132,20 +1133,20 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Dodge, Burn & Smudge](#brush-retouch-and-vector-tools)** (`O`) — Localized luminance sculpting and painterly blending
 - **[Drag-and-Drop (Place as Layer vs Open Tab)](#drag-and-drop-and-recovery)** — Interactive choice overlay when dropping images onto an open canvas
 - **[Drago Logarithmic HDR Tone Mapping](#develop-studio-panels)** — Natural perceptual dynamic-range compression for HDR stills
-- **[Drawable (GIMP Terminology Map)](#photoshop-and-gimp-rosetta-stone)** — Mapped cleanly to Layer / Pixels and Layer / Mask in AIMP
+- **[Drawable (GIMP Terminology Map)](#photoshop-and-gimp-rosetta-stone)** — Mapped cleanly to Layer / Pixels and Layer / Mask in NeuralChroma
 - **[Drop Shadow & Layer Styles (fx)](#adjustment-layers-styles-and-live-filters)** — Live editable shadow, stroke, glow, bevel, and gradient overlay effects
 ### E
 
 - **[Elliptical & Rectangular Marquee](#marquees-marching-ants-and-deselect)** (`M`) — Geometric selections with Shift/Alt boolean modifiers
 - **[Expand Layer to Canvas](#layer-types-and-photoshop-operations)** — Grow layer bounds to match full document dimensions
 - **[Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)** — 1-click separation into Clean BG + Sky + Subject + OCR Text layers
-- **[Export Image Studio](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — Export PNG, JPEG, WebP, PSD, CMYK TIFF/JPEG, HDR, HEIC, PDF
+- **[Export Image Studio](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — Export PNG, JPEG, WebP, 8/16-bit PSD & PSB, CMYK TIFF/JPEG, HDR, HEIC, PDF
 - **[Export Recipes (@1x/@2x/@3x)](#recipes-artboards-window-capture-and-ai-batch)** — Repeatable multi-scale asset delivery recipes
 - **[Eyedropper Color Sampler](#brush-retouch-and-vector-tools)** (`I`) — Sample merged or active-layer color values with out-of-gamut readouts
 ### F
 
 - **[Face Landmarks & Portrait Retouch](#portrait-retouch-and-cross-platform-matrix)** — Automated skin smoothing, eye brightening, and lip vibrance
-- **[File Associations (macOS Open-With)](#welcome-and-opening-files)** — Double-click .xcf, .psd, .hdr, .heic, .png, .jpg directly from Finder
+- **[File Associations (macOS Open-With)](#welcome-and-opening-files)** — Double-click .xcf, .psd, .psb, .hdr, .heic, .png, .jpg directly from Finder
 - **[Film Grain (Anti-Banding & Noise)](#mesh-gradient-and-halftone-studio)** — Procedural gradient dither grain and GEGL RGB film grain filter
 - **[Flatten Image](#layer-types-and-photoshop-operations)** — Composite all layers into a single opaque base layer
 - **[Focus Stacking (Macro Photo Merge)](#photo-merge-hdr-focus-panorama)** — Laplacian sharpness energy fusion across macro depth slices
@@ -1160,7 +1161,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Gemini Vision-LLM Art Director](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — Google Gemini 2.5 Pro/Flash multimodal canvas critique and planning
 - **[Generative Fill (Inline Selection AI)](#inline-generative-fill-and-live-sketch)** (`⇧⌘G`) — Prompt any connected MCP model inline inside active selections
 - **[GIF89a Pure-Rust Animated Export](#animation-and-motion-timeline)** — Zero-dependency LZW looping animated GIF encoder on all OSes
-- **[GIMP 3.2.8 Core & GPL-3.0-or-later](#about-aimp-origin)** — Full XCF fidelity and GPLv3 licensing compliance
+- **[GIMP 3.2.8 Core & GPL-3.0-or-later](#about-neuralchroma-origin)** — Full XCF fidelity and GPLv3 licensing compliance
 - **[Gradient Map & Split Toning](#develop-studio-panels)** — 3-stop tonal color remapping and shadow/highlight tinting
 - **[Grayscale & Indexed 256-Color Modes](#color-modes-bit-depths-and-profiles)** — Monochrome and quantized palette document modes
 - **[Group & Ungroup Layers](#layer-types-and-photoshop-operations)** (`⌘G / ⇧⌘G`) — Organize layer hierarchies in pass-through folders
@@ -1172,10 +1173,10 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[HDR Exposure Bracket Merge (32-Bit)](#photo-merge-hdr-focus-panorama)** — Mertens multi-exposure fusion opened directly as 32-bit Float HDR
 - **[HDR Tone Mapping (ACES / Reinhard / Drago)](#develop-studio-panels)** — Compress 16/32-bit float dynamic range for display and print
 - **[Hedra & Higgsfield MCP Connectors](#connecting-any-mcp-server)** — Connect generative video/image MCP providers with OAuth
-- **[HEIC / PSD / HDR / SVG / PDF Import](#welcome-and-opening-files)** — Broad cross-format file opening with multi-layer PSD fidelity
+- **[HEIC / PSD / PSB / HDR / SVG / PDF Import](#welcome-and-opening-files)** — Broad cross-format file opening with 8/16/32-bit layered PSD & PSB fidelity
 - **[Histogram & Live RGB Scopes](#hdr-ev-scrubber-and-gamut-warning)** — Real-time Luminance, Red, Green, and Blue tonal distribution HUD
 - **[History Timeline](#adjustment-layers-styles-and-live-filters)** — Jump directly to any past undo state from the right inspector
-- **[Homebrew Cask (brew install --cask aimp)](#cross-platform-ci-and-homebrew)** — macOS Homebrew Cask packaging recipe
+- **[Homebrew Cask (brew install --cask neuralchroma)](#cross-platform-ci-and-homebrew)** — macOS Homebrew Cask packaging recipe
 ### I
 
 - **[Ink Limit Alert (TAC %)](#cmyk-plates-and-tac-heatmap)** — Highlight CMYK Total Area Coverage exceeding 280%–340% press limits
@@ -1198,7 +1199,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
 - **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
-- **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive AIMP
+- **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive NeuralChroma
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
 
@@ -1215,7 +1216,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### N
 
 - **[Never Get Stuck (Canvas Unstuck Banners)](#never-get-stuck-troubleshooting)** — Actionable on-canvas explanations and 1-click fixes for blocked edits
-- **[Node-Graph Compositor (.aimp-graph.json)](#visual-node-graph-compositor)** — Visual DAG editor wiring GEGL filters and Local AI nodes
+- **[Node-Graph Compositor (.neuralchroma-graph.json)](#visual-node-graph-compositor)** — Visual DAG editor wiring GEGL filters and Local AI nodes
 - **[Normal Map Estimation & Inspection](#realtime-3d-relighting-rig)** — Multi-scale surface relief normal map generated from 2D photos
 ### O
 
@@ -1230,12 +1231,13 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[PatchMatch Offline Inpainting](#content-aware-fill-offline)** (`⇧⌫`) — Multi-scale pure-Rust texture synthesis for Content-Aware Fill
 - **[Pen / Vector Path Tool](#brush-retouch-and-vector-tools)** (`P`) — Place anchor paths and convert paths cleanly into selections
 - **[Photo Merge Studio](#photo-merge-hdr-focus-panorama)** — Unified HDR Bracket Fusion, Macro Focus Stack & Panorama Stitch
-- **[Photoshop → AIMP Migration Table](#photoshop-and-gimp-rosetta-stone)** — Exact mapping of Photoshop features and shortcuts inside AIMP
+- **[Photoshop → NeuralChroma Migration Table](#photoshop-and-gimp-rosetta-stone)** — Exact mapping of Photoshop features and shortcuts inside NeuralChroma
 - **[Portrait Retouch Studio](#portrait-retouch-and-cross-platform-matrix)** — Edge-preserving skin smoothing, eye catchlights, and lip vibrance
 - **[Print & PDF Export](#save-vs-export-and-pro-formats)** (`⌘P`) — Native print sheet rendering and PDF output
 - **[Pro Creative FX Suite (10 Effects)](#pro-creative-fx-and-plugin-sandbox)** — 10 built-in optical, retro, 3D, and artistic creative effects
 - **[ProPhoto RGB & Rec.2020 Profiles](#color-modes-bit-depths-and-profiles)** — Ultra-wide archival photography and HDR broadcast color spaces
-- **[PSD Multi-Layer Import & Export](#save-vs-export-and-pro-formats)** — Preserve discrete named layers, opacity, modes, and offsets
+- **[PSB (Photoshop Large Document 64-Bit)](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — 8/16-bit layered read & write with 64-bit headers up to 300,000 × 300,000 px
+- **[PSD Multi-Layer 8/16-Bit Read & Write](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — 8/16-bit Lr16 layers, nested groups, layer masks, clipping masks, Unicode names & DPI
 ### R
 
 - **[Radiance .HDR Export](#save-vs-export-and-pro-formats)** — 32-bit float RGBE high-dynamic-range export for 3D lighting/VFX
@@ -1282,4 +1284,4 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[XCF Native Compatibility](#save-vs-export-and-pro-formats)** (`⌘S`) — Full bi-directional project compatibility with GNU GIMP 3.2.8
 ### Z
 
-- **[Zero-GTK Architecture Verification](#about-aimp-origin)** — Verified zero libgtk/libgdk linkage in gimp-next-worker
+- **[Zero-GTK Architecture Verification](#about-neuralchroma-origin)** — Verified zero libgtk/libgdk linkage in gimp-next-worker

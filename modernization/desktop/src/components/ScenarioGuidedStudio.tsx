@@ -937,7 +937,7 @@ export const ScenarioGuidedStudio: React.FC<ScenarioGuidedStudioProps> = ({
             <span className="mcp-connected-pill">Guided Mode</span>
           </div>
           <p className="mcp-tool-desc">
-            Pick a model, describe your shot or bind your canvas, and click Generate — AIMP
+            Pick a model, describe your shot or bind your canvas, and click Generate — NeuralChroma
             handles uploads and downloads automatically.
           </p>
         </div>

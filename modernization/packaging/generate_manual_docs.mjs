@@ -46,12 +46,12 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 // 1. Emit GitHub-native Markdown Manual (docs/manual/MANUAL.md)
 // ---------------------------------------------------------------------------
 const md = [];
-md.push("# AIMP — The Complete Manual (v1.0.1)");
+md.push("# NeuralChroma — The Complete Manual (v1.1.0)");
 md.push("");
-md.push("**AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
+md.push("**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
 md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**  `);
-md.push("> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside AIMP.");
+md.push("> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.");
 md.push("");
 md.push("## Table of Contents");
 md.push("");
@@ -155,7 +155,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AIMP Complete Manual — AI Image Manipulation Program v1.0.1</title>
+<title>NeuralChroma Complete Manual — The AI-Age Image Studio v1.1.0</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -358,8 +358,8 @@ const html = `<!doctype html>
 <body>
 <header class="topbar">
   <div class="brand">
-    <h1>AIMP Complete Manual</h1>
-    <small>v1.0.1 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <h1>NeuralChroma Complete Manual</h1>
+    <small>v1.1.0 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>

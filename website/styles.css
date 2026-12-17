@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AIMP — AI Image Manipulation Program · Official Website Stylesheet
+   NeuralChroma — The AI-Age Image Studio · Official Website Stylesheet
    Design System: Obsidian Dark-Room Studio · Single Locked Cobalt Accent
    Zero external dependencies · Modern CSS Grid, Container Queries, view()
    ========================================================================== */
@@ -19,7 +19,7 @@
   --ink-secondary: #a1abbc;
   --ink-muted: #768094;
 
-  /* Single Locked Accent — Studio Cobalt (Matches AIMP Export & Selection UI) */
+  /* Single Locked Accent — Studio Cobalt (Matches NeuralChroma Export & Selection UI) */
   --accent: #3b82f6;
   --accent-bright: #60a5fa;
   --accent-deep: #2563eb;
@@ -1108,7 +1108,7 @@ li code {
 }
 
 /* ==========================================================================
-   Section 7: Precision Comparison Matrix (AIMP vs Photoshop vs Classic GIMP)
+   Section 7: Precision Comparison Matrix (NeuralChroma vs Photoshop vs Classic GIMP)
    ========================================================================== */
 
 .table-scroll {
@@ -1140,13 +1140,13 @@ li code {
   background: rgba(255, 255, 255, 0.02);
 }
 
-.compare-table thead th.col-aimp {
+.compare-table thead th.col-neuralchroma {
   color: var(--ink);
   background: rgba(59, 130, 246, 0.11);
   border-bottom-color: var(--border-accent);
 }
 
-.compare-table tbody td.col-aimp {
+.compare-table tbody td.col-neuralchroma {
   background: rgba(59, 130, 246, 0.045);
   color: var(--ink);
   font-weight: 500;
@@ -1441,7 +1441,7 @@ dialog.lightbox::backdrop {
 
 @media (prefers-reduced-motion: no-preference) {
   @supports ((animation-timeline: view()) and (animation-range: entry)) {
-    @keyframes aimp-reveal {
+    @keyframes neuralchroma-reveal {
       from {
         opacity: 0;
         transform: translateY(20px);
@@ -1453,7 +1453,7 @@ dialog.lightbox::backdrop {
     }
 
     .reveal {
-      animation: aimp-reveal 0.6s var(--ease-out) both;
+      animation: neuralchroma-reveal 0.6s var(--ease-out) both;
       animation-timeline: view();
       animation-range: entry 0% entry 24%;
     }

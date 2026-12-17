@@ -186,7 +186,7 @@ export const AutoPolishDialog: React.FC<AutoPolishDialogProps> = ({
           rows={3}
           value={goal}
           onChange={(e) => setGoal(e.target.value)}
-          placeholder="Describe the final look, mood, hierarchy, or finish you want AIMP to iterate toward…"
+          placeholder="Describe the final look, mood, hierarchy, or finish you want NeuralChroma to iterate toward…"
           aria-label="Creative brief for Auto-Polish loop"
         />
 

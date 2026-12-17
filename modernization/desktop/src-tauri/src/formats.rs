@@ -158,7 +158,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes standard images (PNG, JPEG, WebP, GIF, BMP) in pure Rust across all platforms,
-/// with automatic fallback to Apple ImageIO (`aimp-macos-helper`) on macOS for HEIC/RAW/TIFF.
+/// with automatic fallback to Apple ImageIO (`neuralchroma-macos-helper`) on macOS for HEIC/RAW/TIFF.
 pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     if let Ok(img) = image::open(path) {
         let rgba = img.to_rgba8();
@@ -171,7 +171,7 @@ pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = std::env::temp_dir().join(format!("aimp-dec-{ts}.rgba"));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-dec-{ts}.rgba"));
         let meta = crate::vision::run_macos_helper(&[
             "decode-rgba",
             &path.to_string_lossy(),
@@ -640,13 +640,14 @@ pub fn write_psd_or_psb_multilayer(
 
         let ch_count: u16 = if mask_blob.is_some() { 5 } else { 4 };
         layer_info.extend_from_slice(&ch_count.to_be_bytes());
-        if let Some((_, ref mb)) = mask_blob {
-            layer_info.extend_from_slice(&(-2i16).to_be_bytes());
-            push_len_ver(&mut layer_info, mb.len(), is_psb);
-        }
+        // Photoshop & GIMP psd-export.c standard channel order: -1 (A), 0 (R), 1 (G), 2 (B), -2 (Mask LAST)
         for (cid, blob) in [(-1i16, &a_blob), (0i16, &r_blob), (1i16, &g_blob), (2i16, &b_blob)] {
             layer_info.extend_from_slice(&cid.to_be_bytes());
             push_len_ver(&mut layer_info, blob.len(), is_psb);
+        }
+        if let Some((_, ref mb)) = mask_blob {
+            layer_info.extend_from_slice(&(-2i16).to_be_bytes());
+            push_len_ver(&mut layer_info, mb.len(), is_psb);
         }
 
         layer_info.extend_from_slice(b"8BIM");
@@ -707,7 +708,10 @@ pub fn write_psd_or_psb_multilayer(
                 append_tagged_block(&mut extra, b"lsct", &lsct);
             }
             PsdLayerKind::GroupEnd => {
-                let lsct = 3u32.to_be_bytes();
+                let mut lsct = Vec::with_capacity(12);
+                lsct.extend_from_slice(&3u32.to_be_bytes());
+                lsct.extend_from_slice(b"8BIM");
+                lsct.extend_from_slice(b"norm");
                 append_tagged_block(&mut extra, b"lsct", &lsct);
             }
             PsdLayerKind::Pixel => {}
@@ -716,20 +720,21 @@ pub fn write_psd_or_psb_multilayer(
         layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
         layer_info.extend_from_slice(&extra);
 
-        if let Some((_, mb)) = mask_blob {
-            all_channel_blobs.push(mb);
-        }
         all_channel_blobs.push(a_blob);
         all_channel_blobs.push(r_blob);
         all_channel_blobs.push(g_blob);
         all_channel_blobs.push(b_blob);
+        if let Some((_, mb)) = mask_blob {
+            all_channel_blobs.push(mb);
+        }
     }
 
     for blob in all_channel_blobs {
         layer_info.extend_from_slice(&blob);
     }
-    // Pad layer_info to 4-byte multiple (satisfies both PSD 2-byte and PSB/Lr16 4-byte alignment)
-    while layer_info.len() % 4 != 0 {
+    // Adobe PSD spec: 8-bit PSD v1 layer_info is padded to 2-byte multiple; 16-bit Lr16 / PSB to 4-byte multiple
+    let align = if bit_depth == 16 || is_psb { 4 } else { 2 };
+    while layer_info.len() % align != 0 {
         layer_info.push(0);
     }
 
@@ -2216,7 +2221,7 @@ mod tests {
 
     #[test]
     fn encodes_valid_animated_gif89a_frames() {
-        let dir = std::env::temp_dir().join(format!("aimp-gif-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("neuralchroma-gif-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let out = dir.join("anim.gif");
         let f1 = vec![40u8, 120, 240, 255].repeat(32 * 24);
@@ -2231,7 +2236,7 @@ mod tests {
 
     #[test]
     fn roundtrips_multilayer_psd_and_validates_with_macos_sips() {
-        let dir = std::env::temp_dir().join("aimp-psd-roundtrip-test");
+        let dir = std::env::temp_dir().join("neuralchroma-psd-roundtrip-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -2443,7 +2448,7 @@ mod tests {
 
     #[test]
     fn roundtrips_16bit_psd_and_psb_with_groups_masks_and_lr16() {
-        let dir = std::env::temp_dir().join("aimp-psd16-psb-test");
+        let dir = std::env::temp_dir().join("neuralchroma-psd16-psb-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

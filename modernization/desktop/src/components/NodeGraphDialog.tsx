@@ -216,15 +216,15 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
   };
 
   const handleExportJson = () => {
-    const payload = JSON.stringify({ schema: "aimp-node-graph/v1", nodes, edges }, null, 2);
+    const payload = JSON.stringify({ schema: "neuralchroma-node-graph/v1", nodes, edges }, null, 2);
     const blob = new Blob([payload], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "pipeline.aimp-graph.json";
+    a.download = "pipeline.neuralchroma-graph.json";
     a.click();
     URL.revokeObjectURL(url);
-    setRunLog("Exported reusable pipeline.aimp-graph.json");
+    setRunLog("Exported reusable pipeline.neuralchroma-graph.json");
   };
 
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -239,7 +239,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
           setRunLog(`Loaded graph "${file.name}" (${parsed.nodes.length} nodes)`);
         }
       } catch {
-        setRunLog("Invalid .aimp-graph.json file.");
+        setRunLog("Invalid .neuralchroma-graph.json file.");
       }
     });
     e.target.value = "";
@@ -363,7 +363,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
           ))}
           <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
             <button type="button" className="btn-ghost" style={{ fontSize: 11 }} onClick={handleExportJson}>
-              <DownloadSimple size={13} aria-hidden="true" /> Save .aimp-graph.json
+              <DownloadSimple size={13} aria-hidden="true" /> Save .neuralchroma-graph.json
             </button>
             <button type="button" className="btn-ghost" style={{ fontSize: 11 }} onClick={() => fileInputRef.current?.click()}>
               <UploadSimple size={13} aria-hidden="true" /> Load Graph

@@ -343,7 +343,7 @@ where
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "AIMP", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         http_post_raw(&server.url, &empty_hdrs, None, &init_probe.to_string(), 8)
@@ -379,7 +379,7 @@ where
 
     if let Some(reg_ep) = &meta.registration_endpoint {
         let reg_body = json!({
-            "client_name": "AIMP (AI Image Manipulation Program)",
+            "client_name": "NeuralChroma",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
@@ -401,7 +401,7 @@ where
         }
     }
 
-    let final_client_id = client_id.unwrap_or_else(|| "aimp-desktop".to_string());
+    let final_client_id = client_id.unwrap_or_else(|| "neuralchroma-desktop".to_string());
 
     // 4. PKCE S256 verifier + challenge + CSRF state
     let verifier = base64url_encode(&random_bytes(32));
@@ -438,7 +438,7 @@ where
         "waiting_for_browser",
         Some(auth_url.clone()),
         format!(
-            "Approve {} in your browser — AIMP will connect automatically.",
+            "Approve {} in your browser — NeuralChroma will connect automatically.",
             server.name
         ),
     );
@@ -495,7 +495,7 @@ where
                         &mut stream,
                         false,
                         &server.name,
-                        "Security state mismatch — please try again from AIMP.",
+                        "Security state mismatch — please try again from NeuralChroma.",
                     );
                     return Err("OAuth state verification failed.".to_string());
                 }
@@ -514,7 +514,7 @@ where
                     &mut stream,
                     true,
                     &server.name,
-                    "You can close this tab and return to AIMP.",
+                    "You can close this tab and return to NeuralChroma.",
                 );
                 break code;
             }
@@ -759,7 +759,7 @@ pub(crate) fn scan_local_mcp_paths(
     found
 }
 
-/// Imports selected servers directly from discovered local app config files into AIMP.
+/// Imports selected servers directly from discovered local app config files into NeuralChroma.
 pub fn import_local_mcp_servers(
     config_dir: &Path,
     picks: &[LocalMcpImportPick],
@@ -988,7 +988,7 @@ fn write_oauth_html_response(
 
     let html = format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>AIMP — {title}</title>
+<html lang="en"><head><meta charset="utf-8"><title>NeuralChroma — {title}</title>
 <style>
   body {{ margin:0; min-height:100vh; display:grid; place-items:center; background:#0d1017;
           color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif; }}
@@ -1005,7 +1005,7 @@ fn write_oauth_html_response(
   <div class="badge">{icon}</div>
   <h1>{title}</h1>
   <p>{esc_sub}</p>
-  <div class="brand">AIMP · AI Image Manipulation Program</div>
+  <div class="brand">NeuralChroma · The AI-Age Image Studio</div>
 </div></body></html>"#
     );
 
@@ -1281,7 +1281,7 @@ mod tests {
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("aimp-mcp-oauth-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-oauth-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -1397,7 +1397,7 @@ mod tests {
             let _ = sse_writer.join();
         });
 
-        let tmp = std::env::temp_dir().join(format!("aimp-mcp-sse-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-sse-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -1413,7 +1413,7 @@ mod tests {
 
     #[test]
     fn local_app_scanner_and_quick_connect_parser() {
-        let tmp = std::env::temp_dir().join(format!("aimp-mcp-scan-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-scan-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
