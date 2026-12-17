@@ -673,6 +673,7 @@ fn is_allowed_origin(origin: &str) -> bool {
 
 /// Validates file paths supplied by external MCP agents so they cannot touch sensitive dot-config files
 /// or perform path traversal attacks.
+#[allow(dead_code)]
 pub fn validate_external_agent_path(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
