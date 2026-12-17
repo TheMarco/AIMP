@@ -69,6 +69,20 @@ def main():
         gi_paths.append(env["GI_TYPELIB_PATH"])
     env["GI_TYPELIB_PATH"] = ":".join(gi_paths)
 
+    lib_dirs = [
+        str(build_dir / "libgimp"),
+        str(build_dir / "libgimpbase"),
+        str(build_dir / "libgimpcolor"),
+        str(build_dir / "libgimpconfig"),
+        str(build_dir / "libgimpmath"),
+        str(build_dir / "libgimpmodule"),
+        str(build_dir / "libgimpthumb"),
+        str(build_dir / "libgimpwidgets"),
+    ]
+    for var in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        existing = env.get(var, "")
+        env[var] = ":".join(lib_dirs + ([existing] if existing else []))
+
     rpath_bins = [
         str(build_dir / "libgimp" / "libgimp-3.0.0.dylib"),
         str(build_dir / "libgimpbase" / "libgimpbase-3.0.0.dylib"),
