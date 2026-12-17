@@ -1,6 +1,7 @@
 {
   "bundle": {
     "active": true,
+    "category": "Graphics",
     "resources": {
       "resources/worker": "worker"
     },
@@ -26,6 +27,7 @@
     ],
     "linux": {
       "deb": {
+        "desktopTemplate": "../../packaging/linux/neuralchroma.desktop",
         "depends": [
           "libc6",
           "libglib2.0-0",
@@ -34,7 +36,8 @@
           "libcairo2",
           "libpango-1.0-0",
           "libgdk-pixbuf-2.0-0",
-          "libayatana-appindicator3-1"
+          "libayatana-appindicator3-1",
+          "libappstream5 | libappstream4"
         ]
       }
     }

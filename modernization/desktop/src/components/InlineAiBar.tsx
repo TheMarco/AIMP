@@ -788,6 +788,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           <button
             type="button"
             className="btn btn-secondary btn-xs inline-ai-cancel-btn"
+            title="Stop waiting locally and send remote cancel if supported by the provider (synchronous cloud calls may still complete/bill remotely)"
             onClick={handleCancelRunning}
           >
             Cancel

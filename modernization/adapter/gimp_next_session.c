@@ -6,6 +6,7 @@
 #include <string.h>
 #include <cairo.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <gexiv2/gexiv2.h>
 
 #include "gimp_next_session.h"
 #include <gegl-metadatahash.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #endif
 
+#include "libgimpbase/gimpmetadata.h"
 #include "libgimpcolor/gimpcolor.h"
 #include "libgimpmath/gimpmath.h"
 #include "core/gimp.h"
@@ -30,7 +32,9 @@
 #include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-duplicate.h"
 #include "core/gimpimage-merge.h"
+#include "core/gimpimage-metadata.h"
 #include "core/gimpimage-new.h"
+#include "core/gimpimage-rotate.h"
 #include "core/gimpimage-undo.h"
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
@@ -840,8 +844,32 @@ gimp_next_import_image (GimpNextSession  *session,
   if (! buffer)
     return NULL;
   bounds = *gegl_buffer_get_extent (buffer);
-  if (babl_format_get_type (gegl_buffer_get_format (buffer), 0) == babl_type ("u16"))
-    precision = GIMP_PRECISION_U16_NON_LINEAR;
+  {
+    const Babl  *buf_fmt   = gegl_buffer_get_format (buffer);
+    const Babl  *comp_type = babl_format_get_type (buf_fmt, 0);
+    const gchar *fmt_name  = babl_get_name (buf_fmt);
+    gboolean     non_linear = fmt_name != NULL &&
+                              (strchr (fmt_name, '\'') != NULL ||
+                               strstr (fmt_name, "sRGB") != NULL);
+
+    if (comp_type == babl_type ("float"))
+      precision = non_linear ? GIMP_PRECISION_FLOAT_NON_LINEAR
+                             : GIMP_PRECISION_FLOAT_LINEAR;
+    else if (comp_type == babl_type ("double"))
+      precision = non_linear ? GIMP_PRECISION_DOUBLE_NON_LINEAR
+                             : GIMP_PRECISION_DOUBLE_LINEAR;
+    else if (comp_type == babl_type ("half"))
+      precision = non_linear ? GIMP_PRECISION_HALF_NON_LINEAR
+                             : GIMP_PRECISION_HALF_LINEAR;
+    else if (comp_type == babl_type ("u32"))
+      precision = non_linear ? GIMP_PRECISION_U32_NON_LINEAR
+                             : GIMP_PRECISION_U32_LINEAR;
+    else if (comp_type == babl_type ("u16"))
+      precision = non_linear ? GIMP_PRECISION_U16_NON_LINEAR
+                             : GIMP_PRECISION_U16_LINEAR;
+    else
+      precision = GIMP_PRECISION_U8_NON_LINEAR;
+  }
 
   image = gimp_create_image (session->gimp, bounds.width, bounds.height, GIMP_RGB, precision, FALSE);
   if (! image)
@@ -863,6 +891,32 @@ gimp_next_import_image (GimpNextSession  *session,
       g_object_unref (image);
       return NULL;
     }
+
+  /* Auto-rotate sideways phone photos & TIFFs carrying EXIF Orientation 2..8
+   * and normalize the stored orientation tag so re-exports never double-rotate.
+   */
+  {
+    GimpMetadata *metadata = gimp_metadata_load_from_file (file, NULL);
+    if (metadata)
+      {
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        GExiv2Orientation orient =
+          gexiv2_metadata_try_get_orientation (GEXIV2_METADATA (metadata), NULL);
+        if (orient != GEXIV2_ORIENTATION_UNSPECIFIED &&
+            orient != GEXIV2_ORIENTATION_NORMAL)
+          {
+            gimp_image_apply_metadata_orientation (image,
+                                                   gimp_get_user_context (session->gimp),
+                                                   metadata, NULL);
+            gexiv2_metadata_try_set_orientation (GEXIV2_METADATA (metadata),
+                                                 GEXIV2_ORIENTATION_NORMAL, NULL);
+          }
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        gimp_image_set_metadata (image, metadata, FALSE);
+        g_object_unref (metadata);
+      }
+  }
+
   gimp_image_undo_enable (image);
   gimp_image_clean_all (image);
   return image;

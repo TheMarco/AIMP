@@ -1375,7 +1375,10 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         if (updated) {
           setJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
         }
-        setStatusMsg({ tone: "info", text: "Generation job canceled." });
+        setStatusMsg({
+          tone: "info",
+          text: "Stopped waiting locally (remote cancel sent where supported by the provider; synchronous cloud calls may still finish or bill remotely).",
+        });
       } catch (e) {
         setStatusMsg({ tone: "err", text: `Cancel failed: ${String(e)}` });
       }

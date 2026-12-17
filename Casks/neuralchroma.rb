@@ -1,0 +1,20 @@
+cask "neuralchroma" do
+  version "1.2.2"
+  sha256 "cc8fc4c216dd470f2a9e88a5c4cb5180a126ffd601c368be880a7bca1dd36a0"
+
+  url "https://github.com/TheMarco/NeuralChroma/releases/download/v#{version}/NeuralChroma-#{version}-macos-arm64.dmg"
+  name "NeuralChroma"
+  desc "AI-first, agent-native, zero-GTK desktop fork of GNU GIMP 3.2.8"
+  homepage "https://themarco.github.io/NeuralChroma/"
+
+  depends_on macos: :sequoia
+  depends_on arch: :arm64
+
+  app "NeuralChroma.app"
+
+  zap trash: [
+    "~/Library/Application Support/org.neuralchroma.studio",
+    "~/Library/Caches/org.neuralchroma.studio",
+    "~/Library/Preferences/org.neuralchroma.studio.plist",
+  ]
+end

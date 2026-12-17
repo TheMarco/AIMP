@@ -33,6 +33,7 @@
 #include "core/gimpdrawable-filters.h"
 #include "core/gimpdrawable-gradient.h"
 #include "core/gimpdrawablefilter.h"
+#include "core/gimpfilter.h"
 #include "core/gimpdrawable-stroke.h"
 #include "core/gimpfilloptions.h"
 #include "core/gimpgradient.h"
@@ -494,7 +495,8 @@ static const FilterSpec filter_specs[] =
     { "focus",      "focus",       0.0,   1.0, 0.30 },
     { "x",          "x",           0.0,   1.0, 0.50 },
     { "y",          "y",           0.0,   1.0, 0.50 } } },
-  { "gimp:curves", "Curves", { { NULL } } }
+  { "gimp:curves", "Curves", { { NULL } } },
+  { "gimp:color-balance", "Color Balance", { { NULL } } }
 };
 
 static const FilterSpec *
@@ -570,6 +572,43 @@ session_inventory (Request *r)
 }
 
 static const gchar * const curve_channels[] = { "value", "red", "green", "blue", "alpha", NULL };
+static const gchar * const color_balance_ranges[] = { "shadows", "midtones", "highlights", NULL };
+
+static void
+snapshot_color_balance (GeglNode   *node,
+                        JsonObject *props)
+{
+  GimpColorBalanceConfig *config = NULL;
+  JsonObject             *ranges;
+  gint                    active;
+  gint                    i;
+
+  gegl_node_get (node, "config", &config, NULL);
+  if (! config)
+    return;
+
+  active = (gint) config->range;
+  if (active < 0 || active > 2)
+    active = GIMP_TRANSFER_MIDTONES;
+
+  ranges = json_object_new ();
+  for (i = 0; i < 3; i++)
+    {
+      JsonObject *entry = json_object_new ();
+      json_object_set_double_member (entry, "cyanRed", config->cyan_red[i]);
+      json_object_set_double_member (entry, "magentaGreen", config->magenta_green[i]);
+      json_object_set_double_member (entry, "yellowBlue", config->yellow_blue[i]);
+      json_object_set_object_member (ranges, color_balance_ranges[i], entry);
+    }
+
+  json_object_set_string_member (props, "range", color_balance_ranges[active]);
+  json_object_set_double_member (props, "cyanRed", config->cyan_red[active]);
+  json_object_set_double_member (props, "magentaGreen", config->magenta_green[active]);
+  json_object_set_double_member (props, "yellowBlue", config->yellow_blue[active]);
+  json_object_set_boolean_member (props, "preserveLuminosity", config->preserve_luminosity);
+  json_object_set_object_member (props, "ranges", ranges);
+  g_object_unref (config);
+}
 
 static JsonArray *
 curve_points (GimpCurve *curve)
@@ -668,6 +707,8 @@ snapshot_filters (GimpDrawable *drawable)
       spec = filter_spec (operation);
       if (str_eq (operation, "gimp:curves"))
         snapshot_curves (node, props);
+      else if (str_eq (operation, "gimp:color-balance"))
+        snapshot_color_balance (node, props);
       for (j = 0; spec && j < MAX_FILTER_PROPERTIES && spec->properties[j].key; j++)
         {
           const FilterProperty *prop = &spec->properties[j];
@@ -1437,6 +1478,8 @@ free_document (gpointer data)
   g_free (doc);
 }
 
+static void sync_clipping_masks (GimpImage *image);
+
 static gboolean
 register_document (Request     *r,
                    GimpImage   *image,
@@ -1461,6 +1504,9 @@ register_document (Request     *r,
   for (i = 0; i < gimp_next_session_get_warning_count (session); i++)
     record_open_warning (doc, gimp_next_session_get_warning (session, i));
   gimp_next_session_clear_warnings (session);
+
+  /* Sync Photoshop-style base-layer clipping masks before initial projection flush. */
+  sync_clipping_masks (image);
 
   /* Drain the initial invalidation before recording the first edit. */
   flush_projection (image);
@@ -2940,6 +2986,137 @@ bad:
 }
 
 static gboolean
+parse_cb_triplet (JsonObject *obj,
+                  gdouble    *cr,
+                  gdouble    *mg,
+                  gdouble    *yb)
+{
+  gdouble v;
+
+  if (json_object_has_member (obj, "cyanRed"))
+    {
+      if (! node_number (json_object_get_member (obj, "cyanRed"), &v))
+        return FALSE;
+      *cr = CLAMP (v, -1.0, 1.0);
+    }
+  if (json_object_has_member (obj, "magentaGreen"))
+    {
+      if (! node_number (json_object_get_member (obj, "magentaGreen"), &v))
+        return FALSE;
+      *mg = CLAMP (v, -1.0, 1.0);
+    }
+  if (json_object_has_member (obj, "yellowBlue"))
+    {
+      if (! node_number (json_object_get_member (obj, "yellowBlue"), &v))
+        return FALSE;
+      *yb = CLAMP (v, -1.0, 1.0);
+    }
+  return TRUE;
+}
+
+static GObject *
+parse_color_balance (Request  *r,
+                     GeglNode *node)
+{
+  JsonNode               *member = json_object_get_member (r->args, "properties");
+  JsonObject             *props = r->args;
+  GimpColorBalanceConfig *config = NULL;
+  gint                    active_range = GIMP_TRANSFER_MIDTONES;
+  gint                    i;
+
+  if (member)
+    {
+      if (! JSON_NODE_HOLDS_OBJECT (member))
+        goto bad;
+      props = json_node_get_object (member);
+    }
+
+  if (node)
+    {
+      GimpColorBalanceConfig *previous = NULL;
+
+      /* Never edit the old config in place; native filter undo retains it. */
+      gegl_node_get (node, "config", &previous, NULL);
+      if (previous)
+        {
+          config = GIMP_COLOR_BALANCE_CONFIG (gimp_config_duplicate (GIMP_CONFIG (previous)));
+          active_range = (gint) config->range;
+          g_object_unref (previous);
+        }
+    }
+  if (! config)
+    config = g_object_new (GIMP_TYPE_COLOR_BALANCE_CONFIG, NULL);
+
+  if (json_object_has_member (props, "ranges"))
+    {
+      JsonNode *rm = json_object_get_member (props, "ranges");
+      JsonObject *robj;
+
+      if (! JSON_NODE_HOLDS_OBJECT (rm))
+        goto bad;
+      robj = json_node_get_object (rm);
+      for (i = 0; i < 3; i++)
+        {
+          if (json_object_has_member (robj, color_balance_ranges[i]))
+            {
+              JsonNode *em = json_object_get_member (robj, color_balance_ranges[i]);
+              if (! JSON_NODE_HOLDS_OBJECT (em))
+                goto bad;
+              if (! parse_cb_triplet (json_node_get_object (em),
+                                      &config->cyan_red[i],
+                                      &config->magenta_green[i],
+                                      &config->yellow_blue[i]))
+                goto bad;
+            }
+        }
+    }
+
+  if (json_object_has_member (props, "range"))
+    {
+      const gchar *rname = get_string (props, "range");
+      gint         found = -1;
+
+      for (i = 0; i < 3; i++)
+        if (rname && str_eq (rname, color_balance_ranges[i]))
+          found = i;
+      if (found < 0)
+        goto bad;
+      active_range = found;
+    }
+
+  if (active_range < 0 || active_range > 2)
+    active_range = GIMP_TRANSFER_MIDTONES;
+
+  if (! parse_cb_triplet (props,
+                          &config->cyan_red[active_range],
+                          &config->magenta_green[active_range],
+                          &config->yellow_blue[active_range]))
+    goto bad;
+
+  if (json_object_has_member (props, "preserveLuminosity"))
+    {
+      JsonNode *pm = json_object_get_member (props, "preserveLuminosity");
+      if (! JSON_NODE_HOLDS_VALUE (pm) || json_node_get_value_type (pm) != G_TYPE_BOOLEAN)
+        goto bad;
+      config->preserve_luminosity = json_node_get_boolean (pm);
+    }
+
+  g_object_set (config,
+                "range", (GimpTransferMode) active_range,
+                "cyan-red", config->cyan_red[active_range],
+                "magenta-green", config->magenta_green[active_range],
+                "yellow-blue", config->yellow_blue[active_range],
+                "preserve-luminosity", config->preserve_luminosity,
+                NULL);
+  return G_OBJECT (config);
+
+bad:
+  g_clear_object (&config);
+  invalid (r, "properties");
+  return NULL;
+}
+
+static gboolean
 update_filter (Request            *r,
                GimpDrawableFilter *filter,
                gboolean            preview)
@@ -2950,9 +3127,13 @@ update_filter (Request            *r,
   GError           *error = NULL;
   gboolean          ok;
 
-  if (spec && str_eq (spec->operation, "gimp:curves"))
+  if (spec && (str_eq (spec->operation, "gimp:curves") ||
+               str_eq (spec->operation, "gimp:color-balance")))
     {
-      g_autoptr (GObject) config = parse_curves (r, node);
+      gboolean is_curves = str_eq (spec->operation, "gimp:curves");
+      g_autoptr (GObject) config = is_curves
+                                   ? parse_curves (r, node)
+                                   : parse_color_balance (r, node);
       GimpDrawable       *drawable = gimp_drawable_filter_get_drawable (filter);
 
       if (! config)
@@ -2960,7 +3141,9 @@ update_filter (Request            *r,
       if (! preview &&
           ! gimp_image_undo_push_filter_modified (r->doc->image, gimp_object_get_name (filter),
                                                  drawable, filter))
-        return fail (r, "FAILED", "Cannot record Curves revision", "filterId");
+        return fail (r, "FAILED",
+                     is_curves ? "Cannot record Curves revision" : "Cannot record Color Balance revision",
+                     "filterId");
       gegl_node_set (node, "config", config, NULL);
       gimp_drawable_filter_apply (filter, NULL);
       gimp_image_flush (r->doc->image);
@@ -2990,6 +3173,12 @@ preview_begin (Request      *r,
   if (spec && str_eq (spec->operation, "gimp:curves"))
     {
       config = parse_curves (r, NULL);
+      if (! config)
+        return FALSE;
+    }
+  else if (spec && str_eq (spec->operation, "gimp:color-balance"))
+    {
+      config = parse_color_balance (r, NULL);
       if (! config)
         return FALSE;
     }
@@ -5318,6 +5507,254 @@ blur_plane_f32 (const gfloat *src,
   g_free (tmp);
 }
 
+#define CLIP_MASK_FILTER_NAME "__neuralchroma_clip_mask__"
+
+static GimpDrawableFilter *
+find_internal_clip_filter (GimpLayer *layer)
+{
+  GimpContainer *filters = gimp_drawable_get_filters (GIMP_DRAWABLE (layer));
+  gint           i;
+
+  if (! filters)
+    return NULL;
+  for (i = 0; i < gimp_container_get_n_children (filters); i++)
+    {
+      GimpObject *obj = gimp_container_get_child_by_index (filters, i);
+      if (GIMP_IS_DRAWABLE_FILTER (obj) &&
+          gimp_drawable_filter_get_temporary (GIMP_DRAWABLE_FILTER (obj)) &&
+          str_eq (gimp_object_get_name (obj), CLIP_MASK_FILTER_NAME))
+        return GIMP_DRAWABLE_FILTER (obj);
+    }
+  return NULL;
+}
+
+static gboolean
+sync_clipping_container (GimpImage     *image,
+                         GimpContainer *container)
+{
+  gint     n = gimp_container_get_n_children (container);
+  gint     i;
+  gboolean changed = FALSE;
+
+  /* Process children inside groups first so group projections are up to date before
+   * any sibling layer clipped to a group reads the group's alpha.
+   */
+  for (i = 0; i < n; i++)
+    {
+      GimpObject *obj = gimp_container_get_child_by_index (container, i);
+      if (GIMP_IS_GROUP_LAYER (obj))
+        {
+          GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (obj));
+          if (children && sync_clipping_container (image, children))
+            changed = TRUE;
+        }
+    }
+
+  for (i = 0; i < n; i++)
+    {
+      GimpObject         *obj = gimp_container_get_child_by_index (container, i);
+      GimpLayer          *layer;
+      GimpDrawableFilter *existing;
+      gboolean            is_clipped;
+      GimpLayer          *base = NULL;
+      gint                j;
+
+      if (! GIMP_IS_LAYER (obj))
+        continue;
+      layer = GIMP_LAYER (obj);
+      existing = find_internal_clip_filter (layer);
+      is_clipped = (gimp_layer_get_composite_mode (layer) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
+
+      if (is_clipped)
+        {
+          for (j = i + 1; j < n; j++)
+            {
+              GimpObject *below = gimp_container_get_child_by_index (container, j);
+              if (GIMP_IS_LAYER (below) &&
+                  gimp_layer_get_composite_mode (GIMP_LAYER (below)) != GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP)
+                {
+                  base = GIMP_LAYER (below);
+                  break;
+                }
+            }
+        }
+
+      if (! is_clipped || ! base)
+        {
+          if (existing)
+            {
+              g_object_ref (existing);
+              gimp_drawable_filter_abort (existing);
+              g_object_unref (existing);
+              changed = TRUE;
+            }
+          continue;
+        }
+
+      /* Build base layer's effective alpha buffer in `layer`'s local coordinate space
+       * so `layer` clips strictly to `base` even over an opaque background layer!
+       */
+      {
+        gint          lx = 0, ly = 0, lw = 0, lh = 0;
+        gint          bx = 0, by = 0, bw = 0, bh = 0;
+        GeglRectangle l_rect;
+        GeglBuffer   *clip_buf;
+
+        gimp_item_get_offset (GIMP_ITEM (layer), &lx, &ly);
+        lw = gimp_item_get_width (GIMP_ITEM (layer));
+        lh = gimp_item_get_height (GIMP_ITEM (layer));
+        if (lw <= 0 || lh <= 0)
+          continue;
+
+        l_rect.x = 0;
+        l_rect.y = 0;
+        l_rect.width = lw;
+        l_rect.height = lh;
+        clip_buf = gegl_buffer_new (&l_rect, babl_format ("R'G'B'A float"));
+
+        if (gimp_item_get_visible (GIMP_ITEM (base)))
+          {
+            gint x0, y0, x1, y1, ow, oh;
+
+            if (GIMP_IS_GROUP_LAYER (base))
+              gimp_pickable_flush (GIMP_PICKABLE (base));
+
+            gimp_item_get_offset (GIMP_ITEM (base), &bx, &by);
+            bw = gimp_item_get_width (GIMP_ITEM (base));
+            bh = gimp_item_get_height (GIMP_ITEM (base));
+
+            x0 = MAX (lx, bx);
+            y0 = MAX (ly, by);
+            x1 = MIN (lx + lw, bx + bw);
+            y1 = MIN (ly + lh, by + bh);
+            ow = x1 - x0;
+            oh = y1 - y0;
+
+            if (ow > 0 && oh > 0)
+              {
+                GeglRectangle  src_rect = { x0 - bx, y0 - by, ow, oh };
+                GeglRectangle  dst_rect = { x0 - lx, y0 - ly, ow, oh };
+                gsize          npix = (gsize) ow * (gsize) oh;
+                gfloat        *rgba = g_malloc (npix * 4 * sizeof (gfloat));
+                GimpLayerMask *bmask = gimp_layer_get_mask (base);
+                gfloat        *mvals = NULL;
+                gfloat         bop = (gfloat) gimp_layer_get_opacity (base);
+                gsize          p;
+
+                gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (base)),
+                                 &src_rect, 1.0, babl_format ("R'G'B'A float"),
+                                 rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+                if (bmask && gimp_layer_get_apply_mask (base))
+                  {
+                    mvals = g_malloc (npix * sizeof (gfloat));
+                    gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (bmask)),
+                                     &src_rect, 1.0, babl_format ("Y float"),
+                                     mvals, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+                  }
+                for (p = 0; p < npix; p++)
+                  {
+                    gfloat a = rgba[p * 4 + 3] * bop;
+                    if (mvals)
+                      a *= mvals[p];
+                    rgba[p * 4 + 0] = 0.0f;
+                    rgba[p * 4 + 1] = 0.0f;
+                    rgba[p * 4 + 2] = 0.0f;
+                    rgba[p * 4 + 3] = CLAMP (a, 0.0f, 1.0f);
+                  }
+                gegl_buffer_set (clip_buf, &dst_rect, 0, babl_format ("R'G'B'A float"),
+                                 rgba, GEGL_AUTO_ROWSTRIDE);
+                g_free (mvals);
+                g_free (rgba);
+              }
+          }
+
+        if (existing)
+          {
+            GeglNode *src_node = g_object_get_data (G_OBJECT (existing), "nc-clip-src");
+            if (src_node)
+              {
+                gegl_node_set (src_node, "buffer", clip_buf, NULL);
+                gimp_drawable_filter_apply (existing, NULL);
+                changed = TRUE;
+                g_object_unref (clip_buf);
+                continue;
+              }
+            g_object_ref (existing);
+            gimp_drawable_filter_abort (existing);
+            g_object_unref (existing);
+          }
+
+        {
+          GeglNode           *graph  = gegl_node_new ();
+          GeglNode           *in     = gegl_node_get_input_proxy (graph, "input");
+          GeglNode           *out    = gegl_node_get_output_proxy (graph, "output");
+          GeglNode           *src    = gegl_node_new_child (graph,
+                                                            "operation", "gegl:buffer-source",
+                                                            "buffer", clip_buf,
+                                                            NULL);
+          GeglNode           *dst_in = gegl_node_new_child (graph,
+                                                            "operation", "gegl:dst-in",
+                                                            NULL);
+          GimpDrawableFilter *filter;
+          GeglColor          *zero_col;
+          GimpChannel        *empty_mask;
+
+          gegl_node_connect (in, "output", dst_in, "input");
+          gegl_node_connect (src, "output", dst_in, "aux");
+          gegl_node_connect (dst_in, "output", out, "input");
+
+          filter = gimp_drawable_filter_new (GIMP_DRAWABLE (layer),
+                                             CLIP_MASK_FILTER_NAME,
+                                             graph, NULL);
+          if (filter)
+            {
+              g_object_set_data (G_OBJECT (filter), "nc-clip-src", src);
+              gimp_drawable_filter_set_temporary (filter, TRUE);
+              gimp_drawable_filter_set_region (filter, GIMP_FILTER_REGION_DRAWABLE);
+              gimp_drawable_filter_set_override_constraints (filter, TRUE);
+              gimp_drawable_filter_set_add_alpha (filter, TRUE);
+              gimp_filter_set_is_last_node (GIMP_FILTER (filter), TRUE);
+
+              /* Attach an empty filter mask so active canvas selections never interfere with clipping. */
+              zero_col = gegl_color_new ("rgba(0,0,0,0)");
+              empty_mask = gimp_channel_new (image,
+                                             gimp_image_get_width (image),
+                                             gimp_image_get_height (image),
+                                             "__nc_clip_nomask__", zero_col);
+              if (empty_mask)
+                {
+                  g_object_set (filter, "mask", empty_mask, NULL);
+                  g_object_unref (empty_mask);
+                }
+              g_object_unref (zero_col);
+
+              gimp_drawable_filter_apply (filter, NULL);
+              g_object_unref (filter);
+              changed = TRUE;
+            }
+          g_object_unref (graph);
+        }
+        g_object_unref (clip_buf);
+      }
+    }
+
+  return changed;
+}
+
+static void
+sync_clipping_masks (GimpImage *image)
+{
+  GimpContainer *layers;
+
+  if (! image)
+    return;
+  layers = gimp_image_get_layers (image);
+  if (! layers)
+    return;
+  if (sync_clipping_container (image, layers))
+    gimp_image_flush (image);
+}
+
 static gboolean
 set_clipping_cmd (Request   *r,
                   GimpLayer *layer)
@@ -5326,6 +5763,9 @@ set_clipping_cmd (Request   *r,
 
   if (! get_bool (r->args, "clipped", &clipped))
     return invalid (r, "clipped");
+  if (clipped && ! GIMP_IS_GROUP_LAYER (layer) &&
+      ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+    gimp_layer_add_alpha (layer);
   gimp_layer_set_composite_mode (layer,
                                  clipped ? GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP
                                          : GIMP_LAYER_COMPOSITE_AUTO,
@@ -5711,17 +6151,19 @@ add_adjustment_cmd (Request *r)
   if (str_eq (op_name, "gimp:curves"))
     {
       GimpCurvesConfig *cfg = g_object_new (GIMP_TYPE_CURVES_CONFIG, NULL);
-      GeglNode         *node = gegl_node_new_child (NULL, "operation", "gimp:curves", "config", cfg, NULL);
-      filter = gimp_drawable_filter_new (GIMP_DRAWABLE (adj_layer), default_label, node, NULL);
-      g_object_unref (node);
+      filter = gimp_next_filter_preview_config (r->worker->session,
+                                                GIMP_DRAWABLE (adj_layer),
+                                                "gimp:curves", default_label,
+                                                G_OBJECT (cfg), &error);
       g_object_unref (cfg);
     }
   else if (str_eq (op_name, "gimp:color-balance"))
     {
       GimpColorBalanceConfig *cfg = g_object_new (GIMP_TYPE_COLOR_BALANCE_CONFIG, NULL);
-      GeglNode               *node = gegl_node_new_child (NULL, "operation", "gimp:color-balance", "config", cfg, NULL);
-      filter = gimp_drawable_filter_new (GIMP_DRAWABLE (adj_layer), default_label, node, NULL);
-      g_object_unref (node);
+      filter = gimp_next_filter_preview_config (r->worker->session,
+                                                GIMP_DRAWABLE (adj_layer),
+                                                "gimp:color-balance", default_label,
+                                                G_OBJECT (cfg), &error);
       g_object_unref (cfg);
     }
   else
@@ -7936,6 +8378,8 @@ dispatch (Request    *r,
 
   damage = gimp_next_damage_start (r->doc->image);
   ok = spec->run (r);
+  if (ok && spec->run != close_document && r->doc && r->doc->image)
+    sync_clipping_masks (r->doc->image);
   finish_damage (r, damage);
   if (! ok)
     return FALSE;

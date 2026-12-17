@@ -36,6 +36,15 @@ export interface FilterProperties {
   proportion?: number;
   channel?: "value" | "red" | "green" | "blue" | "alpha";
   points?: Array<[number, number]>;
+  range?: "shadows" | "midtones" | "highlights";
+  cyanRed?: number;
+  magentaGreen?: number;
+  yellowBlue?: number;
+  preserveLuminosity?: boolean;
+  ranges?: Record<
+    "shadows" | "midtones" | "highlights",
+    { cyanRed: number; magentaGreen: number; yellowBlue: number }
+  >;
   [key: string]: unknown;
 }
 
@@ -64,7 +73,8 @@ export type SupportedFilterOp =
   | "gegl:bloom"
   | "gegl:noise-reduction"
   | "gegl:focus-blur"
-  | "gimp:curves";
+  | "gimp:curves"
+  | "gimp:color-balance";
 
 export interface LayerShapeInfo {
   kind: ShapeKind;

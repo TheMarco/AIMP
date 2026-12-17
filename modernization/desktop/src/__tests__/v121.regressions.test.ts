@@ -1,4 +1,12 @@
+/// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
+import appSrc from "../App.tsx?raw";
+import protoSrc from "../protocol.ts?raw";
+import fxSrc from "../components/EffectsInspector.tsx?raw";
+import treeSrc from "../components/LayerTree.tsx?raw";
+import bundleConfRaw from "../../src-tauri/tauri.bundle-worker.conf.json?raw";
+import desktopTpl from "../../../packaging/linux/neuralchroma.desktop?raw";
+import rootCask from "../../../../Casks/neuralchroma.rb?raw";
 import {
   classifyMcpField,
   estimateToolCost,
@@ -125,5 +133,33 @@ describe("F12: CSP-safe pixel kernel evaluator (zero eval / new Function)", () =
     expect(() => compilePixelKernel("fetch('https://evil.example'); return [r, g, b, a];")).toThrow();
     expect(() => compilePixelKernel("eval('1+1'); return [r, g, b, a];")).toThrow();
     expect(() => compilePixelKernel("return [window.location, g, b, a];")).toThrow();
+  });
+});
+
+describe("v1.2.2 regressions: native dialogs, Color Balance, Linux packaging, Homebrew tap", () => {
+  it("never calls window.confirm/alert/prompt in App.tsx and uses a native dialog for Restart Engine", () => {
+    const codeOnly = appSrc.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(codeOnly).not.toMatch(/\bwindow\.confirm\s*\(/);
+    expect(codeOnly).not.toMatch(/\bwindow\.alert\s*\(/);
+    expect(codeOnly).not.toMatch(/\bwindow\.prompt\s*\(/);
+    expect(appSrc).toContain("restartConfirmOpen");
+    expect(appSrc).toContain("Restart Engine &amp; Discard Unsaved");
+  });
+
+  it("wires gimp:color-balance live editing across protocol, EffectsInspector, and LayerTree", () => {
+    expect(protoSrc).toContain('"gimp:color-balance"');
+    expect(fxSrc).toContain('"gimp:color-balance"');
+    expect(fxSrc).toContain("Cyan ↔ Red");
+    expect(treeSrc).toContain('"gimp:color-balance"');
+  });
+
+  it("configures Linux .deb libappstream dependency, desktop %F file passing, and root Homebrew Cask", () => {
+    const bundleConf = JSON.parse(bundleConfRaw);
+    const deps: string[] = bundleConf.bundle.linux.deb.depends;
+    expect(deps.some((d) => d.includes("libappstream"))).toBe(true);
+    expect(bundleConf.bundle.linux.deb.desktopTemplate).toBe("../../packaging/linux/neuralchroma.desktop");
+    expect(desktopTpl).toContain("Exec={{exec}} %F");
+    expect(rootCask).toContain('cask "neuralchroma"');
+    expect(rootCask).toContain("depends_on macos: :sequoia");
   });
 });

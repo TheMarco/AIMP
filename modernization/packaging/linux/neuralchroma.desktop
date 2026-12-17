@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+Comment={{comment}}
+Exec={{exec}} %F
+StartupWMClass={{exec}}
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application
+MimeType=image/x-xcf;image/vnd.adobe.photoshop;image/png;image/jpeg;image/webp;image/tiff;image/heic;image/vnd.radiance;

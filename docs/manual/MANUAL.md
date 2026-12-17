@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.2.1)
+# NeuralChroma — The Complete Manual (v1.2.2)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -960,15 +960,16 @@ return [
 
 NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
 
-macOS users can also install via the bundled Homebrew Cask definition (`modernization/packaging/homebrew/neuralchroma.rb`).
+macOS users can also install via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`).
 
-**Trigger a Full Cross-Platform Release & Install via Homebrew**
+**Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.2.1 && git push origin v1.2.1
+git tag v1.2.2 && git push origin v1.2.2
 
-# Install on macOS via Homebrew Cask
-brew install --cask ./modernization/packaging/homebrew/neuralchroma.rb
+# Install on macOS via Homebrew Tap & Cask
+brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
+brew install --cask themarco/neuralchroma/neuralchroma
 ```
 
 ---

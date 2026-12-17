@@ -24,6 +24,46 @@ from test_m4_acceptance import Client
 from test_worker_protocol import HEADER, read_exact
 
 
+def make_float32_rgb_tiff(path: Path, width: int, height: int, rgb: tuple[float, float, float]) -> None:
+    """Write a minimal valid uncompressed 32-bit IEEE float RGB TIFF (supports HDR > 1.0)."""
+    pixel_bytes = struct.pack("<fff", *rgb) * (width * height)
+    # Header (8) + IFD count (2) + 10 entries (120) + next IFD (4) = 134 bytes
+    bps_offset = 134
+    sf_offset = bps_offset + 6
+    data_offset = sf_offset + 6
+    entries = [
+        (256, 4, 1, width),            # ImageWidth (LONG)
+        (257, 4, 1, height),           # ImageLength (LONG)
+        (258, 3, 3, bps_offset),       # BitsPerSample (3x SHORT)
+        (259, 3, 1, 1),                # Compression = None
+        (262, 3, 1, 2),                # PhotometricInterpretation = RGB
+        (273, 4, 1, data_offset),      # StripOffsets
+        (277, 3, 1, 3),                # SamplesPerPixel = 3
+        (278, 4, 1, height),           # RowsPerStrip
+        (279, 4, 1, len(pixel_bytes)), # StripByteCounts
+        (339, 3, 3, sf_offset),        # SampleFormat = IEEEFP (3,3,3)
+    ]
+    out = bytearray(b"II" + struct.pack("<HI", 42, 8))
+    out.extend(struct.pack("<H", len(entries)))
+    for tag, typ, cnt, val in entries:
+        out.extend(struct.pack("<HHII", tag, typ, cnt, val))
+    out.extend(struct.pack("<I", 0))
+    out.extend(struct.pack("<HHH", 32, 32, 32))
+    out.extend(struct.pack("<HHH", 3, 3, 3))
+    out.extend(pixel_bytes)
+    path.write_bytes(bytes(out))
+
+
+def inject_exif_orientation_jpeg(jpg_bytes: bytes, orientation: int) -> bytes:
+    """Insert a valid EXIF APP1 segment with Orientation tag right after JPEG SOI (FF D8)."""
+    assert jpg_bytes[:2] == b"\xff\xd8"
+    tiff_hdr = b"II" + struct.pack("<HI", 42, 8)
+    ifd0 = struct.pack("<H", 1) + struct.pack("<HHII", 0x0112, 3, 1, orientation) + struct.pack("<I", 0)
+    exif_payload = b"Exif\x00\x00" + tiff_hdr + ifd0
+    app1 = b"\xff\xe1" + struct.pack(">H", len(exif_payload) + 2) + exif_payload
+    return jpg_bytes[:2] + app1 + jpg_bytes[2:]
+
+
 def make_solid_png(path: Path, width: int, height: int, rgba: tuple[int, int, int, int]) -> None:
     def chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
@@ -104,6 +144,9 @@ def main() -> None:
                 ping = client.call("session.ping")
                 assert ping.get("pong") is True
 
+                # Fill base layer mid-gray so tonal adjustments like Color Balance visibly shift RGB channels
+                client.call("layer.fill", layerId=base_layer, colorHex="#808080")
+
                 # F8: hue-saturation & color-balance adjustment layers must succeed and attach live filters
                 hs = client.call(
                     "layer.addAdjustment",
@@ -121,9 +164,37 @@ def main() -> None:
                     afterLayerId=hs_id,
                 )
                 cb_id = cb["layerId"]
+                cb_fid = cb["filterId"]
                 cb_node = next(l for l in cb["snapshot"]["layers"] if l["id"] == cb_id)
                 assert len(cb_node.get("filters", [])) >= 1, f"F8 color-balance attached no filter: {cb_node}"
                 assert cb_node["filters"][0]["operation"] == "gimp:color-balance", cb_node["filters"]
+                assert cb_node["filters"][0]["properties"].get("range") == "midtones", cb_node["filters"][0]
+
+                # v1.2.2: Color Balance filter properties must be live-editable and actually shift rendered pixels!
+                before_px = client.call("color.sample", x=32, y=32)
+                cb_rev = client.call(
+                    "filter.revise",
+                    layerId=cb_id,
+                    filterId=cb_fid,
+                    properties={
+                        "range": "midtones",
+                        "cyanRed": 0.9,
+                        "magentaGreen": -0.5,
+                        "yellowBlue": -0.6,
+                        "preserveLuminosity": False,
+                    },
+                )
+                cb_rev_node = next(l for l in cb_rev["snapshot"]["layers"] if l["id"] == cb_id)
+                cb_props = cb_rev_node["filters"][0]["properties"]
+                assert abs(float(cb_props["cyanRed"]) - 0.9) < 0.01, cb_props
+                assert abs(float(cb_props["yellowBlue"]) - (-0.6)) < 0.01, cb_props
+                after_px = client.call("color.sample", x=32, y=32)
+                br, bg, bb = before_px["srgb8"][:3]
+                ar, ag, ab = after_px["srgb8"][:3]
+                assert ar > br + 25 and ar > ab + 35, (
+                    f"Color Balance revise did not affect rendered pixels! before={before_px['srgb8']}, after={after_px['srgb8']}"
+                )
+                cb = cb_rev
 
                 # F10: Invalid afterLayerId / layerId must fail cleanly without mutating document
                 rev_before = cb["snapshot"]["revision"]
@@ -201,6 +272,84 @@ def main() -> None:
                 assert len(exported) == 64 * 64
                 center_val = exported[32 * 64 + 32]
                 assert 126 <= center_val <= 130, f"F12 expected linear mask ~128, got {center_val} (gamma crush!)"
+
+                # v1.2.2-A: Clipping mask MUST visibly clip to the base layer alpha even over an opaque white background!
+                clip_doc = client.call(
+                    "document.create",
+                    name="ClipOverOpaqueBg",
+                    width=64,
+                    height=64,
+                    background="white",
+                )
+                clip_bg = clip_doc["snapshot"]["layers"][0]["id"]
+                client.call("layer.fill", layerId=clip_bg, colorHex="#ffffff")
+                # Verify background is genuinely opaque white before testing clipping
+                bg_check = client.call("color.sample", x=5, y=5)["srgb8"]
+                assert bg_check == [255, 255, 255, 255], f"Expected opaque white bg, got {bg_check}"
+                # Create a transparent subject layer with an opaque blue 20x20 square centered at (22, 22)
+                subj_png = tmp_dir / "subj20.png"
+                make_solid_png(subj_png, 20, 20, (0, 64, 255, 255))
+                subj_res = client.call(
+                    "layer.pastePng",
+                    path=str(subj_png),
+                    name="SubjectSquare",
+                    x=22,
+                    y=22,
+                )
+                # Create a solid red 64x64 overlay above SubjectSquare and clip it to SubjectSquare
+                ov_id = client.call("layer.create", kind="layer", name="RedOverlay", position=0)["layerId"]
+                client.call("layer.fill", layerId=ov_id, colorHex="#ff0000")
+                client.call("layer.setClipping", layerId=ov_id, clipped=True)
+
+                inside = client.call("color.sample", x=32, y=32)["srgb8"]
+                outside = client.call("color.sample", x=5, y=5)["srgb8"]
+                assert inside[0] > 230 and inside[1] < 25 and inside[2] < 25, (
+                    f"Clipped overlay inside base square should be RED, got {inside}"
+                )
+                assert outside[0] > 240 and outside[1] > 240 and outside[2] > 240, (
+                    f"Clipped overlay outside base square over opaque white bg MUST be WHITE (not leaked red!), got {outside}"
+                )
+                # Unclipping must non-destructively restore full red overlay outside the square
+                client.call("layer.setClipping", layerId=ov_id, clipped=False)
+                outside_unclipped = client.call("color.sample", x=5, y=5)["srgb8"]
+                assert outside_unclipped[0] > 230 and outside_unclipped[1] < 25, (
+                    f"Unclipped overlay should restore full red, got {outside_unclipped}"
+                )
+
+                # v1.2.2-B: Sideways phone photo (EXIF Orientation = 6 -> 90 deg CW) must auto-rotate upright on import!
+                orient_doc = client.call("document.create", name="SidewaysSrc", width=40, height=20, background="white")
+                orient_layer = orient_doc["snapshot"]["layers"][0]["id"]
+                client.call("layer.fill", layerId=orient_layer, colorHex="#0000ff")
+                client.call("select.rect", x=0, y=0, width=20, height=20)
+                client.call("layer.fill", layerId=orient_layer, colorHex="#ff0000")
+                client.call("select.clear")
+                raw_jpg = tmp_dir / "raw_40x20.jpg"
+                client.call("document.exportImage", destPath=str(raw_jpg), format="jpeg", quality=98)
+                exif_jpg = tmp_dir / "sideways_exif6.jpg"
+                exif_jpg.write_bytes(inject_exif_orientation_jpeg(raw_jpg.read_bytes(), 6))
+
+                imp_rot = client.call("document.importImage", path=str(exif_jpg))
+                rot_snap = imp_rot["snapshot"]
+                assert (rot_snap["width"], rot_snap["height"]) == (20, 40), (
+                    f"EXIF Orientation=6 40x20 JPEG must rotate to 20x40 upright, got {rot_snap['width']}x{rot_snap['height']}"
+                )
+                top_px = client.call("color.sample", x=10, y=5)["srgb8"]
+                bot_px = client.call("color.sample", x=10, y=35)["srgb8"]
+                assert top_px[0] > 200 and top_px[2] < 60, f"Rotated top should be RED (left half rotated 90 CW), got {top_px}"
+                assert bot_px[2] > 200 and bot_px[0] < 60, f"Rotated bottom should be BLUE, got {bot_px}"
+
+                # v1.2.2-C: 32-bit float TIFF must import at 32-bit float precision (NOT 8-bit!) preserving HDR > 1.0
+                hdr_tif = tmp_dir / "hdr_float32.tif"
+                make_float32_rgb_tiff(hdr_tif, 16, 16, (2.5, 0.5, 0.25))
+                imp_tif = client.call("document.importImage", path=str(hdr_tif))
+                tif_snap = imp_tif["snapshot"]
+                assert tif_snap["precision"] in ("float-linear", "float-non-linear"), (
+                    f"32-bit float TIFF must open at 32-bit float precision, got {tif_snap['precision']}"
+                )
+                hdr_px = client.call("color.sample", x=8, y=8)["documentRgba"]
+                assert hdr_px[0] > 2.0 and abs(hdr_px[1] - 0.5) < 0.05, (
+                    f"32-bit float TIFF must preserve HDR values > 1.0, got {hdr_px}"
+                )
 
                 proc.stdin.close()
                 assert proc.wait(timeout=60) == 0, proc.returncode

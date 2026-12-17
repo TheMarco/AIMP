@@ -2114,13 +2114,19 @@ fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
 }
 
 #[tauri::command]
-fn worker_restart(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
-    host.restart()
-        .map_err(|e| format!("{}: {}", e.code, e.message))
+async fn worker_restart(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
+    // Kill any wedged worker PID BEFORE locking `state.worker` so Restart Engine always unblocks hung operations cleanly
+    worker::force_kill_active_worker();
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
+        host.restart()
+            .map_err(|e| format!("{}: {}", e.code, e.message))
+    })
+    .await
+    .map_err(|e| format!("Restart task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4508,6 +4514,69 @@ fn run_semantic_mask_impl(
     Ok(env)
 }
 
+fn scan_value_for_disallowed_agent_paths(val: &Value, key_hint: Option<&str>) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                scan_value_for_disallowed_agent_paths(v, Some(k.as_str()))?;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scan_value_for_disallowed_agent_paths(item, key_hint)?;
+            }
+        }
+        Value::String(s) => {
+            if let Some(k) = key_hint {
+                let kl = k.to_ascii_lowercase();
+                let is_path_key = kl == "path"
+                    || kl.ends_with("path")
+                    || kl == "file"
+                    || kl.ends_with("file")
+                    || kl == "dir"
+                    || kl.ends_with("dir")
+                    || kl == "dest"
+                    || kl.ends_with("dest");
+                if is_path_key && !s.trim().is_empty() {
+                    return Err(format!(
+                        "External MCP agents cannot pass host filesystem path argument '{k}' directly; use interactive NeuralChroma file operations."
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> Result<(), String> {
+    if matches!(
+        cmd,
+        "document.open"
+            | "document.importImage"
+            | "document.save"
+            | "document.saveCopy"
+            | "document.export"
+            | "document.exportImage"
+            | "export.recipeRun"
+            | "batch.resizeExport"
+            | "layer.exportPng"
+            | "layer.pastePng"
+            | "layer.replacePixels"
+            | "layer.placeLinked"
+            | "layer.repairLink"
+            | "mask.fromPng"
+            | "edit.copyToPng"
+            | "assist.capturePatch"
+            | "assist.insertCandidate"
+    ) {
+        return Err(format!(
+            "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
+        ));
+    }
+    scan_value_for_disallowed_agent_paths(args, None)
+}
+
 fn execute_agent_steps_impl(
     app: &AppHandle,
     worker: &Arc<Mutex<WorkerHost>>,
@@ -4536,6 +4605,10 @@ fn execute_agent_steps_impl(
             .and_then(Value::as_str)
             .unwrap_or(cmd)
             .to_string();
+
+        if actor == "external-agent" {
+            enforce_external_agent_command_policy(cmd, &args)?;
+        }
 
         let env = match cmd {
             "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes" => {
@@ -4617,19 +4690,6 @@ fn execute_agent_steps_impl(
                 if !is_allowed_json_command(cmd) {
                     return Err(format!("Disallowed command '{cmd}' in step {}", idx + 1));
                 }
-                if actor == "external-agent" {
-                    // Block arbitrary file open/save/export path traversal or sensitive dotfiles from external agents
-                    for key in ["path", "targetPath", "sourcePath", "filePath", "outputPath"] {
-                        if let Some(p) = args.get(key).and_then(Value::as_str) {
-                            agent_server::validate_external_agent_path(p)?;
-                        }
-                    }
-                    if matches!(cmd, "document.open" | "document.save" | "document.saveCopy" | "document.export" | "layer.exportPng" | "edit.copyToPng") {
-                        return Err(format!(
-                            "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
-                        ));
-                    }
-                }
                 if let Err(err) = validate_command_arguments(cmd, &args) {
                     return Err(format!("Step {} ({cmd}) invalid args: {}", idx + 1, err.message));
                 }
@@ -4710,7 +4770,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.2.1",
+                "version": "1.2.2",
                 "activeDocument": st.active_document,
                 "skillCount": st.skill_count
             })
@@ -4749,7 +4809,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.1" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.2" },
                 "capabilities": { "tools": { "listChanged": true } }
             }
         }),
@@ -5080,7 +5140,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.2.1 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.2.2 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -5545,7 +5605,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&PredefinedMenuItem::hide_others(app, None)?)
         .item(&PredefinedMenuItem::show_all(app, None)?)
         .separator()
-        .item(&PredefinedMenuItem::quit(app, None)?)
+        .item(&item("app.quit", "Quit NeuralChroma", Some("CmdOrCtrl+Q"))?)
         .build()?;
 
     let file_menu = SubmenuBuilder::new(app, "File")
@@ -5783,7 +5843,15 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 pub fn run() {
     let cli_paths: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|arg| !arg.starts_with('-') && Path::new(arg).is_file())
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|arg| {
+            if arg.starts_with("file://") {
+                percent_decode_file_url(&arg).unwrap_or(arg)
+            } else {
+                arg
+            }
+        })
+        .filter(|p| Path::new(p).is_file())
         .collect();
 
     let app = tauri::Builder::default()
@@ -5800,7 +5868,31 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(|app, event| {
-            let _ = app.emit("menu-action", event.id().as_ref());
+            let id = event.id().as_ref();
+            if id == "app.quit" {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let dirty = state
+                        .dirty_docs_count
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let allowed = state
+                        .allow_exit
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if dirty > 0 && !allowed {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app.emit("app-close-requested", dirty);
+                        return;
+                    }
+                    state
+                        .allow_exit
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                app.exit(0);
+                return;
+            }
+            let _ = app.emit("menu-action", id);
         })
         .on_window_event(|window, event| {
             // D1 fix: intercept window close when unsaved documents exist and ask UI to prompt user!
@@ -6981,5 +7073,103 @@ mod m3_recovery_rehearsal {
 
         host.shutdown();
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn external_agent_policy_blocks_export_image_and_dest_paths() {
+        // Commands that read or write host filesystem paths must be rejected unconditionally for external agents
+        for (cmd, args) in [
+            (
+                "document.exportImage",
+                json!({ "destPath": "/tmp/stolen.png", "format": "png", "quality": 95 }),
+            ),
+            (
+                "export.recipeRun",
+                json!({ "outputs": [{ "destPath": "/tmp/stolen.jpg", "format": "jpeg" }] }),
+            ),
+            (
+                "batch.resizeExport",
+                json!({ "inputPath": "/tmp/a.png", "destPath": "/tmp/b.png", "maxWidth": 512 }),
+            ),
+            (
+                "document.importImage",
+                json!({ "path": "/etc/passwd" }),
+            ),
+            (
+                "layer.placeLinked",
+                json!({ "path": "/tmp/logo.png" }),
+            ),
+            (
+                "mask.fromPng",
+                json!({ "layerId": "layer-1", "path": "/tmp/mask.png" }),
+            ),
+            (
+                "layer.replacePixels",
+                json!({ "layerId": "layer-1", "path": "/tmp/p.png" }),
+            ),
+            (
+                "assist.capturePatch",
+                json!({ "cropPath": "/tmp/c.png", "maskPath": "/tmp/m.png" }),
+            ),
+            (
+                "filter.commitLive",
+                json!({ "layerId": "layer-1", "destPath": "/tmp/sneaky.png" }),
+            ),
+        ] {
+            let res = enforce_external_agent_command_policy(cmd, &args);
+            assert!(
+                res.is_err(),
+                "external agent command '{cmd}' with args {args} MUST be rejected"
+            );
+        }
+
+        // Safe canvas-editing commands (including vector pathId) must remain allowed
+        for (cmd, args) in [
+            (
+                "filter.commitLive",
+                json!({ "layerId": "layer-1", "operation": "gimp:color-balance", "properties": { "range": "midtones", "cyanRed": 0.4 } }),
+            ),
+            (
+                "path.stroke",
+                json!({ "layerId": "layer-1", "pathId": "path-1", "width": 4.0, "color": "#ff0000" }),
+            ),
+            (
+                "layer.addAdjustment",
+                json!({ "kind": "color-balance", "clipToBelow": false }),
+            ),
+        ] {
+            let res = enforce_external_agent_command_policy(cmd, &args);
+            assert!(
+                res.is_ok(),
+                "safe external agent command '{cmd}' should be allowed, got: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_quit_menu_uses_custom_dirty_guarded_item_and_not_predefined_quit() {
+        let full_src = include_str!("lib.rs");
+        let prod_src = full_src.split("#[cfg(test)]").next().unwrap_or(full_src);
+        assert!(
+            !prod_src.contains("PredefinedMenuItem::quit"),
+            "PredefinedMenuItem::quit bypasses unsaved-document close guard on macOS Cmd+Q!"
+        );
+        assert!(
+            prod_src.contains(r#"item("app.quit", "Quit NeuralChroma", Some("CmdOrCtrl+Q"))"#),
+            "Custom Cmd+Q Quit menu item must route through dirty_docs_count check"
+        );
+        assert!(
+            prod_src.contains(r#"if id == "app.quit""#),
+            "Menu event handler must intercept app.quit and emit app-close-requested when dirty > 0"
+        );
+    }
+
+    #[test]
+    fn worker_command_timeout_policy_never_auto_kills_slow_operations() {
+        assert_eq!(worker::request_timeout_secs("session.ping"), Some(20));
+        assert_eq!(worker::request_timeout_secs("document.save"), None);
+        assert_eq!(worker::request_timeout_secs("document.exportImage"), None);
+        assert_eq!(worker::request_timeout_secs("filter.commitLive"), None);
+        assert_eq!(worker::request_timeout_secs("filter.revise"), None);
     }
 }

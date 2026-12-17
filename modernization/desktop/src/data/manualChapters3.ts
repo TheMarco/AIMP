@@ -230,12 +230,12 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         keywords: ["github actions", "ci", "release", "dmg", "appimage", "deb", "msi", "windows", "linux", "homebrew", "brew", "install"],
         paragraphs: [
           "NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.",
-          "macOS users can also install via the bundled Homebrew Cask definition (`modernization/packaging/homebrew/neuralchroma.rb`)."
+          "macOS users can also install via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`)."
         ],
         codeBlock: {
-          title: "Trigger a Full Cross-Platform Release & Install via Homebrew",
+          title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",
           lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.2.1 && git push origin v1.2.1\n\n# Install on macOS via Homebrew Cask\nbrew install --cask ./modernization/packaging/homebrew/neuralchroma.rb"
+          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.2.2 && git push origin v1.2.2\n\n# Install on macOS via Homebrew Tap & Cask\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
         }
       }
     ]

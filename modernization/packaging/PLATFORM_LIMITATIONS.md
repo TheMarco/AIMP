@@ -1,6 +1,6 @@
-# NeuralChroma 1.2.1 — Platform Support, Feature Matrix & Published Limitations
+# NeuralChroma 1.2.2 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.2.1`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.2.2`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
 
 ## 1. Platform & WebView Support Matrix
 
@@ -18,7 +18,7 @@
 - **Photoshop `.psd` & Large Document `.psb` layered compatibility:** Pure-Rust layered read & write support for `.psd` and 64-bit `.psb` files preserving discrete layers, nested layer groups (`8BIMlsct`/`lsdk`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, UTF-16BE Unicode layer names (`8BIMluni`), DPI (`1005`), PackBits RLE & ZIP/ZIP-Predicted decompression (read), RGB/Grayscale/CMYK modes (read), and merged composite fallback.
   - **Published PSD/PSB caveats:** Reading 16-bit or 32-bit float PSD/PSB files converts imported layers to 8-bit working layers in the current importer; exporting PSD/PSB writes 8-bit or 16-bit (`8BIMLr16`) rasterized layers (live GEGL filters, vector shapes, and editable text are rasterized to pixels on PSD/PSB export — save `.xcf` to retain full non-destructive editability).
 - **Protected-open safety (W6 / A13):** Files referencing missing GEGL operations or unfaithful dependencies open in Protected mode: ordinary `Save` refuses with `PROTECTED_DOCUMENT`, presenting a layer-grouped Compatibility Report and explicit `Save Converted Copy` or `Close` exits.
-- **Tested raster codecs (`session.inventory`):** `xcf` (`gimp:xcf`), `png` (`gegl:png`, 8/16-bit + `pHYs` DPI), `jpeg` (`gegl:jpg`, sRGB + matte), `webp` (`gegl:webp`, alpha), `tiff` (`gegl:tiff`, 8/16-bit + DPI + alpha).
+- **Tested raster codecs (`session.inventory`):** `xcf` (`gimp:xcf`), `png` (`gegl:png`, 8/16-bit + `pHYs` DPI), `jpeg` (`gegl:jpg`, sRGB + EXIF auto-orientation), `webp` (`gegl:webp`, alpha), `tiff` (`gegl:tiff`, 8/16/32-bit float + DPI + alpha + EXIF auto-orientation).
 - **Tested native live non-destructive filters:** `gegl:gaussian-blur`, `gegl:exposure`, `gegl:levels`, `gegl:unsharp-mask`, `gegl:hue-chroma`, `gimp:curves`, `gimp:color-balance`.
 
 ## 3. Frozen Persisted Schemas & Upgrade / Downgrade Policy (M8)
@@ -39,4 +39,5 @@ All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` 
 1. **Legacy Script-Fu / third-party GIMP 2.x/3.x plugins:** Not executed inside the zero-GTK worker; open projects requiring legacy plugins in stock GIMP 3.2.8 (side-by-side coexistence verified by A15).
 2. **Offline Content-Aware Fill & Generative Expand:** Uses a pure-Rust multi-scale harmonic / border-diffusion infill engine (fast and 100% offline, best for smooth backgrounds and small-to-medium object removal; for photorealistic textured synthesis, connect any external MCP model or local ComfyUI).
 3. **Edit & AI Provenance Ledger:** Exports an unsigned local JSON edit & AI action ledger (`provenance.json`) — it is **not** a cryptographically signed C2PA/JUMBF X.509 manifest.
-4. **Interactive hardware & assistive QA:** Physical pressure/tilt stylus calibration across macOS/Linux/Windows, VoiceOver/NVDA/Orca screen-reader walkthroughs, and live third-party hardware tests remain ongoing QA items.
+4. **External MCP Job Cancellation:** Clicking **Cancel** immediately stops local waiting/layer insertion and sends a remote `job_cancel` request on providers that expose an asynchronous job-cancel MCP tool (such as Scenario). For providers that execute synchronous HTTP/stdio tool calls without a remote cancel endpoint, the remote generation may still finish and be billed by that provider.
+5. **Interactive hardware & assistive QA:** Physical pressure/tilt stylus calibration across macOS/Linux/Windows, VoiceOver/NVDA/Orca screen-reader walkthroughs, and live third-party hardware tests remain ongoing QA items.

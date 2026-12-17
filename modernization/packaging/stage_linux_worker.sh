@@ -95,9 +95,10 @@ def should_bundle(soname: str, path: str) -> bool:
         return True
     if any(soname.startswith(p) for p in SYSTEM_SKIP_PREFIXES):
         return False
-    # Bundle GIMP, GEGL, Babl, JSON-GLib, GExiv2, Exiv2, LCMS2, MyPaint, Archive, RSVG, Cairo/Pango helpers
+    # Bundle GIMP, GEGL, Babl, JSON-GLib, GExiv2, Exiv2, AppStream, LCMS2, MyPaint, Archive, RSVG, image codecs
     for allow in (
         "libgimp", "libgegl", "libbabl", "libjson-glib", "libgexiv2", "libexiv2",
+        "libappstream", "libxmlb", "libyaml", "libfyaml", "libstemmer",
         "liblcms2", "libmypaint", "libarchive", "libraw", "libheif", "libwebp",
         "libopenjp2", "libjxl", "libtiff", "libIlm", "libOpenEXR", "libImath",
     ):

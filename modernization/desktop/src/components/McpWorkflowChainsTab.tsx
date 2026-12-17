@@ -359,7 +359,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
 
   const handleCancelChain = async () => {
     cancelRef.current = true;
-    setStatusMsg("Canceling active workflow step…");
+    setStatusMsg("Stopping workflow locally (remote cancel sent where supported; synchronous cloud calls may still finish remotely)…");
     if (activeJobIdRef.current) {
       await cancelMcpJob(activeJobIdRef.current).catch(() => {});
     }

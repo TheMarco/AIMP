@@ -701,6 +701,8 @@ export const App: React.FC = () => {
   const [lastCheckpointNote, setLastCheckpointNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
+  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
+  const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
   const [politeAnnouncement, setPoliteAnnouncement] = useState("");
   const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
@@ -4635,17 +4637,24 @@ export const App: React.FC = () => {
     [handleCloseDoc, tabs]
   );
 
-  const handleRestartWorker = useCallback(async () => {
-    // D11 fix: never discard unsaved documents silently on Restart Engine!
+  useEffect(() => {
+    const dlg = restartConfirmRef.current;
+    if (!dlg) return;
+    if (restartConfirmOpen) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [restartConfirmOpen]);
+
+  const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
+    // Never rely on window.confirm() (async/blocked in Tauri WKWebView); open a real native <dialog> when unsaved docs exist!
     const dirtyTabs = tabsRef.current.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint);
-    if (
-      dirtyTabs.length > 0 &&
-      !window.confirm(
-        `Restarting the engine will close ${dirtyTabs.length} unsaved document(s) without saving. Continue?`
-      )
-    ) {
+    if (confirmedDiscard !== true && dirtyTabs.length > 0) {
+      setRestartConfirmOpen(true);
       return;
     }
+    setRestartConfirmOpen(false);
     setBusyCmd(true);
     setBanner(null);
     try {
@@ -11213,7 +11222,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.1 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.2 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -14370,7 +14379,7 @@ export const App: React.FC = () => {
         </button>
       )}
 
-      {doc && (hdrHudOpen || doc.precision === "half-linear" || doc.precision === "float-linear" || Math.abs(hdrExposureEv) > 0.01 || gamutWarning) && (
+      {doc && (hdrHudOpen || doc.precision.startsWith("half-") || doc.precision.startsWith("float-") || Math.abs(hdrExposureEv) > 0.01 || gamutWarning) && (
         <div
           className="glass-island"
           role="region"
@@ -14697,6 +14706,61 @@ export const App: React.FC = () => {
         onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
         onOpenLocalComfy={() => setAssistOpen(true)}
       />
+
+      <dialog
+        ref={restartConfirmRef}
+        className="native-dialog"
+        style={{ width: 460, maxWidth: "calc(100vw - 32px)" }}
+        aria-labelledby="restart-confirm-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setRestartConfirmOpen(false);
+        }}
+      >
+        <div className="dialog-header">
+          <h2 id="restart-confirm-title">Restart Engine with Unsaved Documents?</h2>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Cancel engine restart"
+            onClick={() => setRestartConfirmOpen(false)}
+          >
+            ✕
+          </button>
+        </div>
+        <div className="dialog-body" style={{ display: "grid", gap: 10 }}>
+          <p style={{ margin: 0, lineHeight: 1.5 }}>
+            You currently have{" "}
+            <strong>
+              {tabs.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint).length} unsaved document(s)
+            </strong>{" "}
+            open. Restarting the GIMP engine worker will close all open tabs without saving pending edits.
+          </p>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, opacity: 0.85 }}>
+            {tabs
+              .filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint)
+              .map((t) => (
+                <li key={t.snapshot.document}>{t.snapshot.name}</li>
+              ))}
+          </ul>
+        </div>
+        <div className="dialog-footer" style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setRestartConfirmOpen(false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => void handleRestartWorker(true)}
+          >
+            Restart Engine &amp; Discard Unsaved
+          </button>
+        </div>
+      </dialog>
     </div>
   );
 };

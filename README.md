@@ -40,7 +40,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **Universal External MCP Studio 2.0**:
   - **Curated Provider Marketplace**: Filter by capability & pricing tier across fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face Spaces, Black Forest Labs, and free local ComfyUI (plus 1-click import from Claude Desktop / Cursor / Windsurf / Antigravity) with OAuth 2.1 + PKCE.
   - **Context-Aware AI Suggestions**: Automatically recommends relevant AI actions based on your active selection, layer dimensions, text layer, or mask state.
-  - **Unified Studio Controls, Cost Transparency & Cancellation**: Consistent prompt/seed controls, upfront estimated/provider-stated cost badges + session spend readout, live progress bars, and 1-click cancellation across every provider.
+  - **Unified Studio Controls, Cost Transparency & Cancellation**: Consistent prompt/seed controls, upfront estimated/provider-stated cost badges + session spend readout, live progress bars, and 1-click local cancellation (plus remote cancellation on async job providers such as Scenario; synchronous remote requests without a provider cancel API may still finish or bill remotely).
   - **Multi-Provider Workflow Chaining**: Combine multiple cloud MCP providers and free local AI steps into reusable `.neuralchroma-chain.json` pipelines with automatic step-to-step image handoff.
   - **Non-Destructive Editable AI Layers (`✦ AI`)**: Every generated or inline-filled layer stores its reproducible recipe (provider, tool, prompt, seed, parameters, cost) so you can edit prompts, re-roll seeds, flip between reversible takes (`v1`/`v2`/`v3`), or copy the JSON recipe right from the Layer Inspector.
 - **Built-In Local MCP Server (`http://127.0.0.1:47321/mcp`)**: Let external AI agents (Claude, Codex, Cursor, custom scripts) inspect live scene graphs, take Set-of-Mark annotated screenshots, run GEGL filters, and compose layers programmatically with bearer token auth.
@@ -84,7 +84,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Animation & Motion Timeline** (Onion Skinning + Keyframe Motion → pure-Rust looping **GIF89a**).
   - **Photo Merge Studio** (32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, Auto Panorama Stitch) + **New from Clipboard (`⌥⌘V`)** + **Live Tether Watch Folder**.
   - **Pro Creative FX Suite (10 Effects)** (Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Pixel Dither, CRT, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, Aerochrome) + **Custom JS Pixel-Kernel Plugin Sandbox**.
-  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Cask** (`modernization/packaging/homebrew/neuralchroma.rb`).
+  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Tap & Cask** (`Casks/neuralchroma.rb` — `brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma && brew install --cask themarco/neuralchroma/neuralchroma`).
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
 ---
@@ -142,7 +142,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.2.1-macos-arm64.dmg`, `NeuralChroma-1.2.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.2.2-macos-arm64.dmg`, `NeuralChroma-1.2.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 ---
 

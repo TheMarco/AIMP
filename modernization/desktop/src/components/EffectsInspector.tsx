@@ -90,6 +90,23 @@ const OP_META: Record<
     category: "color",
     defaults: { channel: "value", points: DEFAULT_CURVE },
   },
+  "gimp:color-balance": {
+    label: "Color Balance",
+    shortLabel: "Balance",
+    category: "color",
+    defaults: {
+      range: "midtones",
+      cyanRed: 0,
+      magentaGreen: 0,
+      yellowBlue: 0,
+      preserveLuminosity: true,
+      ranges: {
+        shadows: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+        midtones: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+        highlights: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+      },
+    },
+  },
   "gegl:levels": {
     label: "Levels",
     shortLabel: "Levels",
@@ -208,6 +225,7 @@ const COLOR_OPS: SupportedFilterOp[] = [
   "gegl:saturation",
   "gegl:shadows-highlights",
   "gimp:curves",
+  "gimp:color-balance",
   "gegl:levels",
   "gegl:mono-mixer",
   "gegl:invert-gamma",
@@ -301,6 +319,18 @@ function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
           <line x1="5" y1="17" x2="31" y2="5" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
           <path d="M5 17 C 13 16, 18 5, 31 5" fill="none" stroke="#64A8FF" strokeWidth="2" strokeLinecap="round" />
           <circle cx="18" cy="10.2" r="2.3" fill="#FFFFFF" stroke="#2E7CF6" strokeWidth="1.1" />
+        </svg>
+      );
+    case "gimp:color-balance":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="rgba(20, 24, 34, 0.84)" />
+          <line x1="6" y1="7" x2="30" y2="7" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" />
+          <line x1="6" y1="11" x2="30" y2="11" stroke="#34D399" strokeWidth="2" strokeLinecap="round" />
+          <line x1="6" y1="15" x2="30" y2="15" stroke="#60A5FA" strokeWidth="2" strokeLinecap="round" />
+          <circle cx="22" cy="7" r="2.1" fill="#FFFFFF" />
+          <circle cx="15" cy="11" r="2.1" fill="#FFFFFF" />
+          <circle cx="20" cy="15" r="2.1" fill="#FFFFFF" />
         </svg>
       );
     case "gegl:levels":
@@ -629,6 +659,19 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             [0, 0],
             [1, 1],
           ],
+        };
+      case "gimp:color-balance":
+        return {
+          range: props.range ?? "midtones",
+          cyanRed: 0,
+          magentaGreen: 0,
+          yellowBlue: 0,
+          preserveLuminosity: true,
+          ranges: {
+            shadows: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+            midtones: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+            highlights: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+          },
         };
     }
   };
@@ -1591,6 +1634,146 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                     ? `Histogram (${histogram.precision}, ${histogram.pixelCount.toLocaleString()} px)`
                     : "Click graph to add/drag points"}
                 </div>
+              </div>
+            );
+          })()}
+
+          {op === "gimp:color-balance" && (() => {
+            const activeRange = (props.range ?? "midtones") as "shadows" | "midtones" | "highlights";
+            const defaultRanges = {
+              shadows: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+              midtones: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+              highlights: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
+            };
+            const currentRanges = {
+              shadows: { ...defaultRanges.shadows, ...(props.ranges?.shadows ?? {}) },
+              midtones: { ...defaultRanges.midtones, ...(props.ranges?.midtones ?? {}) },
+              highlights: { ...defaultRanges.highlights, ...(props.ranges?.highlights ?? {}) },
+            };
+            const cr = Number(props.cyanRed ?? currentRanges[activeRange].cyanRed ?? 0);
+            const mg = Number(props.magentaGreen ?? currentRanges[activeRange].magentaGreen ?? 0);
+            const yb = Number(props.yellowBlue ?? currentRanges[activeRange].yellowBlue ?? 0);
+            const preserveLum = props.preserveLuminosity !== false;
+
+            const setRangeValue = (
+              field: "cyanRed" | "magentaGreen" | "yellowBlue",
+              val: number
+            ) => {
+              const nextRanges = {
+                ...currentRanges,
+                [activeRange]: {
+                  cyanRed: cr,
+                  magentaGreen: mg,
+                  yellowBlue: yb,
+                  [field]: val,
+                },
+              };
+              updateProp({
+                range: activeRange,
+                cyanRed: nextRanges[activeRange].cyanRed,
+                magentaGreen: nextRanges[activeRange].magentaGreen,
+                yellowBlue: nextRanges[activeRange].yellowBlue,
+                preserveLuminosity: preserveLum,
+                ranges: nextRanges,
+              });
+            };
+
+            const selectRange = (nextRange: "shadows" | "midtones" | "highlights") => {
+              const savedRanges = {
+                ...currentRanges,
+                [activeRange]: { cyanRed: cr, magentaGreen: mg, yellowBlue: yb },
+              };
+              const target = savedRanges[nextRange];
+              updateProp({
+                range: nextRange,
+                cyanRed: target.cyanRed,
+                magentaGreen: target.magentaGreen,
+                yellowBlue: target.yellowBlue,
+                preserveLuminosity: preserveLum,
+                ranges: savedRanges,
+              });
+            };
+
+            return (
+              <div className="filter-sliders">
+                <div className="control-row" style={{ gap: 4, marginBottom: 8 }}>
+                  {(["shadows", "midtones", "highlights"] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className={`btn btn-xs ${activeRange === r ? "btn-primary" : ""}`}
+                      style={{ flex: 1, textTransform: "capitalize" }}
+                      disabled={busy}
+                      onClick={() => selectRange(r)}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+                <StudioSlider
+                  label="Cyan ↔ Red"
+                  min={-1}
+                  max={1}
+                  step={0.01}
+                  formatValue={(v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`}
+                  defaultValue={0}
+                  value={cr}
+                  trackGradient="linear-gradient(90deg, #22D3EE 0%, #64748B 50%, #F43F5E 100%)"
+                  disabled={busy}
+                  onChange={(v) => setRangeValue("cyanRed", v)}
+                />
+                <StudioSlider
+                  label="Magenta ↔ Green"
+                  min={-1}
+                  max={1}
+                  step={0.01}
+                  formatValue={(v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`}
+                  defaultValue={0}
+                  value={mg}
+                  trackGradient="linear-gradient(90deg, #E879F9 0%, #64748B 50%, #34D399 100%)"
+                  disabled={busy}
+                  onChange={(v) => setRangeValue("magentaGreen", v)}
+                />
+                <StudioSlider
+                  label="Yellow ↔ Blue"
+                  min={-1}
+                  max={1}
+                  step={0.01}
+                  formatValue={(v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`}
+                  defaultValue={0}
+                  value={yb}
+                  trackGradient="linear-gradient(90deg, #FACC15 0%, #64748B 50%, #3B82F6 100%)"
+                  disabled={busy}
+                  onChange={(v) => setRangeValue("yellowBlue", v)}
+                />
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 6,
+                    fontSize: 11.5,
+                    color: "var(--text-secondary)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={preserveLum}
+                    disabled={busy}
+                    onChange={(e) =>
+                      updateProp({
+                        range: activeRange,
+                        cyanRed: cr,
+                        magentaGreen: mg,
+                        yellowBlue: yb,
+                        preserveLuminosity: e.target.checked,
+                        ranges: currentRanges,
+                      })
+                    }
+                  />
+                  Preserve luminosity
+                </label>
               </div>
             );
           })()}

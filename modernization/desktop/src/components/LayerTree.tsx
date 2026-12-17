@@ -710,7 +710,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 fx.operation === "gegl:color-temperature" ||
                 fx.operation === "gegl:shadows-highlights" ||
                 fx.operation === "gegl:vignette" ||
-                fx.operation === "gimp:curves";
+                fx.operation === "gimp:curves" ||
+                fx.operation === "gimp:color-balance";
               let summary = "";
               if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
                 summary = `${Number(fx.properties.stdDevX).toFixed(1)} px`;
@@ -742,6 +743,12 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               } else if (fx.operation === "gimp:curves") {
                 const pts = Array.isArray(fx.properties.points) ? fx.properties.points.length : 2;
                 summary = `${String(fx.properties.channel ?? "value")} (${pts}pt)`;
+              } else if (fx.operation === "gimp:color-balance") {
+                const rng = String(fx.properties.range ?? "midtones");
+                const cr = Math.round(Number(fx.properties.cyanRed ?? 0) * 100);
+                const mg = Math.round(Number(fx.properties.magentaGreen ?? 0) * 100);
+                const yb = Math.round(Number(fx.properties.yellowBlue ?? 0) * 100);
+                summary = `${rng} R${cr >= 0 ? "+" : ""}${cr} G${mg >= 0 ? "+" : ""}${mg} B${yb >= 0 ? "+" : ""}${yb}`;
               }
               return (
                 <div

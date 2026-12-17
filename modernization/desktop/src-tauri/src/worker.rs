@@ -5,9 +5,43 @@ use std::env;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
+
+/// Lock-free active worker PID so explicit user-triggered "Restart Engine" can break
+/// a genuinely wedged C worker without holding the WorkerHost mutex or auto-killing slow legitimate operations.
+static ACTIVE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Only arm a short handshake timeout on fast health probes (`session.ping`);
+/// never auto-kill slow legitimate operations (large PSD/XCF saves, heavy GEGL filters, exports)!
+pub(crate) fn request_timeout_secs(command: &str) -> Option<u64> {
+    if command == "session.ping" {
+        Some(20)
+    } else {
+        None
+    }
+}
+
+pub fn force_kill_active_worker() {
+    let pid = ACTIVE_WORKER_PID.swap(0, Ordering::SeqCst);
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status();
+    }
+}
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -518,6 +552,7 @@ impl WorkerHost {
         };
 
         if let Some(note) = exited {
+            ACTIVE_WORKER_PID.store(0, Ordering::SeqCst);
             self.child = None;
             self.stdin = None;
             self.stdout = None;
@@ -528,6 +563,7 @@ impl WorkerHost {
     }
 
     pub fn shutdown(&mut self) {
+        ACTIVE_WORKER_PID.store(0, Ordering::SeqCst);
         self.stdin.take();
         self.stdout.take();
         if let Some(mut child) = self.child.take() {
@@ -665,6 +701,7 @@ impl WorkerHost {
             });
         }
 
+        ACTIVE_WORKER_PID.store(child.id(), Ordering::SeqCst);
         self.child = Some(child);
         self.stdin = Some(BufWriter::new(stdin));
         self.stdout = Some(BufReader::new(stdout));
@@ -760,7 +797,8 @@ impl WorkerHost {
         }
 
         let started = Instant::now();
-        let io_result = self.exchange_frame(&json_bytes);
+        let timeout_secs = request_timeout_secs(command);
+        let io_result = self.exchange_frame(&json_bytes, timeout_secs);
         let host_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let (resp_json_bytes, resp_bin_bytes) = match io_result {
@@ -785,7 +823,11 @@ impl WorkerHost {
         Ok((resp_val, resp_bin_bytes, host_ms))
     }
 
-    fn exchange_frame(&mut self, json_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    fn exchange_frame(
+        &mut self,
+        json_bytes: &[u8],
+        timeout_secs: Option<u64>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let child_pid = self.child.as_ref().map(|c| c.id());
         let stdin = self
             .stdin
@@ -800,14 +842,15 @@ impl WorkerHost {
         header[0..4].copy_from_slice(&(json_bytes.len() as u32).to_le_bytes());
         header[4..8].copy_from_slice(&0u32.to_le_bytes());
 
-        // D10 fix: arm a 90s watchdog so a hung C worker filter breaks read_exact instead of deadlocking forever
+        // Arm a bounded timeout ONLY when explicitly requested (e.g. session.ping probe);
+        // long-running filters, saves, and exports are never auto-killed.
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Some(pid) = child_pid {
+        if let (Some(pid), Some(secs)) = (child_pid, timeout_secs) {
             let done_w = Arc::clone(&done);
             let timed_w = Arc::clone(&timed_out);
             thread::spawn(move || {
-                let deadline = Instant::now() + std::time::Duration::from_secs(90);
+                let deadline = Instant::now() + std::time::Duration::from_secs(secs);
                 while Instant::now() < deadline {
                     if done_w.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
@@ -881,12 +924,13 @@ impl WorkerHost {
 
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("Worker request timed out after 90s and was terminated cleanly; restart engine to continue.".to_string());
+            return Err("Worker health probe timed out and was terminated cleanly; restart engine to continue.".to_string());
         }
         res
     }
 
     fn handle_transport_failure(&mut self, reason: &str) -> String {
+        ACTIVE_WORKER_PID.store(0, Ordering::SeqCst);
         self.stdin.take();
         self.stdout.take();
         let exit_detail = if let Some(mut child) = self.child.take() {

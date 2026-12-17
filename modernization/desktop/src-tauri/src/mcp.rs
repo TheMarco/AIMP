@@ -1572,7 +1572,7 @@ pub fn upload_scenario_asset(
                 ));
             }
             Err(ureq::Error::Status(code, r)) => {
-                let preview = r.into_string().unwrap_or_default();
+                let preview = read_ureq_response_string(r, 1024 * 1024).unwrap_or_default();
                 return Err(format!(
                     "Uploading canvas part {part_num} failed (HTTP {code}): {}",
                     preview.chars().take(200).collect::<String>()
@@ -2318,7 +2318,7 @@ fn run_legacy_sse_exchange(
         Ok(r) => r,
         Err(ureq::Error::Status(status, r)) if status == 401 || status == 403 => {
             let www_auth = r.header("www-authenticate").map(|s| s.to_string());
-            let body = r.into_string().unwrap_or_default();
+            let body = read_ureq_response_string(r, 1024 * 1024).unwrap_or_default();
             return Err(HttpExchangeError::Unauthorized {
                 status,
                 www_authenticate: www_auth,
@@ -2326,7 +2326,7 @@ fn run_legacy_sse_exchange(
             });
         }
         Err(ureq::Error::Status(status, r)) => {
-            let body = r.into_string().unwrap_or_default();
+            let body = read_ureq_response_string(r, 1024 * 1024).unwrap_or_default();
             return Err(HttpExchangeError::Other(format!(
                 "HTTP {status} opening SSE stream: {}",
                 body.chars().take(240).collect::<String>()
@@ -2655,16 +2655,35 @@ fn http_request_raw(
         Ok(resp) => {
             let status = resp.status();
             let raw_headers = format_headers(&resp);
-            let body_text = resp.into_string().unwrap_or_default();
+            let body_text = read_ureq_response_string(resp, MAX_MCP_HTTP_BODY_BYTES)?;
             Ok((status, raw_headers, body_text))
         }
         Err(ureq::Error::Status(status, resp)) => {
             let raw_headers = format_headers(&resp);
-            let body_text = resp.into_string().unwrap_or_default();
+            let body_text = read_ureq_response_string(resp, 16 * 1024 * 1024).unwrap_or_default();
             Ok((status, raw_headers, body_text))
         }
         Err(ureq::Error::Transport(e)) => Err(format!("MCP HTTP connection failed: {e}")),
     }
+}
+
+const MAX_MCP_HTTP_BODY_BYTES: usize = 128 * 1024 * 1024; // 128 MB so large 4K inline base64 AI results never vanish
+
+/// Reads an HTTP response body up to `max_bytes` without hitting ureq::Response::into_string()'s
+/// hardcoded 10 MB cap, and propagates read/size errors explicitly instead of silently returning "".
+fn read_ureq_response_string(resp: ureq::Response, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading MCP HTTP response body: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "MCP HTTP response exceeded {} MB safety limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("MCP HTTP response was not valid UTF-8: {e}"))
 }
 
 pub(crate) fn extract_header(raw_headers: &str, name_lower: &str) -> Option<String> {
@@ -3711,5 +3730,56 @@ for line in sys.stdin:
         assert_eq!((adec.width(), adec.height()), (2048, 1024));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_http_preserves_responses_over_10mb_and_surfaces_read_errors() {
+        use std::net::TcpListener;
+        // 11 MB JSON body (exceeds ureq::Response::into_string()'s 10 MB limit!)
+        let big_payload = "A".repeat(11 * 1024 * 1024);
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"blob":"{big_payload}"}}}}"#);
+        let body_len = body.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let body_clone = body.clone();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_full_http_req(&mut stream);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_clone.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body_clone.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let empty_headers = HashMap::new();
+        let (status, _hdrs, got_body) =
+            http_request_raw("POST", &url, &empty_headers, None, Some(("application/json", b"{}")), 30)
+                .expect("11 MB MCP HTTP response must succeed");
+        server.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(got_body.len(), body_len, "11 MB response must arrive intact without silent truncation!");
+
+        // Truncated Content-Length stream must return Err, NEVER silent empty string
+        let bad_listener = TcpListener::bind("127.0.0.1:0").expect("bind bad");
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        let bad_server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = bad_listener.accept() {
+                let _ = read_full_http_req(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50000\r\nConnection: close\r\n\r\n{\"partial\":",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let bad_url = format!("http://127.0.0.1:{bad_port}/mcp");
+        let bad_res = http_request_raw("POST", &bad_url, &empty_headers, None, Some(("application/json", b"{}")), 10);
+        bad_server.join().unwrap();
+        assert!(bad_res.is_err(), "truncated response must return Err, not empty string");
     }
 }
