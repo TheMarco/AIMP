@@ -1820,3 +1820,77 @@ export async function aiBatchFolderRun(params: {
 }): Promise<AiBatchFolderReport> {
   return invoke<AiBatchFolderReport>("ai_batch_folder_run", params);
 }
+
+// --- Next-Gen Pro Studios (Generative Expand, Animated GIF89a, Photo Merge, Tether & Plugins) ---
+
+export async function localGenerativeExpand(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<{
+  engine: string;
+  width: number;
+  height: number;
+  envelope: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("local_generative_expand", params);
+}
+
+export async function exportAnimatedGif(params: {
+  destPath: string;
+  width: number;
+  height: number;
+  delayCs: number;
+  framesRgba: number[][];
+}): Promise<{ path: string; bytes: number; frameCount: number }> {
+  return invoke("export_animated_gif", params);
+}
+
+export async function photoMergeFiles(params: {
+  mode: "hdr-bracket" | "focus-stack" | "panorama";
+  paths: string[];
+  outputName?: string;
+}): Promise<{
+  mode: string;
+  width: number;
+  height: number;
+  path: string;
+  envelope: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("photo_merge_files", params);
+}
+
+export async function tetherPollFolder(
+  folderPath: string,
+  knownFiles: string[]
+): Promise<string[]> {
+  return invoke<string[]>("tether_poll_folder", { folderPath, knownFiles });
+}
+
+export interface UserPluginSpec {
+  id: string;
+  name: string;
+  description: string;
+  author: string;
+  paramLabel: string;
+  paramMin: number;
+  paramMax: number;
+  paramDefault: number;
+  kernelJs: string;
+}
+
+export async function pluginsList(): Promise<UserPluginSpec[]> {
+  return invoke<UserPluginSpec[]>("plugins_list");
+}
+
+export async function pluginsSave(plugin: UserPluginSpec): Promise<UserPluginSpec[]> {
+  return invoke<UserPluginSpec[]>("plugins_save", { plugin });
+}
+
+export async function pluginsDelete(id: string): Promise<UserPluginSpec[]> {
+  return invoke<UserPluginSpec[]>("plugins_delete", { id });
+}

@@ -342,7 +342,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
   },
   {
     id: "reference-shortcuts-migration-and-troubleshooting",
-    number: 14,
+    number: 18,
     title: "Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide",
     subtitle: "Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source",
     badge: "Reference",
@@ -372,7 +372,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
             ["Edit & AI Inpaint", "⌘Z · ⇧⌘Z · ⇧⌫ · ⇧⌘G", "Undo · Redo · Offline Content-Aware Fill · Inline Generative Fill"],
             ["Layers", "⇧⌘N · ⌘J · ⇧⌘J · ⌘E · ⇧⌘E · ⌥⇧⌘E · ⌘G", "New · Via Copy · Via Cut · Merge Down · Merge Visible · Stamp Visible · Group"],
             ["Studios & Agents", "⌘K · ⇧⌘P · ⇧⌘A · ⇧⌘V · ⇧⌘X · F1", "Command Palette · Vision Copilot · Agent SoM Mode · Voice · Liquify · Complete Manual"],
-            ["View & Export", "⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W", "Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus Mode · Export Studio"]
+            ["View & Export", "⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W · ⌥⌘V", "Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus · Export · New from Clipboard"]
           ]
         }
       },

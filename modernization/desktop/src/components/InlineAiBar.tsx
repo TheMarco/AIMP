@@ -24,6 +24,7 @@ import {
   listMcpJobs,
   readMcpAsset,
 } from "../protocol";
+import { getActiveBrandStylePrompt } from "./BrandKitDialog";
 import {
   InlineAiScope,
   InlineAiTarget,
@@ -443,9 +444,13 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         setPreviewLayerId(null);
         await onDiscardLayer(oldId).catch(() => {});
       }
+      const styleLock = getActiveBrandStylePrompt();
+      const effectivePrompt = styleLock
+        ? `${prompt.trim()}${prompt.trim() ? ". " : ""}Brand style guidelines: ${styleLock}`
+        : prompt;
       const job = await executeInlineAiTarget({
         target: selectedTarget,
-        prompt,
+        prompt: effectivePrompt,
         scope,
         documentId: doc.document,
         incarnation: doc.incarnation,

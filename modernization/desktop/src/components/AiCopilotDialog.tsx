@@ -26,6 +26,7 @@ import {
   llmSemanticSelect,
   llmTestConnection,
 } from "../protocol";
+import { getActiveBrandStylePrompt } from "./BrandKitDialog";
 
 export interface CopilotStep {
   id: string;
@@ -429,10 +430,14 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     setVerifyDiffB64(null);
     setVerifyReport(null);
     try {
+      const styleLock = getActiveBrandStylePrompt();
+      const effectivePrompt = styleLock
+        ? `${prompt.trim()}\n\nFollow active Brand Style Lock: ${styleLock}`
+        : prompt.trim();
       const res = await llmArtDirectorPlan({
         document: documentId,
         incarnation,
-        prompt: prompt.trim(),
+        prompt: effectivePrompt,
         includeImage: seeCanvas,
       });
       setVisionCritique(res.plan.critique ?? null);

@@ -143,6 +143,7 @@ import {
   listRecoverable,
   localContentAwareFill,
   localExplodeToLayers,
+  localGenerativeExpand,
   localMatchColor,
   localOcrDerasterizeText,
   localPortraitRetouch,
@@ -202,6 +203,16 @@ import { PortraitRetouchDialog } from "./components/PortraitAndAiToolsDialog";
 import { ProceduralStudioDialog } from "./components/ProceduralStudioDialog";
 import { TextWarpDialog } from "./components/TextWarpDialog";
 import { AiBatchFolderDialog } from "./components/AiBatchFolderDialog";
+import { RelightStudioDialog } from "./components/RelightStudioDialog";
+import { AutoPolishDialog } from "./components/AutoPolishDialog";
+import { NodeGraphDialog } from "./components/NodeGraphDialog";
+import { VectorPathfinderDialog } from "./components/VectorPathfinderDialog";
+import { SmartMockupDialog } from "./components/SmartMockupDialog";
+import { BrandKitDialog, getActiveBrandStylePrompt } from "./components/BrandKitDialog";
+import { AnimationStudioDialog } from "./components/AnimationStudioDialog";
+import { PhotoMergeDialog } from "./components/PhotoMergeDialog";
+import { TetherStudioDialog } from "./components/TetherStudioDialog";
+import { CreativeFxPluginDialog } from "./components/CreativeFxPluginDialog";
 import {
   AiCopilotDialog,
   CopilotStep,
@@ -552,6 +563,19 @@ export const App: React.FC = () => {
   const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
   const [textWarpOpen, setTextWarpOpen] = useState(false);
   const [aiBatchOpen, setAiBatchOpen] = useState(false);
+  const [relightOpen, setRelightOpen] = useState(false);
+  const [autoPolishOpen, setAutoPolishOpen] = useState(false);
+  const [nodeGraphOpen, setNodeGraphOpen] = useState(false);
+  const [vectorPathfinderOpen, setVectorPathfinderOpen] = useState(false);
+  const [smartMockupOpen, setSmartMockupOpen] = useState(false);
+  const [brandKitOpen, setBrandKitOpen] = useState(false);
+  const [brandStyleLockPrompt, setBrandStyleLockPrompt] = useState<string | null>(() =>
+    getActiveBrandStylePrompt()
+  );
+  const [animationOpen, setAnimationOpen] = useState(false);
+  const [photoMergeOpen, setPhotoMergeOpen] = useState(false);
+  const [tetherOpen, setTetherOpen] = useState(false);
+  const [creativeFxOpen, setCreativeFxOpen] = useState(false);
   const [hdrExposureEv, setHdrExposureEv] = useState(0);
   const [hdrHudOpen, setHdrHudOpen] = useState(false);
   const [gamutWarning, setGamutWarning] = useState(false);
@@ -5296,6 +5320,52 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
+  const handleOfflineGenerativeExpand = useCallback(async () => {
+    if (!doc || !activeLayer || !cropRect) return;
+    setBusyCmd(true);
+    try {
+      const res = await localGenerativeExpand({
+        document: doc.document,
+        incarnation: doc.incarnation,
+        layerId: activeLayer.id,
+        x: cropRect.x,
+        y: cropRect.y,
+        width: cropRect.width,
+        height: cropRect.height,
+      });
+      if (res.envelope?.ok && res.envelope.data?.snapshot) {
+        applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
+      }
+      setCropRect(null);
+      controllerRef.current?.setCropRect(null);
+      announce(`Offline Generative Expand complete (${res.width}×${res.height} · ${res.engine})`);
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [activeLayer, announce, applySnapshot, cropRect, doc]);
+
+  const handleNewFromClipboard = useCallback(async () => {
+    setBusyCmd(true);
+    try {
+      const clipPath = await clipboardReadPng();
+      if (!clipPath) {
+        setBanner({
+          severity: "info",
+          message: "No image found on the system clipboard. Copy any image or screenshot first, then press ⌥⌘V.",
+        });
+        return;
+      }
+      await openAnyPath(clipPath);
+      announce("Created new document directly from system clipboard");
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [announce, openAnyPath]);
+
   const handlePlacePathAsLayer = useCallback(
     async (filePath: string) => {
       if (!doc) return;
@@ -7831,7 +7901,7 @@ export const App: React.FC = () => {
       },
       {
         id: "help.manual",
-        label: "AIMP Complete Manual (14 Chapters, 18 Screenshots & A–Z Index)…",
+        label: "AIMP Complete Manual (18 Chapters, 27 Screenshots & A–Z Index)…",
         category: "Help",
         synonyms: ["manual", "documentation", "docs", "guide", "handbook", "tutorial", "index", "reference", "how to", "help"],
         shortcut: "F1",
@@ -8346,6 +8416,95 @@ export const App: React.FC = () => {
         synonyms: ["batch", "folder", "bulk", "ai batch", "macro", "convert", "upscale folder", "remove bg folder"],
         enabled: true,
         run: () => setAiBatchOpen(true),
+      },
+      {
+        id: "file.newFromClipboard",
+        label: "New Document from System Clipboard",
+        category: "File",
+        synonyms: ["clipboard", "paste new", "screenshot", "new from clipboard"],
+        shortcut: "⌥⌘V",
+        enabled: true,
+        run: () => void handleNewFromClipboard(),
+      },
+      {
+        id: "file.photoMerge",
+        label: "Photo Merge Studio: 32-Bit HDR Bracket, Focus Stack & Panorama…",
+        category: "File",
+        synonyms: ["photo merge", "hdr bracket", "exposure fusion", "focus stack", "macro", "panorama", "stitch"],
+        enabled: true,
+        run: () => setPhotoMergeOpen(true),
+      },
+      {
+        id: "file.tether",
+        label: "Tethered Camera & Live Watch Folder…",
+        category: "File",
+        synonyms: ["tether", "camera", "watch folder", "continuity camera", "studio shoot", "auto import"],
+        enabled: true,
+        run: () => setTetherOpen(true),
+      },
+      {
+        id: "file.animation",
+        label: "Animation & Motion Timeline Studio (Onion Skin + Animated GIF89a)…",
+        category: "File",
+        synonyms: ["animation", "gif", "timeline", "onion skin", "motion", "ken burns", "parallax", "keyframes"],
+        enabled: !!doc,
+        run: () => setAnimationOpen(true),
+      },
+      {
+        id: "fx.relight3d",
+        label: "Real-Time 3D WebGL2 Relighting Rig & Normal Map Studio…",
+        category: "Effects",
+        synonyms: ["relight", "3d light", "normal map", "rim light", "key light", "neon lighting", "pbr"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setRelightOpen(true),
+      },
+      {
+        id: "fx.nodeGraph",
+        label: "Visual Node-Graph Compositor & Reusable AI Pipeline…",
+        category: "Effects",
+        synonyms: ["node graph", "nodes", "comfyui", "blender", "compositor", "pipeline", "dag", "workflow"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setNodeGraphOpen(true),
+      },
+      {
+        id: "ai.autoPolish",
+        label: "Autonomous Iterative “Auto-Polish” Vision-LLM Agent Loop…",
+        category: "Effects",
+        synonyms: ["auto polish", "agent loop", "self critique", "iterative", "swarm", "polish", "ai review"],
+        enabled: !!doc,
+        run: () => setAutoPolishOpen(true),
+      },
+      {
+        id: "fx.vectorPathfinder",
+        label: "Bézier Vector Boolean Pathfinder & True SVG Export Studio…",
+        category: "Effects",
+        synonyms: ["vector", "bezier", "boolean", "pathfinder", "union", "subtract", "intersect", "svg", "logo"],
+        enabled: !!doc,
+        run: () => setVectorPathfinderOpen(true),
+      },
+      {
+        id: "fx.smartMockup",
+        label: "Live Smart-Object Perspective & Packaging Mockup Studio…",
+        category: "Effects",
+        synonyms: ["mockup", "smart object", "perspective", "billboard", "laptop", "bottle", "packaging"],
+        enabled: !!doc,
+        run: () => setSmartMockupOpen(true),
+      },
+      {
+        id: "design.brandKit",
+        label: "Brand Kit, Design Tokens & AI Style-Lock Drawer…",
+        category: "Design",
+        synonyms: ["brand kit", "tokens", "swatches", "style lock", "design system", "colors", "palette"],
+        enabled: true,
+        run: () => setBrandKitOpen(true),
+      },
+      {
+        id: "fx.creativeFx",
+        label: "Pro Creative FX Suite (10 Effects) & Custom Plugin Sandbox…",
+        category: "Effects",
+        synonyms: ["plugin", "plugins", "flare", "anamorphic", "chromatic aberration", "vhs", "glitch", "pixel art", "dither", "crt", "isometric", "watercolor", "blueprint", "kaleidoscope", "aerochrome"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setCreativeFxOpen(true),
       },
       {
         id: "layer.styles",
@@ -9577,6 +9736,11 @@ export const App: React.FC = () => {
         setManualOpen((v) => !v);
         return;
       }
+      if (mod && e.altKey && e.key.toLowerCase() === "v" && !isEditableField(e.target)) {
+        e.preventDefault();
+        void handleNewFromClipboard();
+        return;
+      }
       if (e.key === "Backspace" || e.key === "Delete") {
         const inLayerTree =
           e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
@@ -9878,6 +10042,10 @@ export const App: React.FC = () => {
     void listen<string>("menu-action", (event) => {
       const id = event.payload;
       if (id === "file.new") setNewDocOpen(true);
+      else if (id === "file.newFromClipboard") void handleNewFromClipboard();
+      else if (id === "file.photoMerge") setPhotoMergeOpen(true);
+      else if (id === "file.tether") setTetherOpen(true);
+      else if (id === "file.animation" && doc) setAnimationOpen(true);
       else if (id === "file.open") void handleBrowseOpen();
       else if (id === "file.placeLinked") void handlePlaceLinked();
       else if (id === "file.save") void handleSaveProject();
@@ -10025,6 +10193,13 @@ export const App: React.FC = () => {
       else if (id === "effect.explodeLayers" && activeLayer) void handleExplodeToLayers();
       else if (id === "effect.proceduralStudio" && doc) setProceduralStudioOpen("mesh");
       else if (id === "effect.textWarp" && doc) setTextWarpOpen(true);
+      else if (id === "effect.relight3d" && activeLayer) setRelightOpen(true);
+      else if (id === "effect.nodeGraph" && activeLayer) setNodeGraphOpen(true);
+      else if (id === "effect.vectorPathfinder" && doc) setVectorPathfinderOpen(true);
+      else if (id === "effect.smartMockup" && doc) setSmartMockupOpen(true);
+      else if (id === "effect.brandKit") setBrandKitOpen(true);
+      else if (id === "effect.creativeFx" && activeLayer) setCreativeFxOpen(true);
+      else if (id === "effect.autoPolish" && doc) setAutoPolishOpen(true);
       else if (id === "effect.copilot" && doc) setCopilotOpen(true);
       else if (id === "effect.agentHub") {
         setAgentHubTab("mcp");
@@ -10772,7 +10947,7 @@ export const App: React.FC = () => {
                   className="icon-btn header-icon-btn"
                   aria-label="Open AIMP Complete Manual"
                   onClick={() => setManualOpen(true)}
-                  title="AIMP Complete Manual — 14 Chapters, Screenshots & A–Z Index (F1)"
+                  title="AIMP Complete Manual — 18 Chapters, 27 Screenshots & A–Z Index (F1)"
                 >
                   <BookOpenText size={16} weight="duotone" aria-hidden="true" />
                 </button>
@@ -11632,25 +11807,55 @@ export const App: React.FC = () => {
                     >
                       {cropDeletePixels ? "Trim Pixels" : "Non-Destructive"}
                     </button>
-                    {cropRect && (
-                      <>
-                        <button
-                          type="button"
-                          className="studio-pill-btn is-accent"
-                          disabled={busyCmd}
-                          onClick={() => void handleCommitCrop()}
-                        >
-                          Apply
-                        </button>
-                        <button
-                          type="button"
-                          className="pill-toggle"
-                          onClick={handleCancelCrop}
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    )}
+                    {cropRect && (() => {
+                      const isExp =
+                        cropRect.x < 0 ||
+                        cropRect.y < 0 ||
+                        cropRect.x + cropRect.width > doc.width ||
+                        cropRect.y + cropRect.height > doc.height;
+                      return (
+                        <>
+                          {isExp ? (
+                            <>
+                              <button
+                                type="button"
+                                className="studio-pill-btn is-accent"
+                                disabled={busyCmd}
+                                onClick={() => void handleOfflineGenerativeExpand()}
+                                title="Instantly outpaint expanded borders offline with pure-Rust PatchMatch"
+                              >
+                                Expand Offline (Rust)
+                              </button>
+                              <button
+                                type="button"
+                                className="studio-pill-btn"
+                                disabled={busyCmd}
+                                onClick={() => void handleCommitCrop()}
+                                title="Expand canvas and open Inline MCP Generative Fill for prompt-guided outpainting"
+                              >
+                                Expand + MCP AI…
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="studio-pill-btn is-accent"
+                              disabled={busyCmd}
+                              onClick={() => void handleCommitCrop()}
+                            >
+                              Apply
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="pill-toggle"
+                            onClick={handleCancelCrop}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -13320,6 +13525,162 @@ export const App: React.FC = () => {
         caps={platformCaps}
         onClose={() => setAiBatchOpen(false)}
       />
+
+      {doc && (
+        <RelightStudioDialog
+          open={relightOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setRelightOpen(false)}
+          onCommit={(rgba, w, h, asNewLayerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "3D Relight Rig", asNewLayerName)
+          }
+        />
+      )}
+
+      {doc && (
+        <AutoPolishDialog
+          open={autoPolishOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          onClose={() => setAutoPolishOpen(false)}
+          onSnapshotUpdated={(snap) =>
+            applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }])
+          }
+        />
+      )}
+
+      {doc && (
+        <NodeGraphDialog
+          open={nodeGraphOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          onClose={() => setNodeGraphOpen(false)}
+          onSnapshotUpdated={(snap, dirty) =>
+            applySnapshot(snap, dirty ?? [{ x: 0, y: 0, width: snap.width, height: snap.height }])
+          }
+        />
+      )}
+
+      {doc && (
+        <VectorPathfinderDialog
+          open={vectorPathfinderOpen}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          busy={busyCmd}
+          onClose={() => setVectorPathfinderOpen(false)}
+          onCommitLayer={(rgba, w, h, layerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+          }
+        />
+      )}
+
+      {doc && (
+        <SmartMockupDialog
+          open={smartMockupOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setSmartMockupOpen(false)}
+          onCommitLayer={(rgba, w, h, layerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+          }
+        />
+      )}
+
+      <BrandKitDialog
+        open={brandKitOpen}
+        onClose={() => setBrandKitOpen(false)}
+        onPickBrushColor={(hex) => {
+          setBrushColor(hex);
+          announce(`Active brush color set to Brand Swatch ${hex}`);
+        }}
+        onStyleLockChanged={setBrandStyleLockPrompt}
+      />
+
+      {doc && (
+        <AnimationStudioDialog
+          open={animationOpen}
+          doc={doc}
+          activeLayer={activeLayer}
+          onClose={() => setAnimationOpen(false)}
+        />
+      )}
+
+      <PhotoMergeDialog
+        open={photoMergeOpen}
+        onClose={() => setPhotoMergeOpen(false)}
+        onMergedDocument={(snap) => {
+          const defLayer = pickDefaultLayer(snap.layers);
+          const initialTarget: ActiveTarget | null = defLayer
+            ? { layerId: defLayer.id, component: "layer" }
+            : null;
+          setTabs((prev) => [
+            ...prev.filter((t) => t.snapshot.document !== snap.document),
+            {
+              snapshot: snap,
+              target: initialTarget,
+              selectedIds: initialTarget ? [initialTarget.layerId] : [],
+              selectedFilterId: null,
+            },
+          ]);
+          setActiveDocId(snap.document);
+          announce(`Opened Photo Merge document (${snap.width}×${snap.height})`);
+        }}
+      />
+
+      <TetherStudioDialog
+        open={tetherOpen}
+        hasActiveDoc={!!doc}
+        onClose={() => setTetherOpen(false)}
+        onIncomingFile={(path, mode) => {
+          if (mode === "layer" && doc) void handlePlacePathAsLayer(path);
+          else void openAnyPath(path);
+        }}
+      />
+
+      {doc && (
+        <CreativeFxPluginDialog
+          open={creativeFxOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setCreativeFxOpen(false)}
+          onCommit={(rgba, w, h, asNewLayerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName)
+          }
+        />
+      )}
+
+      {brandStyleLockPrompt && (
+        <button
+          type="button"
+          className="glass-island"
+          onClick={() => setBrandKitOpen(true)}
+          title={`Brand AI Style Lock Active: ${brandStyleLockPrompt}`}
+          style={{
+            position: "fixed",
+            bottom: 42,
+            right: 344,
+            zIndex: 55,
+            padding: "4px 10px",
+            borderRadius: 999,
+            fontSize: 11,
+            color: "#fbbf24",
+            border: "1px solid rgba(251, 191, 36, 0.4)",
+            cursor: "pointer",
+          }}
+        >
+          🔒 Brand Style Lock ON
+        </button>
+      )}
 
       {doc && (hdrHudOpen || doc.precision === "half-linear" || doc.precision === "float-linear" || Math.abs(hdrExposureEv) > 0.01 || gamutWarning) && (
         <div

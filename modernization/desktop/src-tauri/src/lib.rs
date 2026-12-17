@@ -91,6 +91,375 @@ fn percent_decode_file_url(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+#[derive(Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UserPluginSpec {
+    id: String,
+    name: String,
+    description: String,
+    author: String,
+    param_label: String,
+    param_min: f64,
+    param_max: f64,
+    param_default: f64,
+    kernel_js: String,
+}
+
+#[tauri::command]
+fn local_generative_expand(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<Value, String> {
+    if width < 8 || height < 8 {
+        return Err("Expanded canvas dimensions must be at least 8x8".into());
+    }
+    let work_dir = resolve_config_dir(&app).join("gen-expand-tmp");
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let in_png = work_dir.join(format!("exp-in-{ts}.png"));
+    let out_png = work_dir.join(format!("exp-out-{ts}.png"));
+
+    // 1. Export current layer pixels before resize so we know exact original footprint
+    let (old_w, old_h) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer before Generative Expand".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(1) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(1) as usize,
+        )
+    };
+    let (dec_w, dec_h, src_rgba) = formats::decode_png_to_rgba(&in_png)?;
+    let _ = std::fs::remove_file(&in_png);
+    let sw = dec_w as usize;
+    let sh = dec_h as usize;
+
+    // 2. Build expanded canvas buffer + exact outpaint mask for every border pixel outside original image
+    let nw = width as usize;
+    let nh = height as usize;
+    let mut expanded = vec![0u8; nw * nh * 4];
+    let mut mask = vec![true; nw * nh];
+    let off_x = -x;
+    let off_y = -y;
+
+    for sy in 0..sh {
+        let dy = sy as i32 + off_y;
+        if dy < 0 || dy >= height {
+            continue;
+        }
+        for sx in 0..sw {
+            let dx = sx as i32 + off_x;
+            if dx < 0 || dx >= width {
+                continue;
+            }
+            let si = (sy * sw + sx) * 4;
+            let di = (dy as usize * nw + dx as usize) * 4;
+            expanded[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+            if src_rgba[si + 3] > 16 {
+                mask[dy as usize * nw + dx as usize] = false;
+            }
+        }
+    }
+
+    // Seed expanded borders via edge mirror/clamp first so multi-scale PatchMatch converges crisply on large expansions
+    for dy in 0..nh {
+        let clamp_sy = (dy as i32 - off_y).clamp(0, (old_h as i32 - 1).max(0)) as usize;
+        for dx in 0..nw {
+            if !mask[dy * nw + dx] {
+                continue;
+            }
+            let clamp_sx = (dx as i32 - off_x).clamp(0, (old_w as i32 - 1).max(0)) as usize;
+            let si = (clamp_sy.min(sh.saturating_sub(1)) * sw + clamp_sx.min(sw.saturating_sub(1))) * 4;
+            let di = (dy * nw + dx) * 4;
+            expanded[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+            expanded[di + 3] = 255;
+        }
+    }
+    vision::patchmatch_inpaint_rgba(&mut expanded, &mask, nw, nh);
+
+    let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
+    std::fs::write(&out_png, &png_bytes).map_err(|e| format!("Failed writing expanded PNG: {e}"))?;
+
+    // 3. Resize document canvas + replace layer pixels cleanly
+    let final_env = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let _ = host.request(
+            "image.resizeCanvas",
+            Some(&document),
+            Some(incarnation),
+            None,
+            json!({
+                "width": width,
+                "height": height,
+                "offsetX": off_x,
+                "offsetY": off_y,
+                "fill": "transparent"
+            }),
+        );
+        let (env, _, _) = host
+            .request(
+                "layer.replacePixels",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": out_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&out_png);
+    Ok(json!({
+        "engine": "Pure-Rust Multi-Scale PatchMatch Outpaint",
+        "width": width,
+        "height": height,
+        "envelope": final_env
+    }))
+}
+
+#[tauri::command]
+fn export_animated_gif(
+    dest_path: String,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    frames_rgba: Vec<Vec<u8>>,
+) -> Result<Value, String> {
+    let bytes = formats::write_animated_gif89a(
+        Path::new(&dest_path),
+        width,
+        height,
+        delay_cs,
+        &frames_rgba,
+    )?;
+    Ok(json!({
+        "path": dest_path,
+        "bytes": bytes,
+        "frameCount": frames_rgba.len()
+    }))
+}
+
+#[tauri::command]
+fn photo_merge_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+    paths: Vec<String>,
+    output_name: Option<String>,
+) -> Result<Value, String> {
+    if paths.len() < 2 {
+        return Err("Pick at least 2 photos to merge.".into());
+    }
+    let work_dir = resolve_config_dir(&app).join("photo-merge-tmp");
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+
+    let mut decoded_frames: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let pb = PathBuf::from(p);
+        let ext = pb
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (w, h, rgba) = if ext == "png" {
+            formats::decode_png_to_rgba(&pb)?
+        } else {
+            let imp = prepare_external_import(&pb, &work_dir)?;
+            let rpath = imp
+                .raster_path
+                .or_else(|| imp.layers.first().map(|l| l.png_path.clone()))
+                .ok_or_else(|| format!("Failed decoding '{p}'"))?;
+            let res = formats::decode_png_to_rgba(Path::new(&rpath))?;
+            let _ = std::fs::remove_file(&rpath);
+            res
+        };
+        decoded_frames.push((w as usize, h as usize, rgba));
+    }
+
+    let (out_w, out_h, out_rgba, mode_label) = match mode.as_str() {
+        "focus-stack" => {
+            let (bw, bh, _) = decoded_frames[0];
+            let aligned: Vec<Vec<u8>> = decoded_frames
+                .into_iter()
+                .map(|(w, h, b)| {
+                    if w == bw && h == bh {
+                        b
+                    } else {
+                        let (_, _, scaled) = vision::fallback_super_res_rgba(&b, w, h, bw as f32 / w.max(1) as f32);
+                        let mut cropped = vec![255u8; bw * bh * 4];
+                        let sw = (w as f32 * (bw as f32 / w.max(1) as f32)).round().max(1.0) as usize;
+                        for y in 0..bh {
+                            for x in 0..bw {
+                                let sy = y.min(scaled.len() / (sw.max(1) * 4) - 1);
+                                let sx = x.min(sw - 1);
+                                let si = (sy * sw + sx) * 4;
+                                let di = (y * bw + x) * 4;
+                                if si + 4 <= scaled.len() {
+                                    cropped[di..di + 4].copy_from_slice(&scaled[si..si + 4]);
+                                }
+                            }
+                        }
+                        cropped
+                    }
+                })
+                .collect();
+            let merged = vision::photo_merge_focus_stack_rgba(&aligned, bw, bh)?;
+            (bw, bh, merged, "Macro Focus Stack")
+        }
+        "panorama" => {
+            let (pw, ph, merged) = vision::photo_merge_panorama_stitch_rgba(&decoded_frames)?;
+            (pw, ph, merged, "Auto Panorama Stitch")
+        }
+        _ => {
+            let (bw, bh, _) = decoded_frames[0];
+            let aligned: Vec<Vec<u8>> = decoded_frames
+                .into_iter()
+                .filter(|(w, h, _)| *w == bw && *h == bh)
+                .map(|(_, _, b)| b)
+                .collect();
+            if aligned.len() < 2 {
+                return Err("HDR Exposure Bracket frames must share the same dimensions.".into());
+            }
+            let merged = vision::photo_merge_hdr_exposure_rgba(&aligned, bw, bh)?;
+            (bw, bh, merged, "32-Bit HDR Exposure Bracket Fusion")
+        }
+    };
+
+    let ts = now_millis();
+    let stem = output_name.unwrap_or_else(|| format!("aimp-merge-{mode}-{ts}"));
+    let out_png = work_dir.join(format!("{stem}.png"));
+    let png = formats::encode_rgba_png(out_w as u32, out_h as u32, &out_rgba);
+    std::fs::write(&out_png, png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
+
+    // Open directly in worker as a new document (and upgrade HDR Merge to float-linear!)
+    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+    let (mut open_env, _, _) = host
+        .request(
+            "document.open",
+            None,
+            None,
+            None,
+            json!({ "path": out_png.to_string_lossy() }),
+        )
+        .map_err(|e| e.message)?;
+
+    if mode == "hdr-bracket" && open_env.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let (Some(doc_id), Some(inc)) = (
+            open_env.pointer("/data/snapshot/document").and_then(Value::as_str),
+            open_env.pointer("/data/snapshot/incarnation").and_then(Value::as_u64),
+        ) {
+            if let Ok((hdr_env, _, _)) = host.request(
+                "image.convertPrecision",
+                Some(doc_id),
+                Some(inc),
+                None,
+                json!({ "precision": "float-linear" }),
+            ) {
+                if hdr_env.get("ok").and_then(Value::as_bool) == Some(true) {
+                    open_env = hdr_env;
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "mode": mode_label,
+        "width": out_w,
+        "height": out_h,
+        "path": out_png.to_string_lossy(),
+        "envelope": open_env
+    }))
+}
+
+#[tauri::command]
+fn tether_poll_folder(folder_path: String, known_files: Vec<String>) -> Result<Vec<String>, String> {
+    let dir = PathBuf::from(&folder_path);
+    if !dir.is_dir() {
+        return Err(format!("Tether folder not found: {folder_path}"));
+    }
+    let known: std::collections::HashSet<String> = known_files.into_iter().collect();
+    let mut arrived: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Failed reading tether folder: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "heic" | "psd" | "xcf")
+        })
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|s| !known.contains(s))
+        .collect();
+    arrived.sort();
+    Ok(arrived)
+}
+
+#[tauri::command]
+fn plugins_list(app: AppHandle) -> Vec<UserPluginSpec> {
+    let dir = resolve_config_dir(&app).join("plugins");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(spec) = serde_json::from_str::<UserPluginSpec>(&raw) {
+                    out.push(spec);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[tauri::command]
+fn plugins_save(app: AppHandle, plugin: UserPluginSpec) -> Result<Vec<UserPluginSpec>, String> {
+    let dir = resolve_config_dir(&app).join("plugins");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir plugins failed: {e}"))?;
+    let safe_id: String = plugin
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let dest = dir.join(format!("{safe_id}.aimp-plugin.json"));
+    let body = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
+    std::fs::write(&dest, body).map_err(|e| format!("Failed saving plugin: {e}"))?;
+    Ok(plugins_list(app))
+}
+
+#[tauri::command]
+fn plugins_delete(app: AppHandle, id: String) -> Vec<UserPluginSpec> {
+    let dir = resolve_config_dir(&app).join("plugins");
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let _ = std::fs::remove_file(dir.join(format!("{safe_id}.aimp-plugin.json")));
+    plugins_list(app)
+}
+
 #[tauri::command]
 fn get_startup_open_paths(state: State<'_, AppState>) -> Vec<String> {
     state
@@ -4495,8 +4864,13 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
     let file_menu = SubmenuBuilder::new(app, "File")
         .item(&item("file.new", "New Document…", Some("CmdOrCtrl+N"))?)
+        .item(&item("file.newFromClipboard", "New Document from Clipboard", Some("CmdOrCtrl+Alt+V"))?)
         .item(&item("file.open", "Open Project or Image…", Some("CmdOrCtrl+O"))?)
         .item(&item("file.placeLinked", "Place Linked Asset…", None)?)
+        .separator()
+        .item(&item("file.photoMerge", "Photo Merge Studio (HDR Bracket, Focus Stack, Panorama)…", None)?)
+        .item(&item("file.tether", "Tethered Camera Watch Folder…", None)?)
+        .item(&item("file.animation", "Animation & Motion Timeline (GIF / Onion Skin)…", None)?)
         .separator()
         .item(&item("file.save", "Save Project", Some("CmdOrCtrl+S"))?)
         .item(&item("file.saveCopy", "Save Copy…", Some("CmdOrCtrl+Shift+S"))?)
@@ -4639,12 +5013,19 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.explodeLayers", "Explode Flat Image into Layers (BG + Sky + Subject + Text)", None)?)
         .item(&item("effect.proceduralStudio", "Mesh Gradient & Halftone / Risograph Print Studio…", None)?)
         .item(&item("effect.textWarp", "Text Warp & Curved Path Type Studio…", None)?)
+        .item(&item("effect.relight3d", "Real-Time 3D WebGL2 Relighting Rig…", None)?)
+        .item(&item("effect.nodeGraph", "Visual Node-Graph Compositor & AI Pipeline…", None)?)
+        .item(&item("effect.vectorPathfinder", "Bézier Vector Boolean Pathfinder & SVG Studio…", None)?)
+        .item(&item("effect.smartMockup", "Live Smart-Object Perspective Mockup Studio…", None)?)
+        .item(&item("effect.brandKit", "Brand Kit, Design Tokens & AI Style-Lock…", None)?)
+        .item(&item("effect.creativeFx", "Pro Creative FX Suite & Custom Plugin Sandbox…", None)?)
         .item(&item("effect.freqSep", "Frequency Separation (Portrait Retouch)", None)?)
         .item(&item("effect.liquify", "Liquify Persona (WebGL2)…", Some("CmdOrCtrl+Shift+X"))?)
         .item(&item("effect.meshWarp", "Perspective & Bézier Mesh Warp…", None)?)
         .item(&item("effect.depthStudio", "3D Depth Studio (Optical Bokeh, Fog & Relighting)…", None)?)
         .separator()
         .item(&item("effect.copilot", "AIMP Vision-LLM Art Director & Copilot…", Some("CmdOrCtrl+Shift+P"))?)
+        .item(&item("effect.autoPolish", "Autonomous Iterative Auto-Polish Loop…", None)?)
         .item(&item("effect.variants", "A/B Visual Variant Contact Sheet…", None)?)
         .item(&item("effect.agentHub", "Agent Hub, Local MCP Server & Skills…", None)?)
         .item(&item("effect.voiceStudio", "Push-to-Talk Voice Studio", Some("CmdOrCtrl+Shift+V"))?)
@@ -4690,7 +5071,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let help_menu = SubmenuBuilder::new(app, "Help")
-        .item(&item("help.manual", "AIMP Complete Manual (14 Chapters & Index)…", Some("F1"))?)
+        .item(&item("help.manual", "AIMP Complete Manual (18 Chapters & Index)…", Some("F1"))?)
         .separator()
         .item(&item("help.about", "About AIMP (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
@@ -4748,6 +5129,13 @@ pub fn run() {
             reset_safe_mode,
             get_startup_open_paths,
             ai_batch_folder_run,
+            local_generative_expand,
+            export_animated_gif,
+            photo_merge_files,
+            tether_poll_folder,
+            plugins_list,
+            plugins_save,
+            plugins_delete,
             get_workspace_prefs,
             save_workspace_prefs,
             recipes_list,

@@ -1011,9 +1011,189 @@ pub fn convert_rgb_to_cmyk_format(
     ))
 }
 
+/// Pure-Rust Animated GIF89a encoder (6x6x6 RGB cube + 40 gray ramp, NETSCAPE2.0 loop, valid LZW).
+/// Works 100% offline on macOS, Linux, and Windows with zero external binaries or crates.
+pub fn write_animated_gif89a(
+    dest_path: &Path,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    frames_rgba: &[Vec<u8>],
+) -> Result<u64, String> {
+    if width == 0 || height == 0 || frames_rgba.is_empty() {
+        return Err("Animated GIF requires non-empty dimensions and at least 1 frame".into());
+    }
+    let pixel_count = width as usize * height as usize;
+    for (idx, fr) in frames_rgba.iter().enumerate() {
+        if fr.len() < pixel_count * 4 {
+            return Err(format!("GIF frame {} truncated ({} < {})", idx, fr.len(), pixel_count * 4));
+        }
+    }
+
+    // Build 256-color Global Color Table: 216 RGB cube (6x6x6) + 40 fine grayscale steps
+    let mut gct = Vec::with_capacity(256 * 3);
+    for r in 0..6u8 {
+        for g in 0..6u8 {
+            for b in 0..6u8 {
+                gct.push(r * 51);
+                gct.push(g * 51);
+                gct.push(b * 51);
+            }
+        }
+    }
+    for i in 0..40u8 {
+        let v = ((i as u32 * 255) / 39) as u8;
+        gct.push(v);
+        gct.push(v);
+        gct.push(v);
+    }
+
+    let quantize_frame = |rgba: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
+            let o = i * 4;
+            let a = rgba[o + 3] as u32;
+            // Matte semi-transparent pixels over deep studio dark
+            let r = ((rgba[o] as u32 * a + 15 * (255 - a)) / 255) as u8;
+            let g = ((rgba[o + 1] as u32 * a + 18 * (255 - a)) / 255) as u8;
+            let b = ((rgba[o + 2] as u32 * a + 24 * (255 - a)) / 255) as u8;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c.saturating_sub(min_c) <= 8 {
+                let gi = ((r as u32 + g as u32 + b as u32) * 39 / (3 * 255)).min(39) as u8;
+                out.push(216 + gi);
+            } else {
+                let ri = ((r as u32 * 5 + 127) / 255).min(5) as u8;
+                let gi = ((g as u32 * 5 + 127) / 255).min(5) as u8;
+                let bi = ((b as u32 * 5 + 127) / 255).min(5) as u8;
+                out.push(ri * 36 + gi * 6 + bi);
+            }
+        }
+        out
+    };
+
+    // Standard variable-width GIF LZW compressor (min_code_size = 8)
+    let lzw_compress = |indices: &[u8]| -> Vec<u8> {
+        let min_code_size: u8 = 8;
+        let clear_code: u16 = 256;
+        let eoi_code: u16 = 257;
+
+        let mut bit_buf: u32 = 0;
+        let mut bit_count: u8 = 0;
+        let mut stream = Vec::with_capacity(indices.len() / 2 + 64);
+
+        let mut emit = |code: u16, code_size: u8, s: &mut Vec<u8>| {
+            bit_buf |= (code as u32) << bit_count;
+            bit_count += code_size;
+            while bit_count >= 8 {
+                s.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_count -= 8;
+            }
+        };
+
+        let mut dict: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::with_capacity(4096);
+        let mut next_code: u16 = 258;
+        let mut code_size: u8 = 9;
+        emit(clear_code, code_size, &mut stream);
+
+        if let Some(&first) = indices.first() {
+            let mut prefix = first as u16;
+            for &k in &indices[1..] {
+                if let Some(&existing) = dict.get(&(prefix, k)) {
+                    prefix = existing;
+                } else {
+                    emit(prefix, code_size, &mut stream);
+                    if next_code < 4096 {
+                        dict.insert((prefix, k), next_code);
+                        next_code += 1;
+                        if next_code > (1u16 << code_size) && code_size < 12 {
+                            code_size += 1;
+                        }
+                    } else {
+                        emit(clear_code, code_size, &mut stream);
+                        dict.clear();
+                        next_code = 258;
+                        code_size = 9;
+                    }
+                    prefix = k as u16;
+                }
+            }
+            emit(prefix, code_size, &mut stream);
+        }
+        emit(eoi_code, code_size, &mut stream);
+        if bit_count > 0 {
+            stream.push((bit_buf & 0xFF) as u8);
+        }
+
+        // Pack into GIF sub-blocks (<= 255 bytes each)
+        let mut blocks = Vec::with_capacity(stream.len() + stream.len() / 255 + 4);
+        blocks.push(min_code_size);
+        for chunk in stream.chunks(255) {
+            blocks.push(chunk.len() as u8);
+            blocks.extend_from_slice(chunk);
+        }
+        blocks.push(0); // block terminator
+        blocks
+    };
+
+    let mut gif = Vec::with_capacity(pixel_count * frames_rgba.len() / 2 + 1024);
+    // Header + Logical Screen Descriptor
+    gif.extend_from_slice(b"GIF89a");
+    gif.extend_from_slice(&width.to_le_bytes());
+    gif.extend_from_slice(&height.to_le_bytes());
+    gif.push(0xF7); // GCT flag=1, color res=7, sort=0, GCT size=7 (256 entries)
+    gif.push(0);    // background color index
+    gif.push(0);    // pixel aspect ratio
+    gif.extend_from_slice(&gct);
+
+    // NETSCAPE2.0 Infinite Loop Extension
+    gif.extend_from_slice(&[
+        0x21, 0xFF, 0x0B,
+        b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+        0x03, 0x01, 0x00, 0x00, 0x00,
+    ]);
+
+    let delay = delay_cs.max(2);
+    for frame in frames_rgba {
+        // Graphic Control Extension
+        gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
+        gif.extend_from_slice(&delay.to_le_bytes());
+        gif.extend_from_slice(&[0x00, 0x00]);
+        // Image Descriptor
+        gif.push(0x2C);
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.push(0x00); // no local color table, non-interlaced
+        let idx = quantize_frame(frame);
+        gif.extend_from_slice(&lzw_compress(&idx));
+    }
+    gif.push(0x3B); // GIF Trailer
+
+    fs::write(dest_path, &gif).map_err(|e| format!("Failed writing animated GIF: {e}"))?;
+    Ok(gif.len() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_valid_animated_gif89a_frames() {
+        let dir = std::env::temp_dir().join(format!("aimp-gif-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("anim.gif");
+        let f1 = vec![40u8, 120, 240, 255].repeat(32 * 24);
+        let f2 = vec![240u8, 80, 140, 255].repeat(32 * 24);
+        let sz = write_animated_gif89a(&out, 32, 24, 10, &[f1, f2]).expect("write gif");
+        assert!(sz > 800);
+        let bytes = fs::read(&out).unwrap();
+        assert_eq!(&bytes[..6], b"GIF89a");
+        assert_eq!(*bytes.last().unwrap(), 0x3B);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrips_multilayer_psd_and_validates_with_macos_sips() {

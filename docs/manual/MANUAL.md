@@ -2,7 +2,7 @@
 
 **AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **14 Chapters · 18 Real High-Resolution Screenshots · 158 A–Z Master Index Entries**  
+> **18 Chapters · 27 Real High-Resolution Screenshots · 194 A–Z Master Index Entries**  
 > Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside AIMP.
 
 ## Table of Contents
@@ -54,11 +54,27 @@
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, PSD / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
    - [Export Recipes, Multi-Artboards, Layered Window Capture & AI Batch Folder Studio](#recipes-artboards-window-capture-and-ai-batch)
-14. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
+14. **[Generative Expand, 3D Relighting Rig, Node Graph & Auto-Polish](#next-gen-ai-and-3d-gpu)** — *Crop-tool outpainting, 60fps WebGL2 normal-map multi-light rigs, visual DAG node compositing, and autonomous Vision-LLM polish loops*
+   - [Generative Expand / Outpainting Directly on the Crop Tool (C)](#crop-generative-expand) (`C`)
+   - [Real-Time 3D WebGL2 Relighting Rig & Normal Map Studio](#realtime-3d-relighting-rig)
+   - [Visual Node-Graph Compositor & Reusable AI Pipelines](#visual-node-graph-compositor)
+   - [Autonomous Iterative “Auto-Polish” Vision-LLM Agent Loop](#autonomous-auto-polish-loop)
+15. **[Vector Boolean Pathfinder, True SVG, Smart Mockups & Brand Kits](#vector-mockups-and-brand-kits)** — *Geometric boolean vector logo crafting, standalone .svg export, live 4-corner perspective packaging mockups, and Brand AI Style Locks*
+   - [Bézier Vector Boolean Pathfinder & True SVG Export Studio](#bezier-vector-pathfinder-svg)
+   - [Live Smart-Object Perspective & Packaging Mockup Studio](#live-smart-object-mockups)
+   - [Brand Kit, Design Tokens & AI Style-Lock Drawer](#brand-kit-and-ai-style-lock)
+16. **[Animation Timeline (GIF89a), Photo Merge, Clipboard & Live Tether](#animation-photo-merge-and-tether)** — *Onion-skinning & keyframe motion GIF export, 32-bit HDR bracket fusion, macro focus stacking, auto panoramas, and studio camera tethering*
+   - [Animation & Motion Timeline Studio (Onion Skinning + Pure-Rust GIF89a)](#animation-and-motion-timeline)
+   - [Photo Merge Studio: 32-Bit HDR Bracket, Focus Stack & Auto Panorama](#photo-merge-hdr-focus-panorama)
+   - [Instant New Document from Clipboard (⌥⌘V) & Tethered Camera Watch Folder](#clipboard-new-doc-and-tether) (`⌥⌘V`)
+17. **[Pro Creative FX Suite, Plugin Sandbox & Cross-Platform Releases](#plugins-creative-fx-and-ci)** — *10 built-in optical/retro/artistic effects, live custom JS pixel-kernel plugin sandbox, GitHub Actions multi-OS CI, and Homebrew Cask*
+   - [Pro Creative FX Suite (10 Effects) & Zero-Friction Plugin Sandbox](#pro-creative-fx-and-plugin-sandbox)
+   - [Cross-Platform GitHub Releases (macOS, Linux, Windows) & Homebrew Cask](#cross-platform-ci-and-homebrew)
+18. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
    - [Photoshop & Classic GIMP → AIMP Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-15. **[A–Z Master Index (158 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (194 Entries)](#a-z-master-index)**
 
 ---
 
@@ -724,8 +740,238 @@ Need to auto-enhance, remove backgrounds, 2× upscale, convert to 4-channel CMYK
 
 ---
 
+<a id="next-gen-ai-and-3d-gpu"></a>
+## Chapter 14: Generative Expand, 3D Relighting Rig, Node Graph & Auto-Polish
+
+*Crop-tool outpainting, 60fps WebGL2 normal-map multi-light rigs, visual DAG node compositing, and autonomous Vision-LLM polish loops*
+
+<a id="crop-generative-expand"></a>
+### Generative Expand / Outpainting Directly on the Crop Tool (C) · `C`
+
+**Menu:** `Tools → Crop (C) → Drag Handles Outside Canvas Bounds`
+
+**Drag Crop handles outside the canvas to turn portraits into widescreen cinema — outpaint offline with pure Rust or prompt any MCP AI.**
+
+Activate the Crop Tool (`C`) and drag any corner or edge handle beyond the existing document boundaries. The crop frame immediately transforms into a luminous violet `✦ EXPAND · W × H px` overlay highlighting the newly added border zone.
+
+The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using AIMP's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⇧⌘G`) so any connected MCP model can paint creative new scenery.
+
+1. Press C to select the Crop Tool and optionally pick an aspect preset (16:9, 4:3, 1:1).
+2. Drag handles outside the image edges until the luminous violet ✦ EXPAND badge shows your target dimensions.
+3. Click Expand Offline (Rust) for instant local texture continuation, or Expand + MCP AI… to prompt a cloud/local generative model.
+
+<a id="realtime-3d-relighting-rig"></a>
+### Real-Time 3D WebGL2 Relighting Rig & Normal Map Studio
+
+**Menu:** `Filter → Real-Time 3D WebGL2 Relighting Rig…`
+
+**Estimate 3D surface normals from any flat 2D photo and sculpt three interactive Key, Rim, and Fill lights live at 60fps.**
+
+Open Filter → Real-Time 3D WebGL2 Relighting Rig… to turn any flat 2D photograph, illustration, or product render into a 2.5D physically-shaded scene.
+
+AIMP computes a multi-scale Sobel surface Normal Map and relief height estimate directly from your active layer, then shades it in real time via a WebGL2 Blinn-Phong + Rim PBR fragment shader with 3 independent draggable 3D point lights (`KEY`, `RIM`, `FILL`).
+
+Drag the glowing light orbs straight across your photograph to sweep shadows and specular highlights across wet pavement, metal, faces, or fabric. Tune each light's Color, Intensity, 3D Elevation (`Z Height`), and Falloff Radius — or jump straight into presets like Golden Hour Rim, Cyberpunk Dual Neon, Rembrandt Studio, and Moonlit Silver. Toggle Inspect Normal Map anytime to verify surface relief depth before committing as a new layer.
+
+![AIMP 3D WebGL2 Relighting Studio showing glowing amber key light, cyan rim light, and warm bounce light over the Iceland Pavilion photo.](images/19-relight-3d-rig.jpg)
+*Real-Time 3D WebGL2 Relighting Rig — Three draggable 3D colored point lights sculpting surface relief and specular reflections live at 60fps.*
+
+<a id="visual-node-graph-compositor"></a>
+### Visual Node-Graph Compositor & Reusable AI Pipelines
+
+**Menu:** `Filter → Visual Node-Graph Compositor & AI Pipeline…`
+
+**Wire non-destructive GEGL filters and Local AI nodes together with Bézier noodles, execute topologically, and save .aimp-graph.json recipes.**
+
+Open Filter → Visual Node-Graph Compositor & AI Pipeline… to step beyond linear layer stacks into a visual DAG pipeline editor inspired by Blender Compositor, Nuke, and ComfyUI.
+
+Drag processing nodes (`ML Auto-Enhance`, `Neural Subject Cutout`, `Exposure Grade`, `Gaussian Blur`, `Micro-Sharpen`, `Studio Drop Shadow`, `Portrait Retouch AI`, `Cinema Vignette`), wire output ports to input ports with smooth Bézier noodles, tune per-node sliders in the right inspector, and click Run Graph Pipeline to execute every node in topological order with live green completion checkmarks.
+
+Click Save `.aimp-graph.json` to archive and share repeatable studio pipelines with teammates, or jumpstart from built-in templates (Cinema Editorial Grade, Product Cutout + Shadow, Portrait Studio Polish).
+
+![AIMP Visual Node-Graph Compositor showing five connected nodes from Active Layer Input through ML Auto-Enhance, Exposure Grade, and Micro-Sharpen to Live Canvas Output.](images/20-node-graph-compositor.jpg)
+*Visual Node-Graph Compositor — Draggable processing & AI nodes wired with luminous Bézier noodles and saveable .aimp-graph.json pipelines.*
+
+<a id="autonomous-auto-polish-loop"></a>
+### Autonomous Iterative “Auto-Polish” Vision-LLM Agent Loop
+
+**Menu:** `Filter → Autonomous Iterative Auto-Polish Loop…`
+
+**Hand AIMP a creative brief and watch it Plan → Execute → Render Pixel Diff → Self-Critique → Refine automatically across multiple rounds.**
+
+Open Filter → Autonomous Iterative Auto-Polish Loop… when you want AIMP to act as a relentless art director iterating on your document until it hits quality targets.
+
+Enter any creative brief (or click a starter preset), choose `1–4` maximum rounds, and click Start Auto-Polish Loop. In each round, AIMP sends your rendered canvas to your configured Vision-LLM (Gemini, OpenAI, Anthropic, or Ollama), executes the proposed non-destructive GEGL steps, captures a pixel-difference heatmap, asks the Vision-LLM to score the result (`1–10`), and automatically executes refinement passes until the score reaches `9/10` or you click Stop After Round.
+
+Every round is logged with its step count, pixel delta %, critique feedback, and diff thumbnail — and every change stays 100% undoable in your document history.
+
+![AIMP Autonomous Iterative Auto-Polish Agent Loop dialog with creative brief textarea, preset buttons, and max rounds selector.](images/21-auto-polish-loop.jpg)
+*Autonomous Iterative Auto-Polish Loop — Configure a creative brief and round budget to run automated Plan → Execute → Verify → Refine cycles.*
+
+---
+
+<a id="vector-mockups-and-brand-kits"></a>
+## Chapter 15: Vector Boolean Pathfinder, True SVG, Smart Mockups & Brand Kits
+
+*Geometric boolean vector logo crafting, standalone .svg export, live 4-corner perspective packaging mockups, and Brand AI Style Locks*
+
+<a id="bezier-vector-pathfinder-svg"></a>
+### Bézier Vector Boolean Pathfinder & True SVG Export Studio
+
+**Menu:** `Filter → Bézier Vector Boolean Pathfinder & SVG Studio…`
+
+**Combine circles, rounded rectangles, stars, and cubic Bézier ribbons with Union, Subtract, Intersect, and Exclude — export crisp .svg.**
+
+Open Filter → Bézier Vector Boolean Pathfinder & SVG Studio… to build clean geometric logos, badges, icons, and cutouts without switching to a separate vector app.
+
+Drag handles `A` (Base Path) and `B` (Boolean Cutter) directly on the live preview canvas, pick primitives (`Circle`, `Rounded Rectangle`, `5-Point Star`, `Cubic Bézier Lens`), switch instantaneously between `Union`, `Subtract`, `Intersect`, and `Exclude`, and style Fill, Stroke Color, and Stroke Width.
+
+Click Place Vector Layer to stamp a razor-sharp full-resolution transparent layer onto your canvas, or click Export True .SVG to download clean, resolution-independent SVG markup.
+
+![AIMP Vector Boolean Pathfinder dialog showing a circle subtracted by a star with interactive A and B handles and SVG export button.](images/22-vector-pathfinder.jpg)
+*Bézier Vector Boolean Pathfinder — Live draggable A/B boolean geometry with Union, Subtract, Intersect, Exclude, and standalone .SVG export.*
+
+<a id="live-smart-object-mockups"></a>
+### Live Smart-Object Perspective & Packaging Mockup Studio
+
+**Menu:** `Filter → Live Smart-Object Perspective Mockup Studio…`
+
+**Pin flat designs onto billboards, laptop screens, glass facades, or curved bottles with realistic lighting blend and specular sheen.**
+
+Open Filter → Live Smart-Object Perspective Mockup Studio… to wrap any flat artwork, poster, UI screenshot, or bottle label directly onto your active photograph.
+
+Drag the four cyan perspective corner pins directly onto any screen, storefront window, book cover, or billboard. Use Cylinder / Bottle Curve (`-100%` to `+100%`) to bend graphics around curved cans or tumblers, select a realistic Surface Lighting Blend (`Hard Light`, `Multiply`, `Screen`, `Overlay`, or `Normal`), and add diagonal Glass Specular Sheen so reflections integrate naturally with the environment.
+
+Click Replace Mockup Image… anytime to drop in a fresh flat graphic without re-aligning your perspective pins.
+
+![AIMP Smart Mockup Studio dialog projecting an AIMP STUDIO card in perspective onto the Iceland Pavilion glass facade.](images/23-smart-mockup.jpg)
+*Live Smart-Object Perspective Mockup Studio — Four draggable perspective pins projecting artwork onto glass architecture with Hard Light blending and specular sheen.*
+
+<a id="brand-kit-and-ai-style-lock"></a>
+### Brand Kit, Design Tokens & AI Style-Lock Drawer
+
+**Menu:** `Filter → Brand Kit, Design Tokens & AI Style-Lock…`
+
+**Persist multi-brand swatch palettes and lock an AI Style Prompt that automatically keeps Generative Fill & Copilot outputs on-brand.**
+
+Open Filter → Brand Kit, Design Tokens & AI Style-Lock… to maintain multiple client or personal brand identities inside AIMP.
+
+Store named color tokens (click any swatch to load it immediately as your active brush/shape color) and author an AI Style Prompt Lock capturing your brand's exact lighting, camera aesthetic, color harmony, and art direction.
+
+When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and AIMP automatically appends your brand style guardrails to every Inline Generative Fill (`⇧⌘G`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns.
+
+![AIMP Brand Kit dialog showing Nordic Studio Editorial swatches and the AI Style Prompt Lock textarea.](images/24-brand-kit-tokens.jpg)
+*Brand Kit & AI Style-Lock Drawer — Manage brand color tokens and toggle active AI Style Prompt Locking across Generative Fill and Vision Copilot.*
+
+---
+
+<a id="animation-photo-merge-and-tether"></a>
+## Chapter 16: Animation Timeline (GIF89a), Photo Merge, Clipboard & Live Tether
+
+*Onion-skinning & keyframe motion GIF export, 32-bit HDR bracket fusion, macro focus stacking, auto panoramas, and studio camera tethering*
+
+<a id="animation-and-motion-timeline"></a>
+### Animation & Motion Timeline Studio (Onion Skinning + Pure-Rust GIF89a)
+
+**Menu:** `File → Animation & Motion Timeline (GIF / Onion Skin)…`
+
+**Turn layered illustrations into onion-skinned frame animations or add smooth Ken Burns / Parallax motion — export looping .gif offline.**
+
+Open File → Animation & Motion Timeline Studio… to animate directly inside AIMP in two distinct modes:
+
+1. Keyframe Motion Mode: Transform any static photo or poster into a smooth looping animation using built-in ease-in-out motion curves — Ken Burns Slow Pan + Zoom, Horizontal Parallax Sweep, Cinematic Push-In Zoom, Subtle Orbital Tilt, or Luminous Breathing Fade (`8–36` frames, `2–24 FPS`).
+
+2. Layer Frames + Onion Skinning Mode: Step sequentially through your document's visible layers as hand-drawn animation cels with adjustable Onion Skinning (ghosting the previous and next frames at subtle opacity).
+
+Click Export Animated .GIF to encode a genuine looping GIF89a file via AIMP's pure-Rust LZW encoder — requiring zero external binaries and running identically on macOS, Linux, and Windows.
+
+![AIMP Animation and Motion Timeline dialog showing playback preview, timeline scrubber, Ken Burns preset, and Export Animated GIF button.](images/25-animation-timeline.jpg)
+*Animation & Motion Timeline Studio — Real-time playback scrubber, Keyframe Motion presets, Layer Frames Onion Skinning, and pure-Rust GIF89a export.*
+
+<a id="photo-merge-hdr-focus-panorama"></a>
+### Photo Merge Studio: 32-Bit HDR Bracket, Focus Stack & Auto Panorama
+
+**Menu:** `File → Photo Merge Studio (HDR Bracket, Focus Stack, Panorama)…`
+
+**Fuse bracketed exposures into 32-bit Float Linear HDR, stack sharpest macro slices, or auto-stitch wide panoramas 100% offline.**
+
+Open File → Photo Merge Studio… and add 2 to 7 source photographs (PNG, JPEG, TIFF, WebP, or HEIC) to run three pure-Rust computational photography pipelines:
+
+• 32-Bit HDR Bracket: Runs Mertens multi-exposure fusion weighting per-pixel local contrast, saturation, and Gaussian well-exposedness across dark, mid, and bright brackets — then opens the fused master directly as a 32-bit Float Linear HDR document in AIMP.
+
+• Macro Focus Stack: Computes smoothed Laplacian sharpness energy across every depth slice and blends the sharpest in-focus planes seamlessly from foreground to background.
+
+• Auto Panorama Stitch: Aligns overlapping horizontal frames via strip SSD cross-correlation and cosine-feathers seams smoothly into a wide panoramic document.
+
+![AIMP Photo Merge Studio dialog showing the three computational photography merge modes and photo picker.](images/26-photo-merge-studio.jpg)
+*Photo Merge Studio — Switch cleanly between 32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, and Auto Panorama Stitching.*
+
+<a id="clipboard-new-doc-and-tether"></a>
+### Instant New Document from Clipboard (⌥⌘V) & Tethered Camera Watch Folder · `⌥⌘V`
+
+**Menu:** `File → New Document from Clipboard (⌥⌘V) · File → Tethered Camera Watch Folder…`
+
+**Turn any system clipboard screenshot into an auto-sized document in one shortcut, or stream live camera shoots straight onto your canvas.**
+
+Copy any image from Safari, Preview, Figma, or take a macOS clipboard screenshot (`⌃⇧⌘4`), then press `⌥⌘V` (File → New Document from Clipboard). AIMP automatically reads the PNG/TIFF pasteboard and opens a brand-new document sized to the exact pixel dimensions.
+
+Shooting tethered in a studio or generating assets into a local ComfyUI/Midjourney output folder? Open File → Tethered Camera Watch Folder…, select any directory, choose Open Each Shot as New Tab or Place Into Active Canvas, and click Start Live Tether. AIMP polls every 1.5 seconds in the background and streams newly arriving frames straight into your workspace even after you close the dialog.
+
+---
+
+<a id="plugins-creative-fx-and-ci"></a>
+## Chapter 17: Pro Creative FX Suite, Plugin Sandbox & Cross-Platform Releases
+
+*10 built-in optical/retro/artistic effects, live custom JS pixel-kernel plugin sandbox, GitHub Actions multi-OS CI, and Homebrew Cask*
+
+<a id="pro-creative-fx-and-plugin-sandbox"></a>
+### Pro Creative FX Suite (10 Effects) & Zero-Friction Plugin Sandbox
+
+**Menu:** `Filter → Pro Creative FX Suite & Custom Plugin Sandbox…`
+
+**Apply cinema flares, chromatic aberration, VHS glitch, pixel dithering, CRT tubes, isometric 3D, watercolor, blueprints — or author custom plugins live.**
+
+Open Filter → Pro Creative FX Suite & Custom Plugin Sandbox… for 10 production-ready artistic & optical effects with live interactive preview and non-destructive New Layer commit: Anamorphic Cinema Flare, Chromatic Aberration, VHS / Analog Glitch, Pixel-Art Bayer Dither, CRT Phosphor Tube, Isometric 3D Extrude, Watercolor Pigment Paper, Technical Blueprint, Optical Prism Kaleidoscope, and Infrared Aerochrome Film.
+
+Switch to the Plugin Sandbox tab to write, preview live, save, and share custom `.aimp-plugin.json` pixel-kernel filters (`(r, g, b, a, u, v, p) => [r, g, b, a]`) stored persistently in your AIMP config directory — zero C compilation or restart required.
+
+![AIMP Pro Creative FX Suite dialog displaying all 10 built-in effects with Anamorphic Cinema Flare previewed live over the Iceland Pavilion.](images/27-creative-fx-plugins.jpg)
+*Pro Creative FX Suite & Custom Plugin Sandbox — Live preview of 10 built-in creative effects plus a live-reloading custom JS pixel-kernel plugin studio.*
+
+**Example Custom .aimp-plugin.json Pixel Kernel**
+```javascript
+// Inputs: r, g, b, a (0..255), u, v (0..1), p (slider 0..1)
+const boost = 1 + p * 0.85;
+return [
+  Math.min(255, r * boost + (1 - u) * p * 40),
+  Math.min(255, g * (1 + p * 0.2)),
+  Math.min(255, b * boost + u * p * 55),
+  a
+];
+```
+
+<a id="cross-platform-ci-and-homebrew"></a>
+### Cross-Platform GitHub Releases (macOS, Linux, Windows) & Homebrew Cask
+
+**Automated multi-OS builds (.dmg, .AppImage, .deb, .msi, .exe) on every version tag plus ready-to-publish Homebrew Cask installation.**
+
+AIMP ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
+
+macOS users can also install via the bundled Homebrew Cask definition (`modernization/packaging/homebrew/aimp.rb`).
+
+**Trigger a Full Cross-Platform Release & Install via Homebrew**
+```bash
+# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
+git tag v1.0.0 && git push origin v1.0.0
+
+# Install on macOS via Homebrew Cask
+brew install --cask ./modernization/packaging/homebrew/aimp.rb
+```
+
+---
+
 <a id="reference-shortcuts-migration-and-troubleshooting"></a>
-## Chapter 14: Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide
+## Chapter 18: Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide
 
 *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
 
@@ -750,7 +996,7 @@ AIMP aligns its primary shortcuts with universal creative-suite muscle memory so
 | Edit & AI Inpaint | ⌘Z · ⇧⌘Z · ⇧⌫ · ⇧⌘G | Undo · Redo · Offline Content-Aware Fill · Inline Generative Fill |
 | Layers | ⇧⌘N · ⌘J · ⇧⌘J · ⌘E · ⇧⌘E · ⌥⇧⌘E · ⌘G | New · Via Copy · Via Cut · Merge Down · Merge Visible · Stamp Visible · Group |
 | Studios & Agents | ⌘K · ⇧⌘P · ⇧⌘A · ⇧⌘V · ⇧⌘X · F1 | Command Palette · Vision Copilot · Agent SoM Mode · Voice · Liquify · Complete Manual |
-| View & Export | ⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W | Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus Mode · Export Studio |
+| View & Export | ⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥] · ⇧J · Tab · ⌥⇧⌘W · ⌥⌘V | Fit · 100% · Rulers · Rotate ±15° · Clipping · Focus · Export · New from Clipboard |
 
 <a id="photoshop-and-gimp-rosetta-stone"></a>
 ### Photoshop & Classic GIMP → AIMP Terminology Rosetta Stone
@@ -795,7 +1041,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (158 Entries)
+## A–Z Master Index (194 Entries)
 
 ### #
 
@@ -804,6 +1050,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[32-bit Float Linear HDR](#color-modes-bit-depths-and-profiles)** — Unclamped VFX/cinema float precision & Radiance .hdr export
 - **[3D Depth Studio (Bokeh, Fog, Relighting)](#liquify-mesh-warp-and-depth-studio)** — Optical depth-of-field bokeh, atmospheric fog, and 3D relighting
 - **[3D LUT Color Grade (.cube)](#luts-color-wheels-and-color-match)** — Load .cube LUTs and built-in cinema film looks
+- **[3D WebGL2 Relighting Rig](#realtime-3d-relighting-rig)** — Drag 3 colored 3D lights over live normal-mapped 2D photos at 60fps
 - **[8-Channel HSL Color Mixer](#develop-studio-panels)** — Targeted Hue, Saturation, and Luminance across 8 color bands
 ### A
 
@@ -814,22 +1061,33 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Add Alpha Channel (Enable Transparency)](#layer-types-and-photoshop-operations)** — Enable transparency on opaque raster layers
 - **[Adjustment Layers](#adjustment-layers-styles-and-live-filters)** — Non-destructive Curves, Levels, Hue/Sat, B&W, and Color Balance layers
 - **[Adobe RGB (1998) Profile](#color-modes-bit-depths-and-profiles)** — Wide-gamut print & photography working color space
+- **[Aerochrome Infrared Film FX](#pro-creative-fx-and-plugin-sandbox)** — Infrared false-color crimson foliage & deep cobalt sky look
 - **[Agent Hub (Local MCP Server & Skills)](#built-in-local-mcp-server)** — Start 127.0.0.1:47321/mcp, manage Macro Skills & C2PA Provenance
 - **[AI & MCP Studio](#connecting-any-mcp-server)** — Connect Scenario, Magnific, Hedra, Higgsfield, Replicate, or any MCP
 - **[AI Batch Folder Studio](#recipes-artboards-window-capture-and-ai-batch)** — Batch-process up to 200 images with AI presets or Macro Skills
+- **[AI Style Prompt Lock (Brand Kit)](#brand-kit-and-ai-style-lock)** — Auto-inject brand guidelines into Generative Fill and Vision Copilot
 - **[Alignment & Distribution](#universal-move-and-smart-guides)** — Align and distribute layers relative to canvas or multi-selection
+- **[Anamorphic Cinema Lens Flare](#pro-creative-fx-and-plugin-sandbox)** — Horizontal optical highlight streak flare in Pro Creative FX Suite
+- **[Animation & Motion Timeline (GIF89a)](#animation-and-motion-timeline)** — Keyframe motion curves, onion skinning, and pure-Rust looping GIF89a
 - **[Anthropic Claude Vision Copilot](#vision-llm-copilot-variants-and-voice)** — Use Claude as an interactive multimodal art director
+- **[AppImage / .deb / .msi / .dmg CI Releases](#cross-platform-ci-and-homebrew)** — Automated cross-platform GitHub Actions release matrix
 - **[Artboards (Multi-Artboard Export)](#recipes-artboards-window-capture-and-ai-batch)** — Multiple named export frames on one canvas
+- **[Auto Panorama Stitch](#photo-merge-hdr-focus-panorama)** — Overlap-aligned multi-photo horizontal panorama blending
 - **[Auto-Expand Layer Boundaries](#layer-types-and-photoshop-operations)** — Eliminates clipped layer painting boundaries automatically
 - **[Auto-Name Layers (Vision-LLM)](#vision-llm-copilot-variants-and-voice)** — Automatically rename untitled layers based on visual content
+- **[Auto-Polish Autonomous Agent Loop](#autonomous-auto-polish-loop)** — Iterative Plan → Execute → Diff → Vision-LLM Self-Critique loop
 ### B
 
 - **[Backdrop (Inspection Modes)](#canvas-navigation-and-view-modes)** — Checkerboard, White, Black, and Garment swatch backdrops
+- **[Bayer 4×4 Pixel-Art Ditherer](#pro-creative-fx-and-plugin-sandbox)** — Ordered retro palette quantization & pixel-art dithering
 - **[Before / After Split-Screen Wipe](#canvas-navigation-and-view-modes)** — Interactive WebGL2 scissor comparison curtain
 - **[Bevel & Emboss (Layer Styles fx)](#adjustment-layers-styles-and-live-filters)** — Dimensional bevel, stroke, glow, and shadow layer effects
+- **[Bézier Vector Boolean Pathfinder](#bezier-vector-pathfinder-svg)** — Union, Subtract, Intersect, Exclude vector shapes + true SVG export
 - **[Bit Depth (8 / 16 / F16 / 32-bit Float)](#color-modes-bit-depths-and-profiles)** — Switch document channel precision up to 32-bit Float Linear HDR
 - **[Blend Modes](#masks-clipping-and-blend-modes)** — Multiply, Screen, Overlay, Soft Light, Color, Luminosity, Pass-Through
 - **[Blend-If Luminosity Sliders](#photoshop-blend-if-sliders)** — Photoshop-style split-handle shadow/highlight knockout sliders
+- **[Blueprint Technical Schematic FX](#pro-creative-fx-and-plugin-sandbox)** — Edge-detected cyanotype architectural blueprint grid filter
+- **[Brand Kit & Design Tokens Drawer](#brand-kit-and-ai-style-lock)** — Multi-brand swatches, fonts, and AI Style Lock management
 - **[Brush Tool & Dynamics](#brush-retouch-and-vector-tools)** (`B`) — Pressure-sensitive painting with [ / ] sizing and stabilizer
 ### C
 
@@ -839,10 +1097,12 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Canvas Source Binder (MCP)](#connecting-any-mcp-server)** — Send Full Canvas, Active Layer, Selection Crop, or Mask to any MCP tool
 - **[Capture Layered macOS Windows](#recipes-artboards-window-capture-and-ai-batch)** — Acorn-style desktop capture placing each window on its own layer
 - **[Channels Inspector (R/G/B/A & C/M/Y/K)](#cmyk-plates-and-tac-heatmap)** — Inspect and extract individual color and print separation plates
+- **[Chromatic Aberration FX](#pro-creative-fx-and-plugin-sandbox)** — Radial optical RGB channel lens fringing
 - **[Circle Emblem / Curved Path Text](#typography-and-text-warp)** — Bend typography along circular emblems, arcs, waves, and flags
 - **[Clarity & Atmospheric Dehaze](#develop-studio-panels)** — Edge-aware midtone punch and atmospheric haze removal
 - **[CLI Script Bar (⌘K >)](#command-palette-and-cli)** (`⌘K >`) — Type '>' in Command Palette to execute deterministic commands
 - **[Click-to-Deselect (Photoshop Behavior)](#marquees-marching-ants-and-deselect)** (`Click / ⌘D`) — Single click clears active marching-ants selection cleanly
+- **[Clipboard New Document](#clipboard-new-doc-and-tether)** (`⌥⌘V`) — Instantly create an auto-sized document from system clipboard
 - **[Clipping Mask (Clip to Layer Below)](#masks-clipping-and-blend-modes)** — Constrain upper layer visibility to the opaque silhouette beneath
 - **[Clipping Warnings (Shadow/Highlight Zebra)](#hdr-ev-scrubber-and-gamut-warning)** (`⇧J`) — Real-time red/blue GPU overlay flagging blown whites and crushed blacks
 - **[Clone Stamp & Healing Brush](#brush-retouch-and-vector-tools)** (`S / J`) — Option-click source sampling for clean pixel retouching
@@ -857,8 +1117,11 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Compatibility Report & Protected Open](#drag-and-drop-and-recovery)** — Safe read-only protection when legacy XCF files reference missing ops
 - **[Content-Aware Fill (Offline PatchMatch)](#content-aware-fill-offline)** (`⇧⌫`) — Pure-Rust offline texture-synthesizing object erasure on all OSes
 - **[Crash Recovery Checkpoints](#drag-and-drop-and-recovery)** — SHA-256 background checkpoints that never corrupt source files
+- **[Crop Tool Generative Expand (Outpainting)](#crop-generative-expand)** (`C`) — Drag crop handles outside canvas to outpaint offline or with MCP AI
 - **[Cross-Platform Graceful Degradation](#portrait-retouch-and-cross-platform-matrix)** — Exact Linux, Windows, and macOS engines for every AI & CMYK feature
+- **[CRT Phosphor Tube & Scanlines FX](#pro-creative-fx-and-plugin-sandbox)** — Barrel curvature, RGB phosphor triads, and retro scanlines
 - **[Curves, Levels & Exposure Filters](#adjustment-layers-styles-and-live-filters)** — Live editable non-destructive GEGL tonal adjustments
+- **[Custom Plugin Sandbox (.aimp-plugin.json)](#pro-creative-fx-and-plugin-sandbox)** — Write, live-preview, and save custom JS pixel-kernel plugins
 ### D
 
 - **[De-Rasterize Text (OCR → Live Text)](#ocr-derasterize-and-explode-layers)** — Convert flat raster text back into editable text layers + clean BG
@@ -885,6 +1148,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[File Associations (macOS Open-With)](#welcome-and-opening-files)** — Double-click .xcf, .psd, .hdr, .heic, .png, .jpg directly from Finder
 - **[Film Grain (Anti-Banding & Noise)](#mesh-gradient-and-halftone-studio)** — Procedural gradient dither grain and GEGL RGB film grain filter
 - **[Flatten Image](#layer-types-and-photoshop-operations)** — Composite all layers into a single opaque base layer
+- **[Focus Stacking (Macro Photo Merge)](#photo-merge-hdr-focus-panorama)** — Laplacian sharpness energy fusion across macro depth slices
 - **[FOGRA39 & SWOP v2 CMYK Profiles](#color-modes-bit-depths-and-profiles)** — European and North American offset press ICC profiles
 - **[Free Transform (Resize & Rotate Handles)](#universal-move-and-smart-guides)** (`V`) — Direct on-canvas corner/edge scale and rotation handles
 - **[Frequency Separation](#krita-engine-symmetry-and-abr)** — Split portrait texture and color into separate retouching layers
@@ -895,6 +1159,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[GEGL Non-Destructive Filter Stack](#adjustment-layers-styles-and-live-filters)** — Editable filter pills attached to every layer
 - **[Gemini Vision-LLM Art Director](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — Google Gemini 2.5 Pro/Flash multimodal canvas critique and planning
 - **[Generative Fill (Inline Selection AI)](#inline-generative-fill-and-live-sketch)** (`⇧⌘G`) — Prompt any connected MCP model inline inside active selections
+- **[GIF89a Pure-Rust Animated Export](#animation-and-motion-timeline)** — Zero-dependency LZW looping animated GIF encoder on all OSes
 - **[GIMP 3.2.8 Core & GPL-3.0-or-later](#about-aimp-origin)** — Full XCF fidelity and GPLv3 licensing compliance
 - **[Gradient Map & Split Toning](#develop-studio-panels)** — 3-stop tonal color remapping and shadow/highlight tinting
 - **[Grayscale & Indexed 256-Color Modes](#color-modes-bit-depths-and-profiles)** — Monochrome and quantized palette document modes
@@ -904,16 +1169,21 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 
 - **[Halftone & Risograph Print Studio](#halftone-risograph-preview)** — CMYK Rosette, 2-Ink Risograph duotone, Pop-Art dots, and scanlines
 - **[HDR Display EV Scrubber (-4 to +4 EV)](#hdr-ev-scrubber-and-gamut-warning)** — Real-time WebGL2 exposure stop preview for HDR documents
+- **[HDR Exposure Bracket Merge (32-Bit)](#photo-merge-hdr-focus-panorama)** — Mertens multi-exposure fusion opened directly as 32-bit Float HDR
 - **[HDR Tone Mapping (ACES / Reinhard / Drago)](#develop-studio-panels)** — Compress 16/32-bit float dynamic range for display and print
 - **[Hedra & Higgsfield MCP Connectors](#connecting-any-mcp-server)** — Connect generative video/image MCP providers with OAuth
 - **[HEIC / PSD / HDR / SVG / PDF Import](#welcome-and-opening-files)** — Broad cross-format file opening with multi-layer PSD fidelity
 - **[Histogram & Live RGB Scopes](#hdr-ev-scrubber-and-gamut-warning)** — Real-time Luminance, Red, Green, and Blue tonal distribution HUD
 - **[History Timeline](#adjustment-layers-styles-and-live-filters)** — Jump directly to any past undo state from the right inspector
+- **[Homebrew Cask (brew install --cask aimp)](#cross-platform-ci-and-homebrew)** — macOS Homebrew Cask packaging recipe
 ### I
 
 - **[Ink Limit Alert (TAC %)](#cmyk-plates-and-tac-heatmap)** — Highlight CMYK Total Area Coverage exceeding 280%–340% press limits
+- **[Isometric 3D Extrude FX](#pro-creative-fx-and-plugin-sandbox)** — Stepped isometric depth shadow extrusion for icons and typography
 ### K
 
+- **[Kaleidoscope Optical Prism FX](#pro-creative-fx-and-plugin-sandbox)** — Multi-segment mirrored optical kaleidoscopic reflection
+- **[Ken Burns & Parallax Motion Presets](#animation-and-motion-timeline)** — Smooth ease-in-out looping motion curves for static artwork
 - **[Keyboard Shortcuts Reference](#complete-keyboard-shortcuts)** (`F1`) — Complete categorized shortcut reference card
 - **[Krita Radial Brush Palette](#krita-engine-symmetry-and-abr)** (`Q`) — Cursor-anchored quick brush, size, color, and symmetry ring
 ### L
@@ -927,6 +1197,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Linux & Windows Compatibility](#portrait-retouch-and-cross-platform-matrix)** — Pure-Rust, Tesseract, and Vision-LLM automatic fallbacks
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
+- **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
 - **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive AIMP
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
@@ -944,19 +1215,25 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### N
 
 - **[Never Get Stuck (Canvas Unstuck Banners)](#never-get-stuck-troubleshooting)** — Actionable on-canvas explanations and 1-click fixes for blocked edits
+- **[Node-Graph Compositor (.aimp-graph.json)](#visual-node-graph-compositor)** — Visual DAG editor wiring GEGL filters and Local AI nodes
+- **[Normal Map Estimation & Inspection](#realtime-3d-relighting-rig)** — Multi-scale surface relief normal map generated from 2D photos
 ### O
 
 - **[OAuth 2.1 + PKCE (MCP Sign-In)](#connecting-any-mcp-server)** — Zero-config browser sign-in for remote studio MCP servers
 - **[OCR De-Rasterize Text](#ocr-derasterize-and-explode-layers)** — Extract raster text into live editable text layers + inpaint background
 - **[Ollama Local Vision-LLM](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — 100% private on-device multimodal Copilot via local Ollama
+- **[Onion Skinning (Frame Animation)](#animation-and-motion-timeline)** — Ghost previous and next layers while previewing cel animations
 - **[OpenAI Vision-LLM Copilot](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — GPT-4o / GPT-4.1 visual critique, planning, and verification
+- **[Outpainting (Offline Rust / MCP AI)](#crop-generative-expand)** (`C`) — Seamlessly extend images beyond original borders from Crop Tool
 ### P
 
 - **[PatchMatch Offline Inpainting](#content-aware-fill-offline)** (`⇧⌫`) — Multi-scale pure-Rust texture synthesis for Content-Aware Fill
 - **[Pen / Vector Path Tool](#brush-retouch-and-vector-tools)** (`P`) — Place anchor paths and convert paths cleanly into selections
+- **[Photo Merge Studio](#photo-merge-hdr-focus-panorama)** — Unified HDR Bracket Fusion, Macro Focus Stack & Panorama Stitch
 - **[Photoshop → AIMP Migration Table](#photoshop-and-gimp-rosetta-stone)** — Exact mapping of Photoshop features and shortcuts inside AIMP
 - **[Portrait Retouch Studio](#portrait-retouch-and-cross-platform-matrix)** — Edge-preserving skin smoothing, eye catchlights, and lip vibrance
 - **[Print & PDF Export](#save-vs-export-and-pro-formats)** (`⌘P`) — Native print sheet rendering and PDF output
+- **[Pro Creative FX Suite (10 Effects)](#pro-creative-fx-and-plugin-sandbox)** — 10 built-in optical, retro, 3D, and artistic creative effects
 - **[ProPhoto RGB & Rec.2020 Profiles](#color-modes-bit-depths-and-profiles)** — Ultra-wide archival photography and HDR broadcast color spaces
 - **[PSD Multi-Layer Import & Export](#save-vs-export-and-pro-formats)** — Preserve discrete named layers, opacity, modes, and offsets
 ### R
@@ -975,22 +1252,27 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Set-of-Mark (SoM) Agent Mode](#set-of-mark-computer-use)** (`⇧⌘A`) — Numbered tool & layer bounding overlays for computer-use agents
 - **[Shape Tool (Editable Vector Shapes)](#brush-retouch-and-vector-tools)** (`U`) — First-class Rectangle, Rounded Rect, Ellipse, Line, Arrow, Star
 - **[Smart Guides (Live Magenta Snapping)](#universal-move-and-smart-guides)** — Figma/Photoshop alignment hairlines and pixel spacing gap badges
+- **[Smart Mockup (Perspective & Cylinder)](#live-smart-object-mockups)** — 4-corner perspective and bottle-wrap mockups with specular sheen
 - **[Solo Layer Visibility](#layer-types-and-photoshop-operations)** (`⌥Click Eye`) — Isolate one layer instantly; Option-click again to restore all
 - **[Stabilizer (Brush Ink Smoothing)](#krita-engine-symmetry-and-abr)** — 0%–92% weighted stroke smoothing for clean linework
 - **[Super Resolution (2× / 4× Upscale)](#portrait-retouch-and-cross-platform-matrix)** — Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen
+- **[SVG True Vector Export](#bezier-vector-pathfinder-svg)** — Download clean standalone .svg vector paths from Boolean Pathfinder
 ### T
 
 - **[TAC % (Total Area Coverage Heatmap)](#cmyk-plates-and-tac-heatmap)** — Prepress ink density checker preventing muddy offset prints
 - **[Tesseract CLI OCR Fallback](#ocr-derasterize-and-explode-layers)** — Automatic offline OCR engine on Linux and Windows
+- **[Tethered Camera Watch Folder](#clipboard-new-doc-and-tether)** — 1.5-second live folder watcher streaming shots onto canvas
 - **[Text Tool & Unified Typography Inspector](#typography-and-text-warp)** (`T`) — Persistent editable typography with single unified right inspector
 - **[Text Warp & Curved Path Type Studio](#typography-and-text-warp)** — Arc, Arch, Circle Emblem, Flag, Wave, Bulge, and Rise warped text
 - **[Troubleshooting & Unstuck Matrix](#never-get-stuck-troubleshooting)** — Instant fixes for locked layers, hidden selections, and missing alpha
 ### V
 
+- **[VHS / Analog Glitch FX](#pro-creative-fx-and-plugin-sandbox)** — Tracking tear bands, chroma bleed, and analog tape grain
 - **[Vision-LLM Art Director & Copilot](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — Multimodal critique, GEGL plan execution, and pixel-diff verification
 - **[Voice Studio (Push-to-Talk)](#vision-llm-copilot-variants-and-voice)** (`⇧⌘V`) — Hands-free spoken studio commands and tool control
 ### W
 
+- **[Watercolor Pigment Paper FX](#pro-creative-fx-and-plugin-sandbox)** — Quantized painterly washes over procedural watercolor grain
 - **[WebGL2 Tile Viewport](#studio-ui-anatomy)** — 60fps GPU tile rendering with HDR EV, clipping, and gamut shaders
 - **[Welcome Studio](#welcome-and-opening-files)** — Recent documents, calibrated presets, and studio launchpad
 - **[Workspaces (Essentials / Photo / Design / Pro)](#studio-ui-anatomy)** — Curated layouts plus one-click Reset Workspace & Panels

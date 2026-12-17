@@ -4,7 +4,7 @@
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Read the Complete Manual (14 Chapters · 18 Screenshots · 158-Entry A–Z Index):**
+> **Read the Complete Manual (18 Chapters · 27 Live Screenshots · 194-Entry A–Z Index):**
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → AIMP Complete Manual…`** inside AIMP
 > - **GitHub Illustrated Manual:** [docs/manual/MANUAL.md](docs/manual/MANUAL.md)
 > - **Offline Searchable Web Manual:** Open [docs/manual/index.html](docs/manual/index.html) in any browser
@@ -55,6 +55,17 @@ Our answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid G
 - **Organic Mesh Gradient & Halftone / Risograph Print Studio** (draggable aura orbs, CMYK rosette dots, 2-ink Risograph duotone, pop-art dots, print scanlines).
 - **Text Warp & Curved Path Type Studio** (Arc, Arch, Circular Emblem, Flag, Wave, Bulge, Rise).
 - **Krita-Grade Painting Engine**: Stroke stabilizer, pressure curves, vertical/quad/radial mandala symmetry, seamless 3×3 wrap-around tiling, Photoshop `.abr` brush import, and Q-key Radial Brush Palette.
+- **Creative & Next-Gen GPU Studios**:
+  - **Crop-Tool Generative Expand (`C`)**: Drag handles beyond canvas bounds for instant pure-Rust offline outpainting or MCP AI prompt expansion.
+  - **Real-Time 3D WebGL2 Relighting Rig**: Multi-scale surface normal maps + 3 draggable colored 3D lights at 60fps.
+  - **Visual Node-Graph Compositor**: Drag & wire GEGL filters + Local AI nodes with Bézier noodles and save `.aimp-graph.json` pipelines.
+  - **Autonomous "Auto-Polish" Agent Loop**: Multi-round Plan → Execute → Diff → Vision-LLM Self-Critique → Refine loop.
+  - **Bézier Vector Boolean Pathfinder (`Union / Subtract / Intersect / Exclude`) & True `.svg` Export**.
+  - **Live Smart-Object Perspective & Packaging Mockup Studio** + **Brand Kit & AI Style-Lock Drawer**.
+  - **Animation & Motion Timeline** (Onion Skinning + Keyframe Motion → pure-Rust looping **GIF89a**).
+  - **Photo Merge Studio** (32-Bit HDR Exposure Bracket Fusion, Macro Focus Stacking, Auto Panorama Stitch) + **New from Clipboard (`⌥⌘V`)** + **Live Tether Watch Folder**.
+  - **Pro Creative FX Suite (10 Effects)** (Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Pixel Dither, CRT, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, Aerochrome) + **Custom JS Pixel-Kernel Plugin Sandbox**.
+  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Cask** (`modernization/packaging/homebrew/aimp.rb`).
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
 ---

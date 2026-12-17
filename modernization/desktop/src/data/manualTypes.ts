@@ -16,6 +16,15 @@ import img15Export from "../assets/manual/15-export-studio.jpg";
 import img16AiBatch from "../assets/manual/16-ai-batch-folder.jpg";
 import img17About from "../assets/manual/17-about-origin-story.jpg";
 import img18Shortcuts from "../assets/manual/18-keyboard-shortcuts.jpg";
+import img19Relight from "../assets/manual/19-relight-3d-rig.jpg";
+import img20NodeGraph from "../assets/manual/20-node-graph-compositor.jpg";
+import img21AutoPolish from "../assets/manual/21-auto-polish-loop.jpg";
+import img22Vector from "../assets/manual/22-vector-pathfinder.jpg";
+import img23Mockup from "../assets/manual/23-smart-mockup.jpg";
+import img24BrandKit from "../assets/manual/24-brand-kit-tokens.jpg";
+import img25Animation from "../assets/manual/25-animation-timeline.jpg";
+import img26PhotoMerge from "../assets/manual/26-photo-merge-studio.jpg";
+import img27CreativeFx from "../assets/manual/27-creative-fx-plugins.jpg";
 
 export type ManualImageKey =
   | "01-welcome-studio"
@@ -35,7 +44,16 @@ export type ManualImageKey =
   | "15-export-studio"
   | "16-ai-batch-folder"
   | "17-about-origin-story"
-  | "18-keyboard-shortcuts";
+  | "18-keyboard-shortcuts"
+  | "19-relight-3d-rig"
+  | "20-node-graph-compositor"
+  | "21-auto-polish-loop"
+  | "22-vector-pathfinder"
+  | "23-smart-mockup"
+  | "24-brand-kit-tokens"
+  | "25-animation-timeline"
+  | "26-photo-merge-studio"
+  | "27-creative-fx-plugins";
 
 export const MANUAL_IMAGES: Record<ManualImageKey, string> = {
   "01-welcome-studio": img01Welcome,
@@ -56,6 +74,15 @@ export const MANUAL_IMAGES: Record<ManualImageKey, string> = {
   "16-ai-batch-folder": img16AiBatch,
   "17-about-origin-story": img17About,
   "18-keyboard-shortcuts": img18Shortcuts,
+  "19-relight-3d-rig": img19Relight,
+  "20-node-graph-compositor": img20NodeGraph,
+  "21-auto-polish-loop": img21AutoPolish,
+  "22-vector-pathfinder": img22Vector,
+  "23-smart-mockup": img23Mockup,
+  "24-brand-kit-tokens": img24BrandKit,
+  "25-animation-timeline": img25Animation,
+  "26-photo-merge-studio": img26PhotoMerge,
+  "27-creative-fx-plugins": img27CreativeFx,
 };
 
 export interface ManualFigure {

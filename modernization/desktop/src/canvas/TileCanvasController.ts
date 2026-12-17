@@ -4007,25 +4007,40 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Interactive Crop overlay: outside dimming + rule-of-thirds grid + dimension readout
+    // Interactive Crop & Generative Expand overlay: outside dimming + expand glow + rule-of-thirds + badge
     if (this.cropRect && this.tool === "crop") {
       const cx = this.panX + this.cropRect.x * this.zoom;
       const cy = this.panY + this.cropRect.y * this.zoom;
       const cw = this.cropRect.width * this.zoom;
       const ch = this.cropRect.height * this.zoom;
-      ctx.save();
-      ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
-      ctx.beginPath();
-      ctx.rect(dx, dy, dw, dh);
-      ctx.rect(cx, cy, cw, ch);
-      ctx.fill("evenodd");
+      const isExpand =
+        this.cropRect.x < 0 ||
+        this.cropRect.y < 0 ||
+        this.cropRect.x + this.cropRect.width > this.doc.width ||
+        this.cropRect.y + this.cropRect.height > this.doc.height;
 
-      ctx.strokeStyle = "#91BFFF";
-      ctx.lineWidth = 1.5;
+      ctx.save();
+      if (isExpand) {
+        // Highlight new outpaint expansion border zone in luminous violet
+        ctx.fillStyle = "rgba(139, 92, 246, 0.22)";
+        ctx.beginPath();
+        ctx.rect(cx, cy, cw, ch);
+        ctx.rect(dx, dy, dw, dh);
+        ctx.fill("evenodd");
+      } else {
+        ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
+        ctx.beginPath();
+        ctx.rect(dx, dy, dw, dh);
+        ctx.rect(cx, cy, cw, ch);
+        ctx.fill("evenodd");
+      }
+
+      ctx.strokeStyle = isExpand ? "#a78bfa" : "#91BFFF";
+      ctx.lineWidth = isExpand ? 2 : 1.5;
       ctx.strokeRect(cx + 0.5, cy + 0.5, cw, ch);
 
       // Rule of thirds
-      ctx.strokeStyle = "rgba(241, 243, 245, 0.32)";
+      ctx.strokeStyle = isExpand ? "rgba(196, 181, 253, 0.35)" : "rgba(241, 243, 245, 0.32)";
       ctx.lineWidth = 1;
       for (let i = 1; i <= 2; i++) {
         ctx.beginPath();
@@ -4061,20 +4076,22 @@ export class TileCanvasController {
       }
       ctx.stroke();
 
-      const badge = `${this.cropRect.width} × ${this.cropRect.height} px`;
-      ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
-      const tw = ctx.measureText(badge).width + 16;
+      const badge = isExpand
+        ? `✦ EXPAND · ${this.cropRect.width} × ${this.cropRect.height} px`
+        : `${this.cropRect.width} × ${this.cropRect.height} px`;
+      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(badge).width + 18;
       const bx = cx;
       const by = Math.max(6, cy - 28);
-      ctx.fillStyle = "rgba(20, 21, 23, 0.92)";
+      ctx.fillStyle = isExpand ? "rgba(76, 29, 149, 0.92)" : "rgba(20, 21, 23, 0.92)";
       ctx.beginPath();
       ctx.roundRect(bx, by, tw, 22, 6);
       ctx.fill();
-      ctx.strokeStyle = "rgba(241, 243, 245, 0.16)";
+      ctx.strokeStyle = isExpand ? "rgba(196, 181, 253, 0.65)" : "rgba(241, 243, 245, 0.16)";
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = "#F1F3F5";
-      ctx.fillText(badge, bx + 8, by + 15);
+      ctx.fillStyle = "#F8FAFC";
+      ctx.fillText(badge, bx + 9, by + 15);
       ctx.restore();
     }
 

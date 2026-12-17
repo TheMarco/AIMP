@@ -25,7 +25,12 @@ function loadTsArray(fileName, exportName) {
 
 const part1 = loadTsArray("manualChapters1.ts", "MANUAL_CHAPTERS_PART_1");
 const part2 = loadTsArray("manualChapters2.ts", "MANUAL_CHAPTERS_PART_2");
-const chapters = [...part1, ...part2];
+const part3 = loadTsArray("manualChapters3.ts", "MANUAL_CHAPTERS_PART_3");
+const chapters = [...part1, ...part2.slice(0, -1), ...part3, part2[part2.length - 1]];
+const screenshotCount = chapters.reduce(
+  (sum, ch) => sum + ch.sections.filter((s) => Boolean(s.figure)).length,
+  0
+);
 const indexRaw = fs.readFileSync(path.join(DATA_DIR, "manualIndex.ts"), "utf8");
 const idxStart = indexRaw.indexOf("export const MANUAL_INDEX");
 let idxSrc = indexRaw
@@ -45,7 +50,7 @@ md.push("# AIMP — The Complete Manual (v1.0.0)");
 md.push("");
 md.push("**AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
-md.push(`> **${chapters.length} Chapters · 18 Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**  `);
+md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**  `);
 md.push("> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside AIMP.");
 md.push("");
 md.push("## Table of Contents");
@@ -56,7 +61,7 @@ for (const ch of chapters) {
     md.push(`   - [${sec.title}](#${sec.id})${sec.shortcut ? ` (\`${sec.shortcut}\`)` : ""}`);
   }
 }
-md.push(`15. **[A–Z Master Index (${indexEntries.length} Entries)](#a-z-master-index)**`);
+md.push(`${chapters.length + 1}. **[A–Z Master Index (${indexEntries.length} Entries)](#a-z-master-index)**`);
 md.push("");
 md.push("---");
 md.push("");
@@ -354,7 +359,7 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>AIMP Complete Manual</h1>
-    <small>v1.0.0 · ${chapters.length} Chapters · 18 Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>v1.0.0 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>

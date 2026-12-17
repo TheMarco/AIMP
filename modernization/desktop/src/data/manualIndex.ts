@@ -1,10 +1,14 @@
 import { MANUAL_CHAPTERS_PART_1 } from "./manualChapters1";
 import { MANUAL_CHAPTERS_PART_2 } from "./manualChapters2";
+import { MANUAL_CHAPTERS_PART_3 } from "./manualChapters3";
 import { ManualChapter, ManualIndexEntry } from "./manualTypes";
 
+// Chapters 1-7, 8-13, 14-17, followed by capstone Chapter 18 (Reference)
 export const MANUAL_CHAPTERS: ManualChapter[] = [
   ...MANUAL_CHAPTERS_PART_1,
-  ...MANUAL_CHAPTERS_PART_2,
+  ...MANUAL_CHAPTERS_PART_2.slice(0, -1),
+  ...MANUAL_CHAPTERS_PART_3,
+  MANUAL_CHAPTERS_PART_2[MANUAL_CHAPTERS_PART_2.length - 1],
 ];
 
 export const MANUAL_INDEX: ManualIndexEntry[] = [
@@ -166,4 +170,40 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Wrap-Around 3×3 Tiling", chapterId: "interface-and-workspaces", sectionId: "canvas-navigation-and-view-modes", description: "Seamless texture painting across repeating tile edges" },
   { term: "XCF Native Compatibility", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌘S", description: "Full bi-directional project compatibility with GNU GIMP 3.2.8" },
   { term: "Zero-GTK Architecture Verification", chapterId: "welcome-and-architecture", sectionId: "about-aimp-origin", description: "Verified zero libgtk/libgdk linkage in gimp-next-worker" },
+  { term: "3D WebGL2 Relighting Rig", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "realtime-3d-relighting-rig", description: "Drag 3 colored 3D lights over live normal-mapped 2D photos at 60fps" },
+  { term: "Aerochrome Infrared Film FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Infrared false-color crimson foliage & deep cobalt sky look" },
+  { term: "AI Style Prompt Lock (Brand Kit)", chapterId: "vector-mockups-and-brand-kits", sectionId: "brand-kit-and-ai-style-lock", description: "Auto-inject brand guidelines into Generative Fill and Vision Copilot" },
+  { term: "Anamorphic Cinema Lens Flare", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Horizontal optical highlight streak flare in Pro Creative FX Suite" },
+  { term: "Animation & Motion Timeline (GIF89a)", chapterId: "animation-photo-merge-and-tether", sectionId: "animation-and-motion-timeline", description: "Keyframe motion curves, onion skinning, and pure-Rust looping GIF89a" },
+  { term: "AppImage / .deb / .msi / .dmg CI Releases", chapterId: "plugins-creative-fx-and-ci", sectionId: "cross-platform-ci-and-homebrew", description: "Automated cross-platform GitHub Actions release matrix" },
+  { term: "Auto Panorama Stitch", chapterId: "animation-photo-merge-and-tether", sectionId: "photo-merge-hdr-focus-panorama", description: "Overlap-aligned multi-photo horizontal panorama blending" },
+  { term: "Auto-Polish Autonomous Agent Loop", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "autonomous-auto-polish-loop", description: "Iterative Plan → Execute → Diff → Vision-LLM Self-Critique loop" },
+  { term: "Bayer 4×4 Pixel-Art Ditherer", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Ordered retro palette quantization & pixel-art dithering" },
+  { term: "Bézier Vector Boolean Pathfinder", chapterId: "vector-mockups-and-brand-kits", sectionId: "bezier-vector-pathfinder-svg", description: "Union, Subtract, Intersect, Exclude vector shapes + true SVG export" },
+  { term: "Blueprint Technical Schematic FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Edge-detected cyanotype architectural blueprint grid filter" },
+  { term: "Brand Kit & Design Tokens Drawer", chapterId: "vector-mockups-and-brand-kits", sectionId: "brand-kit-and-ai-style-lock", description: "Multi-brand swatches, fonts, and AI Style Lock management" },
+  { term: "Chromatic Aberration FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Radial optical RGB channel lens fringing" },
+  { term: "Clipboard New Document", chapterId: "animation-photo-merge-and-tether", sectionId: "clipboard-new-doc-and-tether", shortcut: "⌥⌘V", description: "Instantly create an auto-sized document from system clipboard" },
+  { term: "Crop Tool Generative Expand (Outpainting)", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "crop-generative-expand", shortcut: "C", description: "Drag crop handles outside canvas to outpaint offline or with MCP AI" },
+  { term: "CRT Phosphor Tube & Scanlines FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Barrel curvature, RGB phosphor triads, and retro scanlines" },
+  { term: "Custom Plugin Sandbox (.aimp-plugin.json)", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Write, live-preview, and save custom JS pixel-kernel plugins" },
+  { term: "Focus Stacking (Macro Photo Merge)", chapterId: "animation-photo-merge-and-tether", sectionId: "photo-merge-hdr-focus-panorama", description: "Laplacian sharpness energy fusion across macro depth slices" },
+  { term: "GIF89a Pure-Rust Animated Export", chapterId: "animation-photo-merge-and-tether", sectionId: "animation-and-motion-timeline", description: "Zero-dependency LZW looping animated GIF encoder on all OSes" },
+  { term: "HDR Exposure Bracket Merge (32-Bit)", chapterId: "animation-photo-merge-and-tether", sectionId: "photo-merge-hdr-focus-panorama", description: "Mertens multi-exposure fusion opened directly as 32-bit Float HDR" },
+  { term: "Homebrew Cask (brew install --cask aimp)", chapterId: "plugins-creative-fx-and-ci", sectionId: "cross-platform-ci-and-homebrew", description: "macOS Homebrew Cask packaging recipe" },
+  { term: "Isometric 3D Extrude FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Stepped isometric depth shadow extrusion for icons and typography" },
+  { term: "Kaleidoscope Optical Prism FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Multi-segment mirrored optical kaleidoscopic reflection" },
+  { term: "Ken Burns & Parallax Motion Presets", chapterId: "animation-photo-merge-and-tether", sectionId: "animation-and-motion-timeline", description: "Smooth ease-in-out looping motion curves for static artwork" },
+  { term: "Live Watch Folder (Tethered Camera)", chapterId: "animation-photo-merge-and-tether", sectionId: "clipboard-new-doc-and-tether", description: "Auto-import newly arriving DSLR, Continuity Camera, or AI outputs" },
+  { term: "Node-Graph Compositor (.aimp-graph.json)", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "visual-node-graph-compositor", description: "Visual DAG editor wiring GEGL filters and Local AI nodes" },
+  { term: "Normal Map Estimation & Inspection", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "realtime-3d-relighting-rig", description: "Multi-scale surface relief normal map generated from 2D photos" },
+  { term: "Onion Skinning (Frame Animation)", chapterId: "animation-photo-merge-and-tether", sectionId: "animation-and-motion-timeline", description: "Ghost previous and next layers while previewing cel animations" },
+  { term: "Outpainting (Offline Rust / MCP AI)", chapterId: "next-gen-ai-and-3d-gpu", sectionId: "crop-generative-expand", shortcut: "C", description: "Seamlessly extend images beyond original borders from Crop Tool" },
+  { term: "Photo Merge Studio", chapterId: "animation-photo-merge-and-tether", sectionId: "photo-merge-hdr-focus-panorama", description: "Unified HDR Bracket Fusion, Macro Focus Stack & Panorama Stitch" },
+  { term: "Pro Creative FX Suite (10 Effects)", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "10 built-in optical, retro, 3D, and artistic creative effects" },
+  { term: "Smart Mockup (Perspective & Cylinder)", chapterId: "vector-mockups-and-brand-kits", sectionId: "live-smart-object-mockups", description: "4-corner perspective and bottle-wrap mockups with specular sheen" },
+  { term: "SVG True Vector Export", chapterId: "vector-mockups-and-brand-kits", sectionId: "bezier-vector-pathfinder-svg", description: "Download clean standalone .svg vector paths from Boolean Pathfinder" },
+  { term: "Tethered Camera Watch Folder", chapterId: "animation-photo-merge-and-tether", sectionId: "clipboard-new-doc-and-tether", description: "1.5-second live folder watcher streaming shots onto canvas" },
+  { term: "VHS / Analog Glitch FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Tracking tear bands, chroma bleed, and analog tape grain" },
+  { term: "Watercolor Pigment Paper FX", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Quantized painterly washes over procedural watercolor grain" },
 ];

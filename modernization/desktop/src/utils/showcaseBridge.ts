@@ -573,7 +573,7 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
           defaultSaveDir: "/Users/marco/Studio",
         };
       }
-      if (cmd === "recovery_list" || cmd === "recipes_list" || cmd === "assist_list_jobs" || cmd === "mcp_list_jobs") {
+      if (cmd === "recovery_list" || cmd === "recipes_list" || cmd === "assist_list_jobs" || cmd === "mcp_list_jobs" || cmd === "plugins_list") {
         return [];
       }
       if (cmd === "assist_get_config") {

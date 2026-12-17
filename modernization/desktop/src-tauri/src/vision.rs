@@ -1224,9 +1224,232 @@ pub fn fallback_depth_map_rgba(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Pure-Rust Mertens HDR Exposure Fusion: fuses bracketed dark/mid/bright photos cleanly.
+pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    if frames.is_empty() || w == 0 || h == 0 {
+        return Err("HDR exposure merge requires at least 1 frame".into());
+    }
+    let n = w * h;
+    for (idx, fr) in frames.iter().enumerate() {
+        if fr.len() < n * 4 {
+            return Err(format!("Frame {} dimensions do not match base {}x{}", idx, w, h));
+        }
+    }
+    let mut r_acc = vec![0.0f32; n];
+    let mut g_acc = vec![0.0f32; n];
+    let mut b_acc = vec![0.0f32; n];
+    let mut w_acc = vec![0.0f32; n];
+
+    for fr in frames {
+        let mut lum = vec![0.0f32; n];
+        for i in 0..n {
+            let o = i * 4;
+            lum[i] = (0.299 * fr[o] as f32 + 0.587 * fr[o + 1] as f32 + 0.114 * fr[o + 2] as f32) / 255.0;
+        }
+        let mut wt = vec![0.0f32; n];
+        for y in 0..h {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(h - 1);
+            for x in 0..w {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let i = y * w + x;
+                let o = i * 4;
+                let r = fr[o] as f32 / 255.0;
+                let g = fr[o + 1] as f32 / 255.0;
+                let b = fr[o + 2] as f32 / 255.0;
+                let lap = (4.0 * lum[i] - lum[ym * w + x] - lum[yp * w + x] - lum[y * w + xm] - lum[y * w + xp]).abs();
+                let mean = (r + g + b) / 3.0;
+                let sat = (((r - mean).powi(2) + (g - mean).powi(2) + (b - mean).powi(2)) / 3.0).sqrt();
+                let er = (-((r - 0.5).powi(2)) / (2.0 * 0.22 * 0.22)).exp();
+                let eg = (-((g - 0.5).powi(2)) / (2.0 * 0.22 * 0.22)).exp();
+                let eb = (-((b - 0.5).powi(2)) / (2.0 * 0.22 * 0.22)).exp();
+                let well_exp = er * eg * eb;
+                wt[i] = (lap + 0.08) * (sat + 0.12) * (well_exp + 0.02);
+            }
+        }
+        let smooth_wt = blur_f32_separable(&wt, w, h, 2);
+        for i in 0..n {
+            let ww = smooth_wt[i].max(1e-5);
+            let o = i * 4;
+            r_acc[i] += fr[o] as f32 * ww;
+            g_acc[i] += fr[o + 1] as f32 * ww;
+            b_acc[i] += fr[o + 2] as f32 * ww;
+            w_acc[i] += ww;
+        }
+    }
+
+    let mut out = vec![255u8; n * 4];
+    for i in 0..n {
+        let inv = 1.0 / w_acc[i].max(1e-5);
+        let o = i * 4;
+        out[o] = (r_acc[i] * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 1] = (g_acc[i] * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 2] = (b_acc[i] * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 3] = 255;
+    }
+    Ok(out)
+}
+
+/// Pure-Rust Macro Focus Stacking: selects sharpest in-focus pixels via smoothed Laplacian energy.
+pub fn photo_merge_focus_stack_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    if frames.is_empty() || w == 0 || h == 0 {
+        return Err("Focus stack requires at least 1 frame".into());
+    }
+    let n = w * h;
+    let mut energies: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
+    for fr in frames {
+        if fr.len() < n * 4 {
+            return Err("Focus stack frame size mismatch".into());
+        }
+        let mut lum = vec![0.0f32; n];
+        for i in 0..n {
+            let o = i * 4;
+            lum[i] = 0.299 * fr[o] as f32 + 0.587 * fr[o + 1] as f32 + 0.114 * fr[o + 2] as f32;
+        }
+        let mut e = vec![0.0f32; n];
+        for y in 1..h.saturating_sub(1) {
+            for x in 1..w.saturating_sub(1) {
+                let i = y * w + x;
+                let lap = (4.0 * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - w] - lum[i + w]).abs();
+                e[i] = lap * lap;
+            }
+        }
+        energies.push(blur_f32_separable(&e, w, h, 3));
+    }
+
+    let mut out = vec![255u8; n * 4];
+    for i in 0..n {
+        let mut best_e = 0.0f32;
+        for e in &energies {
+            if e[i] > best_e {
+                best_e = e[i];
+            }
+        }
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut wsum = 0.0f32;
+        for (fi, fr) in frames.iter().enumerate() {
+            let rel = if best_e > 1e-4 { (energies[fi][i] / best_e).powi(4) } else { 1.0 };
+            let o = i * 4;
+            r += fr[o] as f32 * rel;
+            g += fr[o + 1] as f32 * rel;
+            b += fr[o + 2] as f32 * rel;
+            wsum += rel;
+        }
+        let inv = 1.0 / wsum.max(1e-5);
+        let o = i * 4;
+        out[o] = (r * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 1] = (g * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 2] = (b * inv).round().clamp(0.0, 255.0) as u8;
+        out[o + 3] = 255;
+    }
+    Ok(out)
+}
+
+/// Pure-Rust Auto Panorama Stitch: finds best horizontal overlap via strip SSD + cosine seam feathering.
+pub fn photo_merge_panorama_stitch_rgba(
+    frames: &[(usize, usize, Vec<u8>)],
+) -> Result<(usize, usize, Vec<u8>), String> {
+    if frames.is_empty() {
+        return Err("Panorama stitch requires at least 1 image".into());
+    }
+    let (mut cur_w, cur_h, mut cur_buf) = frames[0].clone();
+    for (nw, nh, nbuf) in &frames[1..] {
+        let h = cur_h.min(*nh);
+        if h == 0 || *nw == 0 {
+            continue;
+        }
+        let min_ov = (*nw / 10).max(8).min(cur_w.min(*nw) / 2);
+        let max_ov = (*nw * 45 / 100).max(min_ov + 1).min(cur_w.min(*nw));
+        let step_ov = ((max_ov - min_ov) / 36).max(1);
+        let y_step = (h / 48).max(1);
+        let mut best_ov = min_ov;
+        let mut best_err = f64::MAX;
+
+        let mut ov = min_ov;
+        while ov < max_ov {
+            let x_step = (ov / 24).max(1);
+            let mut err = 0.0f64;
+            let mut cnt = 0.0f64;
+            let mut y = 0usize;
+            while y < h {
+                let mut ox = 0usize;
+                while ox < ov {
+                    let li = (y * cur_w + (cur_w - ov + ox)) * 4;
+                    let ri = (y * *nw + ox) * 4;
+                    let dr = cur_buf[li] as f64 - nbuf[ri] as f64;
+                    let dg = cur_buf[li + 1] as f64 - nbuf[ri + 1] as f64;
+                    let db = cur_buf[li + 2] as f64 - nbuf[ri + 2] as f64;
+                    err += dr * dr + dg * dg + db * db;
+                    cnt += 1.0;
+                    ox += x_step;
+                }
+                y += y_step;
+            }
+            let mean_err = err / cnt.max(1.0);
+            if mean_err < best_err {
+                best_err = mean_err;
+                best_ov = ov;
+            }
+            ov += step_ov;
+        }
+
+        let out_w = cur_w + *nw - best_ov;
+        let mut merged = vec![255u8; out_w * h * 4];
+        let x_right_start = cur_w - best_ov;
+        for y in 0..h {
+            for x in 0..out_w {
+                let di = (y * out_w + x) * 4;
+                if x < x_right_start {
+                    let li = (y * cur_w + x) * 4;
+                    merged[di..di + 4].copy_from_slice(&cur_buf[li..li + 4]);
+                } else if x >= cur_w {
+                    let ri = (y * *nw + (x - x_right_start)) * 4;
+                    merged[di..di + 4].copy_from_slice(&nbuf[ri..ri + 4]);
+                } else {
+                    let t = (x - x_right_start) as f32 / best_ov.max(1) as f32;
+                    let alpha = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                    let li = (y * cur_w + x) * 4;
+                    let ri = (y * *nw + (x - x_right_start)) * 4;
+                    for c in 0..3 {
+                        let v = cur_buf[li + c] as f32 * (1.0 - alpha) + nbuf[ri + c] as f32 * alpha;
+                        merged[di + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    merged[di + 3] = 255;
+                }
+            }
+        }
+        cur_w = out_w;
+        cur_buf = merged;
+    }
+    Ok((cur_w, cur_h, cur_buf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_merge_hdr_focus_and_panorama_work_offline() {
+        let w = 24usize;
+        let h = 16usize;
+        let dark = vec![20u8, 30, 40, 255].repeat(w * h);
+        let mid = vec![128u8, 132, 136, 255].repeat(w * h);
+        let bright = vec![245u8, 240, 235, 255].repeat(w * h);
+        let hdr = photo_merge_hdr_exposure_rgba(&[dark, mid.clone(), bright], w, h).expect("hdr");
+        assert_eq!(hdr.len(), w * h * 4);
+        assert!(hdr[0] > 90 && hdr[0] < 175, "fused exposure should favor well-exposed midtone, got {}", hdr[0]);
+
+        let focus = photo_merge_focus_stack_rgba(&[mid.clone(), mid.clone()], w, h).expect("focus");
+        assert_eq!(focus.len(), w * h * 4);
+
+        let (pw, ph, pano) = photo_merge_panorama_stitch_rgba(&[(w, h, mid.clone()), (w, h, mid)]).expect("pano");
+        assert!(pw > w && pw < w * 2);
+        assert_eq!(ph, h);
+        assert_eq!(pano.len(), pw * ph * 4);
+    }
 
     #[test]
     fn reinhard_match_color_shifts_palette_toward_reference() {
