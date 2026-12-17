@@ -96,28 +96,45 @@
 
   const OS_INSTALLS = {
     macos: {
-      note: 'Includes signed <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> plus native Apple Vision &amp; Metal acceleration (<code>aimp-macos-helper</code>).',
-      label: 'Terminal · Homebrew Cask / DMG',
-      code: `# Install via Homebrew Cask or grab AIMP-1.0.0-macos-arm64.dmg from Releases
+      note: 'Signed with Developer ID, <strong>Apple-notarized &amp; stapled</strong> <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> (standalone — zero Homebrew required) with native Apple Vision &amp; Metal acceleration.',
+      label: 'macOS · Signed & Notarized DMG / Homebrew',
+      primaryText: 'Download macOS .dmg',
+      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP-1.0.0-macos-arm64.dmg',
+      secondaryText: 'All v1.0.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/tag/v1.0.0',
+      code: `# Download AIMP-1.0.0-macos-arm64.dmg or install via Homebrew Cask
 git clone https://github.com/TheMarco/AIMP.git
 brew install --cask AIMP/modernization/packaging/homebrew/aimp.rb`,
     },
     linux: {
-      note: 'Native AppImage &amp; Debian <code>.deb</code> bundles built via GitHub Releases with zero GTK in the worker and pure-Rust offline PatchMatch / CMYK / AI fallbacks.',
+      note: 'Standalone x86_64 <code>.AppImage</code> and Debian/Ubuntu <code>.deb</code> bundles with zero-GTK worker, portable GEGL/Babl plugins, and pure-Rust local AI fallbacks.',
       label: 'Shell · Linux AppImage / DEB',
-      code: `# Download AIMP AppImage or .deb from GitHub Releases
-chmod +x AIMP-1.0.0-x86_64.AppImage
-./AIMP-1.0.0-x86_64.AppImage`,
+      primaryText: 'Download Linux .AppImage',
+      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_amd64.AppImage',
+      secondaryText: 'Download .deb Package',
+      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_amd64.deb',
+      code: `# Run portable AppImage or install .deb on Ubuntu / Debian
+chmod +x AIMP_1.0.0_amd64.AppImage && ./AIMP_1.0.0_amd64.AppImage
+# Or: sudo apt install ./AIMP_1.0.0_amd64.deb`,
     },
     windows: {
-      note: 'Native Tauri 2 MSI / NSIS installer with full WebGL2, 32-bit HDR, pure-Rust CMYK TIFF export, PatchMatch Fill, and two-way MCP support.',
-      label: 'PowerShell · Windows Installer',
-      code: `# Download AIMP-1.0.0-x64-setup.exe or .msi from GitHub Releases
-start https://github.com/TheMarco/AIMP/releases/latest`,
+      note: 'Standalone Windows x64 NSIS (<code>.exe</code>) and MSI (<code>.msi</code>) installers bundling zero-GTK <code>gimp-next-worker.exe</code>, GEGL/Babl plugins, WebGL2 HDR, CMYK export, and two-way MCP.',
+      label: 'Windows · NSIS .exe / MSI Installer',
+      primaryText: 'Download Windows .exe',
+      primaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64-setup.exe',
+      secondaryText: 'Download .msi Installer',
+      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64_en-US.msi',
+      code: `# Download & run AIMP_1.0.0_x64-setup.exe (or AIMP_1.0.0_x64_en-US.msi)
+curl -LO https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP_1.0.0_x64-setup.exe
+.\\AIMP_1.0.0_x64-setup.exe`,
     },
     source: {
       note: 'Upstream GNU GIMP 3.2.8 C/H files stay untouched. Build the zero-GTK C worker, run 48 Rust + 12 Meson tests, and bundle the desktop app locally.',
       label: 'Shell · Build & Package from Source',
+      primaryText: 'Browse Source on GitHub',
+      primaryHref: 'https://github.com/TheMarco/AIMP',
+      secondaryText: 'All v1.0.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/AIMP/releases/tag/v1.0.0',
       code: `git clone https://github.com/TheMarco/AIMP.git && cd AIMP
 ninja -C _build-ref modernization/adapter/gimp-next-worker
 (cd modernization/desktop/src-tauri && cargo test)
@@ -241,6 +258,8 @@ bash modernization/packaging/build_macos_release.sh _build-ref`,
   const installNote = document.getElementById('installNote');
   const installLabel = document.getElementById('installLabel');
   const installCode = document.getElementById('installCode');
+  const installPrimaryBtn = document.getElementById('installPrimaryBtn');
+  const installSecondaryBtn = document.getElementById('installSecondaryBtn');
 
   osTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -251,6 +270,14 @@ bash modernization/packaging/build_macos_release.sh _build-ref`,
       installNote.innerHTML = data.note;
       installLabel.textContent = data.label;
       installCode.querySelector('code').textContent = data.code;
+      if (installPrimaryBtn && data.primaryHref) {
+        installPrimaryBtn.textContent = data.primaryText;
+        installPrimaryBtn.href = data.primaryHref;
+      }
+      if (installSecondaryBtn && data.secondaryHref) {
+        installSecondaryBtn.textContent = data.secondaryText;
+        installSecondaryBtn.href = data.secondaryHref;
+      }
     });
   });
 

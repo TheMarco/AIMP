@@ -696,23 +696,23 @@
               </div>
 
               <p class="install-note" id="installNote">
-                Includes signed <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> plus native Apple Vision &amp; Metal acceleration (<code>aimp-macos-helper</code>).
+                Signed with Developer ID, <strong>Apple-notarized &amp; stapled</strong> <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> (standalone — zero Homebrew required) with native Apple Vision &amp; Metal acceleration.
               </p>
 
               <div class="install-cmd">
                 <div class="code-panel-bar">
-                  <span id="installLabel">Terminal · Homebrew Cask / DMG</span>
+                  <span id="installLabel">macOS · Signed &amp; Notarized DMG / Homebrew</span>
                   <button class="copy-btn" type="button" data-copy-target="installCode">Copy</button>
                 </div>
-                <pre id="installCode"><code># Install via local Homebrew Cask or download AIMP-1.0.0-macos-arm64.dmg
+                <pre id="installCode"><code># Download AIMP-1.0.0-macos-arm64.dmg or install via Homebrew Cask
 git clone https://github.com/TheMarco/AIMP.git
 brew install --cask AIMP/modernization/packaging/homebrew/aimp.rb</code></pre>
               </div>
             </div>
 
             <div class="install-actions">
-              <a class="btn btn-primary" href="https://github.com/TheMarco/AIMP/releases" target="_blank" rel="noopener noreferrer">Download Latest Release</a>
-              <a class="btn btn-secondary" href="https://github.com/TheMarco/AIMP" target="_blank" rel="noopener noreferrer">Browse Source on GitHub</a>
+              <a class="btn btn-primary" id="installPrimaryBtn" href="https://github.com/TheMarco/AIMP/releases/download/v1.0.0/AIMP-1.0.0-macos-arm64.dmg" target="_blank" rel="noopener noreferrer">Download macOS .dmg</a>
+              <a class="btn btn-secondary" id="installSecondaryBtn" href="https://github.com/TheMarco/AIMP/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">All v1.0.0 Binaries</a>
             </div>
           </div>
 
