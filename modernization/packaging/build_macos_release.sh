@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 AIMP 1.0.0 release bundle
+# Packages a self-contained, verified macOS arm64 AIMP 1.0.1 release bundle
 # (AI Image Manipulation Program — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.0.0"
+VERSION="1.0.1"
 ARCH="$(uname -m)"
 DIST_NAME="AIMP-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
@@ -277,6 +277,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
       <key>CFBundleTypeExtensions</key>
       <array>
         <string>psd</string>
+        <string>psb</string>
       </array>
     </dict>
     <dict>

@@ -1,4 +1,4 @@
-# AIMP — The Complete Manual (v1.0.0)
+# AIMP — The Complete Manual (v1.0.1)
 
 **AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -708,7 +708,7 @@ Explore color directions visually with Filter → A/B Visual Variant Contact She
 
 AIMP preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image.
 
-The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports every modern web, photography, cinema, and print press format: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD (preserving layers, positions, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.
+The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports every modern web, photography, cinema, and print press format: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD & Large Document .PSB (8-bit and 16-bit Lr16, preserving layers, nested groups, layer masks, clipping masks, Unicode names, DPI, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.
 
 ![AIMP Export Image dialog showing format options, quality slider, bit depth, and live size readout.](images/15-export-studio.jpg)
 *Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer PSD, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.*
@@ -716,7 +716,7 @@ The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports e
 | Format | Channels / Depth | Notes |
 | --- | --- | --- |
 | AIMP / GIMP Project (.xcf) | Full lossless layers + live GEGL | 100% compatible with upstream GNU GIMP 3.2.8 |
-| Photoshop (.psd) | Multi-layer RGBA | Exports discrete named layers, opacity, offsets & modes |
+| Photoshop (.psd / .psb) | Multi-layer 8/16-bit RGBA (Lr16) | Read & write discrete layers, nested groups, masks, clipping, Unicode names & 64-bit PSB (>30,000px) |
 | CMYK Press TIFF (.tif) | 4-Channel CMYK (8-bit) | ColorSync ICC on macOS; pure-Rust CMYK TIFF on Linux/Windows |
 | CMYK Press JPEG (.jpg) | 4-Channel CMYK | Ready for magazine & commercial offset workflows |
 | 32-bit HDR TIFF / .HDR | 32-bit Float Linear | Preserves unclamped HDR lighting for VFX & 3D IBL |
@@ -962,7 +962,7 @@ macOS users can also install via the bundled Homebrew Cask definition (`moderniz
 **Trigger a Full Cross-Platform Release & Install via Homebrew**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.0.0 && git push origin v1.0.0
+git tag v1.0.1 && git push origin v1.0.1
 
 # Install on macOS via Homebrew Cask
 brew install --cask ./modernization/packaging/homebrew/aimp.rb

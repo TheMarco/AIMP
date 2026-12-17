@@ -55,7 +55,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **WebGL2 HDR Viewport EV Scrubber (`-4.0 EV` to `+4.0 EV`)** + **Real-Time GPU CMYK Out-of-Gamut Neon Warning**.
 - **Camera RAW & Develop Studio**: 8-Channel HSL Color Mixer, Dehaze, Clarity, Split Toning, Gradient Map, and HDR Tone Mapping (ACES Filmic, Reinhard, Drago).
 - **Channels, CMYK Prepress & Photoshop Blend-If Studio**: Inspect R/G/B/A & C/M/Y/K ink plates, live **Total Area Coverage (TAC %)** ink-limit heatmap, and split-handle luminosity Blend-If sliders.
-- **Pro Exports**: Native `.xcf`, multi-layer `.psd` import & export, genuine 4-channel **CMYK TIFF** (ColorSync on macOS + pure-Rust CMYK TIFF writer on Linux/Windows) & **CMYK JPEG**, **32-bit Float HDR TIFF**, **Radiance `.hdr`**, HEIC, WebP, PNG, JPEG, and PDF.
+- **Pro Exports**: Native `.xcf`, multi-layer 8/16-bit `.psd` (`8BIMLr16`) & `.psb` (64-bit Large Document) import & export with nested groups, masks, and clipping masks, genuine 4-channel **CMYK TIFF** (ColorSync on macOS + pure-Rust CMYK TIFF writer on Linux/Windows) & **CMYK JPEG**, **32-bit Float HDR TIFF**, **Radiance `.hdr`**, HEIC, WebP, PNG, JPEG, and PDF.
 
 ### 4. Creative, Painting & Procedural Tools
 - **WebGL2 Liquify Persona (`⇧⌘X`)** and **Perspective / Bézier Mesh Warp**.
@@ -130,7 +130,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`AIMP-1.0.0-macos-arm64.dmg`, `AIMP-1.0.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`AIMP-1.0.1-macos-arm64.dmg`, `AIMP-1.0.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 ---
 

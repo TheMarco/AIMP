@@ -46,7 +46,7 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 // 1. Emit GitHub-native Markdown Manual (docs/manual/MANUAL.md)
 // ---------------------------------------------------------------------------
 const md = [];
-md.push("# AIMP — The Complete Manual (v1.0.0)");
+md.push("# AIMP — The Complete Manual (v1.0.1)");
 md.push("");
 md.push("**AI Image Manipulation Program** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
@@ -155,7 +155,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AIMP Complete Manual — AI Image Manipulation Program v1.0.0</title>
+<title>AIMP Complete Manual — AI Image Manipulation Program v1.0.1</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -359,7 +359,7 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>AIMP Complete Manual</h1>
-    <small>v1.0.0 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>v1.0.1 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>

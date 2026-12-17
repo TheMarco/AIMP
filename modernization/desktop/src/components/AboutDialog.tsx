@@ -105,7 +105,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               <h2 id="about-aimp-title" className="about-title">
                 AIMP
               </h2>
-              <span className="about-ver-pill tabular">v1.0.0</span>
+              <span className="about-ver-pill tabular">v1.0.1</span>
               <span className="about-gpl-pill">GPL-3.0-or-later</span>
             </div>
             <p className="about-fullname">AI Image Manipulation Program</p>

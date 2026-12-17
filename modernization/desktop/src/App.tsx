@@ -10626,7 +10626,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About AIMP — AI Image Manipulation Program (v1.0.0 · GPL-3.0-or-later)"
+                  title="About AIMP — AI Image Manipulation Program (v1.0.1 · GPL-3.0-or-later)"
                   aria-label="About AIMP"
                   onClick={() => setAboutOpen(true)}
                 >

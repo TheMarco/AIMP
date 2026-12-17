@@ -1,4 +1,4 @@
-# AIMP 1.0.0 — AI Image Manipulation Program
+# AIMP 1.0.1 — AI Image Manipulation Program
 ## Third-Party Notices, GNU GPLv3 Licensing & Bill of Materials
 
 ## License — GNU General Public License v3.0 or later (`GPL-3.0-or-later`)

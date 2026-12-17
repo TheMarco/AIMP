@@ -4368,7 +4368,7 @@ fn handle_aimp_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "aimp-mcp",
-                "version": "1.0.0",
+                "version": "1.0.1",
                 "activeDocument": st.active_document,
                 "skillCount": st.skill_count
             })
@@ -4407,7 +4407,7 @@ fn handle_aimp_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "aimp-local-mcp", "version": "1.0.0" },
+                "serverInfo": { "name": "aimp-local-mcp", "version": "1.0.1" },
                 "capabilities": { "tools": { "listChanged": true } }
             }
         }),
@@ -4737,7 +4737,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.aimp.c2pa-provenance/v1",
-        "generator": "AIMP 1.0.0 (GNU GIMP 3.2.8 Engine)",
+        "generator": "AIMP 1.0.1 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {

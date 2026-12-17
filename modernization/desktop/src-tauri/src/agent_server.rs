@@ -789,7 +789,7 @@ mod tests {
             let id = req.get("id").cloned().unwrap_or(json!(1));
             let m = req.get("method").and_then(Value::as_str).unwrap_or("");
             let res = match m {
-                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"aimp-mcp","version":"1.0.0"},"capabilities":{"tools":{}}}}),
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"aimp-mcp","version":"1.0.1"},"capabilities":{"tools":{}}}}),
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools": build_mcp_tools_list(&[])}}),
                 _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"not found"}}),
             };
