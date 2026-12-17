@@ -15,9 +15,9 @@ use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
 use mcp::{
-    base64_encode, connect_and_list_tools, delete_mcp_server, load_mcp_servers,
-    parse_mcp_servers_json, query_mcp_tool, upload_scenario_asset, upsert_mcp_server,
-    McpCapturedRegion, McpConnectResult, McpManager, McpRunJob, McpServerConfig,
+    base64_encode, connect_and_list_tools, convert_white_mask_to_alpha_png, delete_mcp_server,
+    load_mcp_servers, parse_mcp_servers_json, query_mcp_tool, upload_scenario_asset,
+    upsert_mcp_server, McpCapturedRegion, McpConnectResult, McpManager, McpRunJob, McpServerConfig,
 };
 use mcp_auth::{
     import_local_mcp_servers, open_external_url as open_url_in_browser, parse_quick_connect_input,
@@ -540,7 +540,7 @@ fn mcp_run_tool(
                             .map_err(|e| format!("Failed to read bound image: {e}"))?;
                         Value::String(base64_encode(&bytes))
                     }
-                    "scenario-asset" | "scenario-asset-array" => {
+                    "scenario-asset" | "scenario-asset-array" | "scenario-alpha-mask" => {
                         let team_id = args_obj
                             .get("team_id")
                             .and_then(Value::as_str)
@@ -549,10 +549,17 @@ fn mcp_run_tool(
                             .get("project_id")
                             .and_then(Value::as_str)
                             .map(|s| s.to_string());
+                        let upload_src = if binding.format == "scenario-alpha-mask" {
+                            let alpha_dst = stage_dir.join("selection_alpha_mask.png");
+                            convert_white_mask_to_alpha_png(&png_path, &alpha_dst)?;
+                            alpha_dst
+                        } else {
+                            png_path.clone()
+                        };
                         let asset_id = upload_scenario_asset(
                             &dir,
                             &server,
-                            &png_path,
+                            &upload_src,
                             team_id.as_deref(),
                             project_id.as_deref(),
                         )?;

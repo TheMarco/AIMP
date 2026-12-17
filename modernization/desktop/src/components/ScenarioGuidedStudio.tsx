@@ -55,6 +55,7 @@ interface ModelParamSpec {
   isArray: boolean;
   isImage: boolean;
   isMask: boolean;
+  maskNeedsAlpha?: boolean;
   isPrompt: boolean;
   enumValues?: string[];
   minimum?: number;
@@ -167,15 +168,27 @@ function parseModelSchemaParams(raw: Record<string, unknown>): ModelParamSpec[] 
 
   return items.map(({ name, def, req }) => {
     const rawType = String(def.type ?? "string").toLowerCase();
+    const kind = String(def.kind ?? "").toLowerCase();
     const desc = pickStr(def, "description", "help");
     const lower = `${name} ${rawType} ${desc}`.toLowerCase();
     const keyLower = name.toLowerCase();
     const isArray = Boolean(def.array) || rawType.includes("array");
+    const isNonImageMedia =
+      kind === "video" || kind === "audio" || kind === "3d" || keyLower.includes("video") || keyLower.includes("audio");
     const isMask =
-      keyLower.includes("mask") || lower.includes("inpaint mask");
+      !isNonImageMedia &&
+      (keyLower.includes("mask") || lower.includes("inpaint mask"));
+    const maskNeedsAlpha =
+      isMask &&
+      (String(def.background_behavior ?? "").toLowerCase() === "transparent" ||
+        lower.includes("alpha channel") ||
+        lower.includes("transparent pixels are edited"));
     const isImage =
       !isMask &&
-      (rawType === "file" ||
+      !isNonImageMedia &&
+      (kind === "image" ||
+        rawType === "file" ||
+        rawType === "file_array" ||
         rawType === "image" ||
         rawType === "asset" ||
         rawType.includes("file") ||
@@ -222,6 +235,7 @@ function parseModelSchemaParams(raw: Record<string, unknown>): ModelParamSpec[] 
       isArray,
       isImage,
       isMask,
+      maskNeedsAlpha,
       isPrompt,
       enumValues: enumValues && enumValues.length > 0 ? enumValues : undefined,
       minimum: minVal,
@@ -482,7 +496,11 @@ export const ScenarioGuidedStudio: React.FC<ScenarioGuidedStudioProps> = ({
           if (p.isMask && doc && hasSelection) {
             autoBind[p.name] = {
               source: "selection-mask",
-              format: p.isArray ? "scenario-asset-array" : "scenario-asset",
+              format: p.maskNeedsAlpha
+                ? "scenario-alpha-mask"
+                : p.isArray
+                ? "scenario-asset-array"
+                : "scenario-asset",
             };
           } else if (p.isImage && doc && p.required) {
             autoBind[p.name] = {
@@ -671,7 +689,11 @@ export const ScenarioGuidedStudio: React.FC<ScenarioGuidedStudioProps> = ({
   const renderParamControl = (p: ModelParamSpec) => {
     if (p.isImage || p.isMask) {
       const bound = bindings[p.name];
-      const fmt = p.isArray ? "scenario-asset-array" : "scenario-asset";
+      const fmt = p.maskNeedsAlpha
+        ? "scenario-alpha-mask"
+        : p.isArray
+        ? "scenario-asset-array"
+        : "scenario-asset";
       const opts: Array<{ id: McpCanvasSource; label: string; disabled?: boolean }> = [
         { id: "full-canvas", label: "Full Canvas", disabled: !doc },
         { id: "active-layer", label: "Active Layer", disabled: !doc || !activeLayer },

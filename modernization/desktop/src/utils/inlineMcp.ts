@@ -41,6 +41,7 @@ interface CachedModelMapping {
   imageIsArray: boolean;
   maskKey: string | null;
   maskIsArray: boolean;
+  maskNeedsAlpha: boolean;
   defaults: Record<string, unknown>;
 }
 
@@ -327,22 +328,41 @@ async function resolveScenarioModelMapping(
   let imageIsArray = false;
   let maskKey: string | null = null;
   let maskIsArray = false;
+  let maskNeedsAlpha = false;
   const defaults: Record<string, unknown> = {};
 
   for (const { name, def } of entries) {
     const rawType = String(def.type ?? "string").toLowerCase();
+    const kind = String(def.kind ?? "").toLowerCase();
     const desc = pickStr(def, "description", "help").toLowerCase();
     const k = name.toLowerCase();
     const isArray = Boolean(def.array) || rawType.includes("array");
 
+    // Never confuse video/audio/3d file slots with image inputs!
+    if (
+      kind === "video" ||
+      kind === "audio" ||
+      kind === "3d" ||
+      k.includes("video") ||
+      k.includes("audio")
+    ) {
+      continue;
+    }
+
     if (!maskKey && (k.includes("mask") || desc.includes("inpaint mask"))) {
       maskKey = name;
       maskIsArray = isArray;
+      maskNeedsAlpha =
+        String(def.background_behavior ?? "").toLowerCase() === "transparent" ||
+        desc.includes("alpha channel") ||
+        desc.includes("transparent pixels are edited");
       continue;
     }
     if (
       !imageKey &&
-      (rawType === "file" ||
+      (kind === "image" ||
+        rawType === "file" ||
+        rawType === "file_array" ||
         rawType === "image" ||
         rawType === "asset" ||
         rawType.includes("file") ||
@@ -369,6 +389,7 @@ async function resolveScenarioModelMapping(
     imageIsArray,
     maskKey,
     maskIsArray,
+    maskNeedsAlpha,
     defaults,
   };
   scenarioModelSchemaCache.set(cacheKey, mapping);
@@ -444,7 +465,11 @@ export async function executeInlineAiTarget(params: {
         if (mapping.maskKey) {
           bindings[`parameters.${mapping.maskKey}`] = {
             source: "selection-mask",
-            format: mapping.maskIsArray ? "scenario-asset-array" : "scenario-asset",
+            format: mapping.maskNeedsAlpha
+              ? "scenario-alpha-mask"
+              : mapping.maskIsArray
+              ? "scenario-asset-array"
+              : "scenario-asset",
           };
         }
       } else if (scope === "layer" && activeLayerId) {

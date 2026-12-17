@@ -1020,7 +1020,8 @@ export type McpImageFormat =
   | "base64"
   | "file-path"
   | "scenario-asset"
-  | "scenario-asset-array";
+  | "scenario-asset-array"
+  | "scenario-alpha-mask";
 
 export interface McpCanvasBinding {
   source: McpCanvasSource;

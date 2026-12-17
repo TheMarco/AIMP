@@ -814,13 +814,23 @@ pub fn upload_scenario_asset(
             }
         });
 
-    let mut completed_parts = Vec::new();
     for (idx, part_entry) in parts.iter().enumerate() {
         let put_url = part_entry
             .as_str()
+            .or_else(|| part_entry.get("upload_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("uploadUrl").and_then(Value::as_str))
             .or_else(|| part_entry.get("url").and_then(Value::as_str))
             .or_else(|| part_entry.get("presignedUrl").and_then(Value::as_str))
             .or_else(|| part_entry.get("presigned_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("signed_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("signedUrl").and_then(Value::as_str))
+            .or_else(|| {
+                part_entry.as_object().and_then(|map| {
+                    map.values()
+                        .filter_map(Value::as_str)
+                        .find(|s| s.starts_with("https://") || s.starts_with("http://"))
+                })
+            })
             .ok_or_else(|| format!("Missing presigned URL for upload part {}", idx + 1))?;
         let part_num = part_entry
             .get("partNumber")
@@ -838,31 +848,23 @@ pub fn upload_scenario_asset(
             now_ms(),
             std::process::id()
         ));
-        let hdr_file = std::env::temp_dir().join(format!(
-            "aimp-s3-hdr-{}-{}-{idx}.txt",
-            now_ms(),
-            std::process::id()
-        ));
         fs::write(&chunk_file, &bytes[start..end])
             .map_err(|e| format!("Failed staging upload chunk: {e}"))?;
 
         let out = Command::new("/usr/bin/curl")
             .arg("--silent")
             .arg("--show-error")
+            .arg("--fail")
             .arg("--request")
             .arg("PUT")
             .arg("--upload-file")
             .arg(&chunk_file)
-            .arg("--dump-header")
-            .arg(&hdr_file)
             .arg("--max-time")
             .arg("120")
             .arg(put_url)
             .output()
             .map_err(|e| format!("S3 upload failed: {e}"))?;
-        let raw_hdr = fs::read_to_string(&hdr_file).unwrap_or_default();
         let _ = fs::remove_file(&chunk_file);
-        let _ = fs::remove_file(&hdr_file);
 
         if !out.status.success() {
             return Err(format!(
@@ -870,23 +872,10 @@ pub fn upload_scenario_asset(
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let etag = extract_header(&raw_hdr, "etag")
-            .unwrap_or_default()
-            .trim_matches('"')
-            .to_string();
-        completed_parts.push(json!({
-            "partNumber": part_num,
-            "part_number": part_num,
-            "etag": etag,
-            "ETag": etag
-        }));
     }
 
     let mut comp_args = serde_json::Map::new();
     comp_args.insert("upload_id".to_string(), json!(upload_id));
-    if !completed_parts.is_empty() {
-        comp_args.insert("parts".to_string(), Value::Array(completed_parts));
-    }
     comp_args.insert("response_format".to_string(), json!("json"));
     if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
         comp_args.insert("team_id".to_string(), json!(tid));
@@ -907,6 +896,97 @@ pub fn upload_scenario_asset(
             done.to_string().chars().take(260).collect::<String>()
         )
     })
+}
+
+/// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
+/// into an RGBA transparency mask PNG (alpha = 0 where white / edited, alpha = 255 where black / preserved)
+/// required by OpenAI GPT Image 2 and similar alpha-mask inpainting models.
+pub fn convert_white_mask_to_alpha_png(src_mask: &Path, dst_alpha_mask: &Path) -> Result<(), String> {
+    const PY_SCRIPT: &str = r#"
+import struct, sys, zlib
+
+def read_png(path):
+    raw = open(path, 'rb').read()
+    assert raw[:8] == b'\x89PNG\r\n\x1a\n', 'Not a PNG'
+    i = 8
+    idat = bytearray()
+    w = h = bd = ct = 0
+    while i < len(raw):
+        ln = struct.unpack('>I', raw[i:i+4])[0]
+        kind = raw[i+4:i+8]
+        chunk = raw[i+8:i+8+ln]
+        i += 12 + ln
+        if kind == b'IHDR':
+            w, h, bd, ct = struct.unpack('>IIBB', chunk[:10])
+        elif kind == b'IDAT':
+            idat.extend(chunk)
+        elif kind == b'IEND':
+            break
+    assert bd == 8 and ct in (0, 2, 4, 6), f'Unsupported PNG bd={bd} ct={ct}'
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
+    stride = w * bpp
+    dec = zlib.decompress(bytes(idat))
+    rows = []
+    pos = 0
+    prev = bytearray(stride)
+    for _ in range(h):
+        ftype = dec[pos]; pos += 1
+        row = bytearray(dec[pos:pos+stride]); pos += stride
+        if ftype == 1:
+            for x in range(bpp, stride):
+                row[x] = (row[x] + row[x - bpp]) & 0xff
+        elif ftype == 2:
+            for x in range(stride):
+                row[x] = (row[x] + prev[x]) & 0xff
+        elif ftype == 3:
+            for x in range(stride):
+                a = row[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + ((a + prev[x]) >> 1)) & 0xff
+        elif ftype == 4:
+            for x in range(stride):
+                a = row[x - bpp] if x >= bpp else 0
+                b = prev[x]
+                c = prev[x - bpp] if x >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[x] = (row[x] + pr) & 0xff
+        rows.append(row)
+        prev = row
+    return w, h, bpp, rows
+
+def make_chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+
+w, h, bpp, rows = read_png(sys.argv[1])
+out_raw = bytearray()
+for row in rows:
+    out_raw.append(0)
+    for x in range(w):
+        o = x * bpp
+        lum = row[o] if bpp <= 2 else (row[o] + row[o+1] + row[o+2]) // 3
+        alpha = 255 - lum
+        out_raw.extend((0, 0, 0, alpha))
+
+ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
+png = b'\x89PNG\r\n\x1a\n' + make_chunk(b'IHDR', ihdr) + make_chunk(b'IDAT', zlib.compress(bytes(out_raw), 6)) + make_chunk(b'IEND', b'')
+open(sys.argv[2], 'wb').write(png)
+"#;
+
+    let out = Command::new("/usr/bin/python3")
+        .arg("-c")
+        .arg(PY_SCRIPT)
+        .arg(src_mask)
+        .arg(dst_alpha_mask)
+        .output()
+        .map_err(|e| format!("Failed converting selection mask to alpha PNG: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Alpha mask conversion failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn find_asset_id_in_json(val: &Value) -> Option<String> {
@@ -973,25 +1053,78 @@ fn invoke_mcp_tool(
     }
 
     let mut assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
-    let text_output = extract_plain_text(&result);
+    let mut text_output = extract_plain_text(&result);
+
+    // If a catalog MCP (like Scenario) returned an unfinished async job (`in_progress` / `queued`),
+    // automatically call `jobs_wait` to wait for the output asset IDs before resolving downloads!
+    let mut asset_ids = Vec::new();
+    if let Some(sc) = result.get("structuredContent") {
+        collect_asset_ids_from_json(sc, &mut asset_ids);
+    }
+    let parsed_resp = serde_json::from_str::<Value>(text_output.trim()).ok();
+    if let Some(ref parsed) = parsed_resp {
+        collect_asset_ids_from_json(parsed, &mut asset_ids);
+    }
+
+    let team_id = arguments.get("team_id").and_then(Value::as_str);
+    let project_id = arguments.get("project_id").and_then(Value::as_str);
+
+    if assets.is_empty()
+        && asset_ids.is_empty()
+        && server.cached_tools.iter().any(|t| t.name == "jobs_wait")
+    {
+        let pending_job_id = parsed_resp
+            .as_ref()
+            .and_then(|v| {
+                v.get("job_id")
+                    .or_else(|| v.get("jobId"))
+                    .or_else(|| v.pointer("/job/id"))
+                    .and_then(Value::as_str)
+            })
+            .map(|s| s.to_string());
+        if let Some(jid) = pending_job_id {
+            let mut wait_args = serde_json::Map::new();
+            wait_args.insert("job_ids".to_string(), json!([jid]));
+            wait_args.insert("response_format".to_string(), json!("json"));
+            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                wait_args.insert("team_id".to_string(), json!(tid));
+            }
+            if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+                wait_args.insert("project_id".to_string(), json!(pid));
+            }
+            let wait_params = json!({
+                "name": "jobs_wait",
+                "arguments": Value::Object(wait_args)
+            });
+            let wait_res = if server.transport == "stdio" {
+                run_stdio_exchange(server, "tools/call", wait_params).ok()
+            } else {
+                run_http_exchange_detailed(server, "tools/call", wait_params).ok()
+            };
+            if let Some((_, wait_val)) = wait_res {
+                if let Some(sc) = wait_val.get("structuredContent") {
+                    collect_asset_ids_from_json(sc, &mut asset_ids);
+                }
+                let wt = extract_plain_text(&wait_val);
+                if let Ok(wp) = serde_json::from_str::<Value>(wt.trim()) {
+                    collect_asset_ids_from_json(&wp, &mut asset_ids);
+                }
+                if !wt.is_empty() {
+                    text_output = wt;
+                }
+            }
+        }
+    }
 
     // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
     // automatically resolve & download them via `asset_download` so they appear right in the gallery!
     if assets.is_empty()
+        && !asset_ids.is_empty()
         && server
             .cached_tools
             .iter()
             .any(|t| t.name == "asset_download")
     {
-        let mut asset_ids = Vec::new();
-        if let Some(sc) = result.get("structuredContent") {
-            collect_asset_ids_from_json(sc, &mut asset_ids);
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(text_output.trim()) {
-            collect_asset_ids_from_json(&parsed, &mut asset_ids);
-        }
-        let team_id = arguments.get("team_id").and_then(Value::as_str);
-        let project_id = arguments.get("project_id").and_then(Value::as_str);
         let mut seen_urls = Vec::new();
 
         for aid in asset_ids.into_iter().take(4) {
@@ -2075,7 +2208,11 @@ fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            for (_, v) in map {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if kl == "app_url" || kl == "appurl" || kl == "dashboard_url" || kl == "web_url" {
+                    continue;
+                }
                 collect_urls_from_json(v, out);
             }
         }
@@ -2475,6 +2612,183 @@ for line in sys.stdin:
         assert_eq!(&saved[..8], PNG_MAGIC);
 
         let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn converts_white_on_black_mask_png_to_alpha_transparency_png() {
+        let tmp = std::env::temp_dir().join(format!("aimp-alpha-mask-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = tmp.join("mask.png");
+        let dst = tmp.join("alpha_mask.png");
+        // Write a 2x1 grayscale PNG (left pixel = white 255 -> edit/transparent; right pixel = black 0 -> keep/opaque)
+        let py_mk = r#"
+import struct, sys, zlib
+def ch(k, d): return struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d) & 0xffffffff)
+ihdr = struct.pack('>IIBBBBB', 2, 1, 8, 0, 0, 0, 0)
+idat = zlib.compress(bytes([0, 255, 0]))
+open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', ihdr) + ch(b'IDAT', idat) + ch(b'IEND', b''))
+"#;
+        let mk_out = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(py_mk)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(mk_out.status.success());
+
+        convert_white_mask_to_alpha_png(&src, &dst).expect("convert alpha mask");
+        let bytes = fs::read(&dst).unwrap();
+        assert_eq!(&bytes[..8], PNG_MAGIC);
+
+        // Verify left pixel alpha == 0 (transparent = edit), right pixel alpha == 255 (opaque = preserve)
+        let py_chk = r#"
+import struct, sys, zlib
+raw = open(sys.argv[1], 'rb').read()
+i = 8; idat = bytearray(); ct = 0
+while i < len(raw):
+    ln = struct.unpack('>I', raw[i:i+4])[0]; k = raw[i+4:i+8]; d = raw[i+8:i+8+ln]; i += 12 + ln
+    if k == b'IHDR': ct = d[9]
+    elif k == b'IDAT': idat.extend(d)
+dec = zlib.decompress(bytes(idat))
+assert ct == 6, f'expected RGBA color type 6, got {ct}'
+assert dec[0] == 0 and dec[4] == 0 and dec[8] == 255, f'unexpected pixels: {list(dec)}'
+"#;
+        let chk_out = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(py_chk)
+            .arg(&dst)
+            .output()
+            .unwrap();
+        assert!(
+            chk_out.status.success(),
+            "alpha mask pixel check failed: {}",
+            String::from_utf8_lossy(&chk_out.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scenario_multipart_upload_uses_upload_url_and_completes_without_parts_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let put_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let put_srv = Arc::clone(&put_received);
+        listener.set_nonblocking(true).unwrap();
+
+        let srv_thread = thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+
+                if first.starts_with("PUT /s3-part-1") {
+                    // Drain any remaining body bytes if split across packets
+                    put_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"abc123\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
+
+                if method == "notifications/initialized" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if method == "initialize" {
+                    let payload = json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "protocolVersion": "2025-03-26", "serverInfo": { "name": "ScenarioMock", "version": "1.0" } }
+                    })
+                    .to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload);
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "tools/call" {
+                    let tname = parsed.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                    let targs = parsed.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
+                    let res_text = if tname == "upload_asset" {
+                        json!({
+                            "upload_id": "upl_mock_123",
+                            "parts": [{
+                                "part_number": 1,
+                                "upload_url": format!("http://{addr}/s3-part-1?sig=ok"),
+                                "content_length": 90000
+                            }],
+                            "part_size": 6000000
+                        })
+                        .to_string()
+                    } else if tname == "upload_asset_complete" {
+                        assert_eq!(targs.get("upload_id").and_then(Value::as_str), Some("upl_mock_123"));
+                        assert!(targs.get("parts").is_none(), "upload_asset_complete must not send unknown 'parts' field");
+                        json!({ "asset_id": "asset_uploaded_999", "status": "ready" }).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let payload = json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "content": [{ "type": "text", "text": res_text }] }
+                    })
+                    .to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("aimp-scenario-up-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let big_png = tmp.join("canvas.png");
+        let mut fake_png = PNG_MAGIC.to_vec();
+        fake_png.resize(90 * 1024, 0x42);
+        fs::write(&big_png, &fake_png).unwrap();
+
+        let srv = McpServerConfig {
+            id: "scenario".to_string(),
+            name: "Scenario".to_string(),
+            provider_hint: "scenario".to_string(),
+            transport: "http".to_string(),
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: format!("http://{addr}/mcp"),
+            headers: HashMap::new(),
+            oauth: None,
+            timeout_seconds: 15,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+
+        let asset_id = upload_scenario_asset(&tmp, &srv, &big_png, Some("team_1"), Some("proj_1"))
+            .expect("scenario multipart upload");
+        assert_eq!(asset_id, "asset_uploaded_999");
+        assert!(put_received.load(std::sync::atomic::Ordering::SeqCst));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv_thread.join();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
