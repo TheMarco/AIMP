@@ -1297,6 +1297,9 @@ export async function clipboardReadPng(): Promise<string | null> {
 }
 
 export interface ImportedPsdLayer {
+  id: string;
+  kind: "layer" | "group";
+  parentId?: string | null;
   name: string;
   pngPath: string;
   x: number;
@@ -1306,6 +1309,9 @@ export interface ImportedPsdLayer {
   opacity: number;
   visible: boolean;
   mode: string;
+  clipped: boolean;
+  maskPngPath?: string | null;
+  maskDisabled: boolean;
 }
 
 export interface ExternalImportResult {
@@ -1328,7 +1334,7 @@ export async function exportExternalFormat(params: {
   destPath: string;
   format: "psd" | "heic" | "pdf" | "cmyk-tiff" | "cmyk-jpeg";
   quality?: number;
-}): Promise<{ path: string; format: string; bytes: number; layerCount?: number }> {
+}): Promise<{ path: string; format: string; bytes: number; layerCount?: number; groupCount?: number; maskCount?: number }> {
   return invoke("export_external_format", {
     document: params.document,
     incarnation: params.incarnation,

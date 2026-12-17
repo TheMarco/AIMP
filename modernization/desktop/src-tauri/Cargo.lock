@@ -1103,6 +1103,7 @@ dependencies = [
 name = "gimp-next-desktop"
 version = "1.0.0"
 dependencies = [
+ "flate2",
  "image",
  "serde",
  "serde_json",

@@ -2579,6 +2579,7 @@ export const App: React.FC = () => {
       const lower = path.toLowerCase();
       const isExternal =
         lower.endsWith(".psd") ||
+        lower.endsWith(".psb") ||
         lower.endsWith(".heic") ||
         lower.endsWith(".heif") ||
         lower.endsWith(".avif") ||
@@ -2633,60 +2634,108 @@ export const App: React.FC = () => {
             const inc = created.data.incarnation;
             let latestSnap = created.data.snapshot;
             const starterLayerId = latestSnap.layers[0]?.id ?? null;
+            const psdIdToWorkerId = new Map<string, string>();
 
             for (const pl of extRes.layers) {
-              const pasted = await docCommand<{
-                layerId?: string;
-                snapshot: DocumentSnapshot;
-              }>("layer.pastePng", {
-                document: docId,
-                incarnation: inc,
-                arguments: {
+              const mappedParentId = pl.parentId ? psdIdToWorkerId.get(pl.parentId) ?? null : null;
+              let lid: string | undefined;
+
+              if (pl.kind === "group") {
+                const grpArgs: Record<string, unknown> = {
+                  kind: "group",
+                  name: pl.name || "Group",
+                  position: 0,
+                };
+                if (mappedParentId) grpArgs.parentId = mappedParentId;
+                const grp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
+                  "layer.create",
+                  { document: docId, incarnation: inc, arguments: grpArgs }
+                );
+                if (grp.ok && grp.data?.snapshot) {
+                  latestSnap = grp.data.snapshot;
+                  lid = grp.data.layerId;
+                }
+              } else {
+                const pasteArgs: Record<string, unknown> = {
                   path: pl.pngPath,
                   x: pl.x,
                   y: pl.y,
                   name: pl.name || "Layer",
-                },
-              });
-              if (pasted.ok && pasted.data?.snapshot) {
-                latestSnap = pasted.data.snapshot;
-                const lid = pasted.data.layerId;
-                if (lid) {
-                  if (pl.mode && pl.mode !== "normal") {
-                    const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
+                  position: 0,
+                };
+                if (mappedParentId) pasteArgs.parentId = mappedParentId;
+                const pasted = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
+                  "layer.pastePng",
+                  { document: docId, incarnation: inc, arguments: pasteArgs }
+                );
+                if (pasted.ok && pasted.data?.snapshot) {
+                  latestSnap = pasted.data.snapshot;
+                  lid = pasted.data.layerId;
+                }
+              }
+
+              if (lid) {
+                if (pl.id) psdIdToWorkerId.set(pl.id, lid);
+                if (pl.mode && pl.mode !== "normal" && !(pl.kind === "group" && pl.mode === "pass-through")) {
+                  const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
+                    document: docId,
+                    incarnation: inc,
+                    arguments: { layerId: lid, mode: pl.mode },
+                  });
+                  if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
+                }
+                if (pl.opacity < 0.995) {
+                  const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
+                    document: docId,
+                    incarnation: inc,
+                    arguments: { layerId: lid },
+                  });
+                  if (ob.ok && ob.data?.gestureId) {
+                    await docCommand("opacity.update", {
                       document: docId,
                       incarnation: inc,
-                      arguments: { layerId: lid, mode: pl.mode },
+                      arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
                     });
-                    if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
+                    const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: { gestureId: ob.data.gestureId },
+                    });
+                    if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
                   }
-                  if (pl.opacity < 0.995) {
-                    const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { layerId: lid },
-                    });
-                    if (ob.ok && ob.data?.gestureId) {
-                      await docCommand("opacity.update", {
+                }
+                if (!pl.visible) {
+                  const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
+                    document: docId,
+                    incarnation: inc,
+                    arguments: { layerId: lid, visible: false },
+                  });
+                  if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
+                }
+                if (pl.clipped) {
+                  const cl = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setClipping", {
+                    document: docId,
+                    incarnation: inc,
+                    arguments: { layerId: lid, clipped: true },
+                  });
+                  if (cl.ok && cl.data?.snapshot) latestSnap = cl.data.snapshot;
+                }
+                if (pl.maskPngPath) {
+                  const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
+                    document: docId,
+                    incarnation: inc,
+                    arguments: { layerId: lid, path: pl.maskPngPath },
+                  });
+                  if (mk.ok && mk.data?.snapshot) {
+                    latestSnap = mk.data.snapshot;
+                    if (pl.maskDisabled) {
+                      const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
                         document: docId,
                         incarnation: inc,
-                        arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
+                        arguments: { layerId: lid, disabled: true },
                       });
-                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
-                        document: docId,
-                        incarnation: inc,
-                        arguments: { gestureId: ob.data.gestureId },
-                      });
-                      if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
+                      if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
                     }
-                  }
-                  if (!pl.visible) {
-                    const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { layerId: lid, visible: false },
-                    });
-                    if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
                   }
                 }
               }
@@ -3049,17 +3098,17 @@ export const App: React.FC = () => {
   const handleBrowseOpen = useCallback(async () => {
     const selected = await openDialog({
       multiple: false,
-      title: "Open Project or Import Image (XCF, PSD, HEIC, AVIF, SVG, PDF, RAW)",
+      title: "Open Project or Import Image (XCF, PSD, PSB, HEIC, AVIF, SVG, PDF, RAW)",
       filters: [
         {
           name: "All Supported Formats",
           extensions: [
-            "xcf", "psd", "png", "jpg", "jpeg", "webp", "tif", "tiff",
+            "xcf", "psd", "psb", "png", "jpg", "jpeg", "webp", "tif", "tiff",
             "heic", "heif", "avif", "svg", "pdf", "gif", "bmp",
             "dng", "cr2", "cr3", "nef", "arw", "orf", "raf",
           ],
         },
-        { name: "Projects (XCF / PSD)", extensions: ["xcf", "psd"] },
+        { name: "Layered Projects (XCF / PSD / PSB)", extensions: ["xcf", "psd", "psb"] },
         { name: "Photos & Web", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff", "heic", "heif", "avif"] },
         { name: "Vector & Print (SVG / PDF)", extensions: ["svg", "pdf"] },
         { name: "Camera RAW", extensions: ["dng", "cr2", "cr3", "nef", "arw", "orf", "raf"] },
@@ -3117,7 +3166,7 @@ export const App: React.FC = () => {
           }));
           const layerSuffix =
             req.format === "psd" && typeof out.layerCount === "number"
-              ? ` · ${out.layerCount} layers`
+              ? ` · ${out.layerCount} layers${out.groupCount ? `, ${out.groupCount} groups` : ""}${out.maskCount ? `, ${out.maskCount} masks` : ""}`
               : "";
           setBanner({
             severity: "info",
@@ -10282,10 +10331,10 @@ export const App: React.FC = () => {
         } else if (event.payload.type === "drop") {
           setDragHover(false);
           const supported = event.payload.paths.filter((p) =>
-            /\.(xcf|psd|hdr|heic|heif|png|jpe?g|webp|tiff?|svg|pdf)$/i.test(p)
+            /\.(xcf|psd|psb|hdr|heic|heif|png|jpe?g|webp|tiff?|svg|pdf)$/i.test(p)
           );
           if (supported.length === 0) return;
-          const allProjects = supported.every((p) => /\.xcf$/i.test(p));
+          const allProjects = supported.every((p) => /\.(xcf|psd|psb)$/i.test(p));
           if (!doc || allProjects) {
             for (const path of supported) {
               void openAnyPath(path);

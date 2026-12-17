@@ -20,7 +20,8 @@ use automation::{
 };
 use formats::{
     convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import,
-    write_psd_multilayer, ExternalImportResult, PsdExportLayer,
+    write_psd_multilayer_with_dpi, ExternalImportResult, PsdExportLayer, PsdExportMask,
+    PsdLayerKind,
 };
 use mcp::{
     base64_encode, connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions,
@@ -405,7 +406,7 @@ fn tether_poll_folder(folder_path: String, known_files: Vec<String>) -> Result<V
                 return false;
             }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "heic" | "psd" | "xcf")
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "heic" | "psd" | "psb" | "xcf")
         })
         .map(|p| p.to_string_lossy().to_string())
         .filter(|s| !known.contains(s))
@@ -524,7 +525,7 @@ fn ai_batch_folder_run(
                 .to_ascii_lowercase();
             matches!(
                 ext.as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "xcf" | "psd" | "heic"
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "xcf" | "psd" | "psb" | "heic"
             )
         })
         .collect();
@@ -2138,18 +2139,257 @@ fn import_external_image(app: AppHandle, path: String) -> Result<ExternalImportR
     prepare_external_import(std::path::Path::new(&path), &work_root)
 }
 
-fn collect_leaf_layers_bottom_up(nodes: &[Value], out: &mut Vec<Value>) {
-    // GIMP snapshot lists top-to-bottom; PSD wants bottom-to-top
+fn export_layer_mask_for_psd(
+    host: &mut WorkerHost,
+    document: &str,
+    incarnation: u64,
+    layer_id: &str,
+    work_dir: &Path,
+    ts: u128,
+    seq: usize,
+) -> Option<PsdExportMask> {
+    let mask_path = work_dir.join(format!("psd-m-{ts}-{seq}.gray"));
+    let res = host.request(
+        "layer.exportPng",
+        Some(document),
+        Some(incarnation),
+        None,
+        json!({
+            "layerId": layer_id,
+            "path": mask_path.to_string_lossy(),
+            "raw": true,
+            "mask": true
+        }),
+    );
+    let Ok((env, _, _)) = res else {
+        let _ = std::fs::remove_file(&mask_path);
+        return None;
+    };
+    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+        let _ = std::fs::remove_file(&mask_path);
+        return None;
+    }
+    let d = env.get("data").unwrap_or(&Value::Null);
+    let mx = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let my = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let mw = d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let mh = d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let disabled = d.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+    let gray = std::fs::read(&mask_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&mask_path);
+    if mw > 0 && mh > 0 && gray.len() >= (mw as usize) * (mh as usize) {
+        Some(PsdExportMask {
+            x: mx,
+            y: my,
+            width: mw,
+            height: mh,
+            disabled,
+            gray,
+        })
+    } else {
+        None
+    }
+}
+
+fn export_psd_nodes_bottom_up(
+    host: &mut WorkerHost,
+    document: &str,
+    incarnation: u64,
+    nodes: &[Value],
+    work_dir: &Path,
+    ts: u128,
+    seq: &mut usize,
+    out: &mut Vec<PsdExportLayer>,
+) -> Result<(), String> {
+    // GIMP snapshot lists layers top-to-bottom; Photoshop PSD stores them bottom-to-top:
+    // GroupEnd (</Layer group>) -> children bottom-to-top -> GroupStart (folder header).
     for node in nodes.iter().rev() {
+        let lid = node.get("id").and_then(Value::as_str).unwrap_or("");
         let kind = node.get("kind").and_then(Value::as_str).unwrap_or("layer");
+        let name = node.get("name").and_then(Value::as_str).unwrap_or("Layer").to_string();
+        let opacity = node.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
+        let visible = node.get("visible").and_then(Value::as_bool).unwrap_or(true);
+        let mode = node.get("mode").and_then(Value::as_str).unwrap_or("normal").to_string();
+        let clipped = node.get("clipped").and_then(Value::as_bool).unwrap_or(false);
+        let has_mask = node.get("hasMask").and_then(Value::as_bool).unwrap_or(false);
+
         if kind == "group" {
+            out.push(PsdExportLayer {
+                kind: PsdLayerKind::GroupEnd,
+                name: "</Layer group>".into(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                opacity: 1.0,
+                visible: true,
+                mode: "normal".into(),
+                clipped: false,
+                rgba: Vec::new(),
+                mask: None,
+            });
             if let Some(children) = node.get("children").and_then(Value::as_array) {
-                collect_leaf_layers_bottom_up(children, out);
+                export_psd_nodes_bottom_up(host, document, incarnation, children, work_dir, ts, seq, out)?;
             }
+            let mask = if has_mask && !lid.is_empty() {
+                *seq += 1;
+                export_layer_mask_for_psd(host, document, incarnation, lid, work_dir, ts, *seq)
+            } else {
+                None
+            };
+            out.push(PsdExportLayer {
+                kind: PsdLayerKind::GroupStart,
+                name,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                opacity,
+                visible,
+                mode,
+                clipped,
+                rgba: Vec::new(),
+                mask,
+            });
+            continue;
+        }
+
+        *seq += 1;
+        let idx = *seq;
+        let raw_path = work_dir.join(format!("psd-l-{ts}-{idx}.rgba"));
+        let (exp_env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": lid, "path": raw_path.to_string_lossy(), "raw": true }),
+            )
+            .map_err(|e| e.message)?;
+        if exp_env.get("ok").and_then(Value::as_bool) != Some(true) {
+            let _ = std::fs::remove_file(&raw_path);
+            continue;
+        }
+        let d = exp_env.get("data").unwrap_or(&Value::Null);
+        let lx = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let ly = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let lw = d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let lh = d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let rgba = std::fs::read(&raw_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&raw_path);
+        let mask = if has_mask && !lid.is_empty() {
+            export_layer_mask_for_psd(host, document, incarnation, lid, work_dir, ts, idx)
         } else {
-            out.push(node.clone());
+            None
+        };
+        if lw > 0 && lh > 0 && rgba.len() >= (lw as usize) * (lh as usize) * 4 {
+            out.push(PsdExportLayer {
+                kind: PsdLayerKind::Pixel,
+                name,
+                x: lx,
+                y: ly,
+                width: lw,
+                height: lh,
+                opacity,
+                visible,
+                mode,
+                clipped,
+                rgba,
+                mask,
+            });
         }
     }
+    Ok(())
+}
+
+fn export_document_psd_internal(
+    host: &mut WorkerHost,
+    document: &str,
+    incarnation: u64,
+    dest: &Path,
+    work_dir: &Path,
+    ts: u128,
+) -> Result<Value, String> {
+    let (snap_env, _, _) = host
+        .request("document.snapshot", Some(document), Some(incarnation), None, json!({}))
+        .map_err(|e| e.message)?;
+    if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("Could not read document snapshot for PSD export".into());
+    }
+    let snap = snap_env
+        .get("data")
+        .and_then(|d| d.get("snapshot"))
+        .ok_or("Missing snapshot")?;
+    let doc_w = snap.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let doc_h = snap.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let dpi_x = snap.get("resolutionX").and_then(Value::as_f64).unwrap_or(72.0);
+    let dpi_y = snap.get("resolutionY").and_then(Value::as_f64).unwrap_or(72.0);
+    if doc_w == 0 || doc_h == 0 {
+        return Err("Document has zero dimensions".into());
+    }
+
+    let mut psd_layers = Vec::new();
+    let mut seq = 0usize;
+    if let Some(arr) = snap.get("layers").and_then(Value::as_array) {
+        export_psd_nodes_bottom_up(host, document, incarnation, arr, work_dir, ts, &mut seq, &mut psd_layers)?;
+    }
+
+    // Read composite projection RGBA in tiled chunks
+    let mut composite = vec![0u8; (doc_w as usize) * (doc_h as usize) * 4];
+    let tile = 1024u32;
+    let mut ty = 0u32;
+    while ty < doc_h {
+        let th = tile.min(doc_h - ty);
+        let mut tx = 0u32;
+        while tx < doc_w {
+            let tw = tile.min(doc_w - tx);
+            let (tile_env, bin, _) = host
+                .request(
+                    "projection.readRect",
+                    Some(document),
+                    Some(incarnation),
+                    None,
+                    json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0 }),
+                )
+                .map_err(|e| e.message)?;
+            if tile_env.get("ok").and_then(Value::as_bool) == Some(true)
+                && bin.len() >= (tw as usize) * (th as usize) * 4
+            {
+                for row in 0..(th as usize) {
+                    let dst_off = (((ty as usize) + row) * (doc_w as usize) + (tx as usize)) * 4;
+                    let src_off = row * (tw as usize) * 4;
+                    let row_len = (tw as usize) * 4;
+                    composite[dst_off..dst_off + row_len]
+                        .copy_from_slice(&bin[src_off..src_off + row_len]);
+                }
+            }
+            tx += tw;
+        }
+        ty += th;
+    }
+
+    let exported_count = psd_layers
+        .iter()
+        .filter(|l| l.kind != PsdLayerKind::GroupEnd)
+        .count();
+    let group_count = psd_layers
+        .iter()
+        .filter(|l| l.kind == PsdLayerKind::GroupStart)
+        .count();
+    let mask_count = psd_layers.iter().filter(|l| l.mask.is_some()).count();
+
+    write_psd_multilayer_with_dpi(dest, doc_w, doc_h, dpi_x, dpi_y, &psd_layers, &composite)?;
+    let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({
+        "path": dest.to_string_lossy(),
+        "format": "psd",
+        "bytes": bytes,
+        "layerCount": exported_count,
+        "groupCount": group_count,
+        "maskCount": mask_count,
+        "width": doc_w,
+        "height": doc_h,
+    }))
 }
 
 #[tauri::command]
@@ -2173,113 +2413,8 @@ fn export_external_format(
 
     if fmt == "psd" {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (snap_env, _, _) = host
-            .request("document.snapshot", Some(&document), Some(incarnation), None, json!({}))
-            .map_err(|e| e.message)?;
-        if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Could not read document snapshot for PSD export".into());
-        }
-        let snap = snap_env.get("data").and_then(|d| d.get("snapshot")).ok_or("Missing snapshot")?;
-        let doc_w = snap.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let doc_h = snap.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-        if doc_w == 0 || doc_h == 0 {
-            return Err("Document has zero dimensions".into());
-        }
-
-        let mut leaf_nodes = Vec::new();
-        if let Some(arr) = snap.get("layers").and_then(Value::as_array) {
-            collect_leaf_layers_bottom_up(arr, &mut leaf_nodes);
-        }
-
-        let mut psd_layers = Vec::with_capacity(leaf_nodes.len());
-        for (idx, node) in leaf_nodes.iter().enumerate() {
-            let lid = node.get("id").and_then(Value::as_str).unwrap_or("");
-            let name = node.get("name").and_then(Value::as_str).unwrap_or("Layer").to_string();
-            let opacity = node.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
-            let visible = node.get("visible").and_then(Value::as_bool).unwrap_or(true);
-            let mode = node.get("mode").and_then(Value::as_str).unwrap_or("normal").to_string();
-            let raw_path = work_dir.join(format!("psd-l-{ts}-{idx}.rgba"));
-            let (exp_env, _, _) = host
-                .request(
-                    "layer.exportPng",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({ "layerId": lid, "path": raw_path.to_string_lossy(), "raw": true }),
-                )
-                .map_err(|e| e.message)?;
-            if exp_env.get("ok").and_then(Value::as_bool) != Some(true) {
-                let _ = std::fs::remove_file(&raw_path);
-                continue;
-            }
-            let d = exp_env.get("data").unwrap_or(&Value::Null);
-            let lx = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let ly = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let lw = d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let lh = d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let rgba = std::fs::read(&raw_path).unwrap_or_default();
-            let _ = std::fs::remove_file(&raw_path);
-            if lw > 0 && lh > 0 && rgba.len() >= (lw as usize) * (lh as usize) * 4 {
-                psd_layers.push(PsdExportLayer {
-                    name,
-                    x: lx,
-                    y: ly,
-                    width: lw,
-                    height: lh,
-                    opacity,
-                    visible,
-                    mode,
-                    rgba,
-                });
-            }
-        }
-
-        // Read composite projection RGBA (single request for <= 2048px or tiled chunks)
-        let mut composite = vec![0u8; (doc_w as usize) * (doc_h as usize) * 4];
-        let tile = 1024u32;
-        let mut ty = 0u32;
-        while ty < doc_h {
-            let th = tile.min(doc_h - ty);
-            let mut tx = 0u32;
-            while tx < doc_w {
-                let tw = tile.min(doc_w - tx);
-                let (tile_env, bin, _) = host
-                    .request(
-                        "projection.readRect",
-                        Some(&document),
-                        Some(incarnation),
-                        None,
-                        json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0 }),
-                    )
-                    .map_err(|e| e.message)?;
-                if tile_env.get("ok").and_then(Value::as_bool) == Some(true)
-                    && bin.len() >= (tw as usize) * (th as usize) * 4
-                {
-                    for row in 0..(th as usize) {
-                        let dst_off = (((ty as usize) + row) * (doc_w as usize) + (tx as usize)) * 4;
-                        let src_off = row * (tw as usize) * 4;
-                        let row_len = (tw as usize) * 4;
-                        composite[dst_off..dst_off + row_len]
-                            .copy_from_slice(&bin[src_off..src_off + row_len]);
-                    }
-                }
-                tx += tw;
-            }
-            ty += th;
-        }
-        drop(host);
-
         let dest = std::path::Path::new(&dest_path);
-        write_psd_multilayer(dest, doc_w, doc_h, &psd_layers, &composite)?;
-        let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-        return Ok(json!({
-            "path": dest_path,
-            "format": "psd",
-            "bytes": bytes,
-            "layerCount": psd_layers.len(),
-            "width": doc_w,
-            "height": doc_h,
-        }));
+        return export_document_psd_internal(&mut host, &document, incarnation, dest, &work_dir, ts);
     }
 
     if fmt == "cmyk-tiff" || fmt == "cmyk-jpeg" {
@@ -6123,6 +6258,113 @@ mod m3_recovery_rehearsal {
         assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
 
         state_arc.worker.lock().unwrap().shutdown();
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn host_psd_roundtrip_preserves_groups_masks_and_clipping() {
+        let _bin = locate_worker_binary().expect("gimp-next-worker must be built");
+        let work_dir = std::env::temp_dir().join("aimp-host-psd-roundtrip");
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("mkdir");
+
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker");
+
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "LayeredTest", "width": 64, "height": 48, "fill": "white" }),
+            )
+            .expect("create doc");
+        let doc = created["data"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+
+        // Create a nested group and a clipped masked layer inside it
+        let (grp, _, _) = host
+            .request(
+                "layer.create",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "kind": "group", "name": "Hero Group" }),
+            )
+            .expect("create group");
+        let grp_id = grp["data"]["layerId"].as_str().unwrap().to_string();
+
+        let (child, _, _) = host
+            .request(
+                "layer.create",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "kind": "layer", "name": "Masked Clipped", "parentId": grp_id, "position": 0 }),
+            )
+            .expect("create child");
+        let child_id = child["data"]["layerId"].as_str().unwrap().to_string();
+
+        let _ = host
+            .request(
+                "layer.setClipping",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": child_id, "clipped": true }),
+            )
+            .expect("set clipping");
+
+        // Paint a half-black/half-white mask onto child via mask.fromPng
+        let mask_src = work_dir.join("in-mask.png");
+        let mut mask_rgba = vec![255u8; 64 * 48 * 4];
+        for i in 0..(64 * 24) {
+            mask_rgba[i * 4] = 32;
+            mask_rgba[i * 4 + 1] = 32;
+            mask_rgba[i * 4 + 2] = 32;
+        }
+        formats::write_rgba_png(&mask_src, 64, 48, &mask_rgba).expect("write mask png");
+        let (mres, _, _) = host
+            .request(
+                "mask.fromPng",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": child_id, "path": mask_src.to_string_lossy() }),
+            )
+            .expect("attach mask");
+        assert_eq!(mres["ok"], json!(true));
+
+        // Export full layered PSD from live worker
+        let psd_out = work_dir.join("exported.psd");
+        let info = export_document_psd_internal(&mut host, &doc, inc, &psd_out, &work_dir, 999)
+            .expect("export layered PSD");
+        assert_eq!(info["groupCount"], json!(1));
+        assert_eq!(info["maskCount"], json!(1));
+        assert!(psd_out.is_file());
+
+        // Re-import via prepare_external_import and verify group, parentId, clipping, and mask survive
+        let reimp = prepare_external_import(&psd_out, &work_dir).expect("reimport PSD");
+        assert_eq!(reimp.kind, "psd-layers");
+        let g = reimp
+            .layers
+            .iter()
+            .find(|l| l.kind == "group" && l.name == "Hero Group")
+            .expect("Hero Group preserved");
+        let c = reimp
+            .layers
+            .iter()
+            .find(|l| l.kind == "layer" && l.name == "Masked Clipped")
+            .expect("Masked Clipped preserved");
+        assert_eq!(c.parent_id.as_deref(), Some(g.id.as_str()));
+        assert!(c.clipped, "clipping flag must survive PSD round-trip");
+        let mpath = c.mask_png_path.as_ref().expect("mask png must survive PSD round-trip");
+        let mimg = image::open(mpath).expect("read reimported mask").to_rgba8();
+        assert!(mimg.get_pixel(4, 4)[0] < 60, "top half of mask should remain dark");
+        assert!(mimg.get_pixel(4, 40)[0] > 220, "bottom half of mask should remain white");
+
+        host.shutdown();
         let _ = fs::remove_dir_all(&work_dir);
     }
 }

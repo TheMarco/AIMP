@@ -149,7 +149,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               }
             >
               <option value="png">PNG (Lossless · 8/16-bit Alpha)</option>
-              <option value="psd">PSD (Adobe Photoshop Multi-Layer)</option>
+              <option value="psd">PSD (Adobe Photoshop Layered — Groups, Masks &amp; Clipping)</option>
               <option value="cmyk-tiff">CMYK TIFF (4-Channel Print Press · ColorSync ICC)</option>
               <option value="cmyk-jpeg">CMYK JPEG (4-Channel Print Proof · Matte)</option>
               <option value="tiff">TIFF (8 / 16 / 32-bit Float HDR · Lossless)</option>

@@ -4971,6 +4971,7 @@ export_layer_png_cmd (Request   *r,
 {
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
+  gboolean     want_mask = FALSE;
   gint         ox = 0, oy = 0, w, h;
   guchar      *rgba;
   GError      *error = NULL;
@@ -4979,6 +4980,66 @@ export_layer_png_cmd (Request   *r,
     return invalid (r, "path");
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
+  if (json_object_has_member (r->args, "mask") && ! get_bool (r->args, "mask", &want_mask))
+    return invalid (r, "mask");
+
+  if (want_mask)
+    {
+      GimpLayerMask *mask = gimp_layer_get_mask (layer);
+      guchar        *gray;
+
+      if (! mask)
+        return fail (r, "INVALID_TARGET", "Layer does not have a mask", "layerId");
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+      w = gimp_item_get_width (GIMP_ITEM (mask));
+      h = gimp_item_get_height (GIMP_ITEM (mask));
+      if (w < 1 || h < 1)
+        return fail (r, "FAILED", "Layer mask has zero size", "layerId");
+
+      gray = g_malloc0 ((gsize) w * (gsize) h);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
+        gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u8"),
+                         gray, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      }
+      if (raw)
+        {
+          gboolean ok = g_file_set_contents (path, (const gchar *) gray, (gssize) ((gsize) w * (gsize) h), &error);
+          g_free (gray);
+          if (! ok)
+            return native_error (r, error, "path");
+        }
+      else
+        {
+          gsize   npix = (gsize) w * (gsize) h;
+          guchar *rgb = g_malloc (npix * 3u);
+          gsize   i;
+          GdkPixbuf *pixbuf;
+          gboolean   saved;
+
+          for (i = 0; i < npix; i++)
+            {
+              rgb[i * 3] = gray[i];
+              rgb[i * 3 + 1] = gray[i];
+              rgb[i * 3 + 2] = gray[i];
+            }
+          g_free (gray);
+          pixbuf = gdk_pixbuf_new_from_data (rgb, GDK_COLORSPACE_RGB, FALSE, 8,
+                                             w, h, w * 3,
+                                             (GdkPixbufDestroyNotify) g_free, NULL);
+          saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+          g_object_unref (pixbuf);
+          if (! saved)
+            return native_error (r, error, "path");
+        }
+
+      set_rect (r->data, ox, oy, w, h);
+      json_object_set_boolean_member (r->data, "disabled", ! gimp_layer_get_apply_mask (layer));
+      json_object_set_string_member (r->data, "path", path);
+      return TRUE;
+    }
+
   gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
   w = gimp_item_get_width (GIMP_ITEM (layer));
   h = gimp_item_get_height (GIMP_ITEM (layer));
@@ -7266,6 +7327,8 @@ paste_png_layer_cmd (Request *r)
   const gchar *name = optional_string (r->args, "name", "Pasted Layer");
   GdkPixbuf   *pixbuf;
   GimpLayer   *layer;
+  GimpLayer   *parent = NULL;
+  gint         position = 0;
   GError      *error = NULL;
   gint         x, y;
 
@@ -7273,6 +7336,9 @@ paste_png_layer_cmd (Request *r)
     return invalid (r, "path");
   if (! valid_name (name))
     return invalid (r, "name");
+  if ((json_object_has_member (r->args, "parentId") || json_object_has_member (r->args, "position")) &&
+      ! layer_destination (r, NULL, &parent, &position))
+    return FALSE;
 
   pixbuf = gdk_pixbuf_new_from_file (path, &error);
   if (! pixbuf)
@@ -7293,7 +7359,7 @@ paste_png_layer_cmd (Request *r)
       return invalid (r, "x");
     }
   gimp_item_set_offset (GIMP_ITEM (layer), x, y);
-  if (! gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+  if (! gimp_image_add_layer (image, layer, parent, position, TRUE))
     {
       g_object_unref (layer);
       return fail (r, "FAILED", "Could not add pasted layer", "path");
