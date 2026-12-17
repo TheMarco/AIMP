@@ -58,7 +58,7 @@ jobs:
 
       - name: Install GIMP 3.2 build dependencies via Homebrew
         run: |
-          brew install meson ninja pkg-config gettext babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+          brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
       - name: Configure isolated Meson build with modernization harness
         run: |

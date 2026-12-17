@@ -895,7 +895,8 @@ mod tests {
         assert!(!is_allowed_json_command("projection.readRect"));
         assert!(!is_allowed_json_command("shell.exec"));
 
-        assert!(validate_command_arguments("document.open", &json!({ "path": "/tmp/a.xcf" })).is_ok());
+        let abs_sample = if cfg!(windows) { r"C:\tmp\a.xcf" } else { "/tmp/a.xcf" };
+        assert!(validate_command_arguments("document.open", &json!({ "path": abs_sample })).is_ok());
         assert!(validate_command_arguments("document.open", &json!({ "path": "relative.xcf" })).is_err());
         assert!(validate_command_arguments("document.saveCopy", &json!({ "destPath": "/tmp/a\0b.xcf" })).is_err());
 

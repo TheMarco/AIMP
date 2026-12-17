@@ -37,6 +37,13 @@ if [[ -n "${BABL_MODS}" && -d "${BABL_MODS}" ]]; then
   cp -a "${BABL_MODS}/"*.so "${STAGE_DIR}/babl-0.1/" 2>/dev/null || true
 fi
 
+# Explicitly copy built libgimp*.so* from BUILD_DIR first (their Meson relative RPATH breaks after copying worker)
+for so in "${BUILD_DIR}"/libgimp*/libgimp*-3.0.so*; do
+  if [[ -f "${so}" ]]; then
+    cp -a "${so}" "${STAGE_DIR}/lib/"
+  fi
+done
+
 # Collect portable non-glibc shared libraries needed by worker + modules
 python3 - "${STAGE_DIR}" "${BUILD_DIR}" "${DEPS_PREFIX}" <<'PY'
 import os, re, shutil, subprocess, sys
@@ -99,16 +106,20 @@ def should_bundle(soname: str, path: str) -> bool:
 
 ld_env = os.environ.copy()
 extra_ld = [str(lib_dir)]
+for d in sorted(build_dir.glob("libgimp*")):
+    if d.is_dir():
+        extra_ld.append(str(d))
 for d in [deps_prefix / "lib", deps_prefix / "lib/x86_64-linux-gnu", deps_prefix / "lib64"]:
     if d.is_dir():
         extra_ld.append(str(d))
 ld_env["LD_LIBRARY_PATH"] = ":".join(extra_ld + ([ld_env["LD_LIBRARY_PATH"]] if ld_env.get("LD_LIBRARY_PATH") else []))
 
 queue = [stage / "gimp-next-worker"]
+queue.extend(sorted(lib_dir.glob("*.so*")))
 queue.extend(sorted((stage / "gegl-0.4").glob("*.so")))
 queue.extend(sorted((stage / "babl-0.1").glob("*.so")))
 seen = set()
-bundled = set()
+bundled = {p.name for p in lib_dir.glob("*.so*")}
 
 while queue:
     elf = queue.pop(0)

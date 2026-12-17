@@ -23,7 +23,7 @@ jobs:
 
       - name: Install macOS build dependencies
         run: |
-          brew install meson ninja pkg-config gettext babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+          brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
       - uses: pnpm/action-setup@v4
         with:
@@ -172,6 +172,7 @@ jobs:
             ninja:p
             pkgconf:p
             gettext:p
+            glib-networking:p
             babl:p
             gegl:p
             gexiv2:p
