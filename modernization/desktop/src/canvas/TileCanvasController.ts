@@ -7,11 +7,15 @@ import {
   readProjectionTile,
 } from "../protocol";
 
+export type SelectionMode = "replace" | "add" | "subtract" | "intersect";
+
 export type ActiveTool =
   | "move"
   | "shape"
   | "rect-select"
+  | "ellipse-select"
   | "lasso"
+  | "poly-lasso"
   | "wand"
   | "crop"
   | "brush"
@@ -19,6 +23,11 @@ export type ActiveTool =
   | "pencil"
   | "clone"
   | "heal"
+  | "dodge"
+  | "burn"
+  | "smudge"
+  | "bucket"
+  | "gradient"
   | "pen"
   | "eyedropper"
   | "text"
@@ -105,7 +114,24 @@ export interface CanvasCallbacks {
   ) => Promise<void>;
   onRotateLayerCommit?: (layerId: string, angleDeg: number) => Promise<void>;
   onPickLayerAt?: (docX: number, docY: number) => Promise<string | null>;
-  onLassoSelect?: (points: Array<{ x: number; y: number }>) => Promise<void>;
+  onLassoSelect?: (
+    points: Array<{ x: number; y: number }>,
+    mode?: SelectionMode
+  ) => Promise<void>;
+  onEllipseSelect?: (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    mode?: SelectionMode
+  ) => Promise<void>;
+  onBucketFill?: (x: number, y: number) => Promise<void>;
+  onGradientCommit?: (
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number
+  ) => Promise<void>;
   onMoveSelectionCommit?: (
     dx: number,
     dy: number,
@@ -129,8 +155,14 @@ export interface CanvasCallbacks {
     docY: number;
     hitLayerId: string | null;
   }) => void;
-  onRectSelect: (x: number, y: number, w: number, h: number) => Promise<void>;
-  onWandSelect: (x: number, y: number) => Promise<void>;
+  onRectSelect: (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    mode?: SelectionMode
+  ) => Promise<void>;
+  onWandSelect: (x: number, y: number, mode?: SelectionMode) => Promise<void>;
   onPlaceText: (x: number, y: number) => Promise<void>;
   onSampleColor: (x: number, y: number) => Promise<void>;
   onCropRectChange: (rect: CropRect | null) => void;
@@ -312,6 +344,15 @@ export class TileCanvasController {
   private isLassoSelecting = false;
   private lassoPointerId: number | null = null;
   private lassoPoints: Array<{ x: number; y: number }> = [];
+  private polyLassoPoints: Array<{ x: number; y: number }> = [];
+  private polyLassoCursor: { x: number; y: number } | null = null;
+  private selectionMode: SelectionMode = "replace";
+  private activeSelectionOp: SelectionMode = "replace";
+  private isEllipseSelect = false;
+  private isDraggingGradient = false;
+  private gradientPointerId: number | null = null;
+  private gradientStart: { x: number; y: number } | null = null;
+  private gradientEnd: { x: number; y: number } | null = null;
 
   private splitCompareActive = false;
   private splitRatio = 0.5;
@@ -563,6 +604,47 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public setSelectionMode(mode: SelectionMode): void {
+    this.selectionMode = mode;
+  }
+
+  public hasDraftPolyLasso(): boolean {
+    return this.polyLassoPoints.length > 0;
+  }
+
+  public commitPolyLasso(): boolean {
+    if (this.polyLassoPoints.length < 3) {
+      this.polyLassoPoints = [];
+      this.polyLassoCursor = null;
+      this.scheduleDraw();
+      return false;
+    }
+    const pts = this.polyLassoPoints.map((p) => ({
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+    }));
+    const mode = this.activeSelectionOp;
+    this.polyLassoPoints = [];
+    this.polyLassoCursor = null;
+    this.scheduleDraw();
+    void this.callbacks.onLassoSelect?.(pts, mode);
+    return true;
+  }
+
+  public popPolyLassoPoint(): boolean {
+    if (this.polyLassoPoints.length === 0) return false;
+    this.polyLassoPoints.pop();
+    this.scheduleDraw();
+    return true;
+  }
+
+  private resolveSelectionOp(ev: PointerEvent): SelectionMode {
+    if (ev.shiftKey && ev.altKey) return "intersect";
+    if (ev.shiftKey) return "add";
+    if (ev.altKey) return "subtract";
+    return this.selectionMode;
+  }
+
   public setShapeConfig(cfg: ShapeDraftConfig): void {
     this.shapeConfig = cfg;
     this.scheduleDraw();
@@ -638,6 +720,18 @@ export class TileCanvasController {
       this.isLassoSelecting = false;
       this.lassoPointerId = null;
       this.lassoPoints = [];
+      canceled = true;
+    }
+    if (this.polyLassoPoints.length > 0) {
+      this.polyLassoPoints = [];
+      this.polyLassoCursor = null;
+      canceled = true;
+    }
+    if (this.isDraggingGradient) {
+      this.isDraggingGradient = false;
+      this.gradientPointerId = null;
+      this.gradientStart = null;
+      this.gradientEnd = null;
       canceled = true;
     }
     if (this.isDraggingSplit) {
@@ -1207,13 +1301,20 @@ export class TileCanvasController {
       return;
     }
 
-    if (this.tool === "rect-select" && ev.button === 0) {
+    if ((this.tool === "rect-select" || this.tool === "ellipse-select") && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
-      // Clicking inside an active marquee drags the selected pixels directly (Alt drags outline only)
-      if (this.selectionRect && !ev.shiftKey && this.pointInSelection(pt.x, pt.y)) {
+      const selOp = this.resolveSelectionOp(ev);
+      // Clicking inside an active marquee drags the selected pixels directly (only in replace mode without Shift/Alt)
+      if (
+        this.selectionRect &&
+        selOp === "replace" &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        this.pointInSelection(pt.x, pt.y)
+      ) {
         this.isMovingSelection = true;
-        this.moveSelectionOutlineOnly = ev.altKey;
+        this.moveSelectionOutlineOnly = false;
         this.moveSelectionPointerId = ev.pointerId;
         this.moveSelectionStartDocX = pt.x;
         this.moveSelectionStartDocY = pt.y;
@@ -1227,6 +1328,8 @@ export class TileCanvasController {
         this.scheduleDraw();
         return;
       }
+      this.activeSelectionOp = selOp;
+      this.isEllipseSelect = this.tool === "ellipse-select";
       this.isRectSelecting = true;
       this.rectSelectPointerId = ev.pointerId;
       this.rectStartDocX = pt.x;
@@ -1245,6 +1348,7 @@ export class TileCanvasController {
     if (this.tool === "lasso" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.activeSelectionOp = this.resolveSelectionOp(ev);
       this.isLassoSelecting = true;
       this.lassoPointerId = ev.pointerId;
       this.lassoPoints = [{ x: pt.x, y: pt.y }];
@@ -1257,10 +1361,58 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.tool === "poly-lasso" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      if (this.polyLassoPoints.length === 0) {
+        this.activeSelectionOp = this.resolveSelectionOp(ev);
+      }
+      // Double-click or clicking back on the starting vertex closes and commits the polygon!
+      if (this.polyLassoPoints.length >= 3) {
+        const first = this.polyLassoPoints[0];
+        const screenDist = Math.hypot(
+          (pt.x - first.x) * this.zoom,
+          (pt.y - first.y) * this.zoom
+        );
+        if (ev.detail >= 2 || screenDist <= 10) {
+          this.commitPolyLasso();
+          return;
+        }
+      }
+      this.polyLassoPoints.push({ x: pt.x, y: pt.y });
+      this.polyLassoCursor = { x: pt.x, y: pt.y };
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.tool === "wand" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.screenToDoc(ev.clientX, ev.clientY);
-      void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y));
+      const selOp = this.resolveSelectionOp(ev);
+      void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y), selOp);
+      return;
+    }
+
+    if (this.tool === "bucket" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      void this.callbacks.onBucketFill?.(Math.round(pt.x), Math.round(pt.y));
+      return;
+    }
+
+    if (this.tool === "gradient" && ev.button === 0) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      this.isDraggingGradient = true;
+      this.gradientPointerId = ev.pointerId;
+      this.gradientStart = { x: pt.x, y: pt.y };
+      this.gradientEnd = { x: pt.x, y: pt.y };
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
       return;
     }
 
@@ -1560,9 +1712,42 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isDraggingGradient && ev.pointerId === this.gradientPointerId && this.gradientStart) {
+      let gx = pt.x;
+      let gy = pt.y;
+      if (ev.shiftKey) {
+        const dx = gx - this.gradientStart.x;
+        const dy = gy - this.gradientStart.y;
+        const dist = Math.hypot(dx, dy);
+        const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+        gx = this.gradientStart.x + Math.cos(angle) * dist;
+        gy = this.gradientStart.y + Math.sin(angle) * dist;
+      }
+      this.gradientEnd = { x: gx, y: gy };
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.tool === "poly-lasso" && this.polyLassoPoints.length > 0) {
+      this.polyLassoCursor = { x: pt.x, y: pt.y };
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
-      this.rectCurDocX = pt.x;
-      this.rectCurDocY = pt.y;
+      let cx = pt.x;
+      let cy = pt.y;
+      if (ev.shiftKey && this.activeSelectionOp === "replace") {
+        const dx = cx - this.rectStartDocX;
+        const dy = cy - this.rectStartDocY;
+        const side = Math.max(Math.abs(dx), Math.abs(dy));
+        cx = this.rectStartDocX + Math.sign(dx || 1) * side;
+        cy = this.rectStartDocY + Math.sign(dy || 1) * side;
+      }
+      this.rectCurDocX = cx;
+      this.rectCurDocY = cy;
       this.emitViewport();
       this.scheduleDraw();
       return;
@@ -1652,11 +1837,19 @@ export class TileCanvasController {
         this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
         this.glCanvas.style.cursor = hit ? "move" : "default";
       }
-    } else if (this.tool === "rect-select" && !this.spaceHeld && !this.isPanning) {
+    } else if (
+      (this.tool === "rect-select" || this.tool === "ellipse-select") &&
+      !this.spaceHeld &&
+      !this.isPanning
+    ) {
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
       this.glCanvas.style.cursor =
-        this.selectionRect && this.pointInSelection(pt.x, pt.y) ? "move" : "crosshair";
+        this.selectionRect &&
+        this.selectionMode === "replace" &&
+        this.pointInSelection(pt.x, pt.y)
+          ? "move"
+          : "crosshair";
     } else {
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
@@ -1755,8 +1948,33 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isDraggingGradient && ev.pointerId === this.gradientPointerId) {
+      const start = this.gradientStart;
+      const end = this.gradientEnd;
+      this.isDraggingGradient = false;
+      this.gradientPointerId = null;
+      this.gradientStart = null;
+      this.gradientEnd = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
+      if (start && end && Math.hypot(end.x - start.x, end.y - start.y) >= 2) {
+        void this.callbacks.onGradientCommit?.(
+          Math.round(start.x),
+          Math.round(start.y),
+          Math.round(end.x),
+          Math.round(end.y)
+        );
+      }
+      return;
+    }
+
     if (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) {
       const pts = this.lassoPoints;
+      const mode = this.activeSelectionOp;
       this.isLassoSelecting = false;
       this.lassoPointerId = null;
       this.lassoPoints = [];
@@ -1768,7 +1986,8 @@ export class TileCanvasController {
       this.scheduleDraw();
       if (pts.length >= 3) {
         void this.callbacks.onLassoSelect?.(
-          pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+          pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
+          mode
         );
       }
       return;
@@ -1889,7 +2108,10 @@ export class TileCanvasController {
     }
 
     if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
+      const isEllipse = this.isEllipseSelect;
+      const mode = this.activeSelectionOp;
       this.isRectSelecting = false;
+      this.isEllipseSelect = false;
       this.rectSelectPointerId = null;
       try {
         this.glCanvas.releasePointerCapture(ev.pointerId);
@@ -1902,7 +2124,11 @@ export class TileCanvasController {
       const h = Math.round(Math.abs(this.rectCurDocY - this.rectStartDocY));
       this.scheduleDraw();
       if (w >= 2 && h >= 2) {
-        void this.callbacks.onRectSelect(x, y, w, h);
+        if (isEllipse) {
+          void this.callbacks.onEllipseSelect?.(x, y, w, h, mode);
+        } else {
+          void this.callbacks.onRectSelect(x, y, w, h, mode);
+        }
       }
       return;
     }
@@ -2909,12 +3135,104 @@ export class TileCanvasController {
       );
     }
     if (this.isRectSelecting) {
-      drawMarquee(
-        Math.min(this.rectStartDocX, this.rectCurDocX),
-        Math.min(this.rectStartDocY, this.rectCurDocY),
-        Math.abs(this.rectCurDocX - this.rectStartDocX),
-        Math.abs(this.rectCurDocY - this.rectStartDocY)
-      );
+      const rx = Math.min(this.rectStartDocX, this.rectCurDocX);
+      const ry = Math.min(this.rectStartDocY, this.rectCurDocY);
+      const rw = Math.abs(this.rectCurDocX - this.rectStartDocX);
+      const rh = Math.abs(this.rectCurDocY - this.rectStartDocY);
+      if (this.isEllipseSelect) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(
+          this.panX + (rx + rw * 0.5) * this.zoom,
+          this.panY + (ry + rh * 0.5) * this.zoom,
+          Math.max(1, rw * 0.5 * this.zoom),
+          Math.max(1, rh * 0.5 * this.zoom),
+          0,
+          0,
+          Math.PI * 2
+        );
+        ctx.fillStyle = "rgba(94, 163, 255, 0.14)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 5]);
+        ctx.stroke();
+        ctx.strokeStyle = "#F1F3F5";
+        ctx.lineDashOffset = 5;
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        drawMarquee(rx, ry, rw, rh);
+      }
+    }
+
+    // Live Polygonal Lasso draft overlay with vertex nodes & rubber-band cursor line
+    if (this.polyLassoPoints.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      this.polyLassoPoints.forEach((p, idx) => {
+        const px = this.panX + p.x * this.zoom;
+        const py = this.panY + p.y * this.zoom;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      if (this.polyLassoCursor) {
+        ctx.lineTo(
+          this.panX + this.polyLassoCursor.x * this.zoom,
+          this.panY + this.polyLassoCursor.y * this.zoom
+        );
+      }
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.strokeStyle = "#5EA3FF";
+      ctx.lineDashOffset = 4;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      this.polyLassoPoints.forEach((p, idx) => {
+        const px = this.panX + p.x * this.zoom;
+        const py = this.panY + p.y * this.zoom;
+        ctx.beginPath();
+        ctx.arc(px, py, idx === 0 ? 5 : 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = idx === 0 ? "#5EA3FF" : "#FFFFFF";
+        ctx.fill();
+        ctx.strokeStyle = "#0F172A";
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+
+    // Live Gradient drag rubber-band vector + endpoint rings
+    if (this.isDraggingGradient && this.gradientStart && this.gradientEnd) {
+      const sx = this.panX + this.gradientStart.x * this.zoom;
+      const sy = this.panY + this.gradientStart.y * this.zoom;
+      const ex = this.panX + this.gradientEnd.x * this.zoom;
+      const ey = this.panY + this.gradientEnd.y * this.zoom;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      for (const [cx, cy, r] of [
+        [sx, sy, 6],
+        [ex, ey, 5],
+      ] as const) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = "#5EA3FF";
+        ctx.fill();
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     // Live freehand Lasso polygon overlay

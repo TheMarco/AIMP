@@ -654,7 +654,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         type="button"
         className={`inline-ai-launcher ${isRunning ? "is-running" : ""}`}
         onClick={() => onToggleOpen(true)}
-        title="Open Inline AI Generative Bar (⇧⌘G)"
+        title="Open Inline AI Generative Bar (⌥⌘G or ⌘/)"
       >
         {isRunning ? (
           <>
@@ -667,7 +667,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           <>
             <Sparkle size={13} weight="duotone" aria-hidden="true" />
             <span>AI Edit</span>
-            <kbd>⇧⌘G</kbd>
+            <kbd>⌥⌘G</kbd>
           </>
         )}
       </button>

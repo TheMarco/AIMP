@@ -13,33 +13,33 @@ interface ShortcutRow {
 }
 
 const CANVAS_SHORTCUTS: ShortcutRow[] = [
-  { keys: "⌘/Ctrl + N", action: "New Document" },
-  { keys: "⌘/Ctrl + O", action: "Open XCF or Import Raster" },
-  { keys: "⌘/Ctrl + S", action: "Save Project (blocks on protected-open docs)" },
-  { keys: "⌘/Ctrl + Shift + S", action: "Save Project Copy (atomic XCF)" },
-  { keys: "⌘/Ctrl + Z / Shift + Z", action: "Undo / Redo (native single-step history)" },
-  { keys: "⌘/Ctrl + K", action: "Command Palette (search all tools & workflows)" },
-  { keys: "Space (hold) / H", action: "Pan Canvas" },
-  { keys: "⌘/Ctrl + 0 / 1 / + / -", action: "Fit to Window / 100% / Zoom In / Out" },
+  { keys: "⌘N / ⌘O", action: "New Document / Open Project or Image" },
+  { keys: "⌘S / ⇧⌘S / ⌥⇧⌘W", action: "Save Project / Save Copy / Export Image" },
+  { keys: "⌘Z / ⇧⌘Z", action: "Undo / Redo (native single-step history)" },
+  { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste (macOS clipboard)" },
+  { keys: "⌥⌘I / ⌥⌘C", action: "Image Size (Resample) / Canvas Size" },
+  { keys: "⌘T / ⌘K / ⌥⌘G", action: "Free Transform / Command Palette / Inline AI Bar" },
+  { keys: "Space (hold) / ⌘0 / ⌘1", action: "Pan Canvas / Fit to Window / 100%" },
 ];
 
 const TOOL_SHORTCUTS: ShortcutRow[] = [
-  { keys: "V / Arrows (+Shift)", action: "Move Tool & 1 px / 10 px Nudges" },
-  { keys: "M / W", action: "Rectangle Select / Contiguous Select (Wand)" },
-  { keys: "C", action: "Crop Tool (Non-Destructive default or Trim)" },
-  { keys: "B / E / P", action: "Paintbrush / Eraser / Pencil" },
-  { keys: "S / J (+Alt+Click)", action: "Clone / Heal (Alt+Click sets source crosshair)" },
-  { keys: "I / T / N", action: "Eyedropper / Live Type / Pen Vector Path" },
-  { keys: "Escape", action: "Cancel active stroke, preview, or dialog cleanly" },
+  { keys: "V / Arrows (+Shift)", action: "Move & Transform / 1 px or 10 px Nudge" },
+  { keys: "M / ⇧M", action: "Rectangle Marquee / Elliptical Marquee (⇧ Add · ⌥ Sub)" },
+  { keys: "L / ⇧L / W", action: "Freehand Lasso / Polygonal Lasso / Magic Wand" },
+  { keys: "G / ⇧G", action: "Paint Bucket / Gradient Tool (Linear, Radial, Conical)" },
+  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil · Size & Hardness" },
+  { keys: "S / J (+⌥Click)", action: "Clone Stamp / Healing Brush" },
+  { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shapes" },
+  { keys: "X / D / ⌥⌫ / ⌘⌫", action: "Swap FG-BG / Reset B&W / Fill FG / Fill BG" },
 ];
 
 const LAYER_SHORTCUTS: ShortcutRow[] = [
-  { keys: "ArrowUp / ArrowDown", action: "Move focus across Layer Tree items" },
-  { keys: "ArrowLeft / ArrowRight", action: "Collapse / Expand Layer Groups" },
-  { keys: "F2", action: "Inline Rename focused Layer or Group" },
-  { keys: "Space", action: "Toggle Layer Visibility" },
-  { keys: "Delete / Backspace", action: "Delete selected Layer (undoable)" },
-  { keys: "Mask / Layer Pill", action: "Explicitly switch edit target (Pixels vs Mask)" },
+  { keys: "⌘E / ⇧⌘E / ⌥⇧⌘E", action: "Merge Down or Selected / Merge Visible / Stamp Visible" },
+  { keys: "⌘J / ⇧⌘J", action: "Duplicate or Layer via Copy / Layer via Cut" },
+  { keys: "⌘G / ⇧⌘G / ⇧⌘N", action: "Group Layers / Ungroup / New Layer" },
+  { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer Transparency Selection / Solo Layer" },
+  { keys: "Right-Click Layer", action: "Full Layer Menu (Merge, Flatten, Rasterize, Masks)" },
+  { keys: "⌘D / ⇧⌘I / ⌫", action: "Deselect / Invert Selection / Clear Selected Pixels" },
 ];
 
 const A11Y_SHORTCUTS: ShortcutRow[] = [

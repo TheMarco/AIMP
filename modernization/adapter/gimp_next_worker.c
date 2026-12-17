@@ -27,9 +27,14 @@
 #include "core/gimpcontainer.h"
 #include "core/gimpcontext.h"
 #include "core/gimpdatafactory.h"
+#include "core/gimpdrawable-bucket-fill.h"
+#include "core/gimpdrawable-edit.h"
 #include "core/gimpdrawable-filters.h"
+#include "core/gimpdrawable-gradient.h"
 #include "core/gimpdrawablefilter.h"
 #include "core/gimpdrawable-stroke.h"
+#include "core/gimpfilloptions.h"
+#include "core/gimpgradient.h"
 #include "core/gimpstrokeoptions.h"
 #include "path/path-types.h"
 #include "path/gimppath.h"
@@ -38,8 +43,12 @@
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-crop.h"
+#include "core/gimpimage-flip.h"
+#include "core/gimpimage-merge.h"
 #include "core/gimpimage-private.h"
 #include "core/gimpimage-resize.h"
+#include "core/gimpimage-rotate.h"
+#include "core/gimpimage-scale.h"
 #include "core/gimpimage-undo.h"
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
@@ -48,6 +57,7 @@
 #include "core/gimplink.h"
 #include "core/gimplinklayer.h"
 #include "core/gimppickable.h"
+#include "core/gimpprojection.h"
 #include "core/gimprasterizable.h"
 #include "core/gimpselection.h"
 #include "core/gimpundostack.h"
@@ -2314,6 +2324,10 @@ change_mask (Request   *r,
       gimp_layer_set_show_mask (layer, value, FALSE);
       return TRUE; /* Inspection changes the projection only. */
     }
+  else if (g_str_equal (r->command, "mask.invert"))
+    {
+      gimp_channel_invert (GIMP_CHANNEL (mask), TRUE);
+    }
   else
     {
       if (! get_bool (r->args, "disabled", &value))
@@ -4284,6 +4298,33 @@ change_selection (Request *r)
         return invalid (r, "feather");
       gimp_channel_select_rectangle (selection, x, y, w, h, op, feather > 0, feather, feather, TRUE);
     }
+  else if (g_str_equal (cmd, "select.ellipse"))
+    {
+      gint64  x, y, w, h;
+      gdouble feather = 0.0;
+
+      if (! get_int (args, "x", &x) || x < G_MININT || x >= G_MAXINT)
+        return invalid (r, "x");
+      if (! get_int (args, "y", &y) || y < G_MININT || y >= G_MAXINT)
+        return invalid (r, "y");
+      if (! get_int (args, "width", &w) || w < 1 || w > G_MAXINT || x + w > G_MAXINT)
+        return invalid (r, "width");
+      if (! get_int (args, "height", &h) || h < 1 || h > G_MAXINT || y + h > G_MAXINT)
+        return invalid (r, "height");
+      if (json_object_has_member (args, "feather") &&
+          (! get_number (args, "feather", &feather) || feather < 0 || feather > 500))
+        return invalid (r, "feather");
+      gimp_channel_select_ellipse (selection, x, y, w, h, op, TRUE,
+                                   feather > 0, feather, feather, TRUE);
+    }
+  else if (g_str_equal (cmd, "select.fromLayerAlpha"))
+    {
+      GimpLayer *layer = lookup_layer (r, "layerId");
+
+      if (! layer)
+        return FALSE;
+      gimp_channel_select_alpha (selection, GIMP_DRAWABLE (layer), op, FALSE, 0.0, 0.0);
+    }
   else if (g_str_equal (cmd, "select.contiguous"))
     {
       if (! select_contiguous (r, op))
@@ -4506,6 +4547,798 @@ resize_canvas (Request *r)
 }
 
 static gboolean
+scale_image (Request *r)
+{
+  JsonObject            *args = r->args;
+  GimpImage             *image = r->doc->image;
+  gint64                 w, h;
+  const gchar           *interp_name = optional_string (args, "interpolation", "cubic");
+  GimpInterpolationType  interp = GIMP_INTERPOLATION_CUBIC;
+
+  if (! get_int (args, "width", &w) || w < 1 || w > 32768)
+    return invalid (r, "width");
+  if (! get_int (args, "height", &h) || h < 1 || h > 32768)
+    return invalid (r, "height");
+  if (g_str_equal (interp_name, "none"))
+    interp = GIMP_INTERPOLATION_NONE;
+  else if (g_str_equal (interp_name, "linear"))
+    interp = GIMP_INTERPOLATION_LINEAR;
+  else if (g_str_equal (interp_name, "cubic"))
+    interp = GIMP_INTERPOLATION_CUBIC;
+  else if (g_str_equal (interp_name, "nohalo"))
+    interp = GIMP_INTERPOLATION_NOHALO;
+  else if (g_str_equal (interp_name, "lohalo"))
+    interp = GIMP_INTERPOLATION_LOHALO;
+  else
+    return invalid (r, "interpolation");
+
+  gimp_image_scale (image, (gint) w, (gint) h, interp, NULL);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+flip_image (Request *r)
+{
+  const gchar         *dir = optional_string (r->args, "direction", "horizontal");
+  GimpOrientationType  orient;
+
+  if (g_str_equal (dir, "horizontal"))
+    orient = GIMP_ORIENTATION_HORIZONTAL;
+  else if (g_str_equal (dir, "vertical"))
+    orient = GIMP_ORIENTATION_VERTICAL;
+  else
+    return invalid (r, "direction");
+
+  gimp_image_flip (r->doc->image, gimp_get_user_context (r->doc->image->gimp), orient, NULL);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+rotate90_image (Request *r)
+{
+  const gchar      *dir = optional_string (r->args, "direction", "cw");
+  GimpRotationType  rot;
+
+  if (g_str_equal (dir, "cw"))
+    rot = GIMP_ROTATE_DEGREES90;
+  else if (g_str_equal (dir, "ccw"))
+    rot = GIMP_ROTATE_DEGREES270;
+  else if (g_str_equal (dir, "180"))
+    rot = GIMP_ROTATE_DEGREES180;
+  else
+    return invalid (r, "direction");
+
+  gimp_image_rotate (r->doc->image, gimp_get_user_context (r->doc->image->gimp), rot, NULL);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+flatten_image_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  GimpContext *context = gimp_get_user_context (image->gimp);
+  GError      *error = NULL;
+  GimpLayer   *flat;
+
+  flat = gimp_image_flatten (image, context, NULL, &error);
+  if (! flat)
+    return native_error (r, error, "document");
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (flat)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+merge_visible_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  GimpContext *context = gimp_get_user_context (image->gimp);
+  gboolean     discard_invisible = FALSE;
+  GList       *merged;
+
+  if (json_object_has_member (r->args, "discardInvisible") &&
+      ! get_bool (r->args, "discardInvisible", &discard_invisible))
+    return invalid (r, "discardInvisible");
+
+  merged = gimp_image_merge_visible_layers (image, context, GIMP_EXPAND_AS_NECESSARY,
+                                            FALSE, discard_invisible, NULL);
+  if (merged && merged->data)
+    set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (merged->data)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+stamp_visible_cmd (Request *r)
+{
+  GimpImage      *image = r->doc->image;
+  GimpProjection *proj = gimp_image_get_projection (image);
+  const gchar    *name = optional_string (r->args, "name", "Stamped Visible");
+  GeglBuffer     *buf;
+  GimpLayer      *layer;
+
+  if (! valid_name (name))
+    return invalid (r, "name");
+  gimp_pickable_flush (GIMP_PICKABLE (proj));
+  buf = gimp_pickable_get_buffer (GIMP_PICKABLE (proj));
+  if (! buf)
+    return fail (r, "FAILED", "Could not read composite image projection", "document");
+  layer = gimp_layer_new_from_gegl_buffer (buf, image,
+                                           gimp_image_get_layer_format (image, TRUE),
+                                           name, 1.0, GIMP_LAYER_MODE_NORMAL,
+                                           gimp_image_get_color_profile (image));
+  if (! layer)
+    return fail (r, "FAILED", "Could not allocate stamped layer", "document");
+  if (! gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+    {
+      g_object_unref (layer);
+      return fail (r, "FAILED", "Could not insert stamped layer", "document");
+    }
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+merge_down_cmd (Request   *r,
+                GimpLayer *layer)
+{
+  GimpImage   *image = r->doc->image;
+  GimpContext *context = gimp_get_user_context (image->gimp);
+  GError      *error = NULL;
+
+  if (GIMP_IS_GROUP_LAYER (layer))
+    {
+      GimpLayer *merged = gimp_image_merge_group_layer (image, GIMP_GROUP_LAYER (layer));
+
+      if (! merged)
+        return fail (r, "FAILED", "Could not merge layer group", "layerId");
+      set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (merged)));
+    }
+  else
+    {
+      GList *list = g_list_prepend (NULL, layer);
+      GList *res = gimp_image_merge_down (image, list, context, GIMP_EXPAND_AS_NECESSARY,
+                                          NULL, NULL, &error);
+      g_list_free (list);
+      if (! res)
+        return native_error (r, error, "layerId");
+      if (res->data)
+        set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (res->data)));
+      g_list_free (res);
+    }
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+merge_selected_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  JsonNode    *node = json_object_get_member (r->args, "layerIds");
+  JsonArray   *arr;
+  guint        n, i;
+  g_autoptr (GPtrArray) layers = g_ptr_array_new ();
+  GimpLayer   *first;
+  GimpLayer   *parent;
+  gint         insert_idx;
+  GimpLayer   *temp_group;
+  GimpLayer   *merged;
+
+  if (! node || ! JSON_NODE_HOLDS_ARRAY (node))
+    return invalid (r, "layerIds");
+  arr = json_node_get_array (node);
+  n = json_array_get_length (arr);
+  if (n < 1)
+    return invalid (r, "layerIds");
+
+  for (i = 0; i < n; i++)
+    {
+      const gchar *lid = json_array_get_string_element (arr, i);
+      GimpLayer   *l = lid ? find_layer (image, lid) : NULL;
+      gboolean     dup = FALSE;
+      guint        j;
+
+      if (! l)
+        return invalid (r, "layerIds");
+      for (j = 0; j < layers->len; j++)
+        if (g_ptr_array_index (layers, j) == l)
+          dup = TRUE;
+      if (! dup)
+        g_ptr_array_add (layers, l);
+    }
+
+  if (layers->len == 1)
+    return merge_down_cmd (r, g_ptr_array_index (layers, 0));
+
+  first = g_ptr_array_index (layers, 0);
+  parent = gimp_layer_get_parent (first);
+  insert_idx = gimp_item_get_index (GIMP_ITEM (first));
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_LAYERS_MERGE, "Merge layers");
+  temp_group = gimp_group_layer_new (image);
+  gimp_object_set_name (GIMP_OBJECT (temp_group), gimp_object_get_name (first));
+  if (! gimp_image_add_layer (image, temp_group, parent, insert_idx, TRUE))
+    {
+      g_object_unref (temp_group);
+      gimp_image_undo_group_end (image);
+      return fail (r, "FAILED", "Could not create merge group", "layerIds");
+    }
+  for (i = 0; i < layers->len; i++)
+    {
+      GimpItem *child = GIMP_ITEM (g_ptr_array_index (layers, i));
+      if (child != GIMP_ITEM (temp_group) && ! gimp_viewable_is_ancestor (GIMP_VIEWABLE (child), GIMP_VIEWABLE (temp_group)))
+        gimp_image_reorder_item (image, child, GIMP_ITEM (temp_group), (gint) i, TRUE, "Merge layers");
+    }
+  merged = gimp_image_merge_group_layer (image, GIMP_GROUP_LAYER (temp_group));
+  gimp_image_undo_group_end (image);
+
+  if (! merged)
+    return fail (r, "FAILED", "Failed to merge selected layers", "layerIds");
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (merged)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+ungroup_layer_cmd (Request   *r,
+                   GimpLayer *layer)
+{
+  GimpImage     *image = r->doc->image;
+  GimpContainer *children;
+  GimpLayer     *parent;
+  gint           base_idx;
+  gint           n, i;
+  g_autoptr (GPtrArray) items = g_ptr_array_new ();
+
+  if (! GIMP_IS_GROUP_LAYER (layer))
+    return fail (r, "INVALID_TARGET", "Ungroup requires a layer group", "layerId");
+  children = gimp_viewable_get_children (GIMP_VIEWABLE (layer));
+  parent = gimp_layer_get_parent (layer);
+  base_idx = gimp_item_get_index (GIMP_ITEM (layer));
+  n = children ? gimp_container_get_n_children (children) : 0;
+  for (i = 0; i < n; i++)
+    g_ptr_array_add (items, gimp_container_get_child_by_index (children, i));
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Ungroup layers");
+  for (i = 0; i < (gint) items->len; i++)
+    {
+      GimpItem *child = GIMP_ITEM (g_ptr_array_index (items, i));
+      gimp_image_reorder_item (image, child, GIMP_ITEM (parent), base_idx + i, TRUE, "Ungroup layers");
+    }
+  gimp_image_remove_layer (image, layer, TRUE, NULL);
+  gimp_image_undo_group_end (image);
+
+  if (items->len > 0)
+    set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (g_ptr_array_index (items, 0))));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+rasterize_layer_cmd (Request   *r,
+                     GimpLayer *layer)
+{
+  GimpImage *image = r->doc->image;
+
+  if (GIMP_IS_GROUP_LAYER (layer))
+    return merge_down_cmd (r, layer);
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Rasterize layer");
+  if (GIMP_IS_RASTERIZABLE (layer) && ! gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer)))
+    gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
+  if (gimp_container_get_n_children (gimp_drawable_get_filters (GIMP_DRAWABLE (layer))) > 0)
+    gimp_drawable_merge_filters (GIMP_DRAWABLE (layer));
+  gimp_image_undo_group_end (image);
+
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+flip_layer_cmd (Request   *r,
+                GimpLayer *layer)
+{
+  GimpItem            *target = GIMP_ITEM (layer);
+  const gchar         *dir = optional_string (r->args, "direction", "horizontal");
+  GimpOrientationType  orient;
+  gint                 ox = 0, oy = 0, lw, lh;
+  gdouble              axis;
+
+  if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
+  gimp_item_get_offset (target, &ox, &oy);
+  lw = gimp_item_get_width (target);
+  lh = gimp_item_get_height (target);
+  if (g_str_equal (dir, "horizontal"))
+    {
+      orient = GIMP_ORIENTATION_HORIZONTAL;
+      axis = ox + lw * 0.5;
+    }
+  else if (g_str_equal (dir, "vertical"))
+    {
+      orient = GIMP_ORIENTATION_VERTICAL;
+      axis = oy + lh * 0.5;
+    }
+  else
+    return invalid (r, "direction");
+
+  gimp_item_flip (target, gimp_get_user_context (r->doc->image->gimp), orient, axis, FALSE);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+rotate90_layer_cmd (Request   *r,
+                    GimpLayer *layer)
+{
+  GimpItem         *target = GIMP_ITEM (layer);
+  const gchar      *dir = optional_string (r->args, "direction", "cw");
+  GimpRotationType  rot;
+  gint              ox = 0, oy = 0, lw, lh;
+
+  if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
+  if (g_str_equal (dir, "cw"))
+    rot = GIMP_ROTATE_DEGREES90;
+  else if (g_str_equal (dir, "ccw"))
+    rot = GIMP_ROTATE_DEGREES270;
+  else if (g_str_equal (dir, "180"))
+    rot = GIMP_ROTATE_DEGREES180;
+  else
+    return invalid (r, "direction");
+
+  gimp_item_get_offset (target, &ox, &oy);
+  lw = gimp_item_get_width (target);
+  lh = gimp_item_get_height (target);
+  if (! GIMP_IS_GROUP_LAYER (layer) && ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+    gimp_layer_add_alpha (layer);
+  gimp_item_rotate (target, gimp_get_user_context (r->doc->image->gimp), rot,
+                    ox + lw * 0.5, oy + lh * 0.5, FALSE);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+clear_selection_pixels_cmd (Request   *r,
+                            GimpLayer *layer)
+{
+  GimpImage   *image = r->doc->image;
+  GimpContext *context = gimp_get_user_context (image->gimp);
+
+  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+    return fail (r, "INVALID_TARGET", "Clearing pixels requires a raster layer", "layerId");
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Clear pixels");
+  if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+    gimp_layer_add_alpha (layer);
+  gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), context);
+  gimp_image_undo_group_end (image);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+fill_layer_cmd (Request   *r,
+                GimpLayer *layer)
+{
+  GimpImage       *image = r->doc->image;
+  const gchar     *hex = optional_string (r->args, "colorHex", "#000000");
+  gdouble          opacity = 1.0;
+  GimpFillOptions *options;
+  GeglColor       *color;
+
+  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+    return fail (r, "INVALID_TARGET", "Fill requires a raster layer", "layerId");
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! valid_hex (hex))
+    return invalid (r, "colorHex");
+  if (json_object_has_member (r->args, "opacity") &&
+      (! get_number (r->args, "opacity", &opacity) || opacity < 0.0 || opacity > 1.0))
+    return invalid (r, "opacity");
+
+  options = gimp_fill_options_new (image->gimp, NULL, FALSE);
+  color = gegl_color_new (hex);
+  gimp_context_set_foreground (GIMP_CONTEXT (options), color);
+  gimp_context_set_opacity (GIMP_CONTEXT (options), opacity);
+  g_object_unref (color);
+  gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
+  gimp_drawable_edit_fill (GIMP_DRAWABLE (layer), options, "Fill");
+  g_object_unref (options);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+bucket_fill_cmd (Request   *r,
+                 GimpLayer *layer)
+{
+  GimpImage       *image = r->doc->image;
+  const gchar     *hex = optional_string (r->args, "colorHex", "#000000");
+  gdouble          x, y, threshold = 24.0, opacity = 1.0;
+  gboolean         sample_merged = FALSE, fill_transparent = TRUE;
+  gint             ox = 0, oy = 0;
+  GimpFillOptions *options;
+  GeglColor       *color;
+
+  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+    return fail (r, "INVALID_TARGET", "Paint Bucket requires a raster layer", "layerId");
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! get_number (r->args, "x", &x) || ! get_number (r->args, "y", &y))
+    return invalid (r, "x");
+  if (! valid_hex (hex))
+    return invalid (r, "colorHex");
+  if (json_object_has_member (r->args, "threshold") &&
+      (! get_number (r->args, "threshold", &threshold) || threshold < 0.0 || threshold > 255.0))
+    return invalid (r, "threshold");
+  if (json_object_has_member (r->args, "opacity") &&
+      (! get_number (r->args, "opacity", &opacity) || opacity < 0.0 || opacity > 1.0))
+    return invalid (r, "opacity");
+  if (json_object_has_member (r->args, "sampleMerged") &&
+      ! get_bool (r->args, "sampleMerged", &sample_merged))
+    return invalid (r, "sampleMerged");
+  if (json_object_has_member (r->args, "fillTransparent") &&
+      ! get_bool (r->args, "fillTransparent", &fill_transparent))
+    return invalid (r, "fillTransparent");
+
+  gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+  options = gimp_fill_options_new (image->gimp, NULL, FALSE);
+  color = gegl_color_new (hex);
+  gimp_context_set_foreground (GIMP_CONTEXT (options), color);
+  gimp_context_set_opacity (GIMP_CONTEXT (options), opacity);
+  g_object_unref (color);
+  gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
+  gimp_drawable_bucket_fill (GIMP_DRAWABLE (layer), options,
+                             fill_transparent, GIMP_SELECT_CRITERION_COMPOSITE,
+                             threshold / 255.0, sample_merged, FALSE,
+                             x - ox, y - oy);
+  g_object_unref (options);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+gradient_cmd (Request   *r,
+              GimpLayer *layer)
+{
+  GimpImage        *image = r->doc->image;
+  GimpContext      *context = gimp_get_user_context (image->gimp);
+  const gchar      *fg_hex = optional_string (r->args, "fgHex", "#000000");
+  const gchar      *bg_hex = optional_string (r->args, "bgHex", "#ffffff");
+  const gchar      *shape_str = optional_string (r->args, "shape", "linear");
+  const gchar      *mode_str = optional_string (r->args, "mode", "fg-bg");
+  gdouble           sx, sy, ex, ey, opacity = 1.0;
+  gboolean          reverse = FALSE;
+  gint              ox = 0, oy = 0;
+  GimpGradientType  gtype = GIMP_GRADIENT_LINEAR;
+  GimpGradient     *grad;
+  GeglColor        *c_left;
+  GeglColor        *c_right;
+
+  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+    return fail (r, "INVALID_TARGET", "Gradient requires a raster layer", "layerId");
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! get_number (r->args, "startX", &sx) || ! get_number (r->args, "startY", &sy) ||
+      ! get_number (r->args, "endX", &ex) || ! get_number (r->args, "endY", &ey))
+    return invalid (r, "startX");
+  if (! valid_hex (fg_hex))
+    return invalid (r, "fgHex");
+  if (! valid_hex (bg_hex))
+    return invalid (r, "bgHex");
+  if (json_object_has_member (r->args, "opacity") &&
+      (! get_number (r->args, "opacity", &opacity) || opacity < 0.0 || opacity > 1.0))
+    return invalid (r, "opacity");
+  if (json_object_has_member (r->args, "reverse") &&
+      ! get_bool (r->args, "reverse", &reverse))
+    return invalid (r, "reverse");
+
+  if (g_str_equal (shape_str, "linear"))
+    gtype = GIMP_GRADIENT_LINEAR;
+  else if (g_str_equal (shape_str, "radial"))
+    gtype = GIMP_GRADIENT_RADIAL;
+  else if (g_str_equal (shape_str, "bilinear"))
+    gtype = GIMP_GRADIENT_BILINEAR;
+  else if (g_str_equal (shape_str, "conical"))
+    gtype = GIMP_GRADIENT_CONICAL_SYMMETRIC;
+  else
+    return invalid (r, "shape");
+
+  grad = GIMP_GRADIENT (gimp_gradient_new (context, "AIMP Gradient"));
+  c_left = gegl_color_new (fg_hex);
+  if (g_str_equal (mode_str, "fg-transparent"))
+    {
+      gdouble rgba[4] = { 0, 0, 0, 0 };
+      c_right = gegl_color_new (fg_hex);
+      gegl_color_get_rgba (c_right, &rgba[0], &rgba[1], &rgba[2], &rgba[3]);
+      gegl_color_set_rgba (c_right, rgba[0], rgba[1], rgba[2], 0.0);
+    }
+  else
+    c_right = gegl_color_new (bg_hex);
+
+  if (grad && grad->segments)
+    {
+      grad->segments->left_color_type = GIMP_GRADIENT_COLOR_FIXED;
+      grad->segments->right_color_type = GIMP_GRADIENT_COLOR_FIXED;
+      g_clear_object (&grad->segments->left_color);
+      g_clear_object (&grad->segments->right_color);
+      grad->segments->left_color = c_left;
+      grad->segments->right_color = c_right;
+    }
+  else
+    {
+      g_object_unref (c_left);
+      g_object_unref (c_right);
+    }
+
+  gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+  if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+    gimp_layer_add_alpha (layer);
+  gimp_drawable_gradient (GIMP_DRAWABLE (layer), context, grad,
+                          GEGL_DISTANCE_METRIC_EUCLIDEAN, GIMP_LAYER_MODE_NORMAL,
+                          gtype, opacity, 0.0, GIMP_REPEAT_NONE, reverse,
+                          GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, FALSE, 3, 0.2, TRUE,
+                          sx - ox, sy - oy, ex - ox, ey - oy, NULL);
+  g_clear_object (&grad);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+extract_masked_rgba (GimpImage    *image,
+                     GimpLayer    *layer,
+                     gboolean      merged,
+                     GeglRectangle *out_rect,
+                     guchar      **out_pixels)
+{
+  GimpChannel *selection = gimp_image_get_mask (image);
+  gboolean     has_sel = ! gimp_channel_is_empty (selection);
+  gint         x = 0, y = 0, w = gimp_image_get_width (image), h = gimp_image_get_height (image);
+  GeglBuffer  *src_buf;
+  gint         src_ox = 0, src_oy = 0;
+  guchar      *rgba;
+
+  if (has_sel)
+    {
+      gint sx, sy, sw, sh;
+      if (! gimp_item_bounds (GIMP_ITEM (selection), &sx, &sy, &sw, &sh) || sw < 1 || sh < 1)
+        return FALSE;
+      x = sx;
+      y = sy;
+      w = sw;
+      h = sh;
+    }
+  else if (! merged && layer)
+    {
+      gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
+      w = gimp_item_get_width (GIMP_ITEM (layer));
+      h = gimp_item_get_height (GIMP_ITEM (layer));
+    }
+
+  if (w < 1 || h < 1)
+    return FALSE;
+
+  if (merged || ! layer)
+    {
+      GimpProjection *proj = gimp_image_get_projection (image);
+      gimp_pickable_flush (GIMP_PICKABLE (proj));
+      src_buf = gimp_pickable_get_buffer (GIMP_PICKABLE (proj));
+    }
+  else
+    {
+      gimp_item_get_offset (GIMP_ITEM (layer), &src_ox, &src_oy);
+      src_buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+    }
+
+  rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+  {
+    GeglRectangle src_r = { x - src_ox, y - src_oy, w, h };
+    gegl_buffer_get (src_buf, &src_r, 1.0, babl_format ("R'G'B'A u8"),
+                     rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+  }
+
+  if (has_sel)
+    {
+      g_autofree guchar *mask_bytes = g_malloc0 ((gsize) w * (gsize) h);
+      GeglRectangle      sel_r = { x, y, w, h };
+      gsize              i, count = (gsize) w * (gsize) h;
+
+      gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)),
+                       &sel_r, 1.0, babl_format ("Y u8"),
+                       mask_bytes, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      for (i = 0; i < count; i++)
+        {
+          guint a = rgba[i * 4 + 3];
+          guint m = mask_bytes[i];
+          rgba[i * 4 + 3] = (guchar) ((a * m + 127u) / 255u);
+        }
+    }
+
+  out_rect->x = x;
+  out_rect->y = y;
+  out_rect->width = w;
+  out_rect->height = h;
+  *out_pixels = rgba;
+  return TRUE;
+}
+
+static gboolean
+layer_via_copy_cmd (Request   *r,
+                    GimpLayer *layer)
+{
+  GimpImage     *image = r->doc->image;
+  GimpChannel   *selection = gimp_image_get_mask (image);
+  gboolean       cut = FALSE;
+  GeglRectangle  rect;
+  guchar        *rgba = NULL;
+  GimpLayer     *copy;
+  GimpLayer     *parent;
+  gint           idx;
+  g_autofree gchar *name = NULL;
+
+  if (json_object_has_member (r->args, "cut") && ! get_bool (r->args, "cut", &cut))
+    return invalid (r, "cut");
+  if (gimp_channel_is_empty (selection))
+    {
+      if (cut)
+        return fail (r, "NO_SELECTION", "Layer via Cut requires an active selection", "selection");
+      return add_layer (r, layer);
+    }
+  if (cut && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+    return fail (r, "INVALID_TARGET", "Layer via Cut requires a raster layer", "layerId");
+  if (cut && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+
+  if (! extract_masked_rgba (image, layer, FALSE, &rect, &rgba))
+    return fail (r, "NO_SELECTION", "Selection area is empty", "selection");
+
+  parent = gimp_layer_get_parent (layer);
+  idx = gimp_item_get_index (GIMP_ITEM (layer));
+  name = g_strdup_printf ("%s %s", gimp_object_get_name (layer), cut ? "Cut" : "Copy");
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD,
+                               cut ? "Layer via Cut" : "Layer via Copy");
+  copy = gimp_layer_new (image, rect.width, rect.height,
+                         gimp_image_get_layer_format (image, TRUE),
+                         name, 1.0, GIMP_LAYER_MODE_NORMAL);
+  {
+    GeglRectangle dst_r = { 0, 0, rect.width, rect.height };
+    gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (copy)),
+                     &dst_r, 0, babl_format ("R'G'B'A u8"),
+                     rgba, GEGL_AUTO_ROWSTRIDE);
+  }
+  g_free (rgba);
+  gimp_item_set_offset (GIMP_ITEM (copy), rect.x, rect.y);
+  if (! gimp_image_add_layer (image, copy, parent, idx, TRUE))
+    {
+      g_object_unref (copy);
+      gimp_image_undo_group_end (image);
+      return fail (r, "FAILED", "Could not insert copied layer", "layerId");
+    }
+  if (cut)
+    {
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
+      gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), gimp_get_user_context (image->gimp));
+    }
+  gimp_image_undo_group_end (image);
+
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (copy)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+copy_to_png_cmd (Request *r)
+{
+  GimpImage     *image = r->doc->image;
+  const gchar   *path = get_string (r->args, "path");
+  gboolean       merged = FALSE, cut = FALSE;
+  GimpLayer     *layer = NULL;
+  GeglRectangle  rect;
+  guchar        *rgba = NULL;
+  GdkPixbuf     *pixbuf;
+  GError        *error = NULL;
+  gboolean       saved;
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "path");
+  if (json_object_has_member (r->args, "merged") && ! get_bool (r->args, "merged", &merged))
+    return invalid (r, "merged");
+  if (json_object_has_member (r->args, "cut") && ! get_bool (r->args, "cut", &cut))
+    return invalid (r, "cut");
+  if (! merged && json_object_has_member (r->args, "layerId"))
+    {
+      layer = lookup_layer (r, "layerId");
+      if (! layer)
+        return FALSE;
+    }
+  if (cut && (! layer || merged || GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+    return fail (r, "INVALID_TARGET", "Cut requires an unlocked raster layer", "layerId");
+  if (cut && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+
+  if (! extract_masked_rgba (image, layer, merged, &rect, &rgba))
+    return fail (r, "FAILED", "Nothing to copy in active region", "document");
+
+  pixbuf = gdk_pixbuf_new_from_data (rgba, GDK_COLORSPACE_RGB, TRUE, 8,
+                                     rect.width, rect.height, rect.width * 4,
+                                     (GdkPixbufDestroyNotify) g_free, NULL);
+  saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+  g_object_unref (pixbuf);
+  if (! saved)
+    return native_error (r, error, "path");
+
+  if (cut)
+    {
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Cut pixels");
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
+      gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), gimp_get_user_context (image->gimp));
+      gimp_image_undo_group_end (image);
+      r->doc->revision++;
+    }
+
+  set_rect (r->data, rect.x, rect.y, rect.width, rect.height);
+  json_object_set_string_member (r->data, "path", path);
+  return TRUE;
+}
+
+static gboolean
+paste_png_layer_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  const gchar *path = get_string (r->args, "path");
+  const gchar *name = optional_string (r->args, "name", "Pasted Layer");
+  GdkPixbuf   *pixbuf;
+  GimpLayer   *layer;
+  GError      *error = NULL;
+  gint         x, y;
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "path");
+  if (! valid_name (name))
+    return invalid (r, "name");
+
+  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+  if (! pixbuf)
+    return native_error (r, error, "path");
+
+  layer = gimp_layer_new_from_pixbuf (pixbuf, image,
+                                      gimp_image_get_layer_format (image, TRUE),
+                                      name, 1.0, GIMP_LAYER_MODE_NORMAL);
+  g_object_unref (pixbuf);
+  if (! layer)
+    return fail (r, "FAILED", "Could not create layer from image", "path");
+
+  x = (gimp_image_get_width (image) - gimp_item_get_width (GIMP_ITEM (layer))) / 2;
+  y = (gimp_image_get_height (image) - gimp_item_get_height (GIMP_ITEM (layer))) / 2;
+  if (! optional_offset (r->args, "x", &x) || ! optional_offset (r->args, "y", &y))
+    {
+      g_object_unref (layer);
+      return invalid (r, "x");
+    }
+  gimp_item_set_offset (GIMP_ITEM (layer), x, y);
+  if (! gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+    {
+      g_object_unref (layer);
+      return fail (r, "FAILED", "Could not add pasted layer", "path");
+    }
+
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
 set_resolution (Request *r)
 {
   gdouble x, y;
@@ -4553,6 +5386,26 @@ layer_command (Request *r)
   layer = lookup_layer (r, "layerId");
   if (! layer)
     return FALSE;
+  if (g_str_equal (cmd, "layer.mergeDown"))
+    return merge_down_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.ungroup"))
+    return ungroup_layer_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.rasterize"))
+    return rasterize_layer_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.flip"))
+    return flip_layer_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.rotate90"))
+    return rotate90_layer_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.viaCopy"))
+    return layer_via_copy_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.fill"))
+    return fill_layer_cmd (r, layer);
+  if (g_str_equal (cmd, "select.clearPixels"))
+    return clear_selection_pixels_cmd (r, layer);
+  if (g_str_equal (cmd, "paint.bucketFill"))
+    return bucket_fill_cmd (r, layer);
+  if (g_str_equal (cmd, "paint.gradient"))
+    return gradient_cmd (r, layer);
   if (g_str_equal (cmd, "layer.setTransform"))
     return set_transform (r, layer);
   if (g_str_equal (cmd, "layer.repairLink"))
@@ -4636,11 +5489,27 @@ static const CommandSpec commands[] =
   { "image.histogram",        RUN_QUERY,   histogram,           0,        { "read:document" } },
   { "image.setResolution",    RUN_IDLE,    set_resolution,      UNDOABLE, { "edit:document" } },
   { "image.resizeCanvas",     RUN_EDIT,    resize_canvas,       UNDOABLE, { "edit:document" } },
+  { "image.scale",            RUN_EDIT,    scale_image,         UNDOABLE, { "edit:document" } },
+  { "image.flip",             RUN_EDIT,    flip_image,          UNDOABLE, { "edit:document" } },
+  { "image.rotate90",         RUN_EDIT,    rotate90_image,      UNDOABLE, { "edit:document" } },
+  { "image.flatten",          RUN_EDIT,    flatten_image_cmd,   UNDOABLE, { "edit:document" } },
   { "image.crop",             RUN_EDIT,    crop_image,          UNDOABLE, { "edit:document" } },
+  { "edit.copyToPng",         RUN_EDIT,    copy_to_png_cmd,     UNDOABLE, { "read:document", "write:destination", "edit:document" } },
+  { "layer.pastePng",         RUN_EDIT,    paste_png_layer_cmd, UNDOABLE, { "read:file", "edit:document" } },
   { "layer.thumbnail",        RUN_QUERY,   read_thumbnail,      0,        { "read:document" } },
   { "layer.create",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.duplicate",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.viaCopy",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.delete",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.mergeDown",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.mergeSelected",    RUN_EDIT,    merge_selected_cmd,  UNDOABLE, { "edit:document" } },
+  { "layer.mergeVisible",     RUN_EDIT,    merge_visible_cmd,   UNDOABLE, { "edit:document" } },
+  { "layer.stampVisible",     RUN_EDIT,    stamp_visible_cmd,   UNDOABLE, { "edit:document" } },
+  { "layer.ungroup",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.rasterize",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.flip",             RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.rotate90",         RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.fill",             RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.rename",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.reorder",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.setVisibility",    RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
@@ -4663,6 +5532,7 @@ static const CommandSpec commands[] =
   { "mask.delete",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "mask.setShow",           RUN_EDIT,    layer_command,       PREVIEW,  { "edit:document" } },
   { "mask.setDisabled",       RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "mask.invert",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "text.listFonts",         RUN_SESSION, list_fonts,          0,        { NULL } },
   { "text.create",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "text.update",            RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
@@ -4670,12 +5540,17 @@ static const CommandSpec commands[] =
   { "select.clear",           RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.invert",          RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.rect",            RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.ellipse",         RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.fromLayerAlpha",  RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "select.clearPixels",     RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "select.contiguous",      RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.lasso",           RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.refine",          RUN_EDIT,    change_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "select.moveContent",     RUN_EDIT,    move_selection_content, UNDOABLE, { "read:selection", "edit:document" } },
   { "select.stroke",          RUN_EDIT,    stroke_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "select.maskBackground",  RUN_EDIT,    layer_command,       UNDOABLE, { "read:selection", "edit:document" } },
+  { "paint.bucketFill",       RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "paint.gradient",         RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "path.create",            RUN_EDIT,    create_path,         UNDOABLE, { "edit:document" } },
   { "path.delete",            RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },
   { "path.toSelection",       RUN_EDIT,    change_path,         UNDOABLE, { "edit:document" } },

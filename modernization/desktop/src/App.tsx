@@ -24,6 +24,7 @@ import {
   Crop,
   Cursor,
   Desktop,
+  DotsThree,
   Eraser,
   Export,
   Eye,
@@ -31,6 +32,8 @@ import {
   Eyedropper,
   FloppyDisk,
   FolderSimplePlus,
+  GitMerge,
+  Gradient,
   Hand,
   Info,
   Lasso,
@@ -43,6 +46,7 @@ import {
   Minus,
   Moon,
   PaintBrush,
+  PaintBucket,
   PenNib,
   PencilSimple,
   Plus,
@@ -94,6 +98,9 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
+  clipboardReadPng,
+  clipboardTempPngPath,
+  clipboardWritePng,
   deleteExportRecipe,
   discardRecovery,
   docCommand,
@@ -125,11 +132,17 @@ import {
   CropRect,
   InspectionBackdrop,
   MoveTargetMode,
+  SelectionMode,
   ShapeDraftConfig,
   TileCanvasController,
   ViewportState,
 } from "./canvas/TileCanvasController";
 import { LayerTree } from "./components/LayerTree";
+import {
+  LayerContextMenu,
+  LayerContextMenuState,
+} from "./components/LayerContextMenu";
+import { ImageSizeDialog, ScaleInterpolation } from "./components/ImageSizeDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -426,6 +439,17 @@ export const App: React.FC = () => {
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
   const [inlineAiScope, setInlineAiScope] = useState<InlineAiScope | null>(null);
   const [inlineAiProgress, setInlineAiProgress] = useState<InlineAiLiveProgress | null>(null);
+  const [imageSizeOpen, setImageSizeOpen] = useState(false);
+  const [layerContextMenu, setLayerContextMenu] = useState<LayerContextMenuState | null>(null);
+  const [layerRenameReq, setLayerRenameReq] = useState<{ layerId: string; seq: number } | null>(null);
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>("replace");
+  const [bucketTolerance, setBucketTolerance] = useState(24);
+  const [bucketSampleMerged, setBucketSampleMerged] = useState(false);
+  const [gradientShape, setGradientShape] = useState<"linear" | "radial" | "bilinear" | "conical">("linear");
+  const [gradientMode, setGradientMode] = useState<"fg-bg" | "fg-transparent">("fg-bg");
+  const [gradientReverse, setGradientReverse] = useState(false);
+  const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
+  const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -805,7 +829,7 @@ export const App: React.FC = () => {
   );
 
   const handleLassoSelect = useCallback(
-    async (points: Array<{ x: number; y: number }>) => {
+    async (points: Array<{ x: number; y: number }>, mode?: SelectionMode) => {
       const st = stateRef.current;
       if (!st.doc || points.length < 3) return;
       const env = await docCommand<{
@@ -814,14 +838,117 @@ export const App: React.FC = () => {
       }>("select.lasso", {
         document: st.doc.document,
         incarnation: st.doc.incarnation,
-        arguments: { points, mode: "replace", feather: 0, antialias: true },
+        arguments: { points, mode: mode ?? "replace", feather: 0, antialias: true },
       });
       recordCommandTiming("select.lasso", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Freehand lasso selection created");
+        announce("Lasso selection updated");
       } else {
         handleProtocolFailure("select.lasso", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleEllipseSelect = useCallback(
+    async (
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      mode?: SelectionMode
+    ) => {
+      const st = stateRef.current;
+      if (!st.doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.ellipse", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        arguments: { x, y, width, height, mode: mode ?? "replace", feather: 0 },
+      });
+      recordCommandTiming("select.ellipse", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Elliptical selection ${width} by ${height} px`);
+      } else {
+        handleProtocolFailure("select.ellipse", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleBucketFill = useCallback(
+    async (x: number, y: number) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeLayer) {
+        announce("Select a raster layer to fill with Paint Bucket");
+        return;
+      }
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("paint.bucketFill", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: {
+          layerId: st.activeLayer.id,
+          x,
+          y,
+          colorHex: st.brushColor,
+          threshold: st.bucketTolerance,
+          sampleMerged: st.bucketSampleMerged,
+          fillTransparent: true,
+        },
+      });
+      recordCommandTiming("paint.bucketFill", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Bucket filled region");
+      } else {
+        handleProtocolFailure("paint.bucketFill", env);
+      }
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleGradientCommit = useCallback(
+    async (startX: number, startY: number, endX: number, endY: number) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeLayer) {
+        announce("Select a raster layer to apply a gradient");
+        return;
+      }
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("paint.gradient", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: {
+          layerId: st.activeLayer.id,
+          startX,
+          startY,
+          endX,
+          endY,
+          fgHex: st.brushColor,
+          bgHex: st.secondaryColor,
+          shape: st.gradientShape,
+          mode: st.gradientMode,
+          opacity: 1.0,
+          reverse: st.gradientReverse,
+        },
+      });
+      recordCommandTiming("paint.gradient", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Applied ${st.gradientShape} gradient`);
+      } else {
+        handleProtocolFailure("paint.gradient", env);
       }
     },
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
@@ -920,7 +1047,13 @@ export const App: React.FC = () => {
 
   // Selection & Type canvas interactions (M3)
   const handleRectSelect = useCallback(
-    async (x: number, y: number, width: number, height: number) => {
+    async (
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      mode?: SelectionMode
+    ) => {
       const st = stateRef.current;
       if (!st.doc) return;
       const env = await docCommand<{
@@ -929,7 +1062,7 @@ export const App: React.FC = () => {
       }>("select.rect", {
         document: st.doc.document,
         incarnation: st.doc.incarnation,
-        arguments: { x, y, width, height, mode: "replace", feather: 0 },
+        arguments: { x, y, width, height, mode: mode ?? "replace", feather: 0 },
       });
       recordCommandTiming("select.rect", env);
       if (env.ok && env.data?.snapshot) {
@@ -943,7 +1076,7 @@ export const App: React.FC = () => {
   );
 
   const handleWandSelect = useCallback(
-    async (x: number, y: number) => {
+    async (x: number, y: number, mode?: SelectionMode) => {
       const st = stateRef.current;
       if (!st.doc) return;
       const wandArgs: Record<string, unknown> = {
@@ -952,7 +1085,7 @@ export const App: React.FC = () => {
         threshold: st.wandThreshold,
         sampleMerged: st.wandSampleMerged,
         antialias: true,
-        mode: "replace",
+        mode: mode ?? "replace",
       };
       if (!st.wandSampleMerged && st.activeTarget?.layerId) {
         wandArgs.layerId = st.activeTarget.layerId;
@@ -1288,13 +1421,22 @@ export const App: React.FC = () => {
     brushHardness,
     pressureToOpacity,
     brushColor,
+    secondaryColor,
+    bucketTolerance,
+    bucketSampleMerged,
+    gradientShape,
+    gradientMode,
+    gradientReverse,
     wandThreshold,
     wandSampleMerged,
     sampleScope,
     cloneSource,
     translateActiveLayer,
     handleRectSelect,
+    handleEllipseSelect,
     handleWandSelect,
+    handleBucketFill,
+    handleGradientCommit,
     handlePlaceText,
     handleSampleColor,
     handleExpandLayerToCanvas,
@@ -1332,13 +1474,22 @@ export const App: React.FC = () => {
     brushHardness,
     pressureToOpacity,
     brushColor,
+    secondaryColor,
+    bucketTolerance,
+    bucketSampleMerged,
+    gradientShape,
+    gradientMode,
+    gradientReverse,
     wandThreshold,
     wandSampleMerged,
     sampleScope,
     cloneSource,
     translateActiveLayer,
     handleRectSelect,
+    handleEllipseSelect,
     handleWandSelect,
+    handleBucketFill,
+    handleGradientCommit,
     handlePlaceText,
     handleSampleColor,
     handleExpandLayerToCanvas,
@@ -1408,8 +1559,17 @@ export const App: React.FC = () => {
       onPickLayerAt: async (x, y) => {
         return await stateRef.current.handlePickLayerAt(x, y);
       },
-      onLassoSelect: async (points) => {
-        await stateRef.current.handleLassoSelect(points);
+      onLassoSelect: async (points, mode) => {
+        await stateRef.current.handleLassoSelect(points, mode);
+      },
+      onEllipseSelect: async (x, y, w, h, mode) => {
+        await stateRef.current.handleEllipseSelect(x, y, w, h, mode);
+      },
+      onBucketFill: async (x, y) => {
+        await stateRef.current.handleBucketFill(x, y);
+      },
+      onGradientCommit: async (sx, sy, ex, ey) => {
+        await stateRef.current.handleGradientCommit(sx, sy, ex, ey);
       },
       onMoveSelectionCommit: async (dx, dy, outlineOnly) => {
         await stateRef.current.handleMoveSelectionContent(dx, dy, outlineOnly, false);
@@ -1420,11 +1580,11 @@ export const App: React.FC = () => {
       onContextMenu: (info) => {
         setContextMenu(info);
       },
-      onRectSelect: async (x, y, w, h) => {
-        await stateRef.current.handleRectSelect(x, y, w, h);
+      onRectSelect: async (x, y, w, h, mode) => {
+        await stateRef.current.handleRectSelect(x, y, w, h, mode);
       },
-      onWandSelect: async (x, y) => {
-        await stateRef.current.handleWandSelect(x, y);
+      onWandSelect: async (x, y, mode) => {
+        await stateRef.current.handleWandSelect(x, y, mode);
       },
       onPlaceText: async (x, y) => {
         await stateRef.current.handlePlaceText(x, y);
@@ -3645,10 +3805,13 @@ export const App: React.FC = () => {
       });
       recordCommandTiming("layer.groupSelected", env);
       if (env.ok && env.data?.snapshot) {
-        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-          layerId: env.data.groupId,
-          component: "layer",
-        });
+        const nextGroupId =
+          (env.data as { layerId?: string; groupId?: string }).layerId ?? env.data.groupId;
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          nextGroupId ? { layerId: nextGroupId, component: "layer" } : undefined
+        );
         announce(`Grouped ${selectedIds.length} layers`);
       } else {
         handleProtocolFailure("layer.groupSelected", env);
@@ -3665,6 +3828,625 @@ export const App: React.FC = () => {
     recordCommandTiming,
     selectedIds,
   ]);
+
+  // --- Tier 1 Photoshop Core Layer, Clipboard, Transform & Image Handlers ---
+  const handleMergeDown = useCallback(
+    async (layerId?: string) => {
+      if (!doc) return;
+      const targetId = layerId ?? activeLayer?.id;
+      if (!targetId) return;
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.mergeDown", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: targetId },
+      });
+      recordCommandTiming("layer.mergeDown", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+        );
+        announce("Merged layer down");
+      } else {
+        handleProtocolFailure("layer.mergeDown", env);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleMergeSelected = useCallback(async () => {
+    if (!doc) return;
+    if (selectedIds.length <= 1) {
+      if (activeLayer) await handleMergeDown(activeLayer.id);
+      return;
+    }
+    const env = await docCommand<{
+      layerId?: string;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("layer.mergeSelected", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { layerIds: selectedIds },
+    });
+    recordCommandTiming("layer.mergeSelected", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(
+        env.data.snapshot,
+        env.data.dirtyRegions,
+        env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+      );
+      announce(`Merged ${selectedIds.length} layers`);
+    } else {
+      handleProtocolFailure("layer.mergeSelected", env);
+    }
+  }, [
+    activeLayer,
+    announce,
+    applySnapshot,
+    doc,
+    handleMergeDown,
+    handleProtocolFailure,
+    recordCommandTiming,
+    selectedIds,
+  ]);
+
+  const handleMergeVisible = useCallback(async () => {
+    if (!doc) return;
+    const env = await docCommand<{
+      layerId?: string;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("layer.mergeVisible", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { discardInvisible: false },
+    });
+    recordCommandTiming("layer.mergeVisible", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(
+        env.data.snapshot,
+        env.data.dirtyRegions,
+        env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+      );
+      announce("Merged all visible layers");
+    } else {
+      handleProtocolFailure("layer.mergeVisible", env);
+    }
+  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleStampVisible = useCallback(async () => {
+    if (!doc) return;
+    const env = await docCommand<{
+      layerId?: string;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("layer.stampVisible", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { name: "Stamped Visible" },
+    });
+    recordCommandTiming("layer.stampVisible", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(
+        env.data.snapshot,
+        env.data.dirtyRegions,
+        env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+      );
+      announce("Stamped visible composite to new top layer");
+    } else {
+      handleProtocolFailure("layer.stampVisible", env);
+    }
+  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleFlattenImage = useCallback(async () => {
+    if (!doc) return;
+    const env = await docCommand<{
+      layerId?: string;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("image.flatten", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: {},
+    });
+    recordCommandTiming("image.flatten", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(
+        env.data.snapshot,
+        env.data.dirtyRegions,
+        env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+      );
+      announce("Flattened image");
+    } else {
+      handleProtocolFailure("image.flatten", env);
+    }
+  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleUngroupLayer = useCallback(
+    async (layerId?: string) => {
+      if (!doc) return;
+      const targetId = layerId ?? activeLayer?.id;
+      if (!targetId) return;
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.ungroup", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: targetId },
+      });
+      recordCommandTiming("layer.ungroup", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+        );
+        announce("Ungrouped layers");
+      } else {
+        handleProtocolFailure("layer.ungroup", env);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRasterizeLayer = useCallback(
+    async (layerId?: string) => {
+      if (!doc) return;
+      const targetId = layerId ?? activeLayer?.id;
+      if (!targetId) return;
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.rasterize", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: targetId },
+      });
+      recordCommandTiming("layer.rasterize", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+        );
+        announce("Rasterized layer");
+      } else {
+        handleProtocolFailure("layer.rasterize", env);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleApplyMask = useCallback(
+    async (layerId?: string) => {
+      if (!doc) return;
+      const targetId = layerId ?? activeLayer?.id;
+      if (!targetId) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.delete", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: targetId, apply: true },
+      });
+      recordCommandTiming("mask.delete", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+          layerId: targetId,
+          component: "layer",
+        });
+        announce("Applied layer mask permanently");
+      } else {
+        handleProtocolFailure("mask.delete", env);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleInvertMask = useCallback(
+    async (layerId?: string) => {
+      if (!doc) return;
+      const targetId = layerId ?? activeLayer?.id;
+      if (!targetId) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("mask.invert", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: targetId },
+      });
+      recordCommandTiming("mask.invert", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Inverted layer mask");
+      } else {
+        handleProtocolFailure("mask.invert", env);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleSelectLayerAlpha = useCallback(
+    async (layerId: string, mode: SelectionMode = "replace") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("select.fromLayerAlpha", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        arguments: { layerId, mode },
+      });
+      recordCommandTiming("select.fromLayerAlpha", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce("Loaded selection from layer transparency");
+      } else {
+        handleProtocolFailure("select.fromLayerAlpha", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleSoloLayer = useCallback(
+    async (layerId: string) => {
+      if (!doc) return;
+      const topLayers = doc.layers;
+      const saved = soloRestoreRef.current;
+      if (saved && saved.layerId === layerId) {
+        soloRestoreRef.current = null;
+        for (const l of topLayers) {
+          const want = saved.prevVis[l.id] ?? true;
+          if (l.visible !== want) {
+            await stateRef.current.toggleVisibility(l.id, want);
+          }
+        }
+        announce("Restored layer visibility");
+        return;
+      }
+      const prevVis: Record<string, boolean> = {};
+      for (const l of topLayers) prevVis[l.id] = l.visible;
+      soloRestoreRef.current = { layerId, prevVis };
+      for (const l of topLayers) {
+        const want = l.id === layerId;
+        if (l.visible !== want) {
+          await stateRef.current.toggleVisibility(l.id, want);
+        }
+      }
+      announce("Soloed layer (⌥-click eye again to restore)");
+    },
+    [announce, doc]
+  );
+
+  const handleFlipLayer = useCallback(
+    async (layerId: string, direction: "horizontal" | "vertical") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.flip", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, direction },
+      });
+      recordCommandTiming("layer.flip", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Flipped layer ${direction}`);
+      } else {
+        handleProtocolFailure("layer.flip", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRotateLayer90 = useCallback(
+    async (layerId: string, direction: "cw" | "ccw" | "180") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.rotate90", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId, direction },
+      });
+      recordCommandTiming("layer.rotate90", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Rotated layer ${direction.toUpperCase()}`);
+      } else {
+        handleProtocolFailure("layer.rotate90", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleFlipImage = useCallback(
+    async (direction: "horizontal" | "vertical") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("image.flip", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { direction },
+      });
+      recordCommandTiming("image.flip", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Flipped canvas ${direction}`);
+      } else {
+        handleProtocolFailure("image.flip", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleRotateImage90 = useCallback(
+    async (direction: "cw" | "ccw" | "180") => {
+      if (!doc) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("image.rotate90", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { direction },
+      });
+      recordCommandTiming("image.rotate90", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        controllerRef.current?.fitToViewport();
+        announce(`Rotated canvas ${direction.toUpperCase()}`);
+      } else {
+        handleProtocolFailure("image.rotate90", env);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleScaleImage = useCallback(
+    async (width: number, height: number, interpolation: ScaleInterpolation) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.scale", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          baseRevision: doc.revision,
+          arguments: { width, height, interpolation },
+        });
+        recordCommandTiming("image.scale", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          controllerRef.current?.fitToViewport();
+          announce(`Resized image to ${width} × ${height} px (${interpolation})`);
+        } else {
+          handleProtocolFailure("image.scale", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleLayerViaCopy = useCallback(
+    async (cut: boolean) => {
+      if (!doc || !activeLayer) return;
+      const hasSel = Boolean(doc.selection && !doc.selection.empty);
+      if (!hasSel && !cut) {
+        await handleDuplicateLayer(activeLayer.id);
+        return;
+      }
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.viaCopy", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: activeLayer.id, cut },
+      });
+      recordCommandTiming("layer.viaCopy", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+        );
+        announce(cut ? "Lifted selection via Cut" : "Copied selection to new layer");
+      } else {
+        handleProtocolFailure("layer.viaCopy", env);
+      }
+    },
+    [
+      activeLayer,
+      announce,
+      applySnapshot,
+      doc,
+      handleDuplicateLayer,
+      handleProtocolFailure,
+      recordCommandTiming,
+    ]
+  );
+
+  const handleClearSelectedPixels = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    const env = await docCommand<{
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+    }>("select.clearPixels", {
+      document: doc.document,
+      incarnation: doc.incarnation,
+      baseRevision: doc.revision,
+      arguments: { layerId: activeLayer.id },
+    });
+    recordCommandTiming("select.clearPixels", env);
+    if (env.ok && env.data?.snapshot) {
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      announce("Cleared selected pixels");
+    } else {
+      handleProtocolFailure("select.clearPixels", env);
+    }
+  }, [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+
+  const handleFillLayer = useCallback(
+    async (colorHex: string) => {
+      if (!doc || !activeLayer) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.fill", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: { layerId: activeLayer.id, colorHex, opacity: 1.0 },
+      });
+      recordCommandTiming("layer.fill", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        announce(`Filled with ${colorHex.toUpperCase()}`);
+      } else {
+        handleProtocolFailure("layer.fill", env);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleCopyPixels = useCallback(
+    async (merged: boolean, cut: boolean) => {
+      if (!doc) return;
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (!isTauri) {
+        announce(merged ? "Copy Merged (preview mode)" : cut ? "Cut (preview mode)" : "Copied (preview mode)");
+        return;
+      }
+      try {
+        const tmpPath = await clipboardTempPngPath();
+        const args: Record<string, unknown> = { path: tmpPath, merged, cut };
+        if (!merged && activeLayer) args.layerId = activeLayer.id;
+        const env = await docCommand<{
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          path: string;
+          snapshot?: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("edit.copyToPng", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: args,
+        });
+        recordCommandTiming("edit.copyToPng", env);
+        if (env.ok && env.data) {
+          lastClipboardRef.current = {
+            path: env.data.path,
+            x: env.data.x,
+            y: env.data.y,
+          };
+          await clipboardWritePng(env.data.path).catch(() => {});
+          if (cut && env.data.snapshot) {
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          }
+          announce(
+            cut
+              ? `Cut ${env.data.width}×${env.data.height} px to clipboard`
+              : merged
+              ? `Copied merged ${env.data.width}×${env.data.height} px to clipboard`
+              : `Copied ${env.data.width}×${env.data.height} px to clipboard`
+          );
+        } else {
+          handleProtocolFailure("edit.copyToPng", env);
+        }
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handlePastePixels = useCallback(async () => {
+    if (!doc) return;
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) {
+      announce("Paste (preview mode)");
+      return;
+    }
+    try {
+      const osPng = await clipboardReadPng().catch(() => null);
+      const internal = lastClipboardRef.current;
+      const pastePath = osPng ?? internal?.path;
+      if (!pastePath) {
+        announce("Clipboard does not contain an image");
+        return;
+      }
+      const args: Record<string, unknown> = {
+        path: pastePath,
+        name: osPng && !internal ? "Pasted Image" : "Pasted Layer",
+      };
+      if (!osPng && internal) {
+        args.x = internal.x;
+        args.y = internal.y;
+      }
+      const env = await docCommand<{
+        layerId?: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.pastePng", {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        baseRevision: doc.revision,
+        arguments: args,
+      });
+      recordCommandTiming("layer.pastePng", env);
+      if (env.ok && env.data?.snapshot) {
+        applySnapshot(
+          env.data.snapshot,
+          env.data.dirtyRegions,
+          env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
+        );
+        announce("Pasted clipboard image as new layer");
+      } else {
+        handleProtocolFailure("layer.pastePng", env);
+      }
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    }
+  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
   const handleSetBlendMode = useCallback(
     async (mode: string) => {
@@ -5031,6 +5813,219 @@ export const App: React.FC = () => {
         run: () => setRecipesOpen(true),
       },
       {
+        id: "layer.mergeDown",
+        label: selectedIds.length > 1 ? `Merge ${selectedIds.length} Selected Layers` : "Merge Down / Merge Group",
+        category: "Layer",
+        synonyms: ["merge", "merge layers", "combine layers", "collapse", "merge down", "photoshop"],
+        shortcut: "⌘E",
+        enabled: !!doc && !!activeLayer,
+        run: () => void handleMergeSelected(),
+      },
+      {
+        id: "layer.mergeVisible",
+        label: "Merge Visible Layers",
+        category: "Layer",
+        synonyms: ["merge", "merge visible", "combine visible", "flatten visible"],
+        shortcut: "⇧⌘E",
+        enabled: !!doc,
+        run: () => void handleMergeVisible(),
+      },
+      {
+        id: "layer.stampVisible",
+        label: "Stamp Visible (Merge Visible to New Layer)",
+        category: "Layer",
+        synonyms: ["stamp", "stamp visible", "merge visible copy", "new from visible", "composite layer"],
+        shortcut: "⌥⇧⌘E",
+        enabled: !!doc,
+        run: () => void handleStampVisible(),
+      },
+      {
+        id: "image.flatten",
+        label: "Flatten Image (Merge All to Background)",
+        category: "Layer",
+        synonyms: ["flatten", "merge all", "collapse all layers"],
+        enabled: !!doc,
+        run: () => void handleFlattenImage(),
+      },
+      {
+        id: "layer.ungroup",
+        label: "Ungroup Layer Group",
+        category: "Layer",
+        synonyms: ["ungroup", "unfold group", "extract group"],
+        shortcut: "⇧⌘G",
+        enabled: !!activeLayer && activeLayer.kind === "group",
+        run: () => activeLayer && void handleUngroupLayer(activeLayer.id),
+      },
+      {
+        id: "layer.rasterize",
+        label: "Rasterize Layer (Bake Type, Shape, or Effects)",
+        category: "Layer",
+        synonyms: ["rasterize", "bake", "convert to pixels", "flatten effects"],
+        enabled: !!activeLayer,
+        run: () => activeLayer && void handleRasterizeLayer(activeLayer.id),
+      },
+      {
+        id: "image.imageSize",
+        label: "Image Size (Resample Dimensions)…",
+        category: "Image",
+        synonyms: ["image size", "resize image", "scale image", "resample", "dimensions", "resolution"],
+        shortcut: "⌥⌘I",
+        enabled: !!doc,
+        run: () => setImageSizeOpen(true),
+      },
+      {
+        id: "image.flipH",
+        label: "Flip Canvas Horizontal",
+        category: "Image",
+        synonyms: ["flip", "mirror", "horizontal"],
+        enabled: !!doc,
+        run: () => void handleFlipImage("horizontal"),
+      },
+      {
+        id: "image.flipV",
+        label: "Flip Canvas Vertical",
+        category: "Image",
+        synonyms: ["flip", "mirror", "vertical"],
+        enabled: !!doc,
+        run: () => void handleFlipImage("vertical"),
+      },
+      {
+        id: "image.rotateCW",
+        label: "Rotate Canvas 90° Clockwise",
+        category: "Image",
+        synonyms: ["rotate", "90", "clockwise", "orientation"],
+        enabled: !!doc,
+        run: () => void handleRotateImage90("cw"),
+      },
+      {
+        id: "image.rotateCCW",
+        label: "Rotate Canvas 90° Counter-Clockwise",
+        category: "Image",
+        synonyms: ["rotate", "90", "counter clockwise", "left"],
+        enabled: !!doc,
+        run: () => void handleRotateImage90("ccw"),
+      },
+      {
+        id: "layer.flipH",
+        label: "Flip Active Layer Horizontal",
+        category: "Layer",
+        synonyms: ["flip layer", "mirror layer", "horizontal"],
+        enabled: !!activeLayer,
+        run: () => activeLayer && void handleFlipLayer(activeLayer.id, "horizontal"),
+      },
+      {
+        id: "layer.flipV",
+        label: "Flip Active Layer Vertical",
+        category: "Layer",
+        synonyms: ["flip layer", "mirror layer", "vertical"],
+        enabled: !!activeLayer,
+        run: () => activeLayer && void handleFlipLayer(activeLayer.id, "vertical"),
+      },
+      {
+        id: "layer.rotateCW",
+        label: "Rotate Active Layer 90° CW",
+        category: "Layer",
+        synonyms: ["rotate layer", "90", "clockwise"],
+        enabled: !!activeLayer,
+        run: () => activeLayer && void handleRotateLayer90(activeLayer.id, "cw"),
+      },
+      {
+        id: "edit.copyMerged",
+        label: "Copy Merged (All Visible Layers)",
+        category: "Edit",
+        synonyms: ["copy merged", "copy visible", "clipboard"],
+        shortcut: "⇧⌘C",
+        enabled: !!doc,
+        run: () => void handleCopyPixels(true, false),
+      },
+      {
+        id: "edit.paste",
+        label: "Paste Image from Clipboard as New Layer",
+        category: "Edit",
+        synonyms: ["paste", "clipboard", "screenshot"],
+        shortcut: "⌘V",
+        enabled: !!doc,
+        run: () => void handlePastePixels(),
+      },
+      {
+        id: "edit.fillFg",
+        label: "Fill Layer or Selection with Foreground Color",
+        category: "Edit",
+        synonyms: ["fill", "foreground", "paint fill"],
+        shortcut: "⌥⌫",
+        enabled: !!activeLayer,
+        run: () => void handleFillLayer(brushColor),
+      },
+      {
+        id: "edit.fillBg",
+        label: "Fill Layer or Selection with Background Color",
+        category: "Edit",
+        synonyms: ["fill", "background"],
+        shortcut: "⌘⌫",
+        enabled: !!activeLayer,
+        run: () => void handleFillLayer(secondaryColor),
+      },
+      {
+        id: "tool.ellipseSelect",
+        label: "Elliptical Marquee Selection Tool",
+        category: "Tools",
+        synonyms: ["ellipse", "oval", "circle", "marquee", "select"],
+        shortcut: "⇧M",
+        enabled: true,
+        run: () => setTool("ellipse-select"),
+      },
+      {
+        id: "tool.polyLasso",
+        label: "Polygonal Lasso Selection Tool",
+        category: "Tools",
+        synonyms: ["polygon", "polygonal lasso", "straight lasso", "select"],
+        shortcut: "⇧L",
+        enabled: true,
+        run: () => setTool("poly-lasso"),
+      },
+      {
+        id: "tool.bucket",
+        label: "Paint Bucket Fill Tool",
+        category: "Tools",
+        synonyms: ["bucket", "paint bucket", "flood fill", "fill"],
+        shortcut: "G",
+        enabled: true,
+        run: () => setTool("bucket"),
+      },
+      {
+        id: "tool.gradient",
+        label: "Gradient Tool (Linear / Radial / Conical)",
+        category: "Tools",
+        synonyms: ["gradient", "blend", "linear gradient", "radial gradient"],
+        shortcut: "⇧G",
+        enabled: true,
+        run: () => setTool("gradient"),
+      },
+      {
+        id: "mask.apply",
+        label: "Apply Layer Mask Permanently",
+        category: "Layer",
+        synonyms: ["apply mask", "bake mask", "commit mask"],
+        enabled: !!activeLayer && activeLayer.hasMask && activeLayer.kind !== "group",
+        run: () => activeLayer && void handleApplyMask(activeLayer.id),
+      },
+      {
+        id: "mask.invert",
+        label: "Invert Layer Mask",
+        category: "Layer",
+        synonyms: ["invert mask", "flip mask"],
+        enabled: !!activeLayer && activeLayer.hasMask,
+        run: () => activeLayer && void handleInvertMask(activeLayer.id),
+      },
+      {
+        id: "select.fromAlpha",
+        label: "Select Layer Transparency (Alpha to Selection)",
+        category: "Selection",
+        synonyms: ["alpha to selection", "select pixels", "load selection", "cmd click thumbnail"],
+        enabled: !!activeLayer,
+        run: () => activeLayer && void handleSelectLayerAlpha(activeLayer.id, "replace"),
+      },
+      {
         id: "tool.clone",
         label: "Clone Tool (Alt+click sets source)",
         category: "Tools",
@@ -5599,6 +6594,17 @@ export const App: React.FC = () => {
         }
       }
 
+      if (e.key === "Enter" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
+        e.preventDefault();
+        controllerRef.current.commitPolyLasso();
+        return;
+      }
+      if (e.key === "Backspace" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
+        e.preventDefault();
+        controllerRef.current.popPolyLassoPoint();
+        return;
+      }
+
       if (e.key === "Enter" && cropRect && !isEditableField(e.target)) {
         e.preventDefault();
         void handleCommitCrop();
@@ -5636,9 +6642,57 @@ export const App: React.FC = () => {
         void handleSaveCopy();
         return;
       }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "e") {
+      if (mod && e.altKey && e.shiftKey && e.key.toLowerCase() === "w") {
         e.preventDefault();
         if (doc) setExportOpen(true);
+        return;
+      }
+      if (mod && e.altKey && e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        if (doc) void handleStampVisible();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        if (doc) void handleMergeVisible();
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        if (doc) void handleMergeSelected();
+        return;
+      }
+      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        if (doc) setImageSizeOpen(true);
+        return;
+      }
+      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        if (doc) setCanvasSizeOpen(true);
+        return;
+      }
+      if (mod && !e.altKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        if (doc) void handleCopyPixels(e.shiftKey, false);
+        return;
+      }
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "x") {
+        e.preventDefault();
+        if (doc) void handleCopyPixels(false, true);
+        return;
+      }
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        if (doc) void handlePastePixels();
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        if (doc && activeLayer) {
+          setTool("move");
+          announce(`Free Transform ready on "${activeLayer.name}" — drag corner handles or edges`);
+        }
         return;
       }
       if (mod && e.key.toLowerCase() === "a") {
@@ -5651,20 +6705,32 @@ export const App: React.FC = () => {
         void handleSelectAction("select.clear");
         return;
       }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "i") {
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         void handleSelectAction("select.invert");
         return;
       }
       if (mod && e.key.toLowerCase() === "j") {
         e.preventDefault();
-        if (activeLayer) void handleDuplicateLayer(activeLayer.id);
+        if (activeLayer) void handleLayerViaCopy(e.shiftKey);
+        return;
+      }
+      if (mod && (e.key === "/" || (e.altKey && e.key.toLowerCase() === "g"))) {
+        e.preventDefault();
+        if (doc) {
+          setInlineAiScope(
+            doc.selection && !doc.selection.empty ? "selection" : "canvas"
+          );
+          setInlineAiOpen((v) => !v);
+        }
         return;
       }
       if (mod && e.key.toLowerCase() === "g") {
         e.preventDefault();
         if (e.shiftKey) {
-          if (doc) {
+          if (activeLayer?.kind === "group") {
+            void handleUngroupLayer(activeLayer.id);
+          } else if (doc) {
             setInlineAiScope(
               doc.selection && !doc.selection.empty ? "selection" : "canvas"
             );
@@ -5674,6 +6740,27 @@ export const App: React.FC = () => {
           void handleGroupSelected();
         }
         return;
+      }
+      if (e.key === "Backspace" || e.key === "Delete") {
+        const inLayerTree =
+          e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
+        if (!inLayerTree && doc && activeLayer) {
+          if (e.altKey && !mod) {
+            e.preventDefault();
+            void handleFillLayer(brushColor);
+            return;
+          }
+          if (mod && !e.altKey) {
+            e.preventDefault();
+            void handleFillLayer(secondaryColor);
+            return;
+          }
+          if (!mod && !e.altKey && doc.selection && !doc.selection.empty) {
+            e.preventDefault();
+            void handleClearSelectedPixels();
+            return;
+          }
+        }
       }
 
       if (e.code === "Space" && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
@@ -5722,8 +6809,9 @@ export const App: React.FC = () => {
         const k = e.key.toLowerCase();
         if (k === "v") setTool("move");
         else if (k === "u") setTool("shape");
-        else if (k === "m") setTool("rect-select");
-        else if (k === "l") setTool("lasso");
+        else if (k === "m") setTool(e.shiftKey ? "ellipse-select" : tool === "rect-select" ? "ellipse-select" : "rect-select");
+        else if (k === "l") setTool(e.shiftKey ? "poly-lasso" : tool === "lasso" ? "poly-lasso" : "lasso");
+        else if (k === "g") setTool(e.shiftKey ? "gradient" : tool === "bucket" ? "gradient" : "bucket");
         else if (k === "w") setTool("wand");
         else if (e.key === "\\") handleToggleSplitCompare();
         else if (k === "c") setTool("crop");
@@ -5741,6 +6829,8 @@ export const App: React.FC = () => {
         else if (k === "d") resetColorsBW();
         else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
         else if (e.key === "]") setBrushSize((s) => Math.min(200, s + 4));
+        else if (e.key === "{") setBrushHardness((h) => Math.max(0.05, Number((h - 0.1).toFixed(2))));
+        else if (e.key === "}") setBrushHardness((h) => Math.min(1.0, Number((h + 0.1).toFixed(2))));
       }
     };
 
@@ -5766,6 +6856,8 @@ export const App: React.FC = () => {
     aboutOpen,
     activeLayer,
     activeTarget,
+    announce,
+    brushColor,
     cancelOpacityGesture,
     canvasSizeOpen,
     compatOpen,
@@ -5777,13 +6869,22 @@ export const App: React.FC = () => {
     handleBrowseOpen,
     handleCancelCrop,
     handleClearLayerSelection,
+    handleClearSelectedPixels,
     handleCommitCrop,
     handleCommitPath,
+    handleCopyPixels,
     handleCreateLayer,
     handleDuplicateLayer,
+    handleFillLayer,
     handleGroupSelected,
+    handleLayerViaCopy,
+    handleMergeSelected,
+    handleMergeVisible,
+    handlePastePixels,
     handleRedo,
     handleSaveCopy,
+    handleStampVisible,
+    handleUngroupLayer,
     mcpOpen,
     handleSaveProject,
     handleSelectAction,
@@ -5794,11 +6895,17 @@ export const App: React.FC = () => {
     newDocOpen,
     paletteOpen,
     resetColorsBW,
+    secondaryColor,
     splitCompareActive,
     swapColors,
     tool,
     translateActiveLayer,
   ]);
+
+  // Keep canvas selection boolean mode synchronized
+  useEffect(() => {
+    controllerRef.current?.setSelectionMode(selectionMode);
+  }, [selectionMode]);
 
   // Keep canvas controller crop aspect synchronized
   useEffect(() => {
@@ -5838,25 +6945,54 @@ export const App: React.FC = () => {
         if (doc) handleRequestCloseDoc(doc.document);
       } else if (id === "edit.undo") void handleUndo();
       else if (id === "edit.redo") void handleRedo();
+      else if (id === "edit.copyMerged") void handleCopyPixels(true, false);
+      else if (id === "edit.clearPixels") void handleClearSelectedPixels();
+      else if (id === "edit.fillFg") void handleFillLayer(brushColor);
+      else if (id === "edit.fillBg") void handleFillLayer(secondaryColor);
+      else if (id === "edit.freeTransform") setTool("move");
       else if (id === "edit.palette") setPaletteOpen(true);
-      else if (id === "image.canvasSize") {
+      else if (id === "image.imageSize") {
+        if (doc) setImageSizeOpen(true);
+      } else if (id === "image.canvasSize") {
         if (doc) setCanvasSizeOpen(true);
       } else if (id === "image.cropTool") setTool("crop");
+      else if (id === "image.rotateCW") void handleRotateImage90("cw");
+      else if (id === "image.rotateCCW") void handleRotateImage90("ccw");
+      else if (id === "image.rotate180") void handleRotateImage90("180");
+      else if (id === "image.flipH") void handleFlipImage("horizontal");
+      else if (id === "image.flipV") void handleFlipImage("vertical");
       else if (id === "image.alignCenter") void handleAlignCenter();
       else if (id === "layer.new") void handleCreateLayer("layer");
-      else if (id === "layer.group") void handleCreateLayer("group");
-      else if (id === "layer.duplicate" && activeLayer) void handleDuplicateLayer(activeLayer.id);
+      else if (id === "layer.group") void handleGroupSelected();
+      else if (id === "layer.ungroup" && activeLayer?.kind === "group") void handleUngroupLayer(activeLayer.id);
+      else if (id === "layer.duplicate" && activeLayer) void handleLayerViaCopy(false);
+      else if (id === "layer.viaCut" && activeLayer) void handleLayerViaCopy(true);
+      else if (id === "layer.mergeDown") void handleMergeSelected();
+      else if (id === "layer.mergeVisible") void handleMergeVisible();
+      else if (id === "layer.stampVisible") void handleStampVisible();
+      else if (id === "layer.flatten") void handleFlattenImage();
+      else if (id === "layer.rasterize" && activeLayer) void handleRasterizeLayer(activeLayer.id);
+      else if (id === "layer.flipH" && activeLayer) void handleFlipLayer(activeLayer.id, "horizontal");
+      else if (id === "layer.flipV" && activeLayer) void handleFlipLayer(activeLayer.id, "vertical");
+      else if (id === "layer.rotateCW" && activeLayer) void handleRotateLayer90(activeLayer.id, "cw");
+      else if (id === "layer.rotateCCW" && activeLayer) void handleRotateLayer90(activeLayer.id, "ccw");
       else if (id === "layer.expandToCanvas" && activeLayer) void handleExpandLayerToCanvas(activeLayer.id);
       else if (id === "layer.addMask") void handleAddMask("white");
+      else if (id === "layer.applyMask" && activeLayer) void handleApplyMask(activeLayer.id);
+      else if (id === "layer.invertMask" && activeLayer) void handleInvertMask(activeLayer.id);
       else if (id === "layer.addAlpha" && activeLayer) void handleAddAlphaChannel(activeLayer.id);
       else if (id === "layer.delete" && activeLayer) void handleDeleteLayer(activeLayer.id);
       else if (id === "select.all") void handleSelectAction("select.all");
       else if (id === "select.clear") void handleSelectAction("select.clear");
       else if (id === "select.invert") void handleSelectAction("select.invert");
+      else if (id === "select.fromAlpha" && activeLayer) void handleSelectLayerAlpha(activeLayer.id, "replace");
       else if (id === "select.liftToLayer") void handleMoveSelectionContent(0, 0, false, true);
       else if (id === "select.outline") void handleStrokeSelection();
       else if (id === "select.maskBackground") void handleMaskBackground();
-      else if (id === "effect.blur" && activeLayer) {
+      else if (id === "effect.inlineAi" && doc) {
+        setInlineAiScope(doc.selection && !doc.selection.empty ? "selection" : "canvas");
+        setInlineAiOpen(true);
+      } else if (id === "effect.blur" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gegl:gaussian-blur", "Gaussian Blur", { stdDevX: 4.5, stdDevY: 4.5 });
       } else if (id === "effect.dropshadow" && activeLayer) {
         void handleAddDropShadow();
@@ -6640,23 +7776,31 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-select" role="group" aria-label="Selections">
                   <button
                     type="button"
-                    className={`tool-btn ${tool === "rect-select" ? "is-active" : ""}`}
-                    aria-label="Rectangle Select tool (M)"
-                    aria-pressed={tool === "rect-select"}
-                    onClick={() => setTool("rect-select")}
-                    {...hoverToolProps("rect-select")}
+                    className={`tool-btn ${tool === "rect-select" || tool === "ellipse-select" ? "is-active" : ""}`}
+                    aria-label="Marquee Select — Rectangle / Ellipse (M)"
+                    aria-pressed={tool === "rect-select" || tool === "ellipse-select"}
+                    onClick={() =>
+                      setTool((cur) => (cur === "rect-select" ? "ellipse-select" : "rect-select"))
+                    }
+                    {...hoverToolProps(tool === "ellipse-select" ? "ellipse-select" : "rect-select")}
                   >
-                    <Selection size={18} weight={tool === "rect-select" ? "bold" : "regular"} aria-hidden="true" />
+                    {tool === "ellipse-select" ? (
+                      <Circle size={18} weight="bold" aria-hidden="true" />
+                    ) : (
+                      <Selection size={18} weight={tool === "rect-select" ? "bold" : "regular"} aria-hidden="true" />
+                    )}
                   </button>
                   <button
                     type="button"
-                    className={`tool-btn ${tool === "lasso" ? "is-active" : ""}`}
-                    aria-label="Freehand Lasso selection tool (L)"
-                    aria-pressed={tool === "lasso"}
-                    onClick={() => setTool("lasso")}
-                    {...hoverToolProps("lasso")}
+                    className={`tool-btn ${tool === "lasso" || tool === "poly-lasso" ? "is-active" : ""}`}
+                    aria-label="Lasso Select — Freehand / Polygonal (L)"
+                    aria-pressed={tool === "lasso" || tool === "poly-lasso"}
+                    onClick={() =>
+                      setTool((cur) => (cur === "lasso" ? "poly-lasso" : "lasso"))
+                    }
+                    {...hoverToolProps(tool === "poly-lasso" ? "poly-lasso" : "lasso")}
                   >
-                    <Lasso size={18} weight={tool === "lasso" ? "bold" : "regular"} aria-hidden="true" />
+                    <Lasso size={18} weight={tool === "lasso" || tool === "poly-lasso" ? "bold" : "regular"} aria-hidden="true" />
                   </button>
                   <button
                     type="button"
@@ -6722,6 +7866,22 @@ export const App: React.FC = () => {
                     {...hoverToolProps("heal")}
                   >
                     <Bandaids size={18} weight={tool === "heal" ? "fill" : "regular"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn ${tool === "bucket" || tool === "gradient" ? "is-active" : ""}`}
+                    aria-label="Paint Bucket & Gradient tool (G)"
+                    aria-pressed={tool === "bucket" || tool === "gradient"}
+                    onClick={() =>
+                      setTool((cur) => (cur === "bucket" ? "gradient" : "bucket"))
+                    }
+                    {...hoverToolProps(tool === "gradient" ? "gradient" : "bucket")}
+                  >
+                    {tool === "gradient" ? (
+                      <Gradient size={18} weight="fill" aria-hidden="true" />
+                    ) : (
+                      <PaintBucket size={18} weight={tool === "bucket" ? "fill" : "regular"} aria-hidden="true" />
+                    )}
                   </button>
                 </div>
 
@@ -7341,12 +8501,175 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
-                {tool === "lasso" && (
+                {(tool === "rect-select" || tool === "ellipse-select") && (
                   <div className="glass-island context-pill">
-                    <span className="context-tool-name">Freehand Lasso</span>
-                    <span className="inline-label">
-                      Drag freely around a subject · release to close selection
-                    </span>
+                    <span className="context-tool-name">Marquee</span>
+                    <div className="segmented-mini" role="group" aria-label="Marquee shape">
+                      <button
+                        type="button"
+                        className={tool === "rect-select" ? "is-active" : ""}
+                        onClick={() => setTool("rect-select")}
+                      >
+                        Rect
+                      </button>
+                      <button
+                        type="button"
+                        className={tool === "ellipse-select" ? "is-active" : ""}
+                        onClick={() => setTool("ellipse-select")}
+                      >
+                        Ellipse
+                      </button>
+                    </div>
+                    <div className="segmented-mini" role="group" aria-label="Selection boolean mode">
+                      {(["replace", "add", "subtract", "intersect"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={selectionMode === m ? "is-active" : ""}
+                          title={
+                            m === "replace"
+                              ? "New selection"
+                              : m === "add"
+                              ? "Add to selection (Shift)"
+                              : m === "subtract"
+                              ? "Subtract from selection (Alt)"
+                              : "Intersect selection (Shift+Alt)"
+                          }
+                          onClick={() => setSelectionMode(m)}
+                        >
+                          {m === "replace" ? "New" : m === "add" ? "+ Add" : m === "subtract" ? "− Sub" : "∩ Int"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(tool === "lasso" || tool === "poly-lasso") && (
+                  <div className="glass-island context-pill">
+                    <span className="context-tool-name">Lasso</span>
+                    <div className="segmented-mini" role="group" aria-label="Lasso style">
+                      <button
+                        type="button"
+                        className={tool === "lasso" ? "is-active" : ""}
+                        onClick={() => setTool("lasso")}
+                      >
+                        Freehand
+                      </button>
+                      <button
+                        type="button"
+                        className={tool === "poly-lasso" ? "is-active" : ""}
+                        onClick={() => setTool("poly-lasso")}
+                      >
+                        Polygonal
+                      </button>
+                    </div>
+                    <div className="segmented-mini" role="group" aria-label="Selection boolean mode">
+                      {(["replace", "add", "subtract", "intersect"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={selectionMode === m ? "is-active" : ""}
+                          onClick={() => setSelectionMode(m)}
+                        >
+                          {m === "replace" ? "New" : m === "add" ? "+ Add" : m === "subtract" ? "− Sub" : "∩ Int"}
+                        </button>
+                      ))}
+                    </div>
+                    {tool === "poly-lasso" && (
+                      <span className="inline-label">Click vertices · Enter or double-click closes</span>
+                    )}
+                  </div>
+                )}
+
+                {tool === "bucket" && (
+                  <div className="glass-island context-pill">
+                    <div className="segmented-mini" role="group" aria-label="Fill tool mode">
+                      <button type="button" className="is-active" onClick={() => setTool("bucket")}>
+                        Bucket
+                      </button>
+                      <button type="button" onClick={() => setTool("gradient")}>
+                        Gradient
+                      </button>
+                    </div>
+                    <div className="context-slider-slot">
+                      <StudioSlider
+                        id="opt-bucket-tolerance"
+                        label="Tol"
+                        min={0}
+                        max={200}
+                        step={1}
+                        defaultValue={24}
+                        compact
+                        value={bucketTolerance}
+                        onChange={(v) => setBucketTolerance(Math.round(v))}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className={`pill-toggle ${bucketSampleMerged ? "is-active" : ""}`}
+                      aria-pressed={bucketSampleMerged}
+                      onClick={() => setBucketSampleMerged((v) => !v)}
+                    >
+                      All Layers
+                    </button>
+                    <button
+                      type="button"
+                      className="color-pill-trigger"
+                      onClick={() => setColorPickerOpen((v) => !v)}
+                      aria-label={`Fill color ${brushColor}`}
+                    >
+                      <span className="color-pill-dot" style={{ backgroundColor: brushColor }} />
+                      <span className="tabular">{brushColor.toUpperCase()}</span>
+                    </button>
+                  </div>
+                )}
+
+                {tool === "gradient" && (
+                  <div className="glass-island context-pill">
+                    <div className="segmented-mini" role="group" aria-label="Fill tool mode">
+                      <button type="button" onClick={() => setTool("bucket")}>
+                        Bucket
+                      </button>
+                      <button type="button" className="is-active" onClick={() => setTool("gradient")}>
+                        Gradient
+                      </button>
+                    </div>
+                    <div className="segmented-mini" role="group" aria-label="Gradient shape">
+                      {(["linear", "radial", "bilinear", "conical"] as const).map((sh) => (
+                        <button
+                          key={sh}
+                          type="button"
+                          className={gradientShape === sh ? "is-active" : ""}
+                          onClick={() => setGradientShape(sh)}
+                        >
+                          {sh === "linear" ? "Linear" : sh === "radial" ? "Radial" : sh === "bilinear" ? "Mirror" : "Angle"}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="segmented-mini" role="group" aria-label="Gradient stops">
+                      <button
+                        type="button"
+                        className={gradientMode === "fg-bg" ? "is-active" : ""}
+                        onClick={() => setGradientMode("fg-bg")}
+                      >
+                        FG→BG
+                      </button>
+                      <button
+                        type="button"
+                        className={gradientMode === "fg-transparent" ? "is-active" : ""}
+                        onClick={() => setGradientMode("fg-transparent")}
+                      >
+                        FG→Clear
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className={`pill-toggle ${gradientReverse ? "is-active" : ""}`}
+                      aria-pressed={gradientReverse}
+                      onClick={() => setGradientReverse((v) => !v)}
+                    >
+                      Rev
+                    </button>
                   </div>
                 )}
 
@@ -8030,6 +9353,14 @@ export const App: React.FC = () => {
                               )
                             );
                           }}
+                          onOpenContextMenu={(clientX, clientY, layerId) =>
+                            setLayerContextMenu({ clientX, clientY, layerId })
+                          }
+                          onSelectLayerAlpha={(layerId, mode) =>
+                            void handleSelectLayerAlpha(layerId, mode)
+                          }
+                          onSoloLayer={(layerId) => void handleSoloLayer(layerId)}
+                          renameRequest={layerRenameReq}
                         />
                       ) : bottomTab === "history" ? (
                         <HistoryTimeline
@@ -8127,6 +9458,42 @@ export const App: React.FC = () => {
                         onClick={() => void handleGroupSelected()}
                       >
                         <FolderSimplePlus size={15} weight="regular" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn footer-icon-btn"
+                        aria-label={
+                          selectedIds.length > 1
+                            ? `Merge ${selectedIds.length} Selected Layers (⌘E)`
+                            : "Merge Layer Down (⌘E)"
+                        }
+                        title={
+                          selectedIds.length > 1
+                            ? `Merge ${selectedIds.length} Selected Layers (⌘E)`
+                            : "Merge Down / Merge Group (⌘E)"
+                        }
+                        disabled={!activeLayer || busyCmd}
+                        onClick={() => void handleMergeSelected()}
+                      >
+                        <GitMerge size={15} weight="regular" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn footer-icon-btn"
+                        aria-label="Layer options menu (Merge, Flatten, Rasterize, Mask)"
+                        title="Layer Menu — Merge Down, Merge Visible, Stamp Visible, Flatten…"
+                        disabled={!activeLayer || busyCmd}
+                        onClick={(ev) => {
+                          if (!activeLayer) return;
+                          const rect = ev.currentTarget.getBoundingClientRect();
+                          setLayerContextMenu({
+                            clientX: rect.left - 180,
+                            clientY: rect.top - 420,
+                            layerId: activeLayer.id,
+                          });
+                        }}
+                      >
+                        <DotsThree size={16} weight="bold" aria-hidden="true" />
                       </button>
                       <div className="footer-spacer" />
                       <button
@@ -8288,6 +9655,63 @@ export const App: React.FC = () => {
             announce("Deleted export recipe");
           }}
           onRunRecipe={handleRunRecipe}
+        />
+      )}
+
+      {doc && (
+        <LayerContextMenu
+          menu={layerContextMenu}
+          layer={
+            layerContextMenu
+              ? findLayerById(doc.layers, layerContextMenu.layerId)
+              : null
+          }
+          selectedCount={selectedIds.length}
+          canMergeDown={(() => {
+            if (!layerContextMenu) return false;
+            const loc = findLayerLocation(doc.layers, layerContextMenu.layerId);
+            return Boolean(loc && loc.index < loc.siblings.length - 1);
+          })()}
+          onClose={() => setLayerContextMenu(null)}
+          onNewLayer={() => void handleCreateLayer("layer")}
+          onDuplicateLayer={(id) => void handleDuplicateLayer(id)}
+          onGroupSelected={() => void handleGroupSelected()}
+          onUngroupLayer={(id) => void handleUngroupLayer(id)}
+          onMergeDown={(id) => void handleMergeDown(id)}
+          onMergeSelected={() => void handleMergeSelected()}
+          onMergeVisible={() => void handleMergeVisible()}
+          onStampVisible={() => void handleStampVisible()}
+          onFlattenImage={() => void handleFlattenImage()}
+          onRasterizeLayer={(id) => void handleRasterizeLayer(id)}
+          onSelectTransparency={(id) => void handleSelectLayerAlpha(id, "replace")}
+          onSoloLayer={(id) => void handleSoloLayer(id)}
+          onFlipLayer={(id, dir) => void handleFlipLayer(id, dir)}
+          onRotateLayer90={(id, dir) => void handleRotateLayer90(id, dir)}
+          onExpandToCanvas={(id) => void handleExpandLayerToCanvas(id)}
+          onAddMask={(id, init) => {
+            handleSelectTarget({ layerId: id, component: "layer" });
+            void handleAddMask(init);
+          }}
+          onApplyMask={(id) => void handleApplyMask(id)}
+          onInvertMask={(id) => void handleInvertMask(id)}
+          onToggleMaskDisabled={(id, dis) => void handleToggleDisableMask(id, dis)}
+          onDeleteMask={(id) => void handleDeleteMask(id, false)}
+          onEnableTransparency={(id) => void handleAddAlphaChannel(id)}
+          onToggleLock={(id, locked) => void handleSetLockContent(id, "layer", locked)}
+          onStartRename={(id) =>
+            setLayerRenameReq((prev) => ({ layerId: id, seq: (prev?.seq ?? 0) + 1 }))
+          }
+          onDeleteLayer={(id) => void handleDeleteLayer(id)}
+        />
+      )}
+
+      {doc && (
+        <ImageSizeDialog
+          open={imageSizeOpen}
+          doc={doc}
+          busy={busyCmd}
+          onClose={() => setImageSizeOpen(false)}
+          onApply={handleScaleImage}
         />
       )}
 

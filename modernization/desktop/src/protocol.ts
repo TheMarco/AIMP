@@ -1189,3 +1189,15 @@ export async function queryMcpTool(params: {
     arguments: params.arguments ?? {},
   });
 }
+
+export async function clipboardTempPngPath(): Promise<string> {
+  return invoke<string>("clipboard_temp_png_path");
+}
+
+export async function clipboardWritePng(path: string): Promise<boolean> {
+  return invoke<boolean>("clipboard_write_png", { path });
+}
+
+export async function clipboardReadPng(): Promise<string | null> {
+  return invoke<string | null>("clipboard_read_png");
+}

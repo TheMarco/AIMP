@@ -51,6 +51,13 @@ interface LayerTreeProps {
   onToggleFilterVisible: (layerId: string, filterId: string, visible: boolean) => void;
   onRemoveFilter: (layerId: string, filterId: string) => void;
   onSelectFilter: (layerId: string, filter: FilterNode) => void;
+  onOpenContextMenu?: (clientX: number, clientY: number, layerId: string) => void;
+  onSelectLayerAlpha?: (
+    layerId: string,
+    mode: "replace" | "add" | "subtract" | "intersect"
+  ) => void;
+  onSoloLayer?: (layerId: string) => void;
+  renameRequest?: { layerId: string; seq: number } | null;
 }
 
 export const LayerTree: React.FC<LayerTreeProps> = ({
@@ -75,6 +82,10 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onToggleFilterVisible,
   onRemoveFilter,
   onSelectFilter,
+  onOpenContextMenu,
+  onSelectLayerAlpha,
+  onSoloLayer,
+  renameRequest,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -87,6 +98,19 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     position: "before" | "inside" | "after";
   } | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!renameRequest) return;
+    const found = flattenLayers(layers).find((n) => n.layer.id === renameRequest.layerId);
+    if (found) {
+      setRenamingId(found.layer.id);
+      setRenameDraft(found.layer.name);
+      requestAnimationFrame(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      });
+    }
+  }, [layers, renameRequest]);
 
   const isDescendant = useCallback(
     (ancestorId: string, candidateId: string): boolean => {
@@ -327,16 +351,30 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             ev.stopPropagation();
             if (!disabled) startRename(node);
           }}
+          onContextMenu={(ev) => {
+            if (!onOpenContextMenu) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!isSelected) {
+              onSelectTarget({ layerId: node.id, component: "layer" });
+            }
+            onOpenContextMenu(ev.clientX, ev.clientY, node.id);
+          }}
         >
           <button
             type="button"
             className={`icon-btn vis-btn ${node.visible ? "is-on" : ""}`}
             aria-label={`${node.visible ? "Hide" : "Show"} layer ${node.name}`}
+            title={`${node.visible ? "Hide" : "Show"} layer (⌥Click to Solo)`}
             aria-pressed={node.visible}
             disabled={disabled}
             onClick={(ev) => {
               ev.stopPropagation();
-              onToggleVisibility(node.id, !node.visible);
+              if (ev.altKey && onSoloLayer) {
+                onSoloLayer(node.id);
+              } else {
+                onToggleVisibility(node.id, !node.visible);
+              }
             }}
           >
             {node.visible ? (
@@ -369,11 +407,23 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           <button
             type="button"
             className={`thumb-btn layer-thumb ${isLayerActive ? "is-target" : ""}`}
-            title={`Select ${node.name} pixels (${node.width}×${node.height})`}
+            title={`Select ${node.name} pixels (${node.width}×${node.height}) · ⌘Click to load selection`}
             aria-label={`Select ${node.name} pixels`}
             aria-pressed={isLayerActive}
             onClick={(ev) => {
               ev.stopPropagation();
+              if ((ev.metaKey || ev.ctrlKey) && onSelectLayerAlpha) {
+                const mode =
+                  ev.shiftKey && ev.altKey
+                    ? "intersect"
+                    : ev.shiftKey
+                    ? "add"
+                    : ev.altKey
+                    ? "subtract"
+                    : "replace";
+                onSelectLayerAlpha(node.id, mode);
+                return;
+              }
               onSelectTarget({ layerId: node.id, component: "layer" });
             }}
           >
