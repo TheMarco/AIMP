@@ -582,6 +582,10 @@ impl WorkerHost {
             if gdk_pixbuf_cache.is_file() && env::var_os("GDK_PIXBUF_MODULE_FILE").is_none() {
                 cmd.env("GDK_PIXBUF_MODULE_FILE", &gdk_pixbuf_cache);
             }
+            let fontconfig_dir = worker_dir.join("etc").join("fonts");
+            if fontconfig_dir.is_dir() && env::var_os("FONTCONFIG_PATH").is_none() {
+                cmd.env("FONTCONFIG_PATH", &fontconfig_dir);
+            }
             #[cfg(target_os = "linux")]
             {
                 let lib_dir = worker_dir.join("lib");

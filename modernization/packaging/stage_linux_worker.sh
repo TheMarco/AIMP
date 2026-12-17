@@ -166,11 +166,11 @@ import json, struct, subprocess, sys
 worker = sys.argv[1]
 proc = subprocess.Popen([worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 payload = json.dumps({"v": 1, "id": "smoke-1", "cmd": "session.ping", "args": {}}).encode("utf-8")
-proc.stdin.write(struct.pack(">II", len(payload), 0) + payload)
+proc.stdin.write(struct.pack("<II", len(payload), 0) + payload)
 proc.stdin.flush()
 hdr = proc.stdout.read(8)
 assert len(hdr) == 8, f"worker exited early: {proc.stderr.read().decode(errors='replace')}"
-jlen, blen = struct.unpack(">II", hdr)
+jlen, blen = struct.unpack("<II", hdr)
 resp = json.loads(proc.stdout.read(jlen).decode("utf-8"))
 if blen:
     proc.stdout.read(blen)

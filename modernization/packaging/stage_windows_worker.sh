@@ -26,12 +26,16 @@ mkdir -p "${STAGE_DIR}/gegl-0.4" "${STAGE_DIR}/babl-0.1"
 
 cp "${WORKER_SRC}" "${STAGE_DIR}/gimp-next-worker.exe"
 
-# Copy GEGL and Babl plugin DLL modules from UCRT64
+# Copy GEGL and Babl plugin DLL modules + Fontconfig defaults from UCRT64
 if [[ -d /ucrt64/lib/gegl-0.4 ]]; then
   cp /ucrt64/lib/gegl-0.4/*.dll "${STAGE_DIR}/gegl-0.4/" 2>/dev/null || true
 fi
 if [[ -d /ucrt64/lib/babl-0.1 ]]; then
   cp /ucrt64/lib/babl-0.1/*.dll "${STAGE_DIR}/babl-0.1/" 2>/dev/null || true
+fi
+if [[ -d /ucrt64/etc/fonts ]]; then
+  mkdir -p "${STAGE_DIR}/etc"
+  cp -R /ucrt64/etc/fonts "${STAGE_DIR}/etc/"
 fi
 echo "Copied $(ls "${STAGE_DIR}/babl-0.1"/*.dll 2>/dev/null | wc -l) babl DLLs and $(ls "${STAGE_DIR}/gegl-0.4"/*.dll 2>/dev/null | wc -l) gegl DLLs"
 
@@ -101,11 +105,12 @@ echo "==> Smoke-testing staged Windows worker with clean Windows PATH"
 WORKER_WIN="$(cygpath -w "${STAGE_DIR}/gimp-next-worker.exe")"
 GEGL_WIN="$(cygpath -w "${STAGE_DIR}/gegl-0.4")"
 BABL_WIN="$(cygpath -w "${STAGE_DIR}/babl-0.1")"
+FONTCONFIG_WIN="$(cygpath -w "${STAGE_DIR}/etc/fonts")"
 
-python3 - "${WORKER_WIN}" "${GEGL_WIN}" "${BABL_WIN}" <<'PY'
+python3 - "${WORKER_WIN}" "${GEGL_WIN}" "${BABL_WIN}" "${FONTCONFIG_WIN}" <<'PY'
 import json, os, struct, subprocess, sys
 
-worker, gegl_path, babl_path = sys.argv[1:4]
+worker, gegl_path, babl_path, fc_path = sys.argv[1:5]
 clean_env = {
     "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
     "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
@@ -114,17 +119,18 @@ clean_env = {
     "PATH": r"C:\Windows\System32;C:\Windows",
     "GEGL_PATH": gegl_path,
     "BABL_PATH": babl_path,
+    "FONTCONFIG_PATH": fc_path,
 }
 proc = subprocess.Popen([worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env)
 payload = json.dumps({"v": 1, "id": "smoke-win-1", "cmd": "session.ping", "args": {}}).encode("utf-8")
-proc.stdin.write(struct.pack(">II", len(payload), 0) + payload)
+proc.stdin.write(struct.pack("<II", len(payload), 0) + payload)
 proc.stdin.flush()
 hdr = proc.stdout.read(8)
 if len(hdr) != 8:
     err = proc.stderr.read().decode(errors="replace")
     rc = proc.wait(timeout=5)
     raise AssertionError(f"Windows worker exited early (rc={rc:#x}): {err}")
-jlen, blen = struct.unpack(">II", hdr)
+jlen, blen = struct.unpack("<II", hdr)
 resp = json.loads(proc.stdout.read(jlen).decode("utf-8"))
 if blen:
     proc.stdout.read(blen)

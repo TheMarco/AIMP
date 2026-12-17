@@ -62,7 +62,7 @@ jobs:
         run: |
           (cd modernization/desktop && pnpm install --frozen-lockfile && pnpm build)
           (cd modernization/desktop/src-tauri && cargo test)
-          meson test -C _build-ref --suite modernization --print-errorlogs
+          meson test -C _build-ref m1-worker-protocol m3-workflows m4-acceptance m4-smoke-a15 m5-artwork m6-assist m7-automation --print-errorlogs
 
       - name: Package standalone signed AIMP.app + drag-to-Applications .dmg
         run: |
