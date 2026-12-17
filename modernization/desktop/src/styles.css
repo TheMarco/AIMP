@@ -6941,3 +6941,99 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   padding-top: 4px;
   font-size: 11.5px;
 }
+
+/* Guided Studio Mode & Validation */
+.mcp-tool-item.is-guided-item {
+  background: light-dark(rgba(124, 58, 237, 0.06), rgba(139, 92, 246, 0.12));
+  border-color: light-dark(rgba(124, 58, 237, 0.2), rgba(167, 139, 250, 0.26));
+  margin-bottom: 4px;
+}
+
+.mcp-meta-tools-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mcp-meta-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  cursor: pointer;
+}
+
+.mcp-meta-toggle:hover {
+  color: var(--ink-primary);
+}
+
+.mcp-guided-bar {
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--surface-well);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mcp-guided-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.mcp-guided-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.mcp-guided-model-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.mcp-guided-model-select-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mcp-more-params {
+  padding-top: 4px;
+}
+
+.mcp-inline-warn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: light-dark(rgba(239, 68, 68, 0.08), rgba(239, 68, 68, 0.14));
+  border: 1px solid light-dark(rgba(220, 38, 38, 0.25), rgba(248, 113, 113, 0.35));
+  color: light-dark(#b91c1c, #fca5a5);
+  font-size: 11.5px;
+}
+
+.mcp-field-row.has-field-error .text-input,
+.mcp-field-row.has-field-error .text-area-input {
+  border-color: #f87171;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.2);
+}

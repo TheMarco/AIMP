@@ -687,6 +687,265 @@ fn parse_tools_list(result: &Value) -> Vec<McpToolSpec> {
         .collect()
 }
 
+/// Synchronously invokes a fast read/metadata MCP tool (e.g. teams_list, models_list, model_schema_get)
+/// without polluting the image Results gallery.
+pub fn query_mcp_tool(
+    config_dir: &Path,
+    mut server: McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    if server.transport != "stdio" {
+        let _ = crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut server, false);
+    }
+    let params = json!({
+        "name": tool_name,
+        "arguments": arguments
+    });
+    let res = if server.transport == "stdio" {
+        run_stdio_exchange(&server, "tools/call", params)
+            .map_err(HttpExchangeError::Other)
+    } else {
+        let first = run_http_exchange_detailed(&server, "tools/call", params.clone());
+        match first {
+            Err(HttpExchangeError::Unauthorized { .. })
+                if crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut server, true) =>
+            {
+                run_http_exchange_detailed(&server, "tools/call", params)
+            }
+            other => other,
+        }
+    };
+    let (_, result) = res.map_err(|e| e.into_message())?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = extract_plain_text(&result);
+        return Err(if msg.is_empty() {
+            format!("Tool '{tool_name}' reported an error")
+        } else {
+            msg
+        });
+    }
+    if let Some(sc) = result.get("structuredContent") {
+        if !sc.is_null() {
+            return Ok(sc.clone());
+        }
+    }
+    let txt = extract_plain_text(&result);
+    if let Ok(parsed) = serde_json::from_str::<Value>(txt.trim()) {
+        return Ok(parsed);
+    }
+    Ok(json!({ "text": txt, "raw": result }))
+}
+
+/// Uploads a local PNG image to Scenario via `upload_asset` (presigned multipart or inline base64)
+/// and returns its `asset_xxx` ID for use in `model_run` / `workflow_run`.
+pub fn upload_scenario_asset(
+    config_dir: &Path,
+    server: &McpServerConfig,
+    file_path: &Path,
+    team_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<String, String> {
+    let bytes = fs::read(file_path).map_err(|e| format!("Cannot read image to upload: {e}"))?;
+    let file_name = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("canvas.png")
+        .to_string();
+
+    let mut args = serde_json::Map::new();
+    args.insert("file_name".to_string(), json!(file_name));
+    args.insert("content_type".to_string(), json!("image/png"));
+    args.insert("kind".to_string(), json!("image"));
+    args.insert("response_format".to_string(), json!("json"));
+    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+        args.insert("team_id".to_string(), json!(tid));
+    }
+    if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+        args.insert("project_id".to_string(), json!(pid));
+    }
+
+    // Prefer multipart presigned upload for files >= 80 KB (inline base64 for tiny images)
+    if bytes.len() < 80 * 1024 {
+        args.insert("data".to_string(), json!(base64_encode(&bytes)));
+    } else {
+        args.insert("file_size".to_string(), json!(bytes.len()));
+    }
+
+    let resp = query_mcp_tool(config_dir, server.clone(), "upload_asset", Value::Object(args))?;
+    if let Some(aid) = find_asset_id_in_json(&resp) {
+        return Ok(aid);
+    }
+
+    // Complete multipart presigned PUT upload
+    let upload_id = resp
+        .get("upload_id")
+        .or_else(|| resp.get("uploadId"))
+        .or_else(|| resp.pointer("/upload/id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            format!(
+                "upload_asset returned neither asset_id nor upload_id: {}",
+                resp.to_string().chars().take(260).collect::<String>()
+            )
+        })?
+        .to_string();
+
+    let parts = resp
+        .get("parts")
+        .or_else(|| resp.get("urls"))
+        .or_else(|| resp.get("presigned_urls"))
+        .or_else(|| resp.get("presignedUrls"))
+        .or_else(|| resp.pointer("/upload/parts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let part_size = resp
+        .get("part_size")
+        .or_else(|| resp.get("partSize"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            if parts.len() <= 1 {
+                bytes.len().max(1)
+            } else {
+                bytes.len().div_ceil(parts.len())
+            }
+        });
+
+    let mut completed_parts = Vec::new();
+    for (idx, part_entry) in parts.iter().enumerate() {
+        let put_url = part_entry
+            .as_str()
+            .or_else(|| part_entry.get("url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("presignedUrl").and_then(Value::as_str))
+            .or_else(|| part_entry.get("presigned_url").and_then(Value::as_str))
+            .ok_or_else(|| format!("Missing presigned URL for upload part {}", idx + 1))?;
+        let part_num = part_entry
+            .get("partNumber")
+            .or_else(|| part_entry.get("part_number"))
+            .and_then(Value::as_u64)
+            .unwrap_or((idx + 1) as u64);
+
+        let start = idx * part_size;
+        let end = ((idx + 1) * part_size).min(bytes.len());
+        if start >= bytes.len() {
+            break;
+        }
+        let chunk_file = std::env::temp_dir().join(format!(
+            "aimp-s3-part-{}-{}-{idx}.bin",
+            now_ms(),
+            std::process::id()
+        ));
+        let hdr_file = std::env::temp_dir().join(format!(
+            "aimp-s3-hdr-{}-{}-{idx}.txt",
+            now_ms(),
+            std::process::id()
+        ));
+        fs::write(&chunk_file, &bytes[start..end])
+            .map_err(|e| format!("Failed staging upload chunk: {e}"))?;
+
+        let out = Command::new("/usr/bin/curl")
+            .arg("--silent")
+            .arg("--show-error")
+            .arg("--request")
+            .arg("PUT")
+            .arg("--upload-file")
+            .arg(&chunk_file)
+            .arg("--dump-header")
+            .arg(&hdr_file)
+            .arg("--max-time")
+            .arg("120")
+            .arg(put_url)
+            .output()
+            .map_err(|e| format!("S3 upload failed: {e}"))?;
+        let raw_hdr = fs::read_to_string(&hdr_file).unwrap_or_default();
+        let _ = fs::remove_file(&chunk_file);
+        let _ = fs::remove_file(&hdr_file);
+
+        if !out.status.success() {
+            return Err(format!(
+                "Uploading canvas part {part_num} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let etag = extract_header(&raw_hdr, "etag")
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        completed_parts.push(json!({
+            "partNumber": part_num,
+            "part_number": part_num,
+            "etag": etag,
+            "ETag": etag
+        }));
+    }
+
+    let mut comp_args = serde_json::Map::new();
+    comp_args.insert("upload_id".to_string(), json!(upload_id));
+    if !completed_parts.is_empty() {
+        comp_args.insert("parts".to_string(), Value::Array(completed_parts));
+    }
+    comp_args.insert("response_format".to_string(), json!("json"));
+    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+        comp_args.insert("team_id".to_string(), json!(tid));
+    }
+    if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+        comp_args.insert("project_id".to_string(), json!(pid));
+    }
+
+    let done = query_mcp_tool(
+        config_dir,
+        server.clone(),
+        "upload_asset_complete",
+        Value::Object(comp_args),
+    )?;
+    find_asset_id_in_json(&done).ok_or_else(|| {
+        format!(
+            "upload_asset_complete returned no asset_id: {}",
+            done.to_string().chars().take(260).collect::<String>()
+        )
+    })
+}
+
+fn find_asset_id_in_json(val: &Value) -> Option<String> {
+    let mut ids = Vec::new();
+    collect_asset_ids_from_json(val, &mut ids);
+    ids.into_iter().next()
+}
+
+fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if s.starts_with("asset_") && s.len() > 8 && !s.contains(char::is_whitespace) {
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.clone());
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_asset_ids_from_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            // Prioritize explicit asset id fields first
+            for key in ["asset_id", "assetId", "id"] {
+                if let Some(Value::String(s)) = map.get(key) {
+                    if s.starts_with("asset_") && s.len() > 8 && !out.iter().any(|x| x == s) {
+                        out.push(s.clone());
+                    }
+                }
+            }
+            for (_, v) in map {
+                collect_asset_ids_from_json(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn invoke_mcp_tool(
     server: &McpServerConfig,
     tool_name: &str,
@@ -713,8 +972,70 @@ fn invoke_mcp_tool(
         });
     }
 
-    let assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
+    let mut assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
     let text_output = extract_plain_text(&result);
+
+    // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
+    // automatically resolve & download them via `asset_download` so they appear right in the gallery!
+    if assets.is_empty()
+        && server
+            .cached_tools
+            .iter()
+            .any(|t| t.name == "asset_download")
+    {
+        let mut asset_ids = Vec::new();
+        if let Some(sc) = result.get("structuredContent") {
+            collect_asset_ids_from_json(sc, &mut asset_ids);
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(text_output.trim()) {
+            collect_asset_ids_from_json(&parsed, &mut asset_ids);
+        }
+        let team_id = arguments.get("team_id").and_then(Value::as_str);
+        let project_id = arguments.get("project_id").and_then(Value::as_str);
+        let mut seen_urls = Vec::new();
+
+        for aid in asset_ids.into_iter().take(4) {
+            let mut dl_args = serde_json::Map::new();
+            dl_args.insert("asset_id".to_string(), json!(aid));
+            dl_args.insert("format".to_string(), json!("png"));
+            dl_args.insert("response_format".to_string(), json!("json"));
+            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                dl_args.insert("team_id".to_string(), json!(tid));
+            }
+            if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+                dl_args.insert("project_id".to_string(), json!(pid));
+            }
+            let dl_params = json!({
+                "name": "asset_download",
+                "arguments": Value::Object(dl_args)
+            });
+            let dl_res = if server.transport == "stdio" {
+                run_stdio_exchange(server, "tools/call", dl_params).ok()
+            } else {
+                run_http_exchange_detailed(server, "tools/call", dl_params).ok()
+            };
+            if let Some((_, dl_val)) = dl_res {
+                if let Ok(dl_assets) =
+                    extract_result_assets(&dl_val, job_dir, server.timeout_seconds)
+                {
+                    for mut a in dl_assets {
+                        a.index = assets.len();
+                        assets.push(a);
+                    }
+                } else {
+                    let dl_txt = extract_plain_text(&dl_val);
+                    extract_assets_from_text(
+                        &dl_txt,
+                        job_dir,
+                        server.timeout_seconds,
+                        &mut seen_urls,
+                        &mut assets,
+                    );
+                }
+            }
+        }
+    }
+
     Ok((assets, text_output))
 }
 

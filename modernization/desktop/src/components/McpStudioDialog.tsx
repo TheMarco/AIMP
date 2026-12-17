@@ -3,6 +3,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowClockwise,
   ArrowSquareOut,
+  CaretDown,
+  CaretRight,
   CheckCircle,
   Code,
   DownloadSimple,
@@ -61,6 +63,93 @@ import {
   upsertMcpServer,
 } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
+import { ScenarioGuidedStudio } from "./ScenarioGuidedStudio";
+
+const GUIDED_TOOL_ID = "__guided__";
+
+function serverSupportsGuidedStudio(tools: McpToolSpec[]): boolean {
+  const names = new Set(tools.map((t) => t.name));
+  return names.has("models_list") && names.has("model_schema_get") && names.has("model_run");
+}
+
+function classifyToolTier(tool: McpToolSpec): "creative" | "browse" | "meta" {
+  const n = tool.name.toLowerCase();
+  if (
+    n.includes("tools_search") ||
+    n.includes("tools_list") ||
+    n.includes("tool_execute") ||
+    n.startsWith("diagnostics") ||
+    n.startsWith("feedback") ||
+    n === "usage" ||
+    n.startsWith("memory_") ||
+    n.startsWith("skill_")
+  ) {
+    return "meta";
+  }
+  if (
+    n === "model_run" ||
+    n === "workflow_run" ||
+    n.includes("generate") ||
+    n.includes("upscale") ||
+    n.includes("edit") ||
+    n.includes("inpaint") ||
+    n.includes("outpaint") ||
+    n.includes("relight") ||
+    n.includes("remove_bg") ||
+    n.includes("background") ||
+    n.includes("segment") ||
+    n.includes("render") ||
+    n.includes("portrait") ||
+    n.includes("video") ||
+    n.includes("create_") ||
+    n.includes("style") ||
+    n.includes("enhance") ||
+    n.includes("prompt_spark")
+  ) {
+    return "creative";
+  }
+  return "browse";
+}
+
+function sortToolsForStudio(tools: McpToolSpec[]): {
+  primary: McpToolSpec[];
+  meta: McpToolSpec[];
+} {
+  const creative: McpToolSpec[] = [];
+  const browse: McpToolSpec[] = [];
+  const meta: McpToolSpec[] = [];
+  for (const t of tools) {
+    const tier = classifyToolTier(t);
+    if (tier === "creative") creative.push(t);
+    else if (tier === "browse") browse.push(t);
+    else meta.push(t);
+  }
+  return { primary: [...creative, ...browse], meta };
+}
+
+function pickDefaultToolForServer(tools: McpToolSpec[]): string {
+  if (tools.length === 0) return "";
+  if (serverSupportsGuidedStudio(tools)) return GUIDED_TOOL_ID;
+  const { primary, meta } = sortToolsForStudio(tools);
+  return primary[0]?.name ?? meta[0]?.name ?? tools[0].name;
+}
+
+function summarizeDescription(desc: string): { summary: string; hasMore: boolean } {
+  const clean = desc.trim();
+  if (!clean) return { summary: "", hasMore: false };
+  const firstPara = clean.split(/\n\s*\n/)[0].trim();
+  if (firstPara.length <= 190 && firstPara.length === clean.length) {
+    return { summary: firstPara, hasMore: false };
+  }
+  if (firstPara.length <= 190) {
+    return { summary: firstPara, hasMore: true };
+  }
+  const period = firstPara.indexOf(". ", 55);
+  if (period > 0 && period < 190) {
+    return { summary: firstPara.slice(0, period + 1), hasMore: true };
+  }
+  return { summary: `${firstPara.slice(0, 175).trimEnd()}…`, hasMore: true };
+}
 
 interface McpStudioDialogProps {
   open: boolean;
@@ -225,6 +314,7 @@ interface SchemaPropMeta {
   title: string;
   description: string;
   required: boolean;
+  minLength?: number;
   enumValues?: string[];
   minimum?: number;
   maximum?: number;
@@ -297,6 +387,7 @@ function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMe
               .replace(/\b\w/g, (c) => c.toUpperCase()),
       description: desc,
       required: requiredSet.has(key),
+      minLength: typeof def.minLength === "number" ? def.minLength : undefined,
       enumValues,
       minimum: typeof def.minimum === "number" ? def.minimum : undefined,
       maximum: typeof def.maximum === "number" ? def.maximum : undefined,
@@ -448,6 +539,9 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   // Dynamic tool form state
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [bindings, setBindings] = useState<Record<string, McpCanvasBinding>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [showFullDocs, setShowFullDocs] = useState(false);
+  const [showMetaTools, setShowMetaTools] = useState(false);
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [rawArgsText, setRawArgsText] = useState("{}");
   const [submitting, setSubmitting] = useState(false);
@@ -460,25 +554,36 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   );
 
   const activeTools = activeServer?.cachedTools ?? [];
+  const supportsGuided = useMemo(
+    () => serverSupportsGuidedStudio(activeTools),
+    [activeTools]
+  );
 
-  const filteredTools = useMemo(() => {
+  const { primaryTools, metaTools } = useMemo(() => {
     const q = toolSearch.trim().toLowerCase();
-    if (!q) return activeTools;
-    return activeTools.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        (t.title ?? "").toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? activeTools
+      : activeTools.filter(
+          (t) =>
+            t.name.toLowerCase().includes(q) ||
+            (t.title ?? "").toLowerCase().includes(q) ||
+            t.description.toLowerCase().includes(q)
+        );
+    const sorted = sortToolsForStudio(list);
+    return { primaryTools: sorted.primary, metaTools: sorted.meta };
   }, [activeTools, toolSearch]);
 
-  const activeTool: McpToolSpec | null = useMemo(
-    () =>
+  const isGuidedSelected = supportsGuided && selectedToolName === GUIDED_TOOL_ID;
+
+  const activeTool: McpToolSpec | null = useMemo(() => {
+    if (isGuidedSelected) return null;
+    return (
       activeTools.find((t) => t.name === selectedToolName) ??
+      primaryTools[0] ??
       activeTools[0] ??
-      null,
-    [activeTools, selectedToolName]
-  );
+      null
+    );
+  }, [activeTools, isGuidedSelected, primaryTools, selectedToolName]);
 
   const schemaProps = useMemo(
     () => (activeTool ? classifySchemaProperties(activeTool.inputSchema) : []),
@@ -535,22 +640,27 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     }
   }, [initialServerId, initialToolName, isTauri, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Keep selected server/tool valid when server list mutates
+  // Keep selected server/tool valid when server list mutates (always prefer Guided or #1 Creative tool!)
   useEffect(() => {
     if (!activeServer) return;
     if (selectedServerId !== activeServer.id) {
       setSelectedServerId(activeServer.id);
     }
-    if (
-      activeServer.cachedTools.length > 0 &&
-      !activeServer.cachedTools.some((t) => t.name === selectedToolName)
-    ) {
-      setSelectedToolName(activeServer.cachedTools[0].name);
+    const validGuided =
+      selectedToolName === GUIDED_TOOL_ID &&
+      serverSupportsGuidedStudio(activeServer.cachedTools);
+    const validDirect = activeServer.cachedTools.some(
+      (t) => t.name === selectedToolName
+    );
+    if (activeServer.cachedTools.length > 0 && !validGuided && !validDirect) {
+      setSelectedToolName(pickDefaultToolForServer(activeServer.cachedTools));
     }
   }, [activeServer, selectedServerId, selectedToolName]);
 
   // Reset form defaults + smart Canvas Source Binders when active tool changes
   useEffect(() => {
+    setFieldErrors({});
+    setShowFullDocs(false);
     if (!activeTool) {
       setFormValues({});
       setBindings({});
@@ -567,6 +677,16 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           source: hasSelection ? "selection-crop" : "full-canvas",
           format: "data-uri",
         };
+      } else if (prop.type === "object") {
+        defaults[prop.key] =
+          prop.defaultValue !== undefined
+            ? JSON.stringify(prop.defaultValue, null, 2)
+            : "{}";
+      } else if (prop.type === "array") {
+        defaults[prop.key] =
+          prop.defaultValue !== undefined
+            ? JSON.stringify(prop.defaultValue)
+            : "[]";
       } else if (prop.defaultValue !== undefined) {
         defaults[prop.key] = prop.defaultValue;
       } else if (prop.enumValues && prop.enumValues.length > 0) {
@@ -617,7 +737,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               });
               setOauthSession(null);
               if (fresh.connectResult.tools.length > 0) {
-                setSelectedToolName(fresh.connectResult.tools[0].name);
+                setSelectedToolName(pickDefaultToolForServer(fresh.connectResult.tools));
                 setTab("run");
               }
             } else {
@@ -706,7 +826,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         });
         setApiKeyPrompt(null);
         if (res.tools.length > 0) {
-          setSelectedToolName(res.tools[0].name);
+          setSelectedToolName(pickDefaultToolForServer(res.tools));
           setTab("run");
         }
         return;
@@ -746,7 +866,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
       if (existing && existing.cachedTools.length > 0) {
         setSelectedServerId(existing.id);
-        setSelectedToolName(existing.cachedTools[0].name);
+        setSelectedToolName(pickDefaultToolForServer(existing.cachedTools));
         setTab("run");
         return;
       }
@@ -1122,14 +1242,99 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         return;
       }
     } else {
+      const nextErrors: Record<string, string> = {};
       for (const prop of schemaProps) {
         if (bindings[prop.key]) continue;
         const val = formValues[prop.key];
-        if (val === "" && !prop.required) continue;
-        if (val !== undefined) {
+
+        if (prop.type === "object") {
+          const text = typeof val === "string" ? val.trim() : "";
+          if (!text && !prop.required) continue;
+          try {
+            const parsed = JSON.parse(text || "{}");
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              nextErrors[prop.key] = "Expected a JSON object like { \"prompt\": \"…\" }";
+            } else {
+              payloadArgs[prop.key] = parsed;
+            }
+          } catch {
+            nextErrors[prop.key] = "Invalid JSON object syntax";
+          }
+          continue;
+        }
+
+        if (prop.type === "array") {
+          const text = typeof val === "string" ? val.trim() : "";
+          if ((!text || text === "[]") && !prop.required) continue;
+          if (text.startsWith("[")) {
+            try {
+              const parsed = JSON.parse(text);
+              if (!Array.isArray(parsed)) {
+                nextErrors[prop.key] = "Expected a JSON array like [\"item\"]";
+              } else if (prop.required && parsed.length === 0) {
+                nextErrors[prop.key] = `Required — add at least one item`;
+              } else {
+                payloadArgs[prop.key] = parsed;
+              }
+            } catch {
+              nextErrors[prop.key] = "Invalid JSON array syntax";
+            }
+          } else {
+            const items = text
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (prop.required && items.length === 0) {
+              nextErrors[prop.key] = "Required — enter one or more comma-separated items";
+            } else if (items.length > 0) {
+              payloadArgs[prop.key] = items;
+            }
+          }
+          continue;
+        }
+
+        if (typeof val === "string") {
+          const trimmed = val.trim();
+          const minLen = prop.minLength ?? (prop.required ? 1 : 0);
+          if (prop.required && trimmed.length < Math.max(1, minLen)) {
+            nextErrors[prop.key] =
+              minLen > 1
+                ? `Required — enter at least ${minLen} characters`
+                : `Required — enter a ${prop.title.toLowerCase()}`;
+            continue;
+          }
+          if (!trimmed) continue;
+          if (minLen > 0 && trimmed.length < minLen) {
+            nextErrors[prop.key] = `Must be at least ${minLen} characters`;
+            continue;
+          }
           payloadArgs[prop.key] = val;
+          continue;
+        }
+
+        if (val !== undefined && val !== "") {
+          payloadArgs[prop.key] = val;
+        } else if (prop.required) {
+          nextErrors[prop.key] = `Required — enter a ${prop.title.toLowerCase()}`;
         }
       }
+
+      if (Object.keys(nextErrors).length > 0) {
+        setFieldErrors(nextErrors);
+        const firstKey = Object.keys(nextErrors)[0];
+        const firstEl = document.getElementById(`mcp-f-${firstKey}`);
+        firstEl?.focus();
+        setStatusMsg({
+          tone: "err",
+          text: `Please fill in required field${Object.keys(nextErrors).length > 1 ? "s" : ""}: ${Object.keys(
+            nextErrors
+          )
+            .map((k) => schemaProps.find((p) => p.key === k)?.title ?? k)
+            .join(", ")}.`,
+        });
+        return;
+      }
+      setFieldErrors({});
     }
 
     if (!isTauri) {
@@ -1521,7 +1726,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                             style={{ flex: 1 }}
                             onClick={() => {
                               setSelectedServerId(existing!.id);
-                              setSelectedToolName(existing!.cachedTools[0].name);
+                              setSelectedToolName(pickDefaultToolForServer(existing!.cachedTools));
                               setTab("run");
                             }}
                           >
@@ -2071,30 +2276,94 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   </div>
                 ) : (
                   <div className="mcp-tool-list">
-                    {filteredTools.map((tool) => (
+                    {supportsGuided && !toolSearch.trim() && (
+                      <button
+                        type="button"
+                        className={`mcp-tool-item is-guided-item ${
+                          isGuidedSelected ? "is-active" : ""
+                        }`}
+                        onClick={() => setSelectedToolName(GUIDED_TOOL_ID)}
+                      >
+                        <strong className="truncate">
+                          <Sparkle
+                            size={12}
+                            weight="fill"
+                            style={{ marginRight: 5, verticalAlign: "-1px", color: "#a78bfa" }}
+                            aria-hidden="true"
+                          />
+                          Generate &amp; Edit (Guided)
+                        </strong>
+                        <span className="meta-dim">
+                          Auto-pick workspace, models &amp; canvas upload
+                        </span>
+                      </button>
+                    )}
+
+                    {primaryTools.map((tool) => (
                       <button
                         key={tool.name}
                         type="button"
                         className={`mcp-tool-item ${
-                          activeTool?.name === tool.name ? "is-active" : ""
+                          !isGuidedSelected && activeTool?.name === tool.name
+                            ? "is-active"
+                            : ""
                         }`}
                         onClick={() => setSelectedToolName(tool.name)}
                       >
                         <strong className="truncate">{tool.title || tool.name}</strong>
                         {tool.description && (
-                          <span className="meta-dim">{tool.description}</span>
+                          <span className="meta-dim">
+                            {summarizeDescription(tool.description).summary}
+                          </span>
                         )}
                       </button>
                     ))}
+
+                    {metaTools.length > 0 && (
+                      <div className="mcp-meta-tools-group">
+                        <button
+                          type="button"
+                          className="mcp-meta-toggle"
+                          onClick={() => setShowMetaTools((v) => !v)}
+                        >
+                          {showMetaTools || toolSearch.trim() ? (
+                            <CaretDown size={11} aria-hidden="true" />
+                          ) : (
+                            <CaretRight size={11} aria-hidden="true" />
+                          )}
+                          <span>Utility &amp; Meta Tools ({metaTools.length})</span>
+                        </button>
+                        {(showMetaTools || toolSearch.trim()) &&
+                          metaTools.map((tool) => (
+                            <button
+                              key={tool.name}
+                              type="button"
+                              className={`mcp-tool-item ${
+                                !isGuidedSelected && activeTool?.name === tool.name
+                                  ? "is-active"
+                                  : ""
+                              }`}
+                              onClick={() => setSelectedToolName(tool.name)}
+                            >
+                              <strong className="truncate">{tool.title || tool.name}</strong>
+                              {tool.description && (
+                                <span className="meta-dim">
+                                  {summarizeDescription(tool.description).summary}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             )}
           </aside>
 
-          {/* Right Stage: Auto-Generated Dynamic Form + Canvas Source Binders */}
+          {/* Right Stage: Guided Studio OR Auto-Generated Dynamic Form + Canvas Source Binders */}
           <div className="mcp-stage scroller">
-            {!activeServer || !activeTool ? (
+            {!activeServer || (!isGuidedSelected && !activeTool) ? (
               <div className="mcp-empty-stage">
                 <PlugsConnected size={28} weight="duotone" aria-hidden="true" />
                 <h3>Connect any AI image studio in 1 click</h3>
@@ -2111,17 +2380,123 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   Choose a Provider
                 </button>
               </div>
-            ) : (
+            ) : isGuidedSelected ? (
+              <>
+                <ScenarioGuidedStudio
+                  server={activeServer}
+                  doc={doc}
+                  activeLayer={activeLayer}
+                  hasSelection={hasSelection}
+                  onJobStarted={(job) =>
+                    setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)])
+                  }
+                  onStatus={(tone, text) => setStatusMsg({ tone, text })}
+                />
+                {jobs.filter((j) => j.serverId === activeServer.id).slice(0, 2).length > 0 && (
+                  <div className="mcp-inline-results">
+                    <div className="mcp-rail-head">
+                      <span>Recent Output</span>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        onClick={() => setTab("jobs")}
+                      >
+                        All Results ({jobs.length})
+                      </button>
+                    </div>
+                    {jobs
+                      .filter((j) => j.serverId === activeServer.id)
+                      .slice(0, 2)
+                      .map((job) => (
+                        <div key={job.jobId} className="mcp-job-card">
+                          <div className="mcp-job-head">
+                            <strong>{job.toolName}</strong>
+                            <span className={`mcp-job-badge is-${job.state}`}>
+                              {job.state === "running"
+                                ? "Running…"
+                                : job.state === "completed"
+                                ? `${job.assets.length} image${
+                                    job.assets.length === 1 ? "" : "s"
+                                  }`
+                                : job.state}
+                            </span>
+                          </div>
+                          {job.error && <p className="mcp-job-error">{job.error}</p>}
+                          {job.assets.length > 0 && (
+                            <div className="mcp-asset-grid">
+                              {job.assets.map((asset) => (
+                                <div key={asset.path} className="mcp-asset-card">
+                                  <AssetPreviewThumb asset={asset} />
+                                  <div className="mcp-asset-actions">
+                                    {doc && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-xs"
+                                        onClick={() => {
+                                          onInsertAssetAsLayer(
+                                            job,
+                                            asset,
+                                            Boolean(job.capturedRegion?.maskPath)
+                                          );
+                                          onClose();
+                                        }}
+                                      >
+                                        <Stack size={11} style={{ marginRight: 3 }} />
+                                        {job.capturedRegion?.maskPath
+                                          ? "Insert Masked"
+                                          : "Insert Layer"}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-xs"
+                                      onClick={() => {
+                                        onOpenAssetAsDocument(asset);
+                                        onClose();
+                                      }}
+                                    >
+                                      <FolderOpen size={11} style={{ marginRight: 3 }} />
+                                      New Doc
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </>
+            ) : activeTool ? (
               <>
                 <div className="mcp-tool-header">
-                  <div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     <div className="mcp-tool-title-row">
                       <h3>{activeTool.title || activeTool.name}</h3>
                       <code className="mcp-tool-code">{activeTool.name}</code>
                     </div>
-                    {activeTool.description && (
-                      <p className="mcp-tool-desc">{activeTool.description}</p>
-                    )}
+                    {activeTool.description &&
+                      (() => {
+                        const { summary, hasMore } = summarizeDescription(activeTool.description);
+                        return (
+                          <div>
+                            <p className="mcp-tool-desc">
+                              {showFullDocs ? activeTool.description : summary}
+                            </p>
+                            {hasMore && (
+                              <button
+                                type="button"
+                                className="text-btn"
+                                style={{ marginTop: 3, fontSize: 11 }}
+                                onClick={() => setShowFullDocs((v) => !v)}
+                              >
+                                {showFullDocs ? "Show less ▴" : "Full tool docs ▾"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                   </div>
                   <button
                     type="button"
@@ -2437,9 +2812,63 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         );
                       }
 
-                      if (prop.isPromptLike) {
+                      if (prop.type === "object" || prop.type === "array") {
+                        const err = fieldErrors[prop.key];
                         return (
-                          <div key={prop.key} className="mcp-field-row">
+                          <div
+                            key={prop.key}
+                            className={`mcp-field-row ${err ? "has-field-error" : ""}`}
+                          >
+                            <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
+                              {prop.title}
+                              {prop.required && <span className="mcp-req">*</span>}
+                              <span className="mcp-tool-code" style={{ marginLeft: 4 }}>
+                                {prop.type === "object" ? "JSON Object" : "JSON List"}
+                              </span>
+                            </label>
+                            <textarea
+                              id={`mcp-f-${prop.key}`}
+                              className="text-area-input tabular"
+                              rows={prop.type === "object" ? 3 : 2}
+                              placeholder={
+                                prop.type === "object"
+                                  ? '{ "prompt": "…" }'
+                                  : '["item1", "item2"] or comma-separated'
+                              }
+                              value={String(formValues[prop.key] ?? "")}
+                              onChange={(e) => {
+                                setFieldErrors((fe) => {
+                                  if (!fe[prop.key]) return fe;
+                                  const next = { ...fe };
+                                  delete next[prop.key];
+                                  return next;
+                                });
+                                setFormValues((prev) => ({
+                                  ...prev,
+                                  [prop.key]: e.target.value,
+                                }));
+                              }}
+                            />
+                            {err ? (
+                              <span className="mcp-err-inline">{err}</span>
+                            ) : (
+                              prop.description && (
+                                <p className="mcp-field-help">
+                                  {summarizeDescription(prop.description).summary}
+                                </p>
+                              )
+                            )}
+                          </div>
+                        );
+                      }
+
+                      if (prop.isPromptLike) {
+                        const err = fieldErrors[prop.key];
+                        return (
+                          <div
+                            key={prop.key}
+                            className={`mcp-field-row ${err ? "has-field-error" : ""}`}
+                          >
                             <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
                               {prop.title}
                               {prop.required && <span className="mcp-req">*</span>}
@@ -2448,21 +2877,35 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               id={`mcp-f-${prop.key}`}
                               className="text-area-input"
                               rows={3}
-                              placeholder={prop.description || `Enter ${prop.title.toLowerCase()}…`}
+                              placeholder={
+                                summarizeDescription(prop.description).summary ||
+                                `Enter ${prop.title.toLowerCase()}…`
+                              }
                               value={String(formValues[prop.key] ?? "")}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                setFieldErrors((fe) => {
+                                  if (!fe[prop.key]) return fe;
+                                  const next = { ...fe };
+                                  delete next[prop.key];
+                                  return next;
+                                });
                                 setFormValues((prev) => ({
                                   ...prev,
                                   [prop.key]: e.target.value,
-                                }))
-                              }
+                                }));
+                              }}
                             />
+                            {err && <span className="mcp-err-inline">{err}</span>}
                           </div>
                         );
                       }
 
+                      const err = fieldErrors[prop.key];
                       return (
-                        <div key={prop.key} className="mcp-field-row">
+                        <div
+                          key={prop.key}
+                          className={`mcp-field-row ${err ? "has-field-error" : ""}`}
+                        >
                           <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
                             {prop.title}
                             {prop.required && <span className="mcp-req">*</span>}
@@ -2471,15 +2914,22 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                             id={`mcp-f-${prop.key}`}
                             type="text"
                             className="text-input"
-                            placeholder={prop.description || ""}
+                            placeholder={summarizeDescription(prop.description).summary || ""}
                             value={String(formValues[prop.key] ?? "")}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              setFieldErrors((fe) => {
+                                if (!fe[prop.key]) return fe;
+                                const next = { ...fe };
+                                delete next[prop.key];
+                                return next;
+                              });
                               setFormValues((prev) => ({
                                 ...prev,
                                 [prop.key]: e.target.value,
-                              }))
-                            }
+                              }));
+                            }}
                           />
+                          {err && <span className="mcp-err-inline">{err}</span>}
                         </div>
                       );
                     })}
@@ -2588,7 +3038,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   </button>
                 </div>
               </>
-            )}
+            ) : null}
           </div>
         </div>
       )}

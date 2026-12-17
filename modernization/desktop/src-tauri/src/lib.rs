@@ -16,8 +16,8 @@ use automation::{
 };
 use mcp::{
     base64_encode, connect_and_list_tools, delete_mcp_server, load_mcp_servers,
-    parse_mcp_servers_json, upsert_mcp_server, McpCapturedRegion, McpConnectResult, McpManager,
-    McpRunJob, McpServerConfig,
+    parse_mcp_servers_json, query_mcp_tool, upload_scenario_asset, upsert_mcp_server,
+    McpCapturedRegion, McpConnectResult, McpManager, McpRunJob, McpServerConfig,
 };
 use mcp_auth::{
     import_local_mcp_servers, open_external_url as open_url_in_browser, parse_quick_connect_input,
@@ -533,20 +533,51 @@ fn mcp_run_tool(
                     }
                 };
 
-                let encoded_val = match binding.format.as_str() {
-                    "file-path" => png_path.display().to_string(),
+                let encoded_val: Value = match binding.format.as_str() {
+                    "file-path" => Value::String(png_path.display().to_string()),
                     "base64" => {
                         let bytes = std::fs::read(&png_path)
                             .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                        base64_encode(&bytes)
+                        Value::String(base64_encode(&bytes))
+                    }
+                    "scenario-asset" | "scenario-asset-array" => {
+                        let team_id = args_obj
+                            .get("team_id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        let project_id = args_obj
+                            .get("project_id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        let asset_id = upload_scenario_asset(
+                            &dir,
+                            &server,
+                            &png_path,
+                            team_id.as_deref(),
+                            project_id.as_deref(),
+                        )?;
+                        if binding.format == "scenario-asset-array" {
+                            json!([asset_id])
+                        } else {
+                            Value::String(asset_id)
+                        }
                     }
                     _ => {
                         let bytes = std::fs::read(&png_path)
                             .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                        format!("data:image/png;base64,{}", base64_encode(&bytes))
+                        Value::String(format!("data:image/png;base64,{}", base64_encode(&bytes)))
                     }
                 };
-                args_obj.insert(param_name, Value::String(encoded_val));
+                if let Some((parent_key, child_key)) = param_name.split_once('.') {
+                    let entry = args_obj
+                        .entry(parent_key.to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(nested) = entry.as_object_mut() {
+                        nested.insert(child_key.to_string(), encoded_val);
+                    }
+                } else {
+                    args_obj.insert(param_name, encoded_val);
+                }
             }
         }
     }
@@ -560,6 +591,21 @@ fn mcp_run_tool(
         incarnation,
         captured_region,
     )
+}
+
+#[tauri::command]
+fn mcp_query_tool(
+    app: AppHandle,
+    server_id: String,
+    tool_name: String,
+    arguments: Value,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app);
+    let server = load_mcp_servers(&dir)
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+    query_mcp_tool(&dir, server, &tool_name, arguments)
 }
 
 #[tauri::command]
@@ -1293,6 +1339,7 @@ pub fn run() {
             mcp_import_json,
             mcp_connect_server,
             mcp_run_tool,
+            mcp_query_tool,
             mcp_list_jobs,
             mcp_discard_job,
             mcp_read_asset,

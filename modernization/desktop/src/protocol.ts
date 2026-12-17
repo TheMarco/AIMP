@@ -1015,7 +1015,12 @@ export type McpCanvasSource =
   | "selection-mask"
   | "disk-file";
 
-export type McpImageFormat = "data-uri" | "base64" | "file-path";
+export type McpImageFormat =
+  | "data-uri"
+  | "base64"
+  | "file-path"
+  | "scenario-asset"
+  | "scenario-asset-array";
 
 export interface McpCanvasBinding {
   source: McpCanvasSource;
@@ -1151,4 +1156,16 @@ export async function quickAddMcpInput(rawInput: string): Promise<McpServerConfi
 
 export async function openExternalUrl(url: string): Promise<void> {
   return invoke<void>("open_external_url", { url });
+}
+
+export async function queryMcpTool(params: {
+  serverId: string;
+  toolName: string;
+  arguments?: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("mcp_query_tool", {
+    serverId: params.serverId,
+    toolName: params.toolName,
+    arguments: params.arguments ?? {},
+  });
 }
