@@ -61,6 +61,9 @@ export type SupportedFilterOp =
   | "gegl:high-pass"
   | "gegl:pixelize"
   | "gegl:lens-distortion"
+  | "gegl:bloom"
+  | "gegl:noise-reduction"
+  | "gegl:focus-blur"
   | "gimp:curves";
 
 export interface LayerShapeInfo {
@@ -344,11 +347,32 @@ export interface LayerTextInfo {
   hasMarkup?: boolean;
 }
 
+export interface LayerAdjustmentInfo {
+  kind: string;
+  operation: string;
+  clipToBelow: boolean;
+}
+
+export interface LayerStylesConfig {
+  globalLightAngle?: number;
+  dropShadow?: { enabled: boolean; blur: number; distance: number; opacity: number; color: string; angle?: number };
+  outerGlow?: { enabled: boolean; radius: number; opacity: number; color: string };
+  stroke?: { enabled: boolean; size: number; position: "outside" | "inside" | "center"; opacity: number; color: string };
+  innerShadow?: { enabled: boolean; blur: number; distance: number; opacity: number; color: string; angle?: number };
+  innerGlow?: { enabled: boolean; radius: number; opacity: number; color: string };
+  bevel?: { enabled: boolean; size: number; opacity: number; angle?: number };
+  colorOverlay?: { enabled: boolean; opacity: number; color: string };
+  gradientOverlay?: { enabled: boolean; opacity: number; angle: number; startColor: string; endColor: string };
+}
+
 export interface LayerNode {
   id: string;
   name: string;
   kind: "group" | "text" | "link" | "layer";
   mode?: string;
+  clipped?: boolean;
+  adjustment?: LayerAdjustmentInfo;
+  styles?: LayerStylesConfig;
   offsetX: number;
   offsetY: number;
   width: number;

@@ -230,9 +230,20 @@ const TILE_FRAG = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
+uniform int u_clipping;
 out vec4 outColor;
 void main() {
-  outColor = texture(u_tex, v_uv);
+  vec4 c = texture(u_tex, v_uv);
+  if (u_clipping == 1 && c.a > 0.05) {
+    float hi = max(c.r, max(c.g, c.b));
+    float lo = min(c.r, min(c.g, c.b));
+    if (hi >= 0.992) {
+      c = vec4(mix(c.rgb, vec3(1.0, 0.22, 0.20), 0.78), c.a);
+    } else if (lo <= 0.008) {
+      c = vec4(mix(c.rgb, vec3(0.18, 0.48, 1.0), 0.78), c.a);
+    }
+  }
+  outColor = c;
 }
 `;
 
@@ -354,6 +365,7 @@ export class TileCanvasController {
   private gradientStart: { x: number; y: number } | null = null;
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
+  private showClippingOverlay = false;
   private guides: Array<{ id: string; axis: "h" | "v"; pos: number }> = [];
   private draggingGuideId: string | null = null;
   private draggingGuideAxis: "h" | "v" | null = null;
@@ -618,6 +630,11 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public setShowClippingOverlay(show: boolean): void {
+    this.showClippingOverlay = show;
+    this.scheduleDraw();
+  }
+
   public addGuide(axis: "h" | "v", pos: number): void {
     this.guides.push({
       id: `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -688,38 +705,45 @@ export class TileCanvasController {
     };
   }
 
+  public captureBeforeSnapshot(): void {
+    this.clearBeforeTiles();
+    const gl = this.gl;
+    for (const [key, tile] of this.tiles.entries()) {
+      if (!tile.pixels) continue;
+      const tex = gl.createTexture();
+      if (!tex) continue;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        tile.width,
+        tile.height,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        tile.pixels
+      );
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.beforeTiles.set(key, {
+        ...tile,
+        texture: tex,
+        pixels: undefined,
+      });
+    }
+    this.scheduleDraw();
+  }
+
   public setSplitCompare(active: boolean): void {
     if (this.splitCompareActive === active) return;
     this.splitCompareActive = active;
-    this.clearBeforeTiles();
     if (active) {
       this.splitRatio = 0.5;
-      const gl = this.gl;
-      for (const [key, tile] of this.tiles.entries()) {
-        if (!tile.pixels) continue;
-        const tex = gl.createTexture();
-        if (!tex) continue;
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA,
-          tile.width,
-          tile.height,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          tile.pixels
-        );
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        this.beforeTiles.set(key, {
-          ...tile,
-          texture: tex,
-          pixels: undefined,
-        });
+      if (this.beforeTiles.size === 0) {
+        this.captureBeforeSnapshot();
       }
     }
     this.scheduleDraw();
@@ -2815,8 +2839,10 @@ export class TileCanvasController {
     const uRect = gl.getUniformLocation(this.tileProg, "u_rect");
     const uViewport = gl.getUniformLocation(this.tileProg, "u_viewport");
     const uTex = gl.getUniformLocation(this.tileProg, "u_tex");
+    const uClipping = gl.getUniformLocation(this.tileProg, "u_clipping");
     gl.uniform2f(uViewport, physW, physH);
     gl.uniform1i(uTex, 0);
+    gl.uniform1i(uClipping, this.showClippingOverlay ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
 
     const activeScale = chooseScaleTier(this.zoom);

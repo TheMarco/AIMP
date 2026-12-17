@@ -16,8 +16,10 @@ import {
   ArrowsOut,
   ArrowsVertical,
   Bandaids,
+  ChartBar,
   Checkerboard,
   Circle,
+  CircleHalf,
   Copy,
   CornersIn,
   CornersOut,
@@ -87,6 +89,7 @@ import {
   HistoryTimeline as HistoryTimelineData,
   LayerNode,
   LayerShapeInfo,
+  LayerStylesConfig,
   McpOutputAsset,
   McpRunJob,
   McpServerConfig,
@@ -148,13 +151,14 @@ import {
   LayerContextMenuState,
 } from "./components/LayerContextMenu";
 import { ImageSizeDialog, ScaleInterpolation } from "./components/ImageSizeDialog";
+import { ColorProfileDialog, ColorModeOption, PrecisionOption, ProfilePreset, RenderingIntent } from "./components/ColorProfileDialog";
+import { HistogramHud } from "./components/HistogramHud";
+import { LayerStylesDialog } from "./components/LayerStylesDialog";
 import {
-  ColorModeOption,
-  ColorProfileDialog,
-  PrecisionOption,
-  ProfilePreset,
-  RenderingIntent,
-} from "./components/ColorProfileDialog";
+  LutAndRangeDialog,
+  LutPresetId,
+  RangeMaskMode,
+} from "./components/LutAndRangePopover";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -464,6 +468,11 @@ export const App: React.FC = () => {
   const [gradientMode, setGradientMode] = useState<"fg-bg" | "fg-transparent">("fg-bg");
   const [gradientReverse, setGradientReverse] = useState(false);
   const [showRulers, setShowRulers] = useState(false);
+  const [histogramOpen, setHistogramOpen] = useState(false);
+  const [clippingOverlay, setClippingOverlay] = useState(false);
+  const [layerStylesTargetId, setLayerStylesTargetId] = useState<string | null>(null);
+  const [lutRangeOpen, setLutRangeOpen] = useState<false | "lut" | "range">(false);
+  const [adjMenuOpen, setAdjMenuOpen] = useState(false);
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -4567,6 +4576,216 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
+  // Pillar 1: Clipping Masks, Adjustment Layers, Layer Styles (fx), 3D LUTs, Range Masks & Frequency Separation
+  const handleToggleClipping = useCallback(
+    async (layerId: string, clipped: boolean) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+          "layer.setClipping",
+          {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: { layerId, clipped },
+          }
+        );
+        recordCommandTiming("layer.setClipping", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(clipped ? "Created Clipping Mask" : "Released Clipping Mask");
+        } else {
+          handleProtocolFailure("layer.setClipping", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleAddAdjustmentLayer = useCallback(
+    async (kind: string, clipToBelow = false) => {
+      if (!doc) return;
+      setAdjMenuOpen(false);
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          layerId?: string;
+          filterId?: string;
+          snapshot?: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.addAdjustment", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: {
+            kind,
+            clipToBelow,
+            ...(activeLayer ? { afterLayerId: activeLayer.id } : {}),
+          },
+        });
+        recordCommandTiming("layer.addAdjustment", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          if (env.data.layerId) {
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.snapshot.document === doc.document
+                  ? {
+                      ...t,
+                      target: { layerId: env.data!.layerId!, component: "layer" },
+                      selectedIds: [env.data!.layerId!],
+                      selectedFilterId: env.data!.filterId ?? null,
+                    }
+                  : t
+              )
+            );
+          }
+          announce(`Added ${kind} adjustment layer with mask`);
+        } else {
+          handleProtocolFailure("layer.addAdjustment", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleApplyLayerStyles = useCallback(
+    async (layerId: string, styles: LayerStylesConfig) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          fxLayerId?: string;
+          snapshot?: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.applyStyle", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: { layerId, styles },
+        });
+        recordCommandTiming("layer.applyStyle", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce("Updated Layer Styles (fx)");
+        } else {
+          handleProtocolFailure("layer.applyStyle", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleApplyLut = useCallback(
+    async (opts: { preset?: LutPresetId; cubePath?: string; strength: number; asNewLayer: boolean }) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          layerId?: string;
+          snapshot?: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.applyLut", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: {
+            layerId: activeLayer.id,
+            ...(opts.preset ? { preset: opts.preset } : {}),
+            ...(opts.cubePath ? { cubePath: opts.cubePath } : {}),
+            strength: opts.strength,
+            asNewLayer: opts.asNewLayer,
+          },
+        });
+        recordCommandTiming("layer.applyLut", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(`Applied 3D LUT (${opts.cubePath ? opts.cubePath.split("/").pop() : opts.preset})`);
+        } else {
+          handleProtocolFailure("layer.applyLut", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleApplyRangeMask = useCallback(
+    async (opts: {
+      mode: RangeMaskMode;
+      min: number;
+      max: number;
+      feather: number;
+      invert: boolean;
+      target: "selection" | "mask";
+    }) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+          "select.byRange",
+          {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: {
+              ...opts,
+              ...(activeLayer ? { layerId: activeLayer.id } : {}),
+            },
+          }
+        );
+        recordCommandTiming("select.byRange", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(
+            opts.target === "mask"
+              ? `Applied ${opts.mode} range mask to layer`
+              : `Loaded ${opts.mode} range into selection`
+          );
+        } else {
+          handleProtocolFailure("select.byRange", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleFrequencySeparation = useCallback(
+    async (layerId?: string, radius = 4.0) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          groupId?: string;
+          snapshot?: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.frequencySeparation", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: {
+            radius,
+            ...(layerId ? { layerId } : activeLayer ? { layerId: activeLayer.id } : {}),
+          },
+        });
+        recordCommandTiming("image.frequencySeparation", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce("Created Frequency Separation group (High Texture + Low Color)");
+        } else {
+          handleProtocolFailure("image.frequencySeparation", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
     const isTauri =
@@ -6481,6 +6700,93 @@ export const App: React.FC = () => {
         run: () => setShowRulers((v) => !v),
       },
       {
+        id: "view.histogram",
+        label: histogramOpen ? "Hide Live RGB Histogram HUD" : "Show Live RGB Histogram & Scopes",
+        category: "View",
+        synonyms: ["histogram", "scopes", "exposure", "clipping", "levels", "lightroom"],
+        enabled: !!doc,
+        run: () => {
+          setHistogramOpen((v) => {
+            if (!v) void handleRefreshHistogram();
+            return !v;
+          });
+        },
+      },
+      {
+        id: "view.clipping",
+        label: clippingOverlay ? "Hide Shadow / Highlight Clipping Overlay" : "Show Shadow / Highlight Clipping Warnings",
+        category: "View",
+        synonyms: ["clipping", "overexposed", "blown highlights", "crushed blacks", "zebra"],
+        shortcut: "⇧J",
+        enabled: !!doc,
+        run: () => setClippingOverlay((v) => !v),
+      },
+      {
+        id: "layer.styles",
+        label: "Layer Styles (fx): Stroke, Glow, Shadow, Bevel, Gradient…",
+        category: "Layers",
+        synonyms: ["layer styles", "fx", "stroke", "outline", "outer glow", "inner shadow", "bevel", "emboss", "gradient overlay"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => activeLayer && setLayerStylesTargetId(activeLayer.id),
+      },
+      {
+        id: "layer.clippingMask",
+        label: activeLayer?.clipped ? "Release Clipping Mask" : "Create Clipping Mask (Clip to Layer Below)",
+        category: "Layers",
+        synonyms: ["clipping mask", "clip", "mask below", "photoshop"],
+        shortcut: "⌥Click Layer",
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => activeLayer && void handleToggleClipping(activeLayer.id, !activeLayer.clipped),
+      },
+      {
+        id: "layer.adjCurves",
+        label: "New Adjustment Layer: Curves (with Live Mask)",
+        category: "Layers",
+        synonyms: ["adjustment layer", "curves", "tone", "non-destructive"],
+        enabled: !!doc,
+        run: () => void handleAddAdjustmentLayer("curves", false),
+      },
+      {
+        id: "layer.adjLevels",
+        label: "New Adjustment Layer: Levels (with Live Mask)",
+        category: "Layers",
+        synonyms: ["adjustment layer", "levels"],
+        enabled: !!doc,
+        run: () => void handleAddAdjustmentLayer("levels", false),
+      },
+      {
+        id: "layer.adjColorBalance",
+        label: "New Adjustment Layer: Color Balance / Grading",
+        category: "Layers",
+        synonyms: ["adjustment layer", "color balance", "grade"],
+        enabled: !!doc,
+        run: () => void handleAddAdjustmentLayer("color-balance", false),
+      },
+      {
+        id: "fx.lut",
+        label: "Apply 3D LUT Color Grade (.cube / Cinema Presets)…",
+        category: "Effects",
+        synonyms: ["lut", "cube", "3d lut", "film", "portra", "teal orange", "velvia", "color grade"],
+        enabled: !!activeLayer,
+        run: () => setLutRangeOpen("lut"),
+      },
+      {
+        id: "select.rangeMask",
+        label: "Luminosity & Hue Range Mask (Highlights / Skin / Sky)…",
+        category: "Selection",
+        synonyms: ["luminosity mask", "hue mask", "skin tones", "sky", "highlights", "shadows", "midtones", "affinity"],
+        enabled: !!doc,
+        run: () => setLutRangeOpen("range"),
+      },
+      {
+        id: "retouch.frequencySeparation",
+        label: "Frequency Separation (Portrait Texture + Color Split)",
+        category: "Effects",
+        synonyms: ["frequency separation", "retouch", "portrait", "skin", "high frequency", "low frequency", "affinity"],
+        enabled: !!doc,
+        run: () => void handleFrequencySeparation(),
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -7429,7 +7735,10 @@ export const App: React.FC = () => {
         else if (k === "e") setTool("eraser");
         else if (k === "p") setTool("pencil");
         else if (k === "s") setTool("clone");
-        else if (k === "j") setTool("heal");
+        else if (k === "j") {
+          if (e.shiftKey) setClippingOverlay((v) => !v);
+          else setTool("heal");
+        }
         else if (k === "o") setTool(e.shiftKey ? "burn" : tool === "dodge" ? "burn" : "dodge");
         else if (k === "r") setTool("smudge");
         else if (k === "n") setTool("pen");
@@ -7532,6 +7841,18 @@ export const App: React.FC = () => {
   useEffect(() => {
     controllerRef.current?.setShowRulers(showRulers);
   }, [showRulers]);
+
+  // Keep GPU shadow/highlight clipping warnings synchronized
+  useEffect(() => {
+    controllerRef.current?.setShowClippingOverlay(clippingOverlay);
+  }, [clippingOverlay]);
+
+  // Keep live Histogram HUD refreshed on document edits
+  useEffect(() => {
+    if (histogramOpen && doc) {
+      void handleRefreshHistogram();
+    }
+  }, [histogramOpen, doc?.document, doc?.revision, handleRefreshHistogram]);
 
   // Keep canvas controller crop aspect synchronized
   useEffect(() => {
@@ -7666,6 +7987,22 @@ export const App: React.FC = () => {
       else if (id === "view.fit") controllerRef.current?.fitToViewport();
       else if (id === "view.actual") controllerRef.current?.setActualPixels();
       else if (id === "view.rulers") setShowRulers((v) => !v);
+      else if (id === "view.histogram") {
+        setHistogramOpen((v) => {
+          if (!v) void handleRefreshHistogram();
+          return !v;
+        });
+      } else if (id === "view.clipping") setClippingOverlay((v) => !v);
+      else if (id === "view.splitCompare") handleToggleSplitCompare();
+      else if (id === "layer.clippingMask" && activeLayer) void handleToggleClipping(activeLayer.id, !activeLayer.clipped);
+      else if (id === "layer.styles" && activeLayer) setLayerStylesTargetId(activeLayer.id);
+      else if (id === "layer.adjCurves") void handleAddAdjustmentLayer("curves", false);
+      else if (id === "layer.adjLevels") void handleAddAdjustmentLayer("levels", false);
+      else if (id === "layer.adjHueSat") void handleAddAdjustmentLayer("hue-saturation", false);
+      else if (id === "layer.adjBw") void handleAddAdjustmentLayer("bw-mono", false);
+      else if (id === "effect.lut") setLutRangeOpen("lut");
+      else if (id === "effect.freqSep") void handleFrequencySeparation();
+      else if (id === "select.rangeMask") setLutRangeOpen("range");
       else if (id === "view.clearGuides") {
         controllerRef.current?.clearGuides();
         announce("Cleared all canvas guides");
@@ -8116,6 +8453,22 @@ export const App: React.FC = () => {
                       onClick={() => void handleRedo()}
                     >
                       <ArrowUUpRight size={16} weight="regular" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`icon-btn header-icon-btn ${histogramOpen ? "is-active" : ""}`}
+                      aria-label="Toggle Live RGB Histogram & Scopes"
+                      aria-pressed={histogramOpen}
+                      title="Live RGB Histogram, Clipping (⇧J) & Split Wipe (\)"
+                      onClick={() => {
+                        setHistogramOpen((v) => {
+                          if (!v) void handleRefreshHistogram();
+                          return !v;
+                        });
+                      }}
+                    >
+                      <ChartBar size={16} weight={histogramOpen ? "fill" : "regular"} aria-hidden="true" />
                     </button>
 
                     <span className="island-sep" aria-hidden="true" />
@@ -10094,6 +10447,10 @@ export const App: React.FC = () => {
                             void handleSelectLayerAlpha(layerId, mode)
                           }
                           onSoloLayer={(layerId) => void handleSoloLayer(layerId)}
+                          onToggleClipping={(layerId, clipped) =>
+                            void handleToggleClipping(layerId, clipped)
+                          }
+                          onOpenLayerStyles={(layerId) => setLayerStylesTargetId(layerId)}
                           renameRequest={layerRenameReq}
                         />
                       ) : bottomTab === "history" ? (
@@ -10154,7 +10511,59 @@ export const App: React.FC = () => {
                     </div>
 
                     {/* Icon-Led Layer Stack Action Footer */}
-                    <div className="layers-footer studio-icon-footer">
+                    <div className="layers-footer studio-icon-footer" style={{ position: "relative" }}>
+                      {adjMenuOpen && (
+                        <div className="adj-layer-popover canvas-context-menu" role="menu" aria-label="New Adjustment Layer">
+                          <div className="ctx-label">New Adjustment Layer</div>
+                          {(
+                            [
+                              ["curves", "Curves…"],
+                              ["levels", "Levels…"],
+                              ["brightness-contrast", "Brightness / Contrast…"],
+                              ["exposure", "Exposure…"],
+                              ["hue-saturation", "Hue / Saturation…"],
+                              ["color-balance", "Color Balance…"],
+                              ["color-temperature", "White Balance / Temp…"],
+                              ["vibrance", "Vibrance / Saturation…"],
+                              ["bw-mono", "Black & White…"],
+                              ["invert", "Invert"],
+                            ] as Array<[string, string]>
+                          ).map(([k, label]) => (
+                            <button
+                              key={k}
+                              type="button"
+                              className="ctx-item"
+                              role="menuitem"
+                              onClick={() => void handleAddAdjustmentLayer(k, false)}
+                            >
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                          <div className="ctx-sep" />
+                          <button
+                            type="button"
+                            className="ctx-item is-accent"
+                            role="menuitem"
+                            onClick={() => {
+                              setAdjMenuOpen(false);
+                              setLutRangeOpen("lut");
+                            }}
+                          >
+                            <span>3D LUT Grade (.cube)…</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ctx-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setAdjMenuOpen(false);
+                              setLutRangeOpen("range");
+                            }}
+                          >
+                            <span>Luminosity / Hue Range Mask…</span>
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="icon-btn footer-icon-btn"
@@ -10164,6 +10573,26 @@ export const App: React.FC = () => {
                         onClick={() => void handleCreateLayer("layer")}
                       >
                         <Plus size={15} weight="bold" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className={`icon-btn footer-icon-btn ${adjMenuOpen ? "is-active" : ""}`}
+                        aria-label="New Adjustment Layer or 3D LUT"
+                        title="New Adjustment Layer (Curves, Levels, 3D LUT, Range Mask)"
+                        disabled={busyCmd}
+                        onClick={() => setAdjMenuOpen((v) => !v)}
+                      >
+                        <CircleHalf size={15} weight="duotone" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn footer-icon-btn"
+                        aria-label="Layer Styles (fx)"
+                        title="Layer Styles (fx): Stroke, Glow, Drop Shadow, Bevel, Overlay"
+                        disabled={!activeLayer || activeLayer.kind === "group" || busyCmd}
+                        onClick={() => activeLayer && setLayerStylesTargetId(activeLayer.id)}
+                      >
+                        <Sparkle size={15} weight="duotone" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -10432,6 +10861,11 @@ export const App: React.FC = () => {
           onDeleteMask={(id) => void handleDeleteMask(id, false)}
           onEnableTransparency={(id) => void handleAddAlphaChannel(id)}
           onToggleLock={(id, locked) => void handleSetLockContent(id, "layer", locked)}
+          onToggleClipping={(id, clipped) => void handleToggleClipping(id, clipped)}
+          onOpenLayerStyles={(id) => setLayerStylesTargetId(id)}
+          onOpenLutDialog={() => setLutRangeOpen("lut")}
+          onOpenRangeMaskDialog={() => setLutRangeOpen("range")}
+          onFrequencySeparation={(id) => void handleFrequencySeparation(id)}
           onStartRename={(id) =>
             setLayerRenameReq((prev) => ({ layerId: id, seq: (prev?.seq ?? 0) + 1 }))
           }
@@ -10446,6 +10880,44 @@ export const App: React.FC = () => {
           busy={busyCmd}
           onClose={() => setImageSizeOpen(false)}
           onApply={handleScaleImage}
+        />
+      )}
+
+      {doc && (
+        <HistogramHud
+          visible={histogramOpen}
+          histogram={histogram}
+          clippingOverlay={clippingOverlay}
+          splitCompare={splitCompareActive}
+          onToggleClipping={() => setClippingOverlay((v) => !v)}
+          onToggleSplitCompare={handleToggleSplitCompare}
+          onCaptureBefore={() => {
+            controllerRef.current?.captureBeforeSnapshot();
+            announce("Captured current canvas as Before comparison reference");
+          }}
+          onClose={() => setHistogramOpen(false)}
+        />
+      )}
+
+      {doc && (
+        <LayerStylesDialog
+          open={layerStylesTargetId !== null}
+          layer={layerStylesTargetId ? findLayerById(doc.layers, layerStylesTargetId) : null}
+          busy={busyCmd}
+          onClose={() => setLayerStylesTargetId(null)}
+          onApply={handleApplyLayerStyles}
+        />
+      )}
+
+      {doc && (
+        <LutAndRangeDialog
+          open={lutRangeOpen !== false}
+          initialTab={lutRangeOpen === "range" ? "range" : "lut"}
+          busy={busyCmd}
+          hasActiveLayer={!!activeLayer}
+          onClose={() => setLutRangeOpen(false)}
+          onApplyLut={handleApplyLut}
+          onApplyRangeMask={handleApplyRangeMask}
         />
       )}
 

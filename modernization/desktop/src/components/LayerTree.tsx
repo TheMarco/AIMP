@@ -57,6 +57,8 @@ interface LayerTreeProps {
     mode: "replace" | "add" | "subtract" | "intersect"
   ) => void;
   onSoloLayer?: (layerId: string) => void;
+  onToggleClipping?: (layerId: string, clipped: boolean) => void;
+  onOpenLayerStyles?: (layerId: string) => void;
   renameRequest?: { layerId: string; seq: number } | null;
 }
 
@@ -85,6 +87,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onOpenContextMenu,
   onSelectLayerAlpha,
   onSoloLayer,
+  onToggleClipping,
+  onOpenLayerStyles,
   renameRequest,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -299,9 +303,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           className={`layer-row ${isSelected ? "is-selected" : ""} ${
             isPrimary ? "is-primary" : ""
           } ${!node.visible ? "is-hidden" : ""} ${isDragging ? "is-dragging" : ""} ${
-            dropPos ? `drop-${dropPos}` : ""
-          }`}
-          style={{ paddingLeft: `${8 + depth * 16}px` }}
+            node.clipped ? "is-clipped" : ""
+          } ${dropPos ? `drop-${dropPos}` : ""}`}
+          style={{ paddingLeft: `${8 + depth * 16 + (node.clipped ? 14 : 0)}px` }}
           draggable={!disabled && !isRenaming && Boolean(onMoveLayerTo)}
           onDragStart={(ev) => {
             if (disabled || isRenaming || !onMoveLayerTo) return;
@@ -350,12 +354,17 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             setDraggedId(null);
             setDropHint(null);
           }}
-          onClick={(ev) =>
+          onClick={(ev) => {
+            if (ev.altKey && onToggleClipping) {
+              ev.stopPropagation();
+              onToggleClipping(node.id, !node.clipped);
+              return;
+            }
             onSelectTarget(
               { layerId: node.id, component: "layer" },
               { shift: ev.shiftKey, toggle: ev.metaKey || ev.ctrlKey }
-            )
-          }
+            );
+          }}
           onDoubleClick={(ev) => {
             ev.stopPropagation();
             if (!disabled) startRename(node);
@@ -517,10 +526,19 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               />
             ) : (
               <>
-                <span className="layer-name-row">
+                  <span className="layer-name-row">
+                  {node.clipped && (
+                    <span
+                      className="layer-clip-arrow"
+                      title="Clipped to layer below (⌥Click or ⌥⌘G to toggle)"
+                      aria-label="Clipped layer"
+                    >
+                      ↳
+                    </span>
+                  )}
                   <span
-                    className={`layer-kind-pill ${node.shape ? "is-shape" : `is-${node.kind}`}`}
-                    title={`Layer type: ${node.shape ? "parametric shape" : node.kind}`}
+                    className={`layer-kind-pill ${node.adjustment ? "is-adj" : node.shape ? "is-shape" : `is-${node.kind}`}`}
+                    title={`Layer type: ${node.adjustment ? `adjustment (${node.adjustment.kind})` : node.shape ? "parametric shape" : node.kind}`}
                   >
                     {node.kind === "group" ? (
                       <FolderSimple size={10} weight="fill" aria-hidden="true" />
@@ -537,6 +555,24 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                   <span className="layer-name">{node.name}</span>
                   {isMaskActive && (
                     <span className="layer-state-tag is-mask">Mask</span>
+                  )}
+                  {node.adjustment && (
+                    <span className="layer-state-tag is-adj" title={`Live Adjustment Layer (${node.adjustment.kind})`}>
+                      ADJ
+                    </span>
+                  )}
+                  {node.styles && Object.values(node.styles).some((v) => typeof v === "object" && v !== null && "enabled" in v && v.enabled) && (
+                    <button
+                      type="button"
+                      className="layer-state-tag is-fx"
+                      title="Edit Layer Styles (fx)"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onOpenLayerStyles?.(node.id);
+                      }}
+                    >
+                      fx
+                    </button>
                   )}
                   {node.kind === "layer" && node.hasAlpha === false && (
                     <span

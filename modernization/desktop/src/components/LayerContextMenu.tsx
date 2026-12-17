@@ -59,6 +59,11 @@ interface LayerContextMenuProps {
   onDeleteMask: (layerId: string) => void;
   onEnableTransparency: (layerId: string) => void;
   onToggleLock: (layerId: string, locked: boolean) => void;
+  onToggleClipping?: (layerId: string, clipped: boolean) => void;
+  onOpenLayerStyles?: (layerId: string) => void;
+  onOpenLutDialog?: () => void;
+  onOpenRangeMaskDialog?: () => void;
+  onFrequencySeparation?: (layerId: string) => void;
   onStartRename: (layerId: string) => void;
   onDeleteLayer: (layerId: string) => void;
 }
@@ -91,6 +96,11 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
   onDeleteMask,
   onEnableTransparency,
   onToggleLock,
+  onToggleClipping,
+  onOpenLayerStyles,
+  onOpenLutDialog,
+  onOpenRangeMaskDialog,
+  onFrequencySeparation,
   onStartRename,
   onDeleteLayer,
 }) => {
@@ -220,7 +230,38 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
 
       <div className="ctx-sep" />
 
-      {/* Grouping & Rasterizing */}
+      {/* Grouping, Clipping, Layer Styles & Rasterizing */}
+      {!isGroup && onToggleClipping && (
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onToggleClipping(layer.id, !layer.clipped))}>
+          <StackSimple size={14} aria-hidden="true" />
+          <span>{layer.clipped ? "Release Clipping Mask" : "Create Clipping Mask"}</span>
+          <kbd>⌥⌘G</kbd>
+        </button>
+      )}
+      {!isGroup && onOpenLayerStyles && (
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onOpenLayerStyles(layer.id))}>
+          <Sparkle size={14} weight="duotone" aria-hidden="true" />
+          <span>Layer Styles (fx)…</span>
+        </button>
+      )}
+      {onOpenLutDialog && (
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onOpenLutDialog)}>
+          <ImageSquare size={14} aria-hidden="true" />
+          <span>3D LUT Grade (.cube)…</span>
+        </button>
+      )}
+      {onOpenRangeMaskDialog && (
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onOpenRangeMaskDialog)}>
+          <MaskHappy size={14} aria-hidden="true" />
+          <span>Luminosity / Hue Range Mask…</span>
+        </button>
+      )}
+      {!isGroup && onFrequencySeparation && (
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onFrequencySeparation(layer.id))}>
+          <Stack size={14} aria-hidden="true" />
+          <span>Frequency Separation (Retouch)</span>
+        </button>
+      )}
       <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onGroupSelected)}>
         <FolderPlus size={14} aria-hidden="true" />
         <span>Group Layers</span>

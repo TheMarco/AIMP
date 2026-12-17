@@ -180,6 +180,24 @@ const OP_META: Record<
     category: "stylize",
     defaults: { sizeX: 12, sizeY: 12 },
   },
+  "gegl:bloom": {
+    label: "Bloom / Soft Glow",
+    shortLabel: "Bloom",
+    category: "stylize",
+    defaults: { threshold: 50, softness: 25, radius: 18, strength: 45 },
+  },
+  "gegl:noise-reduction": {
+    label: "Smart Denoise",
+    shortLabel: "NR Pro",
+    category: "optics",
+    defaults: { iterations: 4 },
+  },
+  "gegl:focus-blur": {
+    label: "Optical Focus Blur",
+    shortLabel: "Tilt/DOF",
+    category: "optics",
+    defaults: { blurRadius: 14, radius: 0.45, focus: 0.3, x: 0.5, y: 0.5 },
+  },
 };
 
 const COLOR_OPS: SupportedFilterOp[] = [
@@ -198,14 +216,17 @@ const COLOR_OPS: SupportedFilterOp[] = [
 const OPTICS_OPS: SupportedFilterOp[] = [
   "gegl:gaussian-blur",
   "gegl:motion-blur-linear",
+  "gegl:focus-blur",
   "gegl:unsharp-mask",
   "gegl:high-pass",
+  "gegl:noise-reduction",
   "gegl:median-blur",
   "gegl:lens-distortion",
 ];
 
 const STYLIZE_OPS: SupportedFilterOp[] = [
   "gegl:dropshadow",
+  "gegl:bloom",
   "gegl:vignette",
   "gegl:noise-rgb",
   "gegl:pixelize",
@@ -438,6 +459,34 @@ function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
           <ellipse cx="18" cy="11" rx="5.5" ry="7" fill="none" stroke="#93C5FD" strokeWidth="1" opacity="0.65" />
         </svg>
       );
+    case "gegl:bloom":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#181A24" />
+          <circle cx="18" cy="11" r="7.5" fill="#FDE68A" opacity="0.25" />
+          <circle cx="18" cy="11" r="4" fill="#FEF3C7" opacity="0.7" />
+          <circle cx="18" cy="11" r="1.8" fill="#FFFFFF" />
+        </svg>
+      );
+    case "gegl:noise-reduction":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#182230" />
+          <rect x="18" y="2" width="16" height="18" rx="3" fill="#2563EB" opacity="0.32" />
+          <circle cx="8" cy="8" r="1.2" fill="#94A3B8" />
+          <circle cx="12" cy="14" r="1.2" fill="#94A3B8" />
+          <circle cx="14" cy="7" r="1.2" fill="#94A3B8" />
+          <line x1="18" y1="3" x2="18" y2="19" stroke="#60A5FA" strokeWidth="1.1" />
+        </svg>
+      );
+    case "gegl:focus-blur":
+      return (
+        <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="18" rx="4" fill="#1B2130" />
+          <circle cx="18" cy="11" r="7" fill="none" stroke="#38BDF8" strokeWidth="1.2" strokeDasharray="2 2" />
+          <circle cx="18" cy="11" r="3" fill="#E0F2FE" />
+        </svg>
+      );
   }
 }
 
@@ -567,6 +616,12 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         return { sizeX: 1, sizeY: 1 };
       case "gegl:lens-distortion":
         return { main: 0, edge: 0, zoom: 0, brighten: 0 };
+      case "gegl:bloom":
+        return { threshold: 100, softness: 25, radius: 18, strength: 0 };
+      case "gegl:noise-reduction":
+        return { iterations: 0 };
+      case "gegl:focus-blur":
+        return { blurRadius: 0, radius: 0.45, focus: 0.3, x: 0.5, y: 0.5 };
       case "gimp:curves":
         return {
           channel: props.channel ?? "value",
@@ -1539,6 +1594,31 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               </div>
             );
           })()}
+
+          {op === "gegl:bloom" && (
+            <div className="filter-sliders">
+              <StudioSlider label="Strength" value={Number(props.strength ?? 45)} min={0} max={100} step={1} unit="%" onChange={(v) => updateProp({ strength: v })} />
+              <StudioSlider label="Threshold" value={Number(props.threshold ?? 50)} min={0} max={100} step={1} unit="%" onChange={(v) => updateProp({ threshold: v })} />
+              <StudioSlider label="Radius" value={Number(props.radius ?? 18)} min={0} max={100} step={1} unit="px" onChange={(v) => updateProp({ radius: v })} />
+              <StudioSlider label="Softness" value={Number(props.softness ?? 25)} min={0} max={100} step={1} unit="%" onChange={(v) => updateProp({ softness: v })} />
+            </div>
+          )}
+
+          {op === "gegl:noise-reduction" && (
+            <div className="filter-sliders">
+              <StudioSlider label="Strength (Iterations)" value={Number(props.iterations ?? 4)} min={0} max={32} step={1} onChange={(v) => updateProp({ iterations: Math.round(v) })} />
+            </div>
+          )}
+
+          {op === "gegl:focus-blur" && (
+            <div className="filter-sliders">
+              <StudioSlider label="Blur Amount" value={Number(props.blurRadius ?? 14)} min={0} max={80} step={0.5} unit="px" onChange={(v) => updateProp({ blurRadius: v })} />
+              <StudioSlider label="Clear Zone Radius" value={Number(props.radius ?? 0.45)} min={0.05} max={1.5} step={0.01} onChange={(v) => updateProp({ radius: v })} />
+              <StudioSlider label="Focal Sharpness" value={Number(props.focus ?? 0.3)} min={0} max={1} step={0.01} onChange={(v) => updateProp({ focus: v })} />
+              <StudioSlider label="Center X" value={Number(props.x ?? 0.5)} min={0} max={1} step={0.01} onChange={(v) => updateProp({ x: v })} />
+              <StudioSlider label="Center Y" value={Number(props.y ?? 0.5)} min={0} max={1} step={0.01} onChange={(v) => updateProp({ y: v })} />
+            </div>
+          )}
 
           <div className="blur-actions" style={{ marginTop: 8 }}>
             {isPreviewing ? (

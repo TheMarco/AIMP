@@ -367,7 +367,7 @@ component (Request   *r,
   return NULL;
 }
 
-#define MAX_FILTER_PROPERTIES 4
+#define MAX_FILTER_PROPERTIES 6
 
 typedef struct
 {
@@ -471,6 +471,19 @@ static const FilterSpec filter_specs[] =
     { "edge",     "edge",     -100.0, 100.0, 0.0 },
     { "zoom",     "zoom",     -100.0, 100.0, 0.0 },
     { "brighten", "brighten", -100.0, 100.0, 0.0 } } },
+  { "gegl:bloom", "Bloom / Soft Glow", {
+    { "threshold", "threshold", 0.0, 100.0, 50.0 },
+    { "softness",  "softness",  0.0, 100.0, 25.0 },
+    { "radius",    "radius",    0.0, 100.0, 18.0 },
+    { "strength",  "strength",  0.0, 100.0, 45.0 } } },
+  { "gegl:noise-reduction", "Smart Denoise", {
+    { "iterations", "iterations", 0.0, 32.0, 4.0 } } },
+  { "gegl:focus-blur", "Optical Focus Blur", {
+    { "blurRadius", "blur-radius", 0.0, 100.0, 12.0 },
+    { "radius",     "radius",      0.0,   2.0, 0.45 },
+    { "focus",      "focus",       0.0,   1.0, 0.30 },
+    { "x",          "x",           0.0,   1.0, 0.50 },
+    { "y",          "y",           0.0,   1.0, 0.50 } } },
   { "gimp:curves", "Curves", { { NULL } } }
 };
 
@@ -736,11 +749,15 @@ snapshot_link (GimpLinkLayer *layer)
 }
 
 #define SHAPE_PARASITE_NAME "gimp-next-shape-v1"
+#define ADJUSTMENT_PARASITE_NAME "aimp-adjustment-v1"
+#define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
+#define FX_HOST_PARASITE_NAME "aimp-fx-host-id"
 
 static JsonObject *
-snapshot_shape (GimpItem *item)
+snapshot_parasite_json (GimpItem    *item,
+                        const gchar *name)
 {
-  const GimpParasite *parasite = gimp_item_parasite_find (item, SHAPE_PARASITE_NAME);
+  const GimpParasite *parasite = gimp_item_parasite_find (item, name);
   guint32             size = 0;
   const gchar        *data;
   g_autoptr (JsonParser) parser = NULL;
@@ -762,6 +779,34 @@ snapshot_shape (GimpItem *item)
   if (! root || ! JSON_NODE_HOLDS_OBJECT (root))
     return NULL;
   return json_object_ref (json_node_get_object (root));
+}
+
+static void
+attach_parasite_json (GimpItem    *item,
+                      const gchar *name,
+                      JsonObject  *obj,
+                      gboolean     push_undo)
+{
+  g_autoptr (JsonGenerator) gen = json_generator_new ();
+  JsonNode                 *root = json_node_new (JSON_NODE_OBJECT);
+  g_autofree gchar         *json = NULL;
+  GimpParasite             *parasite;
+
+  json_node_set_object (root, obj);
+  json_generator_set_root (gen, root);
+  json = json_generator_to_data (gen, NULL);
+  json_node_free (root);
+  parasite = gimp_parasite_new (name,
+                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                                (guint32) strlen (json) + 1, json);
+  gimp_item_parasite_attach (item, parasite, push_undo);
+  gimp_parasite_free (parasite);
+}
+
+static JsonObject *
+snapshot_shape (GimpItem *item)
+{
+  return snapshot_parasite_json (item, SHAPE_PARASITE_NAME);
 }
 
 static JsonArray *
@@ -809,6 +854,17 @@ snapshot_layers (GimpContainer *layers)
       json_object_set_double_member (entry, "opacity", gimp_layer_get_opacity (layer));
       json_object_set_boolean_member (entry, "visible", gimp_item_get_visible (item));
       json_object_set_boolean_member (entry, "lockContent", gimp_item_get_lock_content (item));
+      json_object_set_boolean_member (entry, "clipped",
+                                      gimp_layer_get_composite_mode (layer) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
+      {
+        JsonObject *adj = snapshot_parasite_json (item, ADJUSTMENT_PARASITE_NAME);
+        JsonObject *styles = snapshot_parasite_json (item, STYLES_PARASITE_NAME);
+
+        if (adj)
+          json_object_set_object_member (entry, "adjustment", adj);
+        if (styles)
+          json_object_set_object_member (entry, "styles", styles);
+      }
       json_object_set_boolean_member (entry, "hasAlpha", gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)));
       json_object_set_boolean_member (entry, "hasMask", mask != NULL);
       json_object_set_boolean_member (entry, "maskApplied", mask && gimp_layer_get_apply_mask (layer));
@@ -4833,6 +4889,1503 @@ export_layer_png_cmd (Request   *r,
 }
 
 static gboolean
+parse_hex_rgb_u8 (const gchar *hex,
+                  guchar      *r_out,
+                  guchar      *g_out,
+                  guchar      *b_out)
+{
+  guint rv = 0, gv = 0, bv = 0;
+
+  if (! valid_hex (hex))
+    return FALSE;
+  if (sscanf (hex + 1, "%02x%02x%02x", &rv, &gv, &bv) != 3)
+    return FALSE;
+  *r_out = (guchar) rv;
+  *g_out = (guchar) gv;
+  *b_out = (guchar) bv;
+  return TRUE;
+}
+
+/* Fast O(W*H) 3-pass separable box blur on a single float plane (radius independent). */
+static void
+blur_plane_f32 (const gfloat *src,
+                gfloat       *dst,
+                gint          w,
+                gint          h,
+                gint          radius)
+{
+  gfloat *tmp;
+  gfloat *cur_in;
+  gfloat *cur_out;
+  gint    pass, x, y;
+  gsize   n = (gsize) w * (gsize) h;
+
+  if (radius <= 0 || w <= 1 || h <= 1)
+    {
+      memcpy (dst, src, n * sizeof (gfloat));
+      return;
+    }
+  tmp = g_malloc (n * sizeof (gfloat));
+  cur_in = g_memdup2 (src, n * sizeof (gfloat));
+  cur_out = dst;
+
+  for (pass = 0; pass < 3; pass++)
+    {
+      gint    r = MAX (1, (gint) round (radius * 0.58));
+      gdouble inv = 1.0 / (gdouble) (2 * r + 1);
+
+      /* Horizontal */
+      for (y = 0; y < h; y++)
+        {
+          const gfloat *row = cur_in + (gsize) y * w;
+          gfloat       *out = tmp + (gsize) y * w;
+          gdouble       acc = 0.0;
+
+          for (x = -r; x <= r; x++)
+            acc += row[CLAMP (x, 0, w - 1)];
+          for (x = 0; x < w; x++)
+            {
+              out[x] = (gfloat) (acc * inv);
+              acc += row[CLAMP (x + r + 1, 0, w - 1)] - row[CLAMP (x - r, 0, w - 1)];
+            }
+        }
+      /* Vertical */
+      for (x = 0; x < w; x++)
+        {
+          gdouble acc = 0.0;
+
+          for (y = -r; y <= r; y++)
+            acc += tmp[(gsize) CLAMP (y, 0, h - 1) * w + x];
+          for (y = 0; y < h; y++)
+            {
+              cur_out[(gsize) y * w + x] = (gfloat) (acc * inv);
+              acc += tmp[(gsize) CLAMP (y + r + 1, 0, h - 1) * w + x] -
+                     tmp[(gsize) CLAMP (y - r, 0, h - 1) * w + x];
+            }
+        }
+      if (pass < 2)
+        memcpy (cur_in, cur_out, n * sizeof (gfloat));
+    }
+
+  g_free (cur_in);
+  g_free (tmp);
+}
+
+static gboolean
+set_clipping_cmd (Request   *r,
+                  GimpLayer *layer)
+{
+  gboolean clipped = FALSE;
+
+  if (! get_bool (r->args, "clipped", &clipped))
+    return invalid (r, "clipped");
+  gimp_layer_set_composite_mode (layer,
+                                 clipped ? GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP
+                                         : GIMP_LAYER_COMPOSITE_AUTO,
+                                 TRUE);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+replace_layer_pixels_cmd (Request   *r,
+                          GimpLayer *layer)
+{
+  const gchar *path = get_string (r->args, "path");
+  gboolean     raw = FALSE;
+  gint64       req_w = 0, req_h = 0;
+  guchar      *rgba = NULL;
+  gint         w = 0, h = 0;
+  gint         cur_w, cur_h;
+  GError      *error = NULL;
+  GimpImage   *image = r->doc->image;
+  GimpDrawable *drawable = GIMP_DRAWABLE (layer);
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "path");
+  if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
+    return invalid (r, "raw");
+  if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+    return fail (r, "UNSUPPORTED_TARGET", "Cannot replace pixels on a group layer", "layerId");
+
+  if (raw)
+    {
+      gchar *contents = NULL;
+      gsize  len = 0;
+
+      if (! get_int (r->args, "width", &req_w) || req_w < 1 || req_w > 32768 ||
+          ! get_int (r->args, "height", &req_h) || req_h < 1 || req_h > 32768)
+        return invalid (r, "width");
+      if (! g_file_get_contents (path, &contents, &len, &error))
+        return native_error (r, error, "path");
+      if (len != (gsize) req_w * (gsize) req_h * 4u)
+        {
+          g_free (contents);
+          return fail (r, "INVALID_ARGUMENT", "Raw RGBA buffer length mismatch", "path");
+        }
+      rgba = (guchar *) contents;
+      w = (gint) req_w;
+      h = (gint) req_h;
+    }
+  else
+    {
+      GdkPixbuf *pb = gdk_pixbuf_new_from_file (path, &error);
+      GdkPixbuf *pb_rgba;
+      gint       stride, y;
+      const guchar *pixels;
+
+      if (! pb)
+        return native_error (r, error, "path");
+      pb_rgba = gdk_pixbuf_get_has_alpha (pb) ? g_object_ref (pb) : gdk_pixbuf_add_alpha (pb, FALSE, 0, 0, 0);
+      g_object_unref (pb);
+      w = gdk_pixbuf_get_width (pb_rgba);
+      h = gdk_pixbuf_get_height (pb_rgba);
+      stride = gdk_pixbuf_get_rowstride (pb_rgba);
+      pixels = gdk_pixbuf_get_pixels (pb_rgba);
+      rgba = g_malloc ((gsize) w * (gsize) h * 4u);
+      for (y = 0; y < h; y++)
+        memcpy (rgba + (gsize) y * w * 4u, pixels + (gsize) y * stride, (gsize) w * 4u);
+      g_object_unref (pb_rgba);
+    }
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer pixels");
+  if (! gimp_drawable_has_alpha (drawable))
+    gimp_layer_add_alpha (layer);
+  cur_w = gimp_item_get_width (GIMP_ITEM (layer));
+  cur_h = gimp_item_get_height (GIMP_ITEM (layer));
+  if (cur_w != w || cur_h != h)
+    gimp_item_resize (GIMP_ITEM (layer), gimp_get_user_context (image->gimp),
+                      GIMP_FILL_TRANSPARENT, w, h, 0, 0);
+  gimp_drawable_push_undo (drawable, "Update layer pixels", NULL, 0, 0, w, h);
+  {
+    GeglRectangle rect = { 0, 0, w, h };
+    GeglBuffer   *buf = gimp_drawable_get_buffer (drawable);
+    gegl_buffer_set (buf, &rect, 0, babl_format ("R'G'B'A u8"), rgba, GEGL_AUTO_ROWSTRIDE);
+  }
+  gimp_drawable_update (drawable, 0, 0, w, h);
+  gimp_image_undo_group_end (image);
+  g_free (rgba);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+mask_from_png_cmd (Request   *r,
+                   GimpLayer *layer)
+{
+  const gchar  *path = get_string (r->args, "path");
+  gboolean      invert = FALSE;
+  GError       *error = NULL;
+  GdkPixbuf    *pb;
+  GdkPixbuf    *scaled = NULL;
+  GimpLayerMask *mask;
+  GimpImage    *image = r->doc->image;
+  gint          lw = gimp_item_get_width (GIMP_ITEM (layer));
+  gint          lh = gimp_item_get_height (GIMP_ITEM (layer));
+  gint          n_ch, stride, x, y;
+  const guchar *pixels;
+  gboolean      use_alpha = FALSE;
+  guchar       *gray;
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "path");
+  if (json_object_has_member (r->args, "invert") && ! get_bool (r->args, "invert", &invert))
+    return invalid (r, "invert");
+
+  pb = gdk_pixbuf_new_from_file (path, &error);
+  if (! pb)
+    return native_error (r, error, "path");
+  if (gdk_pixbuf_get_width (pb) != lw || gdk_pixbuf_get_height (pb) != lh)
+    scaled = gdk_pixbuf_scale_simple (pb, lw, lh, GDK_INTERP_BILINEAR);
+  else
+    scaled = g_object_ref (pb);
+  g_object_unref (pb);
+
+  n_ch = gdk_pixbuf_get_n_channels (scaled);
+  stride = gdk_pixbuf_get_rowstride (scaled);
+  pixels = gdk_pixbuf_get_pixels (scaled);
+
+  /* Detect whether alpha carries matte data (not solid 255 everywhere). */
+  if (n_ch >= 4)
+    {
+      for (y = 0; y < lh && ! use_alpha; y += MAX (1, lh / 64))
+        {
+          const guchar *row = pixels + (gsize) y * stride;
+          for (x = 0; x < lw; x += MAX (1, lw / 64))
+            if (row[x * n_ch + 3] < 250)
+              {
+                use_alpha = TRUE;
+                break;
+              }
+        }
+    }
+
+  gray = g_malloc ((gsize) lw * (gsize) lh);
+  for (y = 0; y < lh; y++)
+    {
+      const guchar *row = pixels + (gsize) y * stride;
+      guchar       *out = gray + (gsize) y * lw;
+
+      for (x = 0; x < lw; x++)
+        {
+          guchar v;
+          if (use_alpha)
+            v = row[x * n_ch + 3];
+          else if (n_ch >= 3)
+            v = (guchar) CLAMP ((gint) round (0.299 * row[x * n_ch] +
+                                              0.587 * row[x * n_ch + 1] +
+                                              0.114 * row[x * n_ch + 2]), 0, 255);
+          else
+            v = row[x * n_ch];
+          out[x] = invert ? (guchar) (255 - v) : v;
+        }
+    }
+  g_object_unref (scaled);
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, "Apply mask from matte");
+  mask = gimp_layer_get_mask (layer);
+  if (! mask)
+    {
+      mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_WHITE, NULL);
+      if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
+        {
+          gimp_image_undo_group_end (image);
+          g_free (gray);
+          return native_error (r, error, "layerId");
+        }
+    }
+  gimp_drawable_push_undo (GIMP_DRAWABLE (mask), "Update layer mask", NULL, 0, 0, lw, lh);
+  {
+    GeglRectangle rect = { 0, 0, lw, lh };
+    GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
+    gegl_buffer_set (buf, &rect, 0, babl_format ("Y' u8"), gray, GEGL_AUTO_ROWSTRIDE);
+  }
+  gimp_drawable_update (GIMP_DRAWABLE (mask), 0, 0, lw, lh);
+  gimp_image_undo_group_end (image);
+  g_free (gray);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+add_adjustment_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  const gchar *kind = get_string (r->args, "kind");
+  const gchar *custom_name = optional_string (r->args, "name", NULL);
+  gboolean     clip_to_below = FALSE;
+  GimpLayer   *anchor = NULL;
+  const gchar *op_name = NULL;
+  const gchar *default_label = NULL;
+  const gchar *prop_names[6] = { NULL };
+  gdouble      prop_vals[6] = { 0 };
+  guint        n_props = 0;
+  gint         w = gimp_image_get_width (image);
+  gint         h = gimp_image_get_height (image);
+  gint         ox = 0, oy = 0;
+  GimpLayer   *adj_layer;
+  GimpLayerMask *mask;
+  GimpDrawableFilter *filter;
+  GError      *error = NULL;
+  guchar      *rgba;
+  GimpLayer   *parent = NULL;
+  gint         pos = 0;
+
+  if (! kind)
+    return invalid (r, "kind");
+  if (json_object_has_member (r->args, "clipToBelow") &&
+      ! get_bool (r->args, "clipToBelow", &clip_to_below))
+    return invalid (r, "clipToBelow");
+  if (json_object_has_member (r->args, "afterLayerId"))
+    anchor = lookup_layer (r, "afterLayerId");
+
+  if (g_str_equal (kind, "curves"))
+    { op_name = "gimp:curves"; default_label = "Curves Adjustment"; }
+  else if (g_str_equal (kind, "levels"))
+    {
+      op_name = "gegl:levels"; default_label = "Levels Adjustment";
+      prop_names[0] = "in-low";  prop_vals[0] = 0.0;
+      prop_names[1] = "in-high"; prop_vals[1] = 1.0;
+      prop_names[2] = "out-low"; prop_vals[2] = 0.0;
+      prop_names[3] = "out-high"; prop_vals[3] = 1.0;
+      n_props = 4;
+    }
+  else if (g_str_equal (kind, "hue-saturation"))
+    {
+      op_name = "gimp:hue-saturation"; default_label = "Hue / Saturation";
+      prop_names[0] = "hue"; prop_vals[0] = 0.0;
+      prop_names[1] = "saturation"; prop_vals[1] = 0.0;
+      prop_names[2] = "lightness"; prop_vals[2] = 0.0;
+      n_props = 3;
+    }
+  else if (g_str_equal (kind, "color-balance"))
+    {
+      op_name = "gimp:color-balance"; default_label = "Color Balance";
+      prop_names[0] = "cyan-red"; prop_vals[0] = 0.0;
+      prop_names[1] = "magenta-green"; prop_vals[1] = 0.0;
+      prop_names[2] = "yellow-blue"; prop_vals[2] = 0.0;
+      n_props = 3;
+    }
+  else if (g_str_equal (kind, "brightness-contrast"))
+    {
+      op_name = "gegl:brightness-contrast"; default_label = "Brightness / Contrast";
+      prop_names[0] = "brightness"; prop_vals[0] = 0.0;
+      prop_names[1] = "contrast"; prop_vals[1] = 1.0;
+      n_props = 2;
+    }
+  else if (g_str_equal (kind, "exposure"))
+    {
+      op_name = "gegl:exposure"; default_label = "Exposure Adjustment";
+      prop_names[0] = "exposure"; prop_vals[0] = 0.0;
+      prop_names[1] = "black-level"; prop_vals[1] = 0.0;
+      n_props = 2;
+    }
+  else if (g_str_equal (kind, "bw-mono"))
+    {
+      op_name = "gegl:mono-mixer"; default_label = "Black & White";
+      prop_names[0] = "red"; prop_vals[0] = 0.35;
+      prop_names[1] = "green"; prop_vals[1] = 0.50;
+      prop_names[2] = "blue"; prop_vals[2] = 0.15;
+      n_props = 3;
+    }
+  else if (g_str_equal (kind, "vibrance"))
+    {
+      op_name = "gegl:saturation"; default_label = "Vibrance / Saturation";
+      prop_names[0] = "scale"; prop_vals[0] = 1.15;
+      n_props = 1;
+    }
+  else if (g_str_equal (kind, "invert"))
+    { op_name = "gegl:invert-gamma"; default_label = "Invert Adjustment"; }
+  else if (g_str_equal (kind, "color-temperature"))
+    {
+      op_name = "gegl:color-temperature"; default_label = "White Balance / Temp";
+      prop_names[0] = "original-temperature"; prop_vals[0] = 6500.0;
+      prop_names[1] = "intended-temperature"; prop_vals[1] = 6500.0;
+      n_props = 2;
+    }
+  else
+    return invalid (r, "kind");
+
+  if (custom_name && ! valid_name (custom_name))
+    return invalid (r, "name");
+
+  /* Snapshot backdrop pixels (either target layer when clipped, or full projection). */
+  if (clip_to_below && anchor && ! gimp_viewable_get_children (GIMP_VIEWABLE (anchor)))
+    {
+      w = gimp_item_get_width (GIMP_ITEM (anchor));
+      h = gimp_item_get_height (GIMP_ITEM (anchor));
+      gimp_item_get_offset (GIMP_ITEM (anchor), &ox, &oy);
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (anchor)),
+                         &rect, 1.0, babl_format ("R'G'B'A u8"),
+                         rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      }
+    }
+  else
+    {
+      GeglRectangle rect = { 0, 0, w, h };
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      gimp_next_projection_read_rgba8_scaled (image, &rect, 1.0, rgba, w * 4);
+    }
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Add adjustment layer");
+  adj_layer = gimp_layer_new (image, w, h,
+                              gimp_image_get_layer_format (image, TRUE),
+                              custom_name ? custom_name : default_label,
+                              1.0, GIMP_LAYER_MODE_NORMAL);
+  if (! adj_layer)
+    {
+      g_free (rgba);
+      gimp_image_undo_group_end (image);
+      return fail (r, "FAILED", "Could not allocate adjustment layer", "kind");
+    }
+  {
+    GeglRectangle rect = { 0, 0, w, h };
+    gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (adj_layer)),
+                     &rect, 0, babl_format ("R'G'B'A u8"), rgba, GEGL_AUTO_ROWSTRIDE);
+  }
+  g_free (rgba);
+  gimp_item_set_offset (GIMP_ITEM (adj_layer), ox, oy);
+  if (clip_to_below)
+    gimp_layer_set_composite_mode (adj_layer, GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP, FALSE);
+
+  if (anchor)
+    {
+      GimpItem *pitem = gimp_item_get_parent (GIMP_ITEM (anchor));
+      if (pitem && GIMP_IS_LAYER (pitem))
+        parent = GIMP_LAYER (pitem);
+      pos = gimp_item_get_index (GIMP_ITEM (anchor));
+      if (pos < 0)
+        pos = 0;
+    }
+  if (! gimp_image_add_layer (image, adj_layer, parent, pos, TRUE))
+    {
+      g_object_unref (adj_layer);
+      gimp_image_undo_group_end (image);
+      return fail (r, "FAILED", "Could not add adjustment layer", "kind");
+    }
+
+  /* Attach built-in white mask so users can paint local adjustment masks immediately. */
+  mask = gimp_layer_create_mask (adj_layer, GIMP_ADD_MASK_WHITE, NULL);
+  if (mask)
+    gimp_layer_add_mask (adj_layer, mask, FALSE, TRUE, NULL);
+
+  /* Attach live editable GEGL/GIMP filter onto the adjustment layer. */
+  if (g_str_equal (op_name, "gimp:curves"))
+    {
+      GimpCurvesConfig *cfg = g_object_new (GIMP_TYPE_CURVES_CONFIG, NULL);
+      GeglNode         *node = gegl_node_new_child (NULL, "operation", "gimp:curves", "config", cfg, NULL);
+      filter = gimp_drawable_filter_new (GIMP_DRAWABLE (adj_layer), default_label, node, NULL);
+      g_object_unref (node);
+      g_object_unref (cfg);
+    }
+  else
+    {
+      filter = gimp_next_filter_preview_begin (r->worker->session,
+                                               GIMP_DRAWABLE (adj_layer),
+                                               op_name, default_label,
+                                               prop_names, prop_vals, n_props,
+                                               &error);
+    }
+  if (filter)
+    {
+      gimp_next_filter_commit_live (filter);
+      set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (filter));
+      g_object_unref (filter);
+    }
+  g_clear_error (&error);
+
+  {
+    JsonObject *meta = json_object_new ();
+    json_object_set_string_member (meta, "kind", kind);
+    json_object_set_string_member (meta, "operation", op_name);
+    json_object_set_boolean_member (meta, "clipToBelow", clip_to_below);
+    attach_parasite_json (GIMP_ITEM (adj_layer), ADJUSTMENT_PARASITE_NAME, meta, TRUE);
+    json_object_unref (meta);
+  }
+
+  gimp_image_undo_group_end (image);
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (adj_layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+frequency_separation_cmd (Request *r)
+{
+  GimpImage  *image = r->doc->image;
+  gdouble     radius = 4.0;
+  GimpLayer  *source = NULL;
+  gint        w, h, ox = 0, oy = 0;
+  guchar     *orig;
+  guchar     *low_rgba;
+  guchar     *high_rgba;
+  gfloat     *ch_in;
+  gfloat     *ch_out;
+  gsize       npix, i;
+  gint        c;
+  GimpLayer  *group;
+  GimpLayer  *low_layer;
+  GimpLayer  *high_layer;
+
+  if (json_object_has_member (r->args, "radius") &&
+      (! get_number (r->args, "radius", &radius) || radius < 0.5 || radius > 60.0))
+    return invalid (r, "radius");
+  if (json_object_has_member (r->args, "layerId"))
+    source = lookup_layer (r, "layerId");
+
+  if (source && ! gimp_viewable_get_children (GIMP_VIEWABLE (source)))
+    {
+      w = gimp_item_get_width (GIMP_ITEM (source));
+      h = gimp_item_get_height (GIMP_ITEM (source));
+      gimp_item_get_offset (GIMP_ITEM (source), &ox, &oy);
+      orig = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (source)),
+                         &rect, 1.0, babl_format ("R'G'B'A u8"),
+                         orig, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      }
+    }
+  else
+    {
+      GeglRectangle rect;
+      w = gimp_image_get_width (image);
+      h = gimp_image_get_height (image);
+      rect.x = 0; rect.y = 0; rect.width = w; rect.height = h;
+      orig = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      gimp_next_projection_read_rgba8_scaled (image, &rect, 1.0, orig, w * 4);
+    }
+
+  npix = (gsize) w * (gsize) h;
+  low_rgba = g_malloc (npix * 4u);
+  high_rgba = g_malloc (npix * 4u);
+  ch_in = g_malloc (npix * sizeof (gfloat));
+  ch_out = g_malloc (npix * sizeof (gfloat));
+
+  /* Blur RGB channels for Low Frequency; keep alpha intact. */
+  for (c = 0; c < 3; c++)
+    {
+      for (i = 0; i < npix; i++)
+        ch_in[i] = (gfloat) orig[i * 4u + c];
+      blur_plane_f32 (ch_in, ch_out, w, h, (gint) round (radius));
+      for (i = 0; i < npix; i++)
+        {
+          gint low_v = CLAMP ((gint) round (ch_out[i]), 0, 255);
+          gint high_v = CLAMP (128 + (gint) orig[i * 4u + c] - low_v, 0, 255);
+          low_rgba[i * 4u + c] = (guchar) low_v;
+          high_rgba[i * 4u + c] = (guchar) high_v;
+        }
+    }
+  for (i = 0; i < npix; i++)
+    {
+      low_rgba[i * 4u + 3] = orig[i * 4u + 3];
+      high_rgba[i * 4u + 3] = orig[i * 4u + 3];
+    }
+
+  g_free (ch_in);
+  g_free (ch_out);
+  g_free (orig);
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Frequency Separation");
+  group = gimp_group_layer_new (image);
+  gimp_object_set_name (GIMP_OBJECT (group), "Frequency Separation");
+  gimp_image_add_layer (image, group, NULL, 0, TRUE);
+
+  low_layer = gimp_layer_new (image, w, h, gimp_image_get_layer_format (image, TRUE),
+                              "Low Frequency (Color & Tone)", 1.0, GIMP_LAYER_MODE_NORMAL);
+  high_layer = gimp_layer_new (image, w, h, gimp_image_get_layer_format (image, TRUE),
+                               "High Frequency (Texture)", 1.0, GIMP_LAYER_MODE_GRAIN_MERGE);
+  {
+    GeglRectangle rect = { 0, 0, w, h };
+    gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (low_layer)),
+                     &rect, 0, babl_format ("R'G'B'A u8"), low_rgba, GEGL_AUTO_ROWSTRIDE);
+    gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (high_layer)),
+                     &rect, 0, babl_format ("R'G'B'A u8"), high_rgba, GEGL_AUTO_ROWSTRIDE);
+  }
+  gimp_item_set_offset (GIMP_ITEM (low_layer), ox, oy);
+  gimp_item_set_offset (GIMP_ITEM (high_layer), ox, oy);
+  gimp_image_add_layer (image, low_layer, group, 0, TRUE);
+  gimp_image_add_layer (image, high_layer, group, 0, TRUE);
+  gimp_image_undo_group_end (image);
+
+  g_free (low_rgba);
+  g_free (high_rgba);
+
+  set_id (r->data, "groupId", "layer", gimp_item_get_id (GIMP_ITEM (group)));
+  set_id (r->data, "lowLayerId", "layer", gimp_item_get_id (GIMP_ITEM (low_layer)));
+  set_id (r->data, "highLayerId", "layer", gimp_item_get_id (GIMP_ITEM (high_layer)));
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gdouble
+smoothstep_d (gdouble edge0,
+              gdouble edge1,
+              gdouble x)
+{
+  gdouble t;
+
+  if (fabs (edge1 - edge0) < 1e-6)
+    return x >= edge1 ? 1.0 : 0.0;
+  t = CLAMP ((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+static gboolean
+select_by_range_cmd (Request *r)
+{
+  GimpImage   *image = r->doc->image;
+  const gchar *mode = optional_string (r->args, "mode", "highlights");
+  const gchar *target = optional_string (r->args, "target", "selection");
+  gdouble      min_v = 0.5, max_v = 1.0, feather = 0.12;
+  gboolean     invert = FALSE;
+  GimpLayer   *layer = NULL;
+  gint         w = gimp_image_get_width (image);
+  gint         h = gimp_image_get_height (image);
+  guchar      *rgba;
+  guchar      *matte;
+  gsize        npix, i;
+
+  if (json_object_has_member (r->args, "min") && ! get_number (r->args, "min", &min_v))
+    return invalid (r, "min");
+  if (json_object_has_member (r->args, "max") && ! get_number (r->args, "max", &max_v))
+    return invalid (r, "max");
+  if (json_object_has_member (r->args, "feather") &&
+      (! get_number (r->args, "feather", &feather) || feather < 0.0 || feather > 0.5))
+    return invalid (r, "feather");
+  if (json_object_has_member (r->args, "invert") && ! get_bool (r->args, "invert", &invert))
+    return invalid (r, "invert");
+  if (json_object_has_member (r->args, "layerId"))
+    layer = lookup_layer (r, "layerId");
+
+  if (g_str_equal (target, "mask") && ! layer)
+    return invalid (r, "layerId");
+
+  if (g_str_equal (target, "mask") && layer && ! gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+    {
+      w = gimp_item_get_width (GIMP_ITEM (layer));
+      h = gimp_item_get_height (GIMP_ITEM (layer));
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)),
+                         &rect, 1.0, babl_format ("R'G'B'A u8"),
+                         rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      }
+    }
+  else
+    {
+      GeglRectangle rect = { 0, 0, w, h };
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      gimp_next_projection_read_rgba8_scaled (image, &rect, 1.0, rgba, w * 4);
+    }
+
+  npix = (gsize) w * (gsize) h;
+  matte = g_malloc (npix);
+
+  for (i = 0; i < npix; i++)
+    {
+      gdouble rr = rgba[i * 4u + 0] / 255.0;
+      gdouble gg = rgba[i * 4u + 1] / 255.0;
+      gdouble bb = rgba[i * 4u + 2] / 255.0;
+      gdouble aa = rgba[i * 4u + 3] / 255.0;
+      gdouble lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      gdouble cmax = MAX (rr, MAX (gg, bb));
+      gdouble cmin = MIN (rr, MIN (gg, bb));
+      gdouble delta = cmax - cmin;
+      gdouble sat = cmax > 1e-6 ? delta / cmax : 0.0;
+      gdouble hue = 0.0;
+      gdouble v = 0.0;
+
+      if (delta > 1e-6)
+        {
+          if (cmax == rr)
+            hue = 60.0 * fmod ((gg - bb) / delta + 6.0, 6.0);
+          else if (cmax == gg)
+            hue = 60.0 * ((bb - rr) / delta + 2.0);
+          else
+            hue = 60.0 * ((rr - gg) / delta + 4.0);
+        }
+
+      if (g_str_equal (mode, "highlights"))
+        v = smoothstep_d (0.50 - feather * 0.5, 0.85 + feather * 0.25, lum);
+      else if (g_str_equal (mode, "shadows"))
+        v = 1.0 - smoothstep_d (0.15 - feather * 0.25, 0.50 + feather * 0.5, lum);
+      else if (g_str_equal (mode, "midtones"))
+        {
+          gdouble lo = smoothstep_d (0.15, 0.45, lum);
+          gdouble hi = 1.0 - smoothstep_d (0.55, 0.85, lum);
+          v = lo * hi;
+        }
+      else if (g_str_equal (mode, "luminosity"))
+        {
+          gdouble lo = smoothstep_d (min_v - feather, min_v + feather * 0.5, lum);
+          gdouble hi = 1.0 - smoothstep_d (max_v - feather * 0.5, max_v + feather, lum);
+          v = lo * hi;
+        }
+      else if (g_str_equal (mode, "skin"))
+        {
+          gdouble hd = fabs (hue - 24.0);
+          if (hd > 180.0) hd = 360.0 - hd;
+          v = (1.0 - smoothstep_d (14.0, 32.0 + feather * 40.0, hd)) *
+              smoothstep_d (0.10, 0.22, sat) * (1.0 - smoothstep_d (0.72, 0.90, sat)) *
+              smoothstep_d (0.18, 0.30, lum);
+        }
+      else if (g_str_equal (mode, "sky"))
+        {
+          gdouble hd = fabs (hue - 210.0);
+          if (hd > 180.0) hd = 360.0 - hd;
+          v = (1.0 - smoothstep_d (18.0, 38.0 + feather * 45.0, hd)) *
+              smoothstep_d (0.15, 0.30, sat) * smoothstep_d (0.25, 0.42, lum);
+        }
+      else if (g_str_equal (mode, "hue"))
+        {
+          gdouble center = (min_v + max_v) * 0.5 * 360.0;
+          gdouble half = MAX (5.0, fabs (max_v - min_v) * 0.5 * 360.0);
+          gdouble hd = fabs (hue - center);
+          if (hd > 180.0) hd = 360.0 - hd;
+          v = (1.0 - smoothstep_d (half, half + MAX (8.0, feather * 90.0), hd)) *
+              smoothstep_d (0.08, 0.18, sat);
+        }
+      else
+        {
+          g_free (rgba);
+          g_free (matte);
+          return invalid (r, "mode");
+        }
+
+      v = CLAMP (v * aa, 0.0, 1.0);
+      if (invert)
+        v = 1.0 - v;
+      matte[i] = (guchar) CLAMP ((gint) round (v * 255.0), 0, 255);
+    }
+
+  g_free (rgba);
+
+  if (g_str_equal (target, "mask"))
+    {
+      GimpLayerMask *mask;
+      GError        *error = NULL;
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, "Luminosity / Hue Range Mask");
+      mask = gimp_layer_get_mask (layer);
+      if (! mask)
+        {
+          mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_WHITE, NULL);
+          if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
+            {
+              gimp_image_undo_group_end (image);
+              g_free (matte);
+              return native_error (r, error, "layerId");
+            }
+        }
+      gimp_drawable_push_undo (GIMP_DRAWABLE (mask), "Range mask", NULL, 0, 0, w, h);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)),
+                         &rect, 0, babl_format ("Y' u8"), matte, GEGL_AUTO_ROWSTRIDE);
+      }
+      gimp_drawable_update (GIMP_DRAWABLE (mask), 0, 0, w, h);
+      gimp_image_undo_group_end (image);
+    }
+  else
+    {
+      GimpChannel *sel = gimp_image_get_mask (image);
+      gimp_drawable_push_undo (GIMP_DRAWABLE (sel), "Range selection", NULL, 0, 0, w, h);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (sel)),
+                         &rect, 0, babl_format ("Y' u8"), matte, GEGL_AUTO_ROWSTRIDE);
+      }
+      gimp_drawable_update (GIMP_DRAWABLE (sel), 0, 0, w, h);
+    }
+
+  g_free (matte);
+  r->doc->revision++;
+  return TRUE;
+}
+
+typedef struct
+{
+  gint    size;
+  gfloat *table; /* size*size*size*3 RGB floats */
+} CubeLut3D;
+
+static gboolean
+load_cube_lut (const gchar *path,
+               CubeLut3D   *out)
+{
+  g_autofree gchar *contents = NULL;
+  gsize             len = 0;
+  gchar           **lines;
+  gint              size = 0;
+  gsize             count = 0, expected = 0;
+  gfloat           *table = NULL;
+  gint              i;
+
+  if (! g_file_get_contents (path, &contents, &len, NULL))
+    return FALSE;
+  lines = g_strsplit (contents, "\n", -1);
+  for (i = 0; lines && lines[i]; i++)
+    {
+      gchar *line = g_strstrip (lines[i]);
+      if (! *line || line[0] == '#')
+        continue;
+      if (g_str_has_prefix (line, "LUT_3D_SIZE"))
+        {
+          size = atoi (line + 11);
+          if (size < 2 || size > 129)
+            {
+              g_strfreev (lines);
+              g_free (table);
+              return FALSE;
+            }
+          expected = (gsize) size * (gsize) size * (gsize) size;
+          table = g_malloc0 (expected * 3u * sizeof (gfloat));
+          continue;
+        }
+      if (g_ascii_isalpha ((guchar) line[0]))
+        continue;
+      if (table && count < expected)
+        {
+          gdouble rv = 0, gv = 0, bv = 0;
+          if (sscanf (line, "%lf %lf %lf", &rv, &gv, &bv) == 3)
+            {
+              table[count * 3u + 0] = (gfloat) CLAMP (rv, 0.0, 1.0);
+              table[count * 3u + 1] = (gfloat) CLAMP (gv, 0.0, 1.0);
+              table[count * 3u + 2] = (gfloat) CLAMP (bv, 0.0, 1.0);
+              count++;
+            }
+        }
+    }
+  g_strfreev (lines);
+  if (! table || count < expected)
+    {
+      g_free (table);
+      return FALSE;
+    }
+  out->size = size;
+  out->table = table;
+  return TRUE;
+}
+
+static void
+eval_cube_lut (const CubeLut3D *lut,
+               gdouble          r,
+               gdouble          g,
+               gdouble          b,
+               gdouble         *ro,
+               gdouble         *go,
+               gdouble         *bo)
+{
+  gint    n = lut->size;
+  gdouble fr = CLAMP (r, 0.0, 1.0) * (n - 1);
+  gdouble fg = CLAMP (g, 0.0, 1.0) * (n - 1);
+  gdouble fb = CLAMP (b, 0.0, 1.0) * (n - 1);
+  gint    r0 = (gint) floor (fr), r1 = MIN (n - 1, r0 + 1);
+  gint    g0 = (gint) floor (fg), g1 = MIN (n - 1, g0 + 1);
+  gint    b0 = (gint) floor (fb), b1 = MIN (n - 1, b0 + 1);
+  gdouble dr = fr - r0, dg = fg - g0, db = fb - b0;
+  gint    c;
+  gdouble out[3] = { 0, 0, 0 };
+
+  for (c = 0; c < 3; c++)
+    {
+      #define LIDX(ri, gi, bi) (lut->table[(((gsize) (bi) * n + (gi)) * n + (ri)) * 3u + c])
+      gdouble c00 = LIDX (r0, g0, b0) * (1.0 - dr) + LIDX (r1, g0, b0) * dr;
+      gdouble c10 = LIDX (r0, g1, b0) * (1.0 - dr) + LIDX (r1, g1, b0) * dr;
+      gdouble c01 = LIDX (r0, g0, b1) * (1.0 - dr) + LIDX (r1, g0, b1) * dr;
+      gdouble c11 = LIDX (r0, g1, b1) * (1.0 - dr) + LIDX (r1, g1, b1) * dr;
+      gdouble c0 = c00 * (1.0 - dg) + c10 * dg;
+      gdouble c1 = c01 * (1.0 - dg) + c11 * dg;
+      out[c] = c0 * (1.0 - db) + c1 * db;
+      #undef LIDX
+    }
+  *ro = out[0];
+  *go = out[1];
+  *bo = out[2];
+}
+
+static void
+eval_preset_lut (const gchar *preset,
+                 gdouble      r,
+                 gdouble      g,
+                 gdouble      b,
+                 gdouble     *ro,
+                 gdouble     *go,
+                 gdouble     *bo)
+{
+  gdouble lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  gdouble nr = r, ng = g, nb = b;
+
+  if (g_str_equal (preset, "teal-orange"))
+    {
+      gdouble sh = 1.0 - smoothstep_d (0.15, 0.65, lum);
+      gdouble hi = smoothstep_d (0.35, 0.85, lum);
+      nr = r + hi * 0.14 - sh * 0.09;
+      ng = g + hi * 0.03 + sh * 0.03;
+      nb = b - hi * 0.12 + sh * 0.14;
+      nr = (nr - 0.5) * 1.12 + 0.5;
+      ng = (ng - 0.5) * 1.10 + 0.5;
+      nb = (nb - 0.5) * 1.12 + 0.5;
+    }
+  else if (g_str_equal (preset, "kodak-portra"))
+    {
+      nr = 0.03 + r * 0.96 + smoothstep_d (0.2, 0.8, lum) * 0.05;
+      ng = 0.03 + g * 0.95 + 0.015;
+      nb = 0.05 + b * 0.88;
+    }
+  else if (g_str_equal (preset, "fuji-velvia"))
+    {
+      gdouble sat = 1.38;
+      nr = lum + (r - lum) * sat;
+      ng = lum + (g - lum) * sat * 1.04;
+      nb = lum + (b - lum) * sat * 1.06;
+      nr = pow (CLAMP (nr, 0.0, 1.0), 1.05);
+      ng = pow (CLAMP (ng, 0.0, 1.0), 1.02);
+      nb = pow (CLAMP (nb, 0.0, 1.0), 1.06);
+    }
+  else if (g_str_equal (preset, "matte-film"))
+    {
+      nr = 0.08 + r * 0.84;
+      ng = 0.075 + g * 0.83;
+      nb = 0.09 + b * 0.80;
+    }
+  else if (g_str_equal (preset, "noir-bw"))
+    {
+      gdouble bw = 0.34 * r + 0.56 * g + 0.10 * b;
+      bw = smoothstep_d (0.04, 0.96, bw);
+      bw = pow (CLAMP (bw, 0.0, 1.0), 1.08);
+      nr = bw; ng = bw; nb = bw * 1.02;
+    }
+  else if (g_str_equal (preset, "bleach-bypass"))
+    {
+      gdouble s = 0.42;
+      nr = lum + (r - lum) * s;
+      ng = lum + (g - lum) * s;
+      nb = lum + (b - lum) * s;
+      nr = (nr - 0.5) * 1.38 + 0.5;
+      ng = (ng - 0.5) * 1.38 + 0.5;
+      nb = (nb - 0.5) * 1.34 + 0.52;
+    }
+
+  *ro = CLAMP (nr, 0.0, 1.0);
+  *go = CLAMP (ng, 0.0, 1.0);
+  *bo = CLAMP (nb, 0.0, 1.0);
+}
+
+static gboolean
+apply_lut_cmd (Request   *r,
+               GimpLayer *layer)
+{
+  GimpImage   *image = r->doc->image;
+  const gchar *preset = optional_string (r->args, "preset", NULL);
+  const gchar *cube_path = optional_string (r->args, "cubePath", NULL);
+  gdouble      strength = 1.0;
+  gboolean     as_new = TRUE;
+  CubeLut3D    lut = { 0, NULL };
+  gboolean     has_cube = FALSE;
+  gint         w, h, ox = 0, oy = 0;
+  guchar      *rgba;
+  gsize        npix, i;
+  const gchar *label = "3D LUT Grade";
+
+  if (! preset && ! cube_path)
+    return invalid (r, "preset");
+  if (json_object_has_member (r->args, "strength") &&
+      (! get_number (r->args, "strength", &strength) || strength < 0.0 || strength > 1.0))
+    return invalid (r, "strength");
+  if (json_object_has_member (r->args, "asNewLayer") &&
+      ! get_bool (r->args, "asNewLayer", &as_new))
+    return invalid (r, "asNewLayer");
+
+  if (cube_path)
+    {
+      if (! g_path_is_absolute (cube_path) || ! load_cube_lut (cube_path, &lut))
+        return fail (r, "INVALID_ARGUMENT", "Could not parse .cube 3D LUT file", "cubePath");
+      has_cube = TRUE;
+      label = g_path_get_basename (cube_path);
+    }
+  else
+    {
+      label = preset;
+    }
+
+  if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+    {
+      GeglRectangle rect;
+      w = gimp_image_get_width (image);
+      h = gimp_image_get_height (image);
+      rect.x = 0; rect.y = 0; rect.width = w; rect.height = h;
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      gimp_next_projection_read_rgba8_scaled (image, &rect, 1.0, rgba, w * 4);
+    }
+  else
+    {
+      w = gimp_item_get_width (GIMP_ITEM (layer));
+      h = gimp_item_get_height (GIMP_ITEM (layer));
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+      rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)),
+                         &rect, 1.0, babl_format ("R'G'B'A u8"),
+                         rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      }
+    }
+
+  npix = (gsize) w * (gsize) h;
+  for (i = 0; i < npix; i++)
+    {
+      gdouble sr = rgba[i * 4u + 0] / 255.0;
+      gdouble sg = rgba[i * 4u + 1] / 255.0;
+      gdouble sb = rgba[i * 4u + 2] / 255.0;
+      gdouble dr = sr, dg = sg, db = sb;
+      gdouble mix = as_new ? 1.0 : strength;
+
+      if (has_cube)
+        eval_cube_lut (&lut, sr, sg, sb, &dr, &dg, &db);
+      else
+        eval_preset_lut (preset, sr, sg, sb, &dr, &dg, &db);
+
+      rgba[i * 4u + 0] = (guchar) CLAMP ((gint) round ((sr + (dr - sr) * mix) * 255.0), 0, 255);
+      rgba[i * 4u + 1] = (guchar) CLAMP ((gint) round ((sg + (dg - sg) * mix) * 255.0), 0, 255);
+      rgba[i * 4u + 2] = (guchar) CLAMP ((gint) round ((sb + (db - sb) * mix) * 255.0), 0, 255);
+    }
+
+  g_free (lut.table);
+
+  if (as_new)
+    {
+      g_autofree gchar *layer_name = g_strdup_printf ("LUT · %s", label);
+      GimpLayer        *out_layer;
+      GimpLayerMask    *mask;
+      GimpItem         *pitem = gimp_item_get_parent (GIMP_ITEM (layer));
+      GimpLayer        *parent = (pitem && GIMP_IS_LAYER (pitem)) ? GIMP_LAYER (pitem) : NULL;
+      gint              pos = MAX (0, gimp_item_get_index (GIMP_ITEM (layer)));
+
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Apply 3D LUT");
+      out_layer = gimp_layer_new (image, w, h, gimp_image_get_layer_format (image, TRUE),
+                                  layer_name, strength, GIMP_LAYER_MODE_NORMAL);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (out_layer)),
+                         &rect, 0, babl_format ("R'G'B'A u8"), rgba, GEGL_AUTO_ROWSTRIDE);
+      }
+      gimp_item_set_offset (GIMP_ITEM (out_layer), ox, oy);
+      gimp_image_add_layer (image, out_layer, parent, pos, TRUE);
+      mask = gimp_layer_create_mask (out_layer, GIMP_ADD_MASK_WHITE, NULL);
+      if (mask)
+        gimp_layer_add_mask (out_layer, mask, FALSE, TRUE, NULL);
+      gimp_image_undo_group_end (image);
+      set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (out_layer)));
+    }
+  else
+    {
+      GimpDrawable *drawable = GIMP_DRAWABLE (layer);
+      gimp_drawable_push_undo (drawable, "Apply 3D LUT", NULL, 0, 0, w, h);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        gegl_buffer_set (gimp_drawable_get_buffer (drawable),
+                         &rect, 0, babl_format ("R'G'B'A u8"), rgba, GEGL_AUTO_ROWSTRIDE);
+      }
+      gimp_drawable_update (drawable, 0, 0, w, h);
+      set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+    }
+
+  if (has_cube)
+    g_free ((gchar *) label);
+  g_free (rgba);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static GimpLayer *
+find_fx_companion (GimpContainer *layers,
+                   const gchar   *host_id_str)
+{
+  gint i;
+
+  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
+    {
+      GimpLayer          *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      const GimpParasite *p = gimp_item_parasite_find (GIMP_ITEM (cand), FX_HOST_PARASITE_NAME);
+      GimpContainer      *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
+
+      if (p)
+        {
+          guint32      sz = 0;
+          const gchar *data = gimp_parasite_get_data (p, &sz);
+          if (data && sz > 0 && g_strcmp0 (data, host_id_str) == 0)
+            return cand;
+        }
+      if (children)
+        {
+          GimpLayer *found = find_fx_companion (children, host_id_str);
+          if (found)
+            return found;
+        }
+    }
+  return NULL;
+}
+
+static void
+blend_src_over (guchar *dst_px,
+                gdouble sr,
+                gdouble sg,
+                gdouble sb,
+                gdouble sa)
+{
+  gdouble da = dst_px[3] / 255.0;
+  gdouble out_a = sa + da * (1.0 - sa);
+
+  if (out_a <= 1e-6)
+    {
+      dst_px[0] = dst_px[1] = dst_px[2] = dst_px[3] = 0;
+      return;
+    }
+  dst_px[0] = (guchar) CLAMP ((gint) round (((sr * sa + (dst_px[0] / 255.0) * da * (1.0 - sa)) / out_a) * 255.0), 0, 255);
+  dst_px[1] = (guchar) CLAMP ((gint) round (((sg * sa + (dst_px[1] / 255.0) * da * (1.0 - sa)) / out_a) * 255.0), 0, 255);
+  dst_px[2] = (guchar) CLAMP ((gint) round (((sb * sa + (dst_px[2] / 255.0) * da * (1.0 - sa)) / out_a) * 255.0), 0, 255);
+  dst_px[3] = (guchar) CLAMP ((gint) round (out_a * 255.0), 0, 255);
+}
+
+static gboolean
+apply_style_cmd (Request   *r,
+                 GimpLayer *layer)
+{
+  GimpImage   *image = r->doc->image;
+  JsonNode    *styles_node = json_object_get_member (r->args, "styles");
+  JsonObject  *styles;
+  gdouble      global_angle = 135.0;
+  gint         lw, lh, ox = 0, oy = 0, pad = 0, ow, oh, x, y;
+  guchar      *src_rgba;
+  gfloat      *alpha_pad;
+  gfloat      *blur_tmp;
+  guchar      *out_rgba;
+  gboolean     any_enabled = FALSE;
+  JsonObject  *stroke_o = NULL, *oglow_o = NULL, *iglow_o = NULL, *ishadow_o = NULL;
+  JsonObject  *dshadow_o = NULL, *bevel_o = NULL, *col_o = NULL, *grad_o = NULL;
+  gboolean     has_stroke = FALSE, has_oglow = FALSE, has_iglow = FALSE, has_ishadow = FALSE;
+  gboolean     has_dshadow = FALSE, has_bevel = FALSE, has_col = FALSE, has_grad = FALSE;
+  g_autofree gchar *host_id_str = g_strdup_printf ("layer-%d", gimp_item_get_id (GIMP_ITEM (layer)));
+  GimpLayer   *existing_fx;
+
+  if (! styles_node || ! JSON_NODE_HOLDS_OBJECT (styles_node))
+    return invalid (r, "styles");
+  if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+    return fail (r, "UNSUPPORTED_TARGET", "Layer styles apply to raster, text, or shape layers", "layerId");
+
+  styles = json_node_get_object (styles_node);
+  if (json_object_has_member (styles, "globalLightAngle"))
+    get_number (styles, "globalLightAngle", &global_angle);
+
+  #define CHECK_FX(field, obj_var, flag_var) \
+    if (json_object_has_member (styles, field) && JSON_NODE_HOLDS_OBJECT (json_object_get_member (styles, field))) { \
+      obj_var = json_object_get_object_member (styles, field); \
+      get_bool (obj_var, "enabled", &flag_var); \
+      if (flag_var) any_enabled = TRUE; \
+    }
+  CHECK_FX ("stroke", stroke_o, has_stroke);
+  CHECK_FX ("outerGlow", oglow_o, has_oglow);
+  CHECK_FX ("innerGlow", iglow_o, has_iglow);
+  CHECK_FX ("innerShadow", ishadow_o, has_ishadow);
+  CHECK_FX ("dropShadow", dshadow_o, has_dshadow);
+  CHECK_FX ("bevel", bevel_o, has_bevel);
+  CHECK_FX ("colorOverlay", col_o, has_col);
+  CHECK_FX ("gradientOverlay", grad_o, has_grad);
+  #undef CHECK_FX
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update Layer Styles");
+  attach_parasite_json (GIMP_ITEM (layer), STYLES_PARASITE_NAME, styles, TRUE);
+  existing_fx = find_fx_companion (gimp_image_get_layers (image), host_id_str);
+
+  if (! any_enabled)
+    {
+      if (existing_fx)
+        gimp_image_remove_layer (image, existing_fx, TRUE, NULL);
+      gimp_image_undo_group_end (image);
+      r->doc->revision++;
+      return TRUE;
+    }
+
+  lw = gimp_item_get_width (GIMP_ITEM (layer));
+  lh = gimp_item_get_height (GIMP_ITEM (layer));
+  gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+
+  /* Compute outer padding needed for Drop Shadow, Outer Glow, and Stroke. */
+  if (has_dshadow)
+    {
+      gdouble blur = 16.0, dist = 10.0;
+      get_number (dshadow_o, "blur", &blur);
+      get_number (dshadow_o, "distance", &dist);
+      pad = MAX (pad, (gint) ceil (blur * 2.0 + dist + 4.0));
+    }
+  if (has_oglow)
+    {
+      gdouble radius = 16.0;
+      get_number (oglow_o, "radius", &radius);
+      pad = MAX (pad, (gint) ceil (radius * 2.2 + 4.0));
+    }
+  if (has_stroke)
+    {
+      gdouble sz = 4.0;
+      get_number (stroke_o, "size", &sz);
+      pad = MAX (pad, (gint) ceil (sz + 4.0));
+    }
+  pad = CLAMP (pad, 0, 160);
+  ow = lw + pad * 2;
+  oh = lh + pad * 2;
+
+  src_rgba = g_malloc0 ((gsize) lw * (gsize) lh * 4u);
+  {
+    GeglRectangle rect = { 0, 0, lw, lh };
+    gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)),
+                     &rect, 1.0, babl_format ("R'G'B'A u8"),
+                     src_rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+  }
+
+  alpha_pad = g_malloc0 ((gsize) ow * (gsize) oh * sizeof (gfloat));
+  blur_tmp = g_malloc0 ((gsize) ow * (gsize) oh * sizeof (gfloat));
+  out_rgba = g_malloc0 ((gsize) ow * (gsize) oh * 4u);
+
+  for (y = 0; y < lh; y++)
+    for (x = 0; x < lw; x++)
+      alpha_pad[(gsize) (y + pad) * ow + (x + pad)] = src_rgba[((gsize) y * lw + x) * 4u + 3] / 255.0f;
+
+  /* 1. Drop Shadow (behind layer, outside alpha) */
+  if (has_dshadow)
+    {
+      gdouble blur = 16.0, dist = 10.0, op = 0.55, ang = global_angle;
+      guchar  cr = 0, cg = 0, cb = 0;
+      const gchar *hex = optional_string (dshadow_o, "color", "#000000");
+      gint    dx, dy;
+
+      get_number (dshadow_o, "blur", &blur);
+      get_number (dshadow_o, "distance", &dist);
+      get_number (dshadow_o, "opacity", &op);
+      if (json_object_has_member (dshadow_o, "angle"))
+        get_number (dshadow_o, "angle", &ang);
+      parse_hex_rgb_u8 (hex, &cr, &cg, &cb);
+      dx = (gint) round (cos (ang * G_PI / 180.0) * dist);
+      dy = (gint) round (sin (ang * G_PI / 180.0) * dist);
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, (gint) round (blur));
+
+      for (y = 0; y < oh; y++)
+        for (x = 0; x < ow; x++)
+          {
+            gint sx = x - dx, sy = y - dy;
+            if (sx >= 0 && sx < ow && sy >= 0 && sy < oh)
+              {
+                gdouble sa = blur_tmp[(gsize) sy * ow + sx] * op * (1.0 - alpha_pad[(gsize) y * ow + x]);
+                if (sa > 0.002)
+                  blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, cr / 255.0, cg / 255.0, cb / 255.0, sa);
+              }
+          }
+    }
+
+  /* 2. Outer Glow */
+  if (has_oglow)
+    {
+      gdouble radius = 16.0, op = 0.75;
+      guchar  cr = 94, cg = 163, cb = 255;
+      const gchar *hex = optional_string (oglow_o, "color", "#5EA3FF");
+
+      get_number (oglow_o, "radius", &radius);
+      get_number (oglow_o, "opacity", &op);
+      parse_hex_rgb_u8 (hex, &cr, &cg, &cb);
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, (gint) round (radius));
+
+      for (y = 0; y < oh; y++)
+        for (x = 0; x < ow; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) y * ow + x];
+            gdouble sa = CLAMP (blur_tmp[(gsize) y * ow + x] * 1.45, 0.0, 1.0) * op * (1.0 - a0);
+            if (sa > 0.002)
+              blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, cr / 255.0, cg / 255.0, cb / 255.0, sa);
+          }
+    }
+
+  /* 3. Color Overlay & Gradient Overlay (inside layer alpha) */
+  if (has_col)
+    {
+      gdouble op = 0.5;
+      guchar  cr = 59, cg = 130, cb = 246;
+      const gchar *hex = optional_string (col_o, "color", "#3B82F6");
+
+      get_number (col_o, "opacity", &op);
+      parse_hex_rgb_u8 (hex, &cr, &cg, &cb);
+      for (y = 0; y < lh; y++)
+        for (x = 0; x < lw; x++)
+          {
+            gdouble sa = alpha_pad[(gsize) (y + pad) * ow + (x + pad)] * op;
+            if (sa > 0.002)
+              blend_src_over (out_rgba + ((gsize) (y + pad) * ow + (x + pad)) * 4u,
+                              cr / 255.0, cg / 255.0, cb / 255.0, sa);
+          }
+    }
+
+  if (has_grad)
+    {
+      gdouble op = 0.65, ang = 90.0;
+      guchar  r1 = 59, g1 = 130, b1 = 246, r2 = 168, g2 = 85, b2 = 247;
+      gdouble ca, sa_ang;
+
+      get_number (grad_o, "opacity", &op);
+      get_number (grad_o, "angle", &ang);
+      parse_hex_rgb_u8 (optional_string (grad_o, "startColor", "#3B82F6"), &r1, &g1, &b1);
+      parse_hex_rgb_u8 (optional_string (grad_o, "endColor", "#A855F7"), &r2, &g2, &b2);
+      ca = cos (ang * G_PI / 180.0);
+      sa_ang = sin (ang * G_PI / 180.0);
+
+      for (y = 0; y < lh; y++)
+        for (x = 0; x < lw; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) (y + pad) * ow + (x + pad)];
+            if (a0 > 0.002)
+              {
+                gdouble nx = (lw > 1) ? ((gdouble) x / (lw - 1) - 0.5) : 0.0;
+                gdouble ny = (lh > 1) ? ((gdouble) y / (lh - 1) - 0.5) : 0.0;
+                gdouble t = CLAMP (nx * ca + ny * sa_ang + 0.5, 0.0, 1.0);
+                gdouble cr = (r1 + (r2 - r1) * t) / 255.0;
+                gdouble cg = (g1 + (g2 - g1) * t) / 255.0;
+                gdouble cb = (b1 + (b2 - b1) * t) / 255.0;
+                blend_src_over (out_rgba + ((gsize) (y + pad) * ow + (x + pad)) * 4u, cr, cg, cb, a0 * op);
+              }
+          }
+    }
+
+  /* 4. Inner Shadow */
+  if (has_ishadow)
+    {
+      gdouble blur = 10.0, dist = 6.0, op = 0.55, ang = global_angle;
+      guchar  cr = 0, cg = 0, cb = 0;
+      gint    dx, dy;
+
+      get_number (ishadow_o, "blur", &blur);
+      get_number (ishadow_o, "distance", &dist);
+      get_number (ishadow_o, "opacity", &op);
+      if (json_object_has_member (ishadow_o, "angle"))
+        get_number (ishadow_o, "angle", &ang);
+      parse_hex_rgb_u8 (optional_string (ishadow_o, "color", "#000000"), &cr, &cg, &cb);
+      dx = (gint) round (cos (ang * G_PI / 180.0) * dist);
+      dy = (gint) round (sin (ang * G_PI / 180.0) * dist);
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, (gint) round (blur));
+
+      for (y = 0; y < oh; y++)
+        for (x = 0; x < ow; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) y * ow + x];
+            if (a0 > 0.002)
+              {
+                gint    sx = CLAMP (x - dx, 0, ow - 1);
+                gint    sy = CLAMP (y - dy, 0, oh - 1);
+                gdouble inv = 1.0 - blur_tmp[(gsize) sy * ow + sx];
+                gdouble sa = inv * op * a0;
+                if (sa > 0.002)
+                  blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, cr / 255.0, cg / 255.0, cb / 255.0, sa);
+              }
+          }
+    }
+
+  /* 5. Inner Glow */
+  if (has_iglow)
+    {
+      gdouble radius = 12.0, op = 0.65;
+      guchar  cr = 255, cg = 255, cb = 255;
+
+      get_number (iglow_o, "radius", &radius);
+      get_number (iglow_o, "opacity", &op);
+      parse_hex_rgb_u8 (optional_string (iglow_o, "color", "#FFFFFF"), &cr, &cg, &cb);
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, (gint) round (radius));
+
+      for (y = 0; y < oh; y++)
+        for (x = 0; x < ow; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) y * ow + x];
+            if (a0 > 0.002)
+              {
+                gdouble sa = CLAMP ((1.0 - blur_tmp[(gsize) y * ow + x]) * 1.4, 0.0, 1.0) * op * a0;
+                if (sa > 0.002)
+                  blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, cr / 255.0, cg / 255.0, cb / 255.0, sa);
+              }
+          }
+    }
+
+  /* 6. Bevel & Emboss (directional highlight + shadow from blurred alpha heightfield) */
+  if (has_bevel)
+    {
+      gdouble depth = 6.0, op = 0.55, ang = global_angle;
+      gdouble lx, ly;
+
+      get_number (bevel_o, "size", &depth);
+      get_number (bevel_o, "opacity", &op);
+      if (json_object_has_member (bevel_o, "angle"))
+        get_number (bevel_o, "angle", &ang);
+      lx = cos (ang * G_PI / 180.0);
+      ly = sin (ang * G_PI / 180.0);
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, MAX (1, (gint) round (depth)));
+
+      for (y = 1; y < oh - 1; y++)
+        for (x = 1; x < ow - 1; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) y * ow + x];
+            if (a0 > 0.002)
+              {
+                gdouble gx = blur_tmp[(gsize) y * ow + (x + 1)] - blur_tmp[(gsize) y * ow + (x - 1)];
+                gdouble gy = blur_tmp[(gsize) (y + 1) * ow + x] - blur_tmp[(gsize) (y - 1) * ow + x];
+                gdouble dot = (gx * lx + gy * ly) * 3.2;
+                if (dot > 0.01)
+                  blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, 1.0, 1.0, 1.0, CLAMP (dot, 0.0, 1.0) * op * a0);
+                else if (dot < -0.01)
+                  blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, 0.0, 0.0, 0.0, CLAMP (-dot, 0.0, 1.0) * op * a0);
+              }
+          }
+    }
+
+  /* 7. Stroke (Outside / Inside / Center via fast exact distance disk check on alpha) */
+  if (has_stroke)
+    {
+      gdouble      sz = 4.0, op = 1.0;
+      guchar       cr = 255, cg = 255, cb = 255;
+      const gchar *pos_str = optional_string (stroke_o, "position", "outside");
+      gint         r_px;
+
+      get_number (stroke_o, "size", &sz);
+      get_number (stroke_o, "opacity", &op);
+      parse_hex_rgb_u8 (optional_string (stroke_o, "color", "#FFFFFF"), &cr, &cg, &cb);
+      r_px = CLAMP ((gint) round (sz), 1, 64);
+
+      /* Use separable blur thresholded steeply for ultra-fast smooth antialiased dilation/erosion! */
+      blur_plane_f32 (alpha_pad, blur_tmp, ow, oh, r_px);
+      for (y = 0; y < oh; y++)
+        for (x = 0; x < ow; x++)
+          {
+            gdouble a0 = alpha_pad[(gsize) y * ow + x];
+            gdouble b0 = blur_tmp[(gsize) y * ow + x];
+            gdouble ring = 0.0;
+
+            if (g_str_equal (pos_str, "outside"))
+              {
+                gdouble dilated = smoothstep_d (0.04, 0.22, b0);
+                ring = dilated * (1.0 - a0);
+              }
+            else if (g_str_equal (pos_str, "inside"))
+              {
+                gdouble eroded = smoothstep_d (0.78, 0.96, b0);
+                ring = a0 * (1.0 - eroded);
+              }
+            else /* center */
+              {
+                gdouble dilated = smoothstep_d (0.14, 0.32, b0);
+                gdouble eroded = smoothstep_d (0.68, 0.86, b0);
+                ring = CLAMP (dilated - eroded, 0.0, 1.0);
+              }
+            if (ring * op > 0.002)
+              blend_src_over (out_rgba + ((gsize) y * ow + x) * 4u, cr / 255.0, cg / 255.0, cb / 255.0, ring * op);
+          }
+    }
+
+  /* Write into synced companion FX layer directly above the source layer. */
+  if (existing_fx)
+    gimp_image_remove_layer (image, existing_fx, TRUE, NULL);
+  {
+    g_autofree gchar *fx_name = g_strdup_printf ("%s · fx", gimp_object_get_name (layer));
+    GimpLayer        *fx_layer = gimp_layer_new (image, ow, oh,
+                                                 gimp_image_get_layer_format (image, TRUE),
+                                                 fx_name, 1.0, GIMP_LAYER_MODE_NORMAL);
+    GimpItem         *pitem = gimp_item_get_parent (GIMP_ITEM (layer));
+    GimpLayer        *parent = (pitem && GIMP_IS_LAYER (pitem)) ? GIMP_LAYER (pitem) : NULL;
+    gint              pos = MAX (0, gimp_item_get_index (GIMP_ITEM (layer)));
+    GimpParasite     *hp;
+
+    {
+      GeglRectangle rect = { 0, 0, ow, oh };
+      gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (fx_layer)),
+                       &rect, 0, babl_format ("R'G'B'A u8"), out_rgba, GEGL_AUTO_ROWSTRIDE);
+    }
+    gimp_item_set_offset (GIMP_ITEM (fx_layer), ox - pad, oy - pad);
+    hp = gimp_parasite_new (FX_HOST_PARASITE_NAME,
+                            GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                            (guint32) strlen (host_id_str) + 1, host_id_str);
+    gimp_item_parasite_attach (GIMP_ITEM (fx_layer), hp, FALSE);
+    gimp_parasite_free (hp);
+    gimp_image_add_layer (image, fx_layer, parent, pos, TRUE);
+    set_id (r->data, "fxLayerId", "layer", gimp_item_get_id (GIMP_ITEM (fx_layer)));
+  }
+
+  gimp_image_undo_group_end (image);
+  g_free (src_rgba);
+  g_free (alpha_pad);
+  g_free (blur_tmp);
+  g_free (out_rgba);
+  r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
 scale_image (Request *r)
 {
   JsonObject            *args = r->args;
@@ -5674,6 +7227,16 @@ layer_command (Request *r)
     return FALSE;
   if (g_str_equal (cmd, "layer.exportPng"))
     return export_layer_png_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.setClipping"))
+    return set_clipping_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.replacePixels"))
+    return replace_layer_pixels_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.applyLut"))
+    return apply_lut_cmd (r, layer);
+  if (g_str_equal (cmd, "layer.applyStyle"))
+    return apply_style_cmd (r, layer);
+  if (g_str_equal (cmd, "mask.fromPng"))
+    return mask_from_png_cmd (r, layer);
   if (g_str_equal (cmd, "layer.mergeDown"))
     return merge_down_cmd (r, layer);
   if (g_str_equal (cmd, "layer.ungroup"))
@@ -5788,6 +7351,14 @@ static const CommandSpec commands[] =
   { "edit.copyToPng",         RUN_EDIT,    copy_to_png_cmd,     UNDOABLE, { "read:document", "write:destination", "edit:document" } },
   { "layer.pastePng",         RUN_EDIT,    paste_png_layer_cmd, UNDOABLE, { "read:file", "edit:document" } },
   { "layer.exportPng",        RUN_IDLE,    layer_command,       0,        { "read:document", "write:destination" } },
+  { "layer.setClipping",      RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.addAdjustment",    RUN_EDIT,    add_adjustment_cmd,  UNDOABLE, { "edit:document" } },
+  { "layer.applyLut",         RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "layer.applyStyle",       RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.replacePixels",    RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "image.frequencySeparation", RUN_EDIT, frequency_separation_cmd, UNDOABLE, { "edit:document" } },
+  { "select.byRange",         RUN_EDIT,    select_by_range_cmd, UNDOABLE, { "read:document", "edit:document" } },
+  { "mask.fromPng",           RUN_EDIT,    layer_command,       UNDOABLE, { "read:file", "edit:document" } },
   { "layer.thumbnail",        RUN_QUERY,   read_thumbnail,      0,        { "read:document" } },
   { "layer.create",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.duplicate",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
