@@ -1,0 +1,512 @@
+import {
+  McpCanvasBinding,
+  McpRunJob,
+  McpServerConfig,
+  McpToolSpec,
+  queryMcpTool,
+  runMcpTool,
+} from "../protocol";
+
+export type InlineAiScope = "selection" | "canvas" | "layer" | "generate";
+
+export interface InlineAiTarget {
+  key: string;
+  kind: "scenario-model" | "direct-tool";
+  serverId: string;
+  serverName: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+  /** For direct-tool targets */
+  tool?: McpToolSpec;
+  /** For scenario-model targets */
+  modelId?: string;
+  teamId?: string;
+  projectId?: string;
+  /** True if the target can run even without a prompt (e.g., 4x upscaler or bg remover) */
+  promptOptional: boolean;
+  /** True if the target accepts an image input */
+  acceptsImage: boolean;
+}
+
+interface CachedScenarioCatalog {
+  teamId: string;
+  projectId: string;
+  models: Array<{ id: string; name: string; description: string }>;
+}
+
+interface CachedModelMapping {
+  promptKey: string | null;
+  imageKey: string | null;
+  imageIsArray: boolean;
+  maskKey: string | null;
+  maskIsArray: boolean;
+  defaults: Record<string, unknown>;
+}
+
+const scenarioCatalogCache = new Map<string, CachedScenarioCatalog>();
+const scenarioModelSchemaCache = new Map<string, CachedModelMapping>();
+
+export function isCatalogModelServer(server: McpServerConfig): boolean {
+  const names = new Set(server.cachedTools.map((t) => t.name));
+  return names.has("models_list") && names.has("model_schema_get") && names.has("model_run");
+}
+
+function isCreativeDirectTool(tool: McpToolSpec): boolean {
+  const n = tool.name.toLowerCase();
+  if (
+    n.includes("tools_search") ||
+    n.includes("tools_list") ||
+    n.includes("tool_execute") ||
+    n.startsWith("diagnostics") ||
+    n.startsWith("feedback") ||
+    n === "usage" ||
+    n.startsWith("memory_") ||
+    n.startsWith("skill_") ||
+    n.startsWith("teams_") ||
+    n.startsWith("projects_") ||
+    n.startsWith("jobs_") ||
+    n.startsWith("job_") ||
+    n.endsWith("_list") ||
+    n.endsWith("_get") ||
+    n.endsWith("_delete") ||
+    n.startsWith("upload_") ||
+    n.startsWith("asset_") ||
+    n === "search" ||
+    n === "recommend" ||
+    n === "prompt_spark"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function inspectDirectToolSchema(tool: McpToolSpec): {
+  promptKey: string | null;
+  promptRequired: boolean;
+  imageKey: string | null;
+  maskKey: string | null;
+  defaults: Record<string, unknown>;
+} {
+  const schema = tool.inputSchema ?? {};
+  const propsObj =
+    schema && typeof schema.properties === "object" && schema.properties !== null
+      ? (schema.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const requiredSet = new Set(
+    Array.isArray(schema.required)
+      ? (schema.required as unknown[]).filter((x): x is string => typeof x === "string")
+      : []
+  );
+
+  let promptKey: string | null = null;
+  let imageKey: string | null = null;
+  let maskKey: string | null = null;
+  const defaults: Record<string, unknown> = {};
+
+  for (const [key, def] of Object.entries(propsObj)) {
+    const rawType = Array.isArray(def.type)
+      ? String(def.type.find((t) => t !== "null") ?? "string")
+      : String(def.type ?? "string");
+    const desc = typeof def.description === "string" ? def.description.toLowerCase() : "";
+    const k = key.toLowerCase();
+
+    if (rawType === "string") {
+      if (!maskKey && (k.includes("mask") || desc.includes("inpaint mask"))) {
+        maskKey = key;
+        continue;
+      }
+      if (
+        !imageKey &&
+        (k === "image" ||
+          k.includes("image_") ||
+          k.includes("_image") ||
+          k.includes("imageurl") ||
+          k.includes("photo") ||
+          k.includes("reference") ||
+          k.includes("init_") ||
+          desc.includes("input image"))
+      ) {
+        imageKey = key;
+        continue;
+      }
+      if (
+        !promptKey &&
+        (k === "prompt" ||
+          k.includes("prompt") ||
+          k.includes("instruction") ||
+          k.includes("caption") ||
+          k.includes("scene"))
+      ) {
+        promptKey = key;
+        continue;
+      }
+    }
+
+    if (def.default !== undefined) {
+      defaults[key] = def.default;
+    } else if (Array.isArray(def.enum) && def.enum.length > 0 && requiredSet.has(key)) {
+      defaults[key] = def.enum[0];
+    }
+  }
+
+  return {
+    promptKey,
+    promptRequired: promptKey ? requiredSet.has(promptKey) : false,
+    imageKey,
+    maskKey,
+    defaults,
+  };
+}
+
+function asObjArray(v: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+}
+
+function pickStr(o: Record<string, unknown>, ...keys: string[]): string {
+  for (const k of keys) {
+    const v = o[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+/** Loads cached or live Scenario workspace + public image models for instant inline picking. */
+export async function loadScenarioInlineCatalog(
+  server: McpServerConfig,
+  isTauri: boolean
+): Promise<CachedScenarioCatalog | null> {
+  const cached = scenarioCatalogCache.get(server.id);
+  if (cached) return cached;
+
+  if (!isTauri) {
+    const demo: CachedScenarioCatalog = {
+      teamId: "team_demo",
+      projectId: "proj_demo",
+      models: [
+        {
+          id: "model_google-gemini-3-1-flash",
+          name: "Nano Banana (Gemini Image)",
+          description: "Fast image generation & canvas editing",
+        },
+        {
+          id: "model_flux-pro-1-1",
+          name: "FLUX 1.1 Pro",
+          description: "Photorealistic studio generation",
+        },
+      ],
+    };
+    scenarioCatalogCache.set(server.id, demo);
+    return demo;
+  }
+
+  const teamsResp = await queryMcpTool({
+    serverId: server.id,
+    toolName: "teams_list",
+    arguments: { response_format: "json" },
+  });
+  const teamArr = asObjArray(
+    teamsResp.teams ??
+      (teamsResp.data && typeof teamsResp.data === "object"
+        ? (teamsResp.data as Record<string, unknown>).teams
+        : null) ??
+      teamsResp.items
+  );
+  const firstTeam = teamArr[0];
+  if (!firstTeam) return null;
+  const teamId = pickStr(firstTeam, "id", "team_id", "teamId");
+  if (!teamId) return null;
+
+  let projectId = "";
+  const nestedProjects = asObjArray(firstTeam.projects);
+  if (nestedProjects.length > 0) {
+    projectId = pickStr(nestedProjects[0], "id", "project_id", "projectId");
+  }
+  if (!projectId) {
+    const projResp = await queryMcpTool({
+      serverId: server.id,
+      toolName: "projects_list",
+      arguments: { team_id: teamId, response_format: "json", limit: 25 },
+    });
+    const projArr = asObjArray(
+      projResp.projects ??
+        (projResp.data && typeof projResp.data === "object"
+          ? (projResp.data as Record<string, unknown>).projects
+          : null) ??
+        projResp.items
+    );
+    if (projArr[0]) {
+      projectId = pickStr(projArr[0], "id", "project_id", "projectId");
+    }
+  }
+  if (!projectId) return null;
+
+  const modelsResp = await queryMcpTool({
+    serverId: server.id,
+    toolName: "models_list",
+    arguments: {
+      team_id: teamId,
+      project_id: projectId,
+      filters: { modality: "image", privacy: "public", status: "trained" },
+      limit: 30,
+      response_format: "json",
+    },
+  });
+  const modelArr = asObjArray(
+    modelsResp.models ??
+      (modelsResp.data && typeof modelsResp.data === "object"
+        ? (modelsResp.data as Record<string, unknown>).models
+        : null) ??
+      modelsResp.items
+  );
+
+  const models = modelArr
+    .map((m) => ({
+      id: pickStr(m, "id", "model_id", "modelId"),
+      name: pickStr(m, "name", "displayName", "title"),
+      description: pickStr(m, "shortDescription", "short_description", "description"),
+    }))
+    .filter((m) => m.id)
+    .map((m) => ({ ...m, name: m.name || m.id }));
+
+  const entry: CachedScenarioCatalog = { teamId, projectId, models };
+  scenarioCatalogCache.set(server.id, entry);
+  return entry;
+}
+
+async function resolveScenarioModelMapping(
+  serverId: string,
+  modelId: string,
+  teamId: string,
+  projectId: string
+): Promise<CachedModelMapping> {
+  const cacheKey = `${serverId}:${modelId}`;
+  const cached = scenarioModelSchemaCache.get(cacheKey);
+  if (cached) return cached;
+
+  const resp = await queryMcpTool({
+    serverId,
+    toolName: "model_schema_get",
+    arguments: {
+      model_id: modelId,
+      team_id: teamId,
+      project_id: projectId,
+      response_format: "json",
+    },
+  });
+
+  const rawParams =
+    resp.parameters ??
+    (resp.model && typeof resp.model === "object"
+      ? (resp.model as Record<string, unknown>).parameters
+      : null) ??
+    (resp.schema && typeof resp.schema === "object"
+      ? (resp.schema as Record<string, unknown>).properties
+      : null);
+
+  const entries: Array<{ name: string; def: Record<string, unknown> }> = [];
+  if (Array.isArray(rawParams)) {
+    for (const item of rawParams) {
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        const name = pickStr(rec, "name", "key", "id");
+        if (name) entries.push({ name, def: rec });
+      }
+    }
+  } else if (rawParams && typeof rawParams === "object") {
+    for (const [name, v] of Object.entries(rawParams as Record<string, unknown>)) {
+      if (v && typeof v === "object") {
+        entries.push({ name, def: v as Record<string, unknown> });
+      }
+    }
+  }
+
+  let promptKey: string | null = null;
+  let imageKey: string | null = null;
+  let imageIsArray = false;
+  let maskKey: string | null = null;
+  let maskIsArray = false;
+  const defaults: Record<string, unknown> = {};
+
+  for (const { name, def } of entries) {
+    const rawType = String(def.type ?? "string").toLowerCase();
+    const desc = pickStr(def, "description", "help").toLowerCase();
+    const k = name.toLowerCase();
+    const isArray = Boolean(def.array) || rawType.includes("array");
+
+    if (!maskKey && (k.includes("mask") || desc.includes("inpaint mask"))) {
+      maskKey = name;
+      maskIsArray = isArray;
+      continue;
+    }
+    if (
+      !imageKey &&
+      (rawType === "file" ||
+        rawType === "image" ||
+        rawType === "asset" ||
+        rawType.includes("file") ||
+        k === "image" ||
+        k.includes("image") ||
+        k.includes("reference"))
+    ) {
+      imageKey = name;
+      imageIsArray = isArray;
+      continue;
+    }
+    if (!promptKey && (k === "prompt" || k.includes("prompt") || k.includes("instruction"))) {
+      promptKey = name;
+      continue;
+    }
+    if (def.default !== undefined) {
+      defaults[name] = def.default;
+    }
+  }
+
+  const mapping: CachedModelMapping = {
+    promptKey: promptKey ?? "prompt",
+    imageKey,
+    imageIsArray,
+    maskKey,
+    maskIsArray,
+    defaults,
+  };
+  scenarioModelSchemaCache.set(cacheKey, mapping);
+  return mapping;
+}
+
+/** Collects all inline-runnable creative targets across connected MCP servers. */
+export function buildDirectInlineTargets(servers: McpServerConfig[]): InlineAiTarget[] {
+  const targets: InlineAiTarget[] = [];
+  for (const srv of servers) {
+    if (srv.cachedTools.length === 0) continue;
+    // Catalog servers (like Scenario) contribute model targets asynchronously via loadScenarioInlineCatalog
+    if (isCatalogModelServer(srv)) continue;
+
+    for (const tool of srv.cachedTools) {
+      if (!isCreativeDirectTool(tool)) continue;
+      const meta = inspectDirectToolSchema(tool);
+      const niceTitle = tool.title || tool.name.replace(/[_-]+/g, " ");
+      targets.push({
+        key: `direct:${srv.id}:${tool.name}`,
+        kind: "direct-tool",
+        serverId: srv.id,
+        serverName: srv.name,
+        label: `${srv.name} · ${niceTitle}`,
+        shortLabel: niceTitle,
+        description: tool.description,
+        tool,
+        promptOptional: !meta.promptRequired,
+        acceptsImage: Boolean(meta.imageKey),
+      });
+    }
+  }
+  return targets;
+}
+
+/** Dispatches an inline prompt + live canvas context to ANY selected MCP target (Scenario model or direct tool). */
+export async function executeInlineAiTarget(params: {
+  target: InlineAiTarget;
+  prompt: string;
+  scope: InlineAiScope;
+  documentId: string | null;
+  incarnation: number | null;
+  activeLayerId: string | null;
+  hasSelection: boolean;
+}): Promise<McpRunJob> {
+  const { target, prompt, scope, documentId, incarnation, activeLayerId, hasSelection } = params;
+  const trimmedPrompt = prompt.trim();
+
+  if (target.kind === "scenario-model") {
+    const modelId = target.modelId!;
+    const teamId = target.teamId!;
+    const projectId = target.projectId!;
+    const mapping = await resolveScenarioModelMapping(
+      target.serverId,
+      modelId,
+      teamId,
+      projectId
+    );
+
+    const modelParams: Record<string, unknown> = { ...mapping.defaults };
+    if (trimmedPrompt && mapping.promptKey) {
+      modelParams[mapping.promptKey] = trimmedPrompt;
+    }
+
+    const bindings: Record<string, McpCanvasBinding> = {};
+    if (scope !== "generate" && documentId && mapping.imageKey) {
+      const imgFmt = mapping.imageIsArray ? "scenario-asset-array" : "scenario-asset";
+      if (scope === "selection" && hasSelection) {
+        bindings[`parameters.${mapping.imageKey}`] = {
+          source: "selection-crop",
+          format: imgFmt,
+        };
+        if (mapping.maskKey) {
+          bindings[`parameters.${mapping.maskKey}`] = {
+            source: "selection-mask",
+            format: mapping.maskIsArray ? "scenario-asset-array" : "scenario-asset",
+          };
+        }
+      } else if (scope === "layer" && activeLayerId) {
+        bindings[`parameters.${mapping.imageKey}`] = {
+          source: "active-layer",
+          format: imgFmt,
+        };
+      } else {
+        bindings[`parameters.${mapping.imageKey}`] = {
+          source: "full-canvas",
+          format: imgFmt,
+        };
+      }
+    }
+
+    return runMcpTool({
+      serverId: target.serverId,
+      toolName: "model_run",
+      arguments: {
+        model_id: modelId,
+        team_id: teamId,
+        project_id: projectId,
+        wait: true,
+        response_format: "json",
+        parameters: modelParams,
+      },
+      bindings,
+      document: documentId,
+      incarnation,
+      activeLayerId,
+    });
+  }
+
+  // Direct MCP tool (Magnific, Hedra, Higgsfield, fal.ai, Replicate, custom)
+  const tool = target.tool!;
+  const meta = inspectDirectToolSchema(tool);
+  const args: Record<string, unknown> = { ...meta.defaults };
+  if (trimmedPrompt && meta.promptKey) {
+    args[meta.promptKey] = trimmedPrompt;
+  }
+
+  const bindings: Record<string, McpCanvasBinding> = {};
+  if (scope !== "generate" && documentId && meta.imageKey) {
+    if (scope === "selection" && hasSelection) {
+      bindings[meta.imageKey] = { source: "selection-crop", format: "data-uri" };
+      if (meta.maskKey) {
+        bindings[meta.maskKey] = { source: "selection-mask", format: "data-uri" };
+      }
+    } else if (scope === "layer" && activeLayerId) {
+      bindings[meta.imageKey] = { source: "active-layer", format: "data-uri" };
+    } else {
+      bindings[meta.imageKey] = { source: "full-canvas", format: "data-uri" };
+    }
+  }
+
+  return runMcpTool({
+    serverId: target.serverId,
+    toolName: tool.name,
+    arguments: args,
+    bindings,
+    document: documentId,
+    incarnation,
+    activeLayerId,
+  });
+}

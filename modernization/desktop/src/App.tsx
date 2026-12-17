@@ -144,6 +144,8 @@ import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { McpStudioDialog } from "./components/McpStudioDialog";
+import { InlineAiBar } from "./components/InlineAiBar";
+import { InlineAiScope } from "./utils/inlineMcp";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
 import { StudioSlider } from "./components/StudioSlider";
@@ -420,6 +422,8 @@ export const App: React.FC = () => {
     serverId: string;
     toolName?: string;
   } | null>(null);
+  const [inlineAiOpen, setInlineAiOpen] = useState(false);
+  const [inlineAiScope, setInlineAiScope] = useState<InlineAiScope | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -3235,8 +3239,12 @@ export const App: React.FC = () => {
   );
 
   const handleInsertMcpAssetAsLayer = useCallback(
-    async (job: McpRunJob, asset: McpOutputAsset, masked: boolean) => {
-      if (!doc) return;
+    async (
+      job: McpRunJob,
+      asset: McpOutputAsset,
+      masked: boolean
+    ): Promise<string | null> => {
+      if (!doc) return null;
       setBusyCmd(true);
       try {
         if (masked && job.capturedRegion?.maskPath) {
@@ -3269,10 +3277,11 @@ export const App: React.FC = () => {
               component: "layer",
             });
             announce(`Inserted ${job.toolName} result as masked layer`);
+            return env.data.layerId;
           } else {
             handleProtocolFailure("assist.insertCandidate", env);
+            return null;
           }
-          return;
         }
 
         const env = await docCommand<{
@@ -3292,8 +3301,10 @@ export const App: React.FC = () => {
             component: "layer",
           });
           announce(`Inserted ${job.toolName} output as new layer`);
+          return env.data.layerId;
         } else {
           handleProtocolFailure("layer.placeLinked", env);
+          return null;
         }
       } finally {
         setBusyCmd(false);
@@ -5299,6 +5310,30 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: "ai.inline",
+        label: "Generate or Edit Inline on Canvas…",
+        category: "AI · MCP",
+        shortcut: "⇧⌘G",
+        synonyms: [
+          "generative fill",
+          "inline ai",
+          "generate",
+          "inpaint",
+          "edit canvas",
+          "prompt",
+          "scenario",
+          "magnific",
+          "hedra",
+          "higgsfield",
+        ],
+        enabled: !!doc,
+        disabledReason: "Open or create a canvas first",
+        run: () => {
+          setInlineAiScope(doc?.selection && !doc.selection.empty ? "selection" : "canvas");
+          setInlineAiOpen(true);
+        },
+      },
+      {
         id: "mcp.studio",
         label: "Open AI & MCP Studio (Hedra, Magnific, Higgsfield, Any MCP)…",
         category: "AI · MCP",
@@ -5620,7 +5655,16 @@ export const App: React.FC = () => {
       }
       if (mod && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        void handleGroupSelected();
+        if (e.shiftKey) {
+          if (doc) {
+            setInlineAiScope(
+              doc.selection && !doc.selection.empty ? "selection" : "canvas"
+            );
+            setInlineAiOpen((v) => !v);
+          }
+        } else {
+          void handleGroupSelected();
+        }
         return;
       }
 
@@ -6789,7 +6833,13 @@ export const App: React.FC = () => {
 
             {/* Floating Bottom-Center Active Tool HUD Pill */}
             {doc && panelVisibility.toolHud && (
-              <div className="bottom-tool-hud" role="region" aria-label="Active tool options">
+              <div
+                className={`bottom-tool-hud ${inlineAiOpen ? "has-inline-ai" : ""} ${
+                  !focusMode && panelVisibility.inspector ? "with-inspector" : ""
+                }`}
+                role="region"
+                aria-label="Active tool options"
+              >
                 {(tool === "brush" ||
                   tool === "eraser" ||
                   tool === "pencil" ||
@@ -7271,6 +7321,19 @@ export const App: React.FC = () => {
                   <div className="glass-island context-pill is-selection-pill">
                     <button
                       type="button"
+                      className="studio-pill-btn ai-mcp-trigger"
+                      disabled={busyCmd}
+                      onClick={() => {
+                        setInlineAiScope("selection");
+                        setInlineAiOpen(true);
+                      }}
+                      title="Generative Fill or Edit inside this selection using your connected MCP (⇧⌘G)"
+                    >
+                      <Sparkle size={13} weight="fill" aria-hidden="true" />
+                      <span>Generative Fill</span>
+                    </button>
+                    <button
+                      type="button"
                       className="studio-pill-btn is-accent"
                       disabled={!activeLayer || activeLayer.hasMask || busyCmd}
                       onClick={() => void handleMaskBackground()}
@@ -7327,6 +7390,26 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 )}
+
+                {/* Inline On-Canvas AI Generative Prompt Bar (Photoshop Generative Fill × Universal MCP) */}
+                <InlineAiBar
+                  open={inlineAiOpen}
+                  doc={doc}
+                  activeLayer={activeLayer}
+                  servers={mcpServers}
+                  initialScope={inlineAiScope}
+                  onToggleOpen={(next) => {
+                    if (!next) setInlineAiScope(null);
+                    setInlineAiOpen(next);
+                  }}
+                  onOpenFullStudio={(srvId) => {
+                    setMcpInitialTarget(srvId ? { serverId: srvId } : null);
+                    setMcpOpen(true);
+                  }}
+                  onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
+                  onDiscardLayer={handleDeleteLayer}
+                  onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
+                />
               </div>
             )}
 
@@ -8077,6 +8160,10 @@ export const App: React.FC = () => {
           onDeselect={() => void handleSelectAction("select.clear")}
           onFitView={() => controllerRef.current?.fitToViewport()}
           onActualSize={() => controllerRef.current?.setActualPixels()}
+          onOpenInlineAi={(sc) => {
+            setInlineAiScope(sc);
+            setInlineAiOpen(true);
+          }}
         />
       )}
 

@@ -48,6 +48,7 @@ interface CanvasContextMenuProps {
   onDeselect: () => void;
   onFitView: () => void;
   onActualSize: () => void;
+  onOpenInlineAi: (scope: "selection" | "canvas" | "layer" | "generate") => void;
 }
 
 export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
@@ -73,6 +74,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   onDeselect,
   onFitView,
   onActualSize,
+  onOpenInlineAi,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -143,6 +145,16 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           <button
             type="button"
             role="menuitem"
+            className="ctx-item is-accent"
+            onClick={() => run(() => onOpenInlineAi("selection"))}
+          >
+            <Sparkle size={14} weight="fill" aria-hidden="true" />
+            <span>Generative Fill / Edit Selection…</span>
+            <kbd>⇧⌘G</kbd>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
             className="ctx-item"
             onClick={() => run(onLiftSelectionToLayer)}
           >
@@ -185,6 +197,25 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
       {activeLayer && (
         <>
           <div className="ctx-label">Layer · {activeLayer.name}</div>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item is-accent"
+            onClick={() => run(() => onOpenInlineAi("layer"))}
+          >
+            <Sparkle size={14} weight="duotone" aria-hidden="true" />
+            <span>AI Edit Layer…</span>
+            <kbd>⇧⌘G</kbd>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => run(() => onOpenInlineAi("generate"))}
+          >
+            <Sparkle size={14} aria-hidden="true" />
+            <span>AI Generate New Layer…</span>
+          </button>
           <button
             type="button"
             role="menuitem"
