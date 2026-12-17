@@ -99,10 +99,10 @@
       note: 'Signed with Developer ID, <strong>Apple-notarized &amp; stapled</strong> <code>NeuralChroma.app</code> drag-to-Applications <code>.dmg</code> (standalone — zero Homebrew required) with native Apple Vision &amp; Metal acceleration.',
       label: 'macOS · Signed & Notarized DMG / Homebrew',
       primaryText: 'Download macOS .dmg',
-      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma-1.1.0-macos-arm64.dmg',
-      secondaryText: 'All v1.1.0 Binaries',
-      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.1.0',
-      code: `# Download NeuralChroma-1.1.0-macos-arm64.dmg or install via Homebrew Cask
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma-1.2.0-macos-arm64.dmg',
+      secondaryText: 'All v1.2.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.2.0',
+      code: `# Download NeuralChroma-1.2.0-macos-arm64.dmg or install via Homebrew Cask
 git clone https://github.com/TheMarco/NeuralChroma.git
 brew install --cask NeuralChroma/modernization/packaging/homebrew/neuralchroma.rb`,
     },
@@ -110,31 +110,31 @@ brew install --cask NeuralChroma/modernization/packaging/homebrew/neuralchroma.r
       note: 'Standalone x86_64 <code>.AppImage</code> and Debian/Ubuntu <code>.deb</code> bundles with zero-GTK worker, portable GEGL/Babl plugins, and pure-Rust local AI fallbacks.',
       label: 'Shell · Linux AppImage / DEB',
       primaryText: 'Download Linux .AppImage',
-      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_amd64.AppImage',
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma_1.2.0_amd64.AppImage',
       secondaryText: 'Download .deb Package',
-      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_amd64.deb',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma_1.2.0_amd64.deb',
       code: `# Run portable AppImage or install .deb on Ubuntu / Debian
-chmod +x NeuralChroma_1.1.0_amd64.AppImage && ./NeuralChroma_1.1.0_amd64.AppImage
-# Or: sudo apt install ./NeuralChroma_1.1.0_amd64.deb`,
+chmod +x NeuralChroma_1.2.0_amd64.AppImage && ./NeuralChroma_1.2.0_amd64.AppImage
+# Or: sudo apt install ./NeuralChroma_1.2.0_amd64.deb`,
     },
     windows: {
       note: 'Standalone Windows x64 NSIS (<code>.exe</code>) and MSI (<code>.msi</code>) installers bundling zero-GTK <code>gimp-next-worker.exe</code>, GEGL/Babl plugins, WebGL2 HDR, CMYK export, and two-way MCP.',
       label: 'Windows · NSIS .exe / MSI Installer',
       primaryText: 'Download Windows .exe',
-      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64-setup.exe',
+      primaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma_1.2.0_x64-setup.exe',
       secondaryText: 'Download .msi Installer',
-      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64_en-US.msi',
-      code: `# Download & run NeuralChroma_1.1.0_x64-setup.exe (or NeuralChroma_1.1.0_x64_en-US.msi)
-curl -LO https://github.com/TheMarco/NeuralChroma/releases/download/v1.1.0/NeuralChroma_1.1.0_x64-setup.exe
-.\\NeuralChroma_1.1.0_x64-setup.exe`,
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma_1.2.0_x64_en-US.msi',
+      code: `# Download & run NeuralChroma_1.2.0_x64-setup.exe (or NeuralChroma_1.2.0_x64_en-US.msi)
+curl -LO https://github.com/TheMarco/NeuralChroma/releases/download/v1.2.0/NeuralChroma_1.2.0_x64-setup.exe
+.\\NeuralChroma_1.2.0_x64-setup.exe`,
     },
     source: {
       note: 'Upstream GNU GIMP 3.2.8 C/H files stay untouched. Build the zero-GTK C worker, run 51 Rust + 12 Meson tests, and bundle the desktop app locally.',
       label: 'Shell · Build & Package from Source',
       primaryText: 'Browse Source on GitHub',
       primaryHref: 'https://github.com/TheMarco/NeuralChroma',
-      secondaryText: 'All v1.1.0 Binaries',
-      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.1.0',
+      secondaryText: 'All v1.2.0 Binaries',
+      secondaryHref: 'https://github.com/TheMarco/NeuralChroma/releases/tag/v1.2.0',
       code: `git clone https://github.com/TheMarco/NeuralChroma.git && cd NeuralChroma
 ninja -C _build-ref modernization/adapter/gimp-next-worker
 (cd modernization/desktop/src-tauri && cargo test)
