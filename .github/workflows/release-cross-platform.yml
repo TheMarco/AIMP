@@ -56,7 +56,7 @@ jobs:
             -Dcpp_args="-I/opt/homebrew/opt/gettext/include -I/opt/homebrew/include" \
             -Dc_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib" \
             -Dcpp_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib"
-          ninja -C _build-ref modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness app/gimp-console-3.2
+          ninja -C _build-ref modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness app/gimp-console-3.2 plug-ins/common/file-png libgimp/Gimp-3.0.typelib libgimp/GimpUi-3.0.typelib
 
       - name: Run Frontend, Rust & Meson verification tests
         run: |

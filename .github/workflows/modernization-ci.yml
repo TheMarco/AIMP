@@ -89,8 +89,8 @@ jobs:
             -Dc_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib" \
             -Dcpp_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib"
 
-      - name: Build zero-GTK worker, harness, and console reference oracle
-        run: ninja -C _build-ci modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness app/gimp-console-3.2
+      - name: Build zero-GTK worker, harness, and stock GIMP roundtrip oracle
+        run: ninja -C _build-ci modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness app/gimp-console-3.2 plug-ins/common/file-png libgimp/Gimp-3.0.typelib libgimp/GimpUi-3.0.typelib
 
       - name: Verify zero GTK/GDK3 linkage in worker
         run: |
