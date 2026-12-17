@@ -165,6 +165,8 @@ import {
 } from "./components/LutAndRangePopover";
 import { SelectAndMaskDialog } from "./components/SelectAndMaskDialog";
 import { ColorWheelsAndPresetsDialog } from "./components/ColorWheelsAndPresetsDialog";
+import { LiquifyStudioDialog } from "./components/LiquifyStudioDialog";
+import { MeshWarpDialog } from "./components/MeshWarpDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -481,6 +483,10 @@ export const App: React.FC = () => {
   const [adjMenuOpen, setAdjMenuOpen] = useState(false);
   const [selectMaskOpen, setSelectMaskOpen] = useState(false);
   const [colorStudioOpen, setColorStudioOpen] = useState<false | "presets" | "wheels" | "enhance">(false);
+  const [liquifyOpen, setLiquifyOpen] = useState(false);
+  const [meshWarpOpen, setMeshWarpOpen] = useState(false);
+  const [viewRotationDeg, setViewRotationDeg] = useState(0);
+  const [viewMirroredX, setViewMirroredX] = useState(false);
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -4941,6 +4947,34 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
+  // Pillar 3: Commit full-resolution WebGL2 Liquify or Mesh/Perspective Warp pixels cleanly back to layer
+  const handleCommitWebglLayerPixels = useCallback(
+    async (rgba: Uint8Array, width: number, height: number, label: string, asNewLayerName?: string) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const env = await layerCommitRgbaBytes({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          width,
+          height,
+          rgba,
+          asNewLayerName,
+        });
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        }
+        announce(`Committed ${label} to layer`);
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
     const isTauri =
@@ -7014,6 +7048,61 @@ export const App: React.FC = () => {
         run: () => setColorStudioOpen("presets"),
       },
       {
+        id: "fx.liquify",
+        label: "WebGL2 Liquify Persona (Push, Bloat, Pucker, Twirl, Freeze)…",
+        category: "Effects",
+        synonyms: ["liquify", "push", "bloat", "pucker", "twirl", "portrait", "sculpt", "warp"],
+        shortcut: "⇧⌘X",
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setLiquifyOpen(true),
+      },
+      {
+        id: "fx.meshWarp",
+        label: "Perspective Pin & 4×4 Bézier Mesh Warp…",
+        category: "Transform",
+        synonyms: ["warp", "perspective", "mesh warp", "mockup", "distort", "arch", "wave"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setMeshWarpOpen(true),
+      },
+      {
+        id: "view.rotateCW",
+        label: "Rotate Canvas View +15° (View-Only)",
+        category: "View",
+        synonyms: ["rotate canvas", "rotate view", "angle", "krita", "procreate"],
+        shortcut: "⌥]",
+        enabled: !!doc,
+        run: () => setViewRotationDeg((d) => d + 15),
+      },
+      {
+        id: "view.rotateCCW",
+        label: "Rotate Canvas View -15° (View-Only)",
+        category: "View",
+        synonyms: ["rotate canvas", "rotate view", "angle"],
+        shortcut: "⌥[",
+        enabled: !!doc,
+        run: () => setViewRotationDeg((d) => d - 15),
+      },
+      {
+        id: "view.resetRotation",
+        label: "Reset Canvas View Rotation & Mirror (0°)",
+        category: "View",
+        synonyms: ["reset view", "reset rotation", "upright"],
+        shortcut: "⌥0",
+        enabled: !!doc,
+        run: () => {
+          setViewRotationDeg(0);
+          setViewMirroredX(false);
+        },
+      },
+      {
+        id: "view.mirror",
+        label: viewMirroredX ? "Disable Mirror View" : "Mirror Canvas View Horizontally (View-Only)",
+        category: "View",
+        synonyms: ["mirror", "flip view", "check proportions", "krita"],
+        enabled: !!doc,
+        run: () => setViewMirroredX((m) => !m),
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -7763,6 +7852,22 @@ export const App: React.FC = () => {
         if (doc) void handleMergeSelected();
         return;
       }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind !== "group") setLiquifyOpen(true);
+        return;
+      }
+      if (!mod && e.altKey && (e.code === "BracketLeft" || e.code === "BracketRight" || e.code === "Digit0")) {
+        e.preventDefault();
+        const step = e.shiftKey ? 5 : 15;
+        if (e.code === "BracketLeft") setViewRotationDeg((d) => d - step);
+        else if (e.code === "BracketRight") setViewRotationDeg((d) => d + step);
+        else {
+          setViewRotationDeg(0);
+          setViewMirroredX(false);
+        }
+        return;
+      }
       if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
         e.preventDefault();
         if (activeLayer && activeLayer.kind !== "group") setSelectMaskOpen(true);
@@ -8079,6 +8184,11 @@ export const App: React.FC = () => {
     controllerRef.current?.setShowClippingOverlay(clippingOverlay);
   }, [clippingOverlay]);
 
+  // Keep GPU Viewport Rotation & Mirror View synchronized
+  useEffect(() => {
+    controllerRef.current?.setViewTransform(viewRotationDeg, viewMirroredX);
+  }, [viewRotationDeg, viewMirroredX]);
+
   useEffect(() => {
     if (!blurPreview) {
       controllerRef.current?.setDirectHandle(null);
@@ -8232,6 +8342,14 @@ export const App: React.FC = () => {
         });
       } else if (id === "view.clipping") setClippingOverlay((v) => !v);
       else if (id === "view.splitCompare") handleToggleSplitCompare();
+      else if (id === "view.rotateCW") setViewRotationDeg((d) => d + 15);
+      else if (id === "view.rotateCCW") setViewRotationDeg((d) => d - 15);
+      else if (id === "view.resetRotation") {
+        setViewRotationDeg(0);
+        setViewMirroredX(false);
+      } else if (id === "view.mirror") setViewMirroredX((m) => !m);
+      else if (id === "effect.liquify" && activeLayer) setLiquifyOpen(true);
+      else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
       else if (id === "layer.clippingMask" && activeLayer) void handleToggleClipping(activeLayer.id, !activeLayer.clipped);
       else if (id === "layer.styles" && activeLayer) setLayerStylesTargetId(activeLayer.id);
       else if (id === "layer.adjCurves") void handleAddAdjustmentLayer("curves", false);
@@ -10153,6 +10271,27 @@ export const App: React.FC = () => {
                 >
                   Fit
                 </button>
+                <button
+                  type="button"
+                  className={`zoom-hud-fit ${viewMirroredX ? "is-active-chip" : ""}`}
+                  title="Mirror Canvas View Horizontally (View-Only)"
+                  onClick={() => setViewMirroredX((m) => !m)}
+                >
+                  ⇄
+                </button>
+                {(viewRotationDeg !== 0 || viewMirroredX) && (
+                  <button
+                    type="button"
+                    className="zoom-hud-fit is-active-chip tabular"
+                    title="Reset Canvas View Rotation & Mirror (⌥0)"
+                    onClick={() => {
+                      setViewRotationDeg(0);
+                      setViewMirroredX(false);
+                    }}
+                  >
+                    {viewRotationDeg !== 0 ? `${Math.round(viewRotationDeg)}°` : "Mirrored"}
+                  </button>
+                )}
                 <span className="zoom-hud-sep" aria-hidden="true" />
                 <span className="zoom-hud-meta tabular" title={lastCheckpointNote ?? undefined}>
                   {doc.width}×{doc.height} · {doc.precision.startsWith("u16") ? "16-bit" : doc.precision.startsWith("float") ? "32f" : "8-bit"}
@@ -11194,6 +11333,30 @@ export const App: React.FC = () => {
           onSuperResolution={(scale, denoise) => handleLocalVision("super-res", { scale, denoise })}
           onMatchColor={handleLocalMatchColor}
           onApplyColorWheels={handleCommitColorWheels}
+        />
+      )}
+
+      {doc && (
+        <LiquifyStudioDialog
+          open={liquifyOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setLiquifyOpen(false)}
+          onCommit={(rgba, w, h) => handleCommitWebglLayerPixels(rgba, w, h, "Liquify")}
+        />
+      )}
+
+      {doc && (
+        <MeshWarpDialog
+          open={meshWarpOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setMeshWarpOpen(false)}
+          onCommit={(rgba, w, h) => handleCommitWebglLayerPixels(rgba, w, h, "Perspective / Mesh Warp")}
         />
       )}
 

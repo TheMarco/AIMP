@@ -1,0 +1,494 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowCounterClockwise,
+  ArrowsIn,
+  ArrowsOut,
+  Fingerprint,
+  Snowflake,
+  Spiral,
+  Sun,
+  X,
+} from "@phosphor-icons/react";
+import { LayerNode, layerExportPngBytes } from "../protocol";
+
+type LiquifyTool = "push" | "bloat" | "pucker" | "twirl-cw" | "twirl-ccw" | "reconstruct" | "freeze" | "thaw";
+
+interface LiquifyStudioDialogProps {
+  open: boolean;
+  documentId: string | null;
+  incarnation: number;
+  layer: LayerNode | null;
+  busy: boolean;
+  onClose: () => void;
+  onCommit: (rgba: Uint8Array, width: number, height: number) => Promise<void>;
+}
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  v_uv.y = 1.0 - v_uv.y;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_img;
+uniform sampler2D u_disp; // RG = (dx, dy) normalized displacement, B = freeze mask [0..1]
+uniform int u_showMask;
+uniform int u_showMesh;
+out vec4 outColor;
+void main() {
+  vec4 d = texture(u_disp, v_uv);
+  vec2 uv = clamp(v_uv + d.rg, 0.0, 1.0);
+  vec4 c = texture(u_img, uv);
+  if (u_showMesh == 1) {
+    vec2 g = abs(fract(uv * 24.0) - 0.5);
+    float line = step(0.46, max(g.x, g.y));
+    c.rgb = mix(c.rgb, vec3(0.35, 0.78, 1.0), line * 0.35);
+  }
+  if (u_showMask == 1 && d.b > 0.02) {
+    c.rgb = mix(c.rgb, vec3(0.95, 0.22, 0.32), d.b * 0.52);
+  }
+  outColor = c;
+}`;
+
+const GRID_W = 192;
+const GRID_H = 192;
+
+export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
+  open,
+  documentId,
+  incarnation,
+  layer,
+  busy,
+  onClose,
+  onCommit,
+}) => {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const glRef = useRef<{
+    gl: WebGL2RenderingContext;
+    prog: WebGLProgram;
+    imgTex: WebGLTexture;
+    dispTex: WebGLTexture;
+    vao: WebGLVertexArrayObject;
+  } | null>(null);
+  // Float32 RGBA displacement field: [dx, dy, freeze, 1]
+  const fieldRef = useRef<Float32Array>(new Float32Array(GRID_W * GRID_H * 4));
+  const dragRef = useRef<{ active: boolean; lastU: number; lastV: number }>({
+    active: false,
+    lastU: 0,
+    lastV: 0,
+  });
+
+  const [tool, setTool] = useState<LiquifyTool>("push");
+  const [brushRadius, setBrushRadius] = useState(0.11); // normalized 0.02..0.35
+  const [strength, setStrength] = useState(0.55);
+  const [showMesh, setShowMesh] = useState(false);
+  const [showFreeze, setShowFreeze] = useState(true);
+  const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [cursorUv, setCursorUv] = useState<{ u: number; v: number } | null>(null);
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (open) {
+      fieldRef.current.fill(0);
+      if (!el.open) el.showModal();
+    } else if (el.open) {
+      el.close();
+    }
+  }, [open]);
+
+  const drawFrame = () => {
+    const ctx = glRef.current;
+    const cv = canvasRef.current;
+    if (!ctx || !cv) return;
+    const { gl, prog, imgTex, dispTex, vao } = ctx;
+    gl.viewport(0, 0, cv.width, cv.height);
+    gl.clearColor(0.08, 0.09, 0.12, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(prog);
+    gl.bindVertexArray(vao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, imgTex);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, dispTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GRID_W, GRID_H, gl.RGBA, gl.FLOAT, fieldRef.current);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+
+    gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), showFreeze ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), showMesh ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+  };
+
+  useEffect(() => {
+    drawFrame();
+  }, [showMesh, showFreeze]);
+
+  useEffect(() => {
+    if (!open || !documentId || !layer) return;
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
+    let alive = true;
+    let url: string | null = null;
+    void layerExportPngBytes(documentId, incarnation, layer.id).then(({ png, width, height }) => {
+      if (!alive) return;
+      setDims({ w: width, h: height });
+      const copy = new Uint8Array(png.byteLength);
+      copy.set(png);
+      url = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
+      const img = new Image();
+      img.onload = () => {
+        if (!alive) return;
+        imgRef.current = img;
+        const cv = canvasRef.current;
+        if (!cv) return;
+        const maxW = 740;
+        const maxH = 480;
+        const s = Math.min(maxW / Math.max(1, img.width), maxH / Math.max(1, img.height), 1);
+        cv.width = Math.max(120, Math.round(img.width * s));
+        cv.height = Math.max(120, Math.round(img.height * s));
+        const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+        if (!gl) return;
+        gl.getExtension("EXT_color_buffer_float");
+        gl.getExtension("OES_texture_float_linear");
+
+        const mkShader = (type: number, src: string) => {
+          const sh = gl.createShader(type)!;
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          return sh;
+        };
+        const prog = gl.createProgram()!;
+        gl.attachShader(prog, mkShader(gl.VERTEX_SHADER, VERT_SRC));
+        gl.attachShader(prog, mkShader(gl.FRAGMENT_SHADER, FRAG_SRC));
+        gl.linkProgram(prog);
+
+        const vao = gl.createVertexArray()!;
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer()!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+
+        const imgTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, imgTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+        const dispTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, dispTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+
+        glRef.current = { gl, prog, imgTex, dispTex, vao };
+        drawFrame();
+      };
+      img.src = url;
+    });
+    return () => {
+      alive = false;
+      if (url) URL.revokeObjectURL(url);
+      glRef.current = null;
+    };
+  }, [open, documentId, incarnation, layer?.id]);
+
+  const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
+    const f = fieldRef.current;
+    const r = brushRadius;
+    const r2 = r * r;
+    const x0 = Math.max(0, Math.floor((u - r) * GRID_W));
+    const x1 = Math.min(GRID_W - 1, Math.ceil((u + r) * GRID_W));
+    const y0 = Math.max(0, Math.floor((v - r) * GRID_H));
+    const y1 = Math.min(GRID_H - 1, Math.ceil((v + r) * GRID_H));
+    const pwr = strength;
+
+    for (let gy = y0; gy <= y1; gy++) {
+      const py = (gy + 0.5) / GRID_H;
+      const ry = py - v;
+      for (let gx = x0; gx <= x1; gx++) {
+        const px = (gx + 0.5) / GRID_W;
+        const rx = px - u;
+        const d2 = rx * rx + ry * ry;
+        if (d2 >= r2) continue;
+        const t = 1 - Math.sqrt(d2) / r;
+        const falloff = t * t * (3 - 2 * t);
+        const idx = (gy * GRID_W + gx) * 4;
+
+        if (tool === "freeze") {
+          f[idx + 2] = Math.min(1, f[idx + 2] + falloff * pwr * 0.45);
+          continue;
+        }
+        if (tool === "thaw") {
+          f[idx + 2] = Math.max(0, f[idx + 2] - falloff * pwr * 0.55);
+          continue;
+        }
+        const thawW = 1 - f[idx + 2];
+        if (thawW <= 0.01) continue;
+        const w = falloff * pwr * thawW;
+
+        if (tool === "push") {
+          // Inverse mapping: pulling pixels in direction (du, dv) samples from (-du, -dv)
+          f[idx] = Math.max(-0.45, Math.min(0.45, f[idx] - du * w * 0.9));
+          f[idx + 1] = Math.max(-0.45, Math.min(0.45, f[idx + 1] - dv * w * 0.9));
+        } else if (tool === "bloat") {
+          f[idx] = Math.max(-0.45, Math.min(0.45, f[idx] - rx * w * 0.14));
+          f[idx + 1] = Math.max(-0.45, Math.min(0.45, f[idx + 1] - ry * w * 0.14));
+        } else if (tool === "pucker") {
+          f[idx] = Math.max(-0.45, Math.min(0.45, f[idx] + rx * w * 0.14));
+          f[idx + 1] = Math.max(-0.45, Math.min(0.45, f[idx + 1] + ry * w * 0.14));
+        } else if (tool === "twirl-cw" || tool === "twirl-ccw") {
+          const ang = (tool === "twirl-cw" ? -1 : 1) * w * 0.16;
+          const ca = Math.cos(ang) - 1;
+          const sa = Math.sin(ang);
+          f[idx] = Math.max(-0.45, Math.min(0.45, f[idx] + (rx * ca - ry * sa)));
+          f[idx + 1] = Math.max(-0.45, Math.min(0.45, f[idx + 1] + (rx * sa + ry * ca)));
+        } else if (tool === "reconstruct") {
+          f[idx] *= 1 - w * 0.35;
+          f[idx + 1] *= 1 - w * 0.35;
+        }
+      }
+    }
+    drawFrame();
+  };
+
+  const handleCommit = async () => {
+    const img = imgRef.current;
+    if (!img || dims.w < 1 || dims.h < 1) return;
+    // Render full-resolution baked RGBA offscreen via WebGL2!
+    const off = document.createElement("canvas");
+    off.width = dims.w;
+    off.height = dims.h;
+    const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+    if (!gl) return;
+    gl.getExtension("OES_texture_float_linear");
+    const mk = (type: number, src: string) => {
+      const sh = gl.createShader(type)!;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const prog = gl.createProgram()!;
+    gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT_SRC));
+    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG_SRC));
+    gl.linkProgram(prog);
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    const buf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const imgTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, imgTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+    const dispTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, dispTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+
+    gl.viewport(0, 0, dims.w, dims.h);
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, imgTex);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, dispTex);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // WebGL readPixels is bottom-to-top; flip rows cleanly into top-to-bottom RGBA8
+    const flipped = new Uint8Array(dims.w * dims.h * 4);
+    gl.readPixels(0, 0, dims.w, dims.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    const out = new Uint8Array(dims.w * dims.h * 4);
+    const stride = dims.w * 4;
+    for (let y = 0; y < dims.h; y++) {
+      out.set(flipped.subarray((dims.h - 1 - y) * stride, (dims.h - y) * stride), y * stride);
+    }
+    await onCommit(out, dims.w, dims.h);
+    onClose();
+  };
+
+  if (!open || !layer) return null;
+
+  const toUv = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      u: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      v: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  };
+
+  const TOOLS: Array<{ id: LiquifyTool; label: string; icon: React.ReactNode }> = [
+    { id: "push", label: "Push", icon: <Fingerprint size={14} aria-hidden="true" /> },
+    { id: "bloat", label: "Bloat", icon: <ArrowsOut size={14} aria-hidden="true" /> },
+    { id: "pucker", label: "Pucker", icon: <ArrowsIn size={14} aria-hidden="true" /> },
+    { id: "twirl-cw", label: "Twirl CW", icon: <Spiral size={14} aria-hidden="true" /> },
+    { id: "twirl-ccw", label: "Twirl CCW", icon: <Spiral size={14} style={{ transform: "scaleX(-1)" }} aria-hidden="true" /> },
+    { id: "reconstruct", label: "Restore", icon: <ArrowCounterClockwise size={14} aria-hidden="true" /> },
+    { id: "freeze", label: "Freeze", icon: <Snowflake size={14} aria-hidden="true" /> },
+    { id: "thaw", label: "Thaw", icon: <Sun size={14} aria-hidden="true" /> },
+  ];
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="native-dialog"
+      style={{ width: 960, maxWidth: "calc(100vw - 32px)" }}
+      aria-labelledby="liquify-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="dialog-header">
+        <h2 id="liquify-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Spiral size={17} weight="duotone" aria-hidden="true" />
+          WebGL2 Liquify Persona (⇧⌘X) — {layer.name}
+        </h2>
+        <button type="button" className="icon-btn" aria-label="Close Liquify workspace" onClick={onClose}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="dialog-body" style={{ display: "grid", gridTemplateColumns: "1fr 210px", gap: 16 }}>
+        <div
+          style={{
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#0B0D12",
+            borderRadius: 12,
+            border: "1px solid var(--border-subtle)",
+            minHeight: 440,
+            overflow: "hidden",
+          }}
+        >
+          <canvas
+            ref={canvasRef}
+            style={{ maxWidth: "100%", maxHeight: 480, cursor: "crosshair", touchAction: "none" }}
+            onPointerDown={(e) => {
+              const uv = toUv(e);
+              dragRef.current = { active: true, lastU: uv.u, lastV: uv.v };
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setCursorUv(uv);
+              if (tool !== "push") applyBrushAt(uv.u, uv.v, 0, 0);
+            }}
+            onPointerMove={(e) => {
+              const uv = toUv(e);
+              setCursorUv(uv);
+              if (!dragRef.current.active) return;
+              const du = uv.u - dragRef.current.lastU;
+              const dv = uv.v - dragRef.current.lastV;
+              dragRef.current.lastU = uv.u;
+              dragRef.current.lastV = uv.v;
+              applyBrushAt(uv.u, uv.v, du, dv);
+            }}
+            onPointerUp={() => {
+              dragRef.current.active = false;
+            }}
+            onPointerLeave={() => {
+              setCursorUv(null);
+              dragRef.current.active = false;
+            }}
+          />
+          {cursorUv && canvasRef.current && (
+            <div
+              style={{
+                position: "absolute",
+                pointerEvents: "none",
+                border: `1.5px solid ${tool === "freeze" ? "#F43F5E" : "#38BDF8"}`,
+                borderRadius: "999px",
+                width: brushRadius * 2 * canvasRef.current.getBoundingClientRect().width,
+                height: brushRadius * 2 * canvasRef.current.getBoundingClientRect().width,
+                left: `calc(50% + ${(cursorUv.u - 0.5) * canvasRef.current.getBoundingClientRect().width}px)`,
+                top: `calc(50% + ${(cursorUv.v - 0.5) * canvasRef.current.getBoundingClientRect().height}px)`,
+                transform: "translate(-50%, -50%)",
+              }}
+            />
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            {TOOLS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`btn btn-xs ${tool === t.id ? "btn-primary" : "btn-secondary"}`}
+                onClick={() => setTool(t.id)}
+              >
+                {t.icon} {t.label}
+              </button>
+            ))}
+          </div>
+          <div className="slider-field">
+            <label><span>Brush Size</span><span className="tabular">{Math.round(brushRadius * 1000)} px</span></label>
+            <input type="range" min={0.02} max={0.34} step={0.005} value={brushRadius} onChange={(e) => setBrushRadius(Number(e.target.value))} />
+          </div>
+          <div className="slider-field">
+            <label><span>Strength</span><span className="tabular">{Math.round(strength * 100)}%</span></label>
+            <input type="range" min={0.05} max={1} step={0.05} value={strength} onChange={(e) => setStrength(Number(e.target.value))} />
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+            <input type="checkbox" checked={showMesh} onChange={(e) => setShowMesh(e.target.checked)} />
+            Show Displacement Mesh
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+            <input type="checkbox" checked={showFreeze} onChange={(e) => setShowFreeze(e.target.checked)} />
+            Show Freeze Mask
+          </label>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => {
+              fieldRef.current.fill(0);
+              drawFrame();
+            }}
+          >
+            Reset Mesh &amp; Mask
+          </button>
+        </div>
+      </div>
+
+      <div className="dialog-footer">
+        <button type="button" className="btn btn-secondary" onClick={onClose}>
+          Cancel
+        </button>
+        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
+          {busy ? "Baking Full-Res…" : "Commit Liquify to Layer"}
+        </button>
+      </div>
+    </dialog>
+  );
+};

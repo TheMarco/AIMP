@@ -367,6 +367,8 @@ export class TileCanvasController {
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
   private showClippingOverlay = false;
+  private viewRotationDeg = 0;
+  private viewMirroredX = false;
   private directHandle: {
     kind: "shadow" | "focus";
     originX: number;
@@ -643,6 +645,20 @@ export class TileCanvasController {
 
   public setShowClippingOverlay(show: boolean): void {
     this.showClippingOverlay = show;
+    this.scheduleDraw();
+  }
+
+  public setViewTransform(rotationDeg: number, mirroredX: boolean): void {
+    this.viewRotationDeg = ((rotationDeg % 360) + 540) % 360 - 180;
+    this.viewMirroredX = mirroredX;
+    const xform =
+      this.viewRotationDeg === 0 && !this.viewMirroredX
+        ? ""
+        : `${this.viewMirroredX ? "scaleX(-1) " : ""}rotate(${this.viewRotationDeg}deg)`;
+    this.glCanvas.style.transformOrigin = "center center";
+    this.overlayCanvas.style.transformOrigin = "center center";
+    this.glCanvas.style.transform = xform;
+    this.overlayCanvas.style.transform = xform;
     this.scheduleDraw();
   }
 
@@ -1181,12 +1197,30 @@ export class TileCanvasController {
   }
 
   private screenToDoc(clientX: number, clientY: number): { x: number; y: number } {
-    const rect = this.glCanvas.getBoundingClientRect();
-    const cssX = clientX - rect.left;
-    const cssY = clientY - rect.top;
+    if (this.viewRotationDeg === 0 && !this.viewMirroredX) {
+      const rect = this.glCanvas.getBoundingClientRect();
+      const cssX = clientX - rect.left;
+      const cssY = clientY - rect.top;
+      return {
+        x: (cssX - this.panX) / this.zoom,
+        y: (cssY - this.panY) / this.zoom,
+      };
+    }
+    const parent = this.glCanvas.parentElement ?? this.glCanvas;
+    const rect = parent.getBoundingClientRect();
+    const cx = rect.left + this.cssWidth * 0.5;
+    const cy = rect.top + this.cssHeight * 0.5;
+    const m = this.viewMirroredX ? -1 : 1;
+    const sx = (clientX - cx) * m;
+    const sy = clientY - cy;
+    const rad = (-this.viewRotationDeg * Math.PI) / 180;
+    const ca = Math.cos(rad);
+    const sa = Math.sin(rad);
+    const lx = sx * ca - sy * sa + this.cssWidth * 0.5;
+    const ly = sx * sa + sy * ca + this.cssHeight * 0.5;
     return {
-      x: (cssX - this.panX) / this.zoom,
-      y: (cssY - this.panY) / this.zoom,
+      x: (lx - this.panX) / this.zoom,
+      y: (ly - this.panY) / this.zoom,
     };
   }
 
