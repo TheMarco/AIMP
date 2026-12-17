@@ -106,6 +106,7 @@ import {
   deleteExportRecipe,
   discardRecovery,
   docCommand,
+  exportExternalFormat,
   findLayerById,
   findLayerLocation,
   fitMcpCandidate,
@@ -115,12 +116,14 @@ import {
   getSafeModeStatus,
   getWorkerStatus,
   getWorkspacePrefs,
+  importExternalImage,
   listAssistJobs,
   listExportRecipes,
   listMcpServers,
   listRecoverable,
   markStartupHealthy,
   pickDefaultLayer,
+  preparePrintPng,
   resetSafeMode,
   restartWorker,
   saveExportRecipe,
@@ -145,6 +148,13 @@ import {
   LayerContextMenuState,
 } from "./components/LayerContextMenu";
 import { ImageSizeDialog, ScaleInterpolation } from "./components/ImageSizeDialog";
+import {
+  ColorModeOption,
+  ColorProfileDialog,
+  PrecisionOption,
+  ProfilePreset,
+  RenderingIntent,
+} from "./components/ColorProfileDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -442,6 +452,9 @@ export const App: React.FC = () => {
   const [inlineAiScope, setInlineAiScope] = useState<InlineAiScope | null>(null);
   const [inlineAiProgress, setInlineAiProgress] = useState<InlineAiLiveProgress | null>(null);
   const [imageSizeOpen, setImageSizeOpen] = useState(false);
+  const [colorProfileOpen, setColorProfileOpen] = useState(false);
+  const [simulationLabel, setSimulationLabel] = useState("");
+  const [printBlobUrl, setPrintBlobUrl] = useState<string | null>(null);
   const [layerContextMenu, setLayerContextMenu] = useState<LayerContextMenuState | null>(null);
   const [layerRenameReq, setLayerRenameReq] = useState<{ layerId: string; seq: number } | null>(null);
   const [selectionMode, setSelectionMode] = useState<SelectionMode>("replace");
@@ -2269,20 +2282,157 @@ export const App: React.FC = () => {
   const openAnyPath = useCallback(
     async (path: string) => {
       const lower = path.toLowerCase();
+      const isExternal =
+        lower.endsWith(".psd") ||
+        lower.endsWith(".heic") ||
+        lower.endsWith(".heif") ||
+        lower.endsWith(".avif") ||
+        lower.endsWith(".svg") ||
+        lower.endsWith(".pdf") ||
+        lower.endsWith(".gif") ||
+        lower.endsWith(".bmp") ||
+        lower.endsWith(".dng") ||
+        lower.endsWith(".cr2") ||
+        lower.endsWith(".cr3") ||
+        lower.endsWith(".nef") ||
+        lower.endsWith(".arw") ||
+        lower.endsWith(".orf") ||
+        lower.endsWith(".raf");
       const isRaster =
+        isExternal ||
         lower.endsWith(".png") ||
         lower.endsWith(".jpg") ||
         lower.endsWith(".jpeg") ||
         lower.endsWith(".webp") ||
         lower.endsWith(".tif") ||
         lower.endsWith(".tiff");
-      const cmd = isRaster ? "document.importImage" : "document.open";
 
       setBusyCmd(true);
       setBanner(null);
       try {
+        let importPath = path;
+        let importedFormatLabel = "";
+
+        if (isExternal) {
+          const extRes = await importExternalImage(path);
+          importedFormatLabel = extRes.formatLabel;
+          if (extRes.kind === "psd-layers" && extRes.layers.length > 0) {
+            const created = await docCommand<{
+              document: string;
+              incarnation: number;
+              snapshot: DocumentSnapshot;
+            }>("document.create", {
+              arguments: {
+                name: extRes.name,
+                width: Math.max(1, extRes.width),
+                height: Math.max(1, extRes.height),
+                fill: "transparent",
+                precision: "u8-non-linear",
+              },
+            });
+            if (!created.ok || !created.data?.snapshot) {
+              handleProtocolFailure("document.create", created);
+              return;
+            }
+            const docId = created.data.document;
+            const inc = created.data.incarnation;
+            let latestSnap = created.data.snapshot;
+            const starterLayerId = latestSnap.layers[0]?.id ?? null;
+
+            for (const pl of extRes.layers) {
+              const pasted = await docCommand<{
+                layerId?: string;
+                snapshot: DocumentSnapshot;
+              }>("layer.pastePng", {
+                document: docId,
+                incarnation: inc,
+                arguments: {
+                  path: pl.pngPath,
+                  x: pl.x,
+                  y: pl.y,
+                  name: pl.name || "Layer",
+                },
+              });
+              if (pasted.ok && pasted.data?.snapshot) {
+                latestSnap = pasted.data.snapshot;
+                const lid = pasted.data.layerId;
+                if (lid) {
+                  if (pl.mode && pl.mode !== "normal") {
+                    const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: { layerId: lid, mode: pl.mode },
+                    });
+                    if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
+                  }
+                  if (pl.opacity < 0.995) {
+                    const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: { layerId: lid },
+                    });
+                    if (ob.ok && ob.data?.gestureId) {
+                      await docCommand("opacity.update", {
+                        document: docId,
+                        incarnation: inc,
+                        arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
+                      });
+                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                        document: docId,
+                        incarnation: inc,
+                        arguments: { gestureId: ob.data.gestureId },
+                      });
+                      if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
+                    }
+                  }
+                  if (!pl.visible) {
+                    const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: { layerId: lid, visible: false },
+                    });
+                    if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
+                  }
+                }
+              }
+            }
+            if (starterLayerId && latestSnap.layers.length > 1) {
+              const del = await docCommand<{ snapshot: DocumentSnapshot }>("layer.delete", {
+                document: docId,
+                incarnation: inc,
+                arguments: { layerId: starterLayerId },
+              });
+              if (del.ok && del.data?.snapshot) latestSnap = del.data.snapshot;
+            }
+            const defaultLayer = pickDefaultLayer(latestSnap.layers);
+            const initialTarget: ActiveTarget | null = defaultLayer
+              ? { layerId: defaultLayer.id, component: "layer" }
+              : null;
+            setTabs((prev) => [
+              ...prev,
+              {
+                snapshot: latestSnap,
+                target: initialTarget,
+                selectedIds: initialTarget ? [initialTarget.layerId] : [],
+                selectedFilterId: null,
+              },
+            ]);
+            setActiveDocId(latestSnap.document);
+            setBanner({
+              severity: "info",
+              message: `Imported ${extRes.formatLabel} (${extRes.layers.length} layers preserved)`,
+            });
+            announce(`Imported multi-layer PSD ${latestSnap.name} with ${extRes.layers.length} layers`);
+            return;
+          }
+          if (extRes.rasterPath) {
+            importPath = extRes.rasterPath;
+          }
+        }
+
+        const cmd = isRaster ? "document.importImage" : "document.open";
         const env = await docCommand<{ snapshot: DocumentSnapshot }>(cmd, {
-          arguments: { path },
+          arguments: { path: importPath },
         });
         recordCommandTiming(cmd, env);
         await refreshWorkerStatus();
@@ -2312,7 +2462,13 @@ export const App: React.FC = () => {
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
         }
-        announce(`${isRaster ? "Imported" : "Opened"} ${snap.name}`);
+        announce(
+          `${isRaster ? "Imported" : "Opened"} ${snap.name}${
+            importedFormatLabel ? ` (${importedFormatLabel})` : ""
+          }`
+        );
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
       } finally {
         setBusyCmd(false);
       }
@@ -2573,11 +2729,20 @@ export const App: React.FC = () => {
   const handleBrowseOpen = useCallback(async () => {
     const selected = await openDialog({
       multiple: false,
-      title: "Open GIMP XCF or Import Image",
+      title: "Open Project or Import Image (XCF, PSD, HEIC, AVIF, SVG, PDF, RAW)",
       filters: [
-        { name: "GIMP & Images", extensions: ["xcf", "png", "jpg", "jpeg", "webp"] },
-        { name: "GIMP XCF", extensions: ["xcf"] },
-        { name: "Raster Images", extensions: ["png", "jpg", "jpeg", "webp"] },
+        {
+          name: "All Supported Formats",
+          extensions: [
+            "xcf", "psd", "png", "jpg", "jpeg", "webp", "tif", "tiff",
+            "heic", "heif", "avif", "svg", "pdf", "gif", "bmp",
+            "dng", "cr2", "cr3", "nef", "arw", "orf", "raf",
+          ],
+        },
+        { name: "Projects (XCF / PSD)", extensions: ["xcf", "psd"] },
+        { name: "Photos & Web", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff", "heic", "heif", "avif"] },
+        { name: "Vector & Print (SVG / PDF)", extensions: ["svg", "pdf"] },
+        { name: "Camera RAW", extensions: ["dng", "cr2", "cr3", "nef", "arw", "orf", "raf"] },
       ],
     });
     if (typeof selected === "string" && selected.length > 0) {
@@ -2588,7 +2753,7 @@ export const App: React.FC = () => {
   const handleExportImage = useCallback(
     async (req: ExportRequest) => {
       if (!doc) return;
-      const stem = doc.name.replace(/\.(xcf|png|jpe?g|webp)$/i, "");
+      const stem = doc.name.replace(/\.(xcf|psd|png|jpe?g|webp|tiff?|heic|pdf)$/i, "");
       const ext = req.format === "jpeg" ? "jpg" : req.format;
       const suggested = fixtures
         ? `${fixtures.defaultSaveDir}/${stem}.${ext}`
@@ -2603,6 +2768,34 @@ export const App: React.FC = () => {
 
       setBusyCmd(true);
       try {
+        if (req.format === "psd" || req.format === "heic" || req.format === "pdf") {
+          const out = await exportExternalFormat({
+            document: doc.document,
+            incarnation: doc.incarnation,
+            destPath: dest,
+            format: req.format,
+            quality: req.quality,
+          });
+          setExportRecords((prev) => ({
+            ...prev,
+            [doc.document]: {
+              revision: doc.revision,
+              format: out.format,
+              path: out.path,
+            },
+          }));
+          const layerSuffix =
+            req.format === "psd" && typeof out.layerCount === "number"
+              ? ` · ${out.layerCount} layers`
+              : "";
+          setBanner({
+            severity: "info",
+            message: `Exported ${out.format.toUpperCase()} (${(out.bytes / 1024).toFixed(1)} KiB${layerSuffix}) to ${out.path.split("/").pop()}.`,
+          });
+          announce(`Exported ${out.format.toUpperCase()}`);
+          return;
+        }
+
         const exportArgs: Record<string, unknown> = {
           destPath: dest,
           format: req.format,
@@ -4268,6 +4461,138 @@ export const App: React.FC = () => {
     },
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
+
+  // --- Tier 3 Color Mode, Bit Depth, ICC Profiles & Native Print (⌘P) ---
+  const handleConvertMode = useCallback(
+    async (mode: ColorModeOption) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.convertMode", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          baseRevision: doc.revision,
+          arguments: { mode },
+        });
+        recordCommandTiming("image.convertMode", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(`Converted image to ${mode === "rgb" ? "RGB Color" : "Grayscale"}`);
+        } else {
+          handleProtocolFailure("image.convertMode", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleConvertPrecision = useCallback(
+    async (precision: PrecisionOption) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.convertPrecision", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          baseRevision: doc.revision,
+          arguments: { precision },
+        });
+        recordCommandTiming("image.convertPrecision", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          announce(
+            `Converted bit depth to ${
+              precision === "u8" ? "8-bit" : precision === "u16" ? "16-bit" : "32-bit Float"
+            }`
+          );
+        } else {
+          handleProtocolFailure("image.convertPrecision", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleColorProfileAction = useCallback(
+    async (params: {
+      action: "convert" | "assign" | "softProof";
+      preset?: ProfilePreset;
+      iccPath?: string;
+      intent?: RenderingIntent;
+      bpc?: boolean;
+    }) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        const env = await docCommand<{
+          profileLabel?: string;
+          simulationLabel?: string;
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.colorProfile", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: params,
+        });
+        recordCommandTiming("image.colorProfile", env);
+        if (env.ok && env.data) {
+          if (env.data.snapshot) {
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          }
+          setSimulationLabel(env.data.simulationLabel ?? "");
+          announce(
+            params.action === "softProof"
+              ? env.data.simulationLabel
+                ? `Soft proofing: ${env.data.simulationLabel}`
+                : "Soft proofing disabled"
+              : `Active ICC profile: ${env.data.profileLabel ?? "Updated"}`
+          );
+        } else {
+          handleProtocolFailure("image.colorProfile", env);
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handlePrintDocument = useCallback(async () => {
+    if (!doc) return;
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) {
+      window.print();
+      return;
+    }
+    setBusyCmd(true);
+    try {
+      const pngBytes = await preparePrintPng(doc.document, doc.incarnation);
+      const copy = new Uint8Array(pngBytes.byteLength);
+      copy.set(pngBytes);
+      const blobUrl = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
+      setPrintBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return blobUrl;
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 140));
+      window.print();
+    } catch (err) {
+      setBanner({ severity: "error", message: `Print failed: ${String(err)}` });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [doc]);
 
   const handleLayerViaCopy = useCallback(
     async (cut: boolean) => {
@@ -6103,6 +6428,23 @@ export const App: React.FC = () => {
         run: () => activeLayer && void handleSelectLayerAlpha(activeLayer.id, "replace"),
       },
       {
+        id: "image.colorProfile",
+        label: "Color Mode, Bit Depth & ICC Color Profiles / Soft Proofing…",
+        category: "Image",
+        synonyms: ["icc", "color profile", "display p3", "srgb", "adobe rgb", "soft proof", "16-bit", "32-bit", "grayscale", "mode", "bit depth"],
+        enabled: !!doc,
+        run: () => setColorProfileOpen(true),
+      },
+      {
+        id: "file.print",
+        label: "Print Document…",
+        category: "File",
+        synonyms: ["print", "printer", "pdf print", "paper"],
+        shortcut: "⌘P",
+        enabled: !!doc,
+        run: () => void handlePrintDocument(),
+      },
+      {
         id: "tool.dodge",
         label: "Dodge Tool — Lighten Highlights / Midtones",
         category: "Tools",
@@ -6913,6 +7255,11 @@ export const App: React.FC = () => {
         if (doc) void handlePastePixels();
         return;
       }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        if (doc) void handlePrintDocument();
+        return;
+      }
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "r") {
         e.preventDefault();
         if (doc) setShowRulers((v) => !v);
@@ -7152,6 +7499,7 @@ export const App: React.FC = () => {
     handleMergeSelected,
     handleMergeVisible,
     handlePastePixels,
+    handlePrintDocument,
     handleQuickLayerOpacity,
     handleRedo,
     handleSaveCopy,
@@ -7219,6 +7567,7 @@ export const App: React.FC = () => {
       } else if (id === "file.recipes") {
         if (doc) setRecipesOpen(true);
       } else if (id === "file.batch") setAutomationOpen(true);
+      else if (id === "file.print") void handlePrintDocument();
       else if (id === "file.close") {
         if (doc) handleRequestCloseDoc(doc.document);
       } else if (id === "edit.undo") void handleUndo();
@@ -7229,7 +7578,14 @@ export const App: React.FC = () => {
       else if (id === "edit.fillBg") void handleFillLayer(secondaryColor);
       else if (id === "edit.freeTransform") setTool("move");
       else if (id === "edit.palette") setPaletteOpen(true);
-      else if (id === "image.imageSize") {
+      else if (id === "image.modeRgb") void handleConvertMode("rgb");
+      else if (id === "image.modeGray") void handleConvertMode("grayscale");
+      else if (id === "image.prec8") void handleConvertPrecision("u8");
+      else if (id === "image.prec16") void handleConvertPrecision("u16");
+      else if (id === "image.prec32") void handleConvertPrecision("f32");
+      else if (id === "image.colorProfile") {
+        if (doc) setColorProfileOpen(true);
+      } else if (id === "image.imageSize") {
         if (doc) setImageSizeOpen(true);
       } else if (id === "image.canvasSize") {
         if (doc) setCanvasSizeOpen(true);
@@ -7382,6 +7738,8 @@ export const App: React.FC = () => {
     handleBrowseOpen,
     handleClearSelectedPixels,
     handleCloseDoc,
+    handleConvertMode,
+    handleConvertPrecision,
     handleCopyPixels,
     handleCreateLayer,
     handleDeleteLayer,
@@ -7397,6 +7755,7 @@ export const App: React.FC = () => {
     handleMergeSelected,
     handleMergeVisible,
     handlePlaceLinked,
+    handlePrintDocument,
     handleRasterizeLayer,
     handleRedo,
     handleRotateImage90,
@@ -7491,7 +7850,11 @@ export const App: React.FC = () => {
       </div>
 
       {/* Full-Bleed Edge-to-Edge Studio Canvas + Floating Islands */}
-      <div className={`workbench-body studio-stage-root ${dragHover ? "is-drag-hover" : ""}`}>
+      <div
+        className={`workbench-body studio-stage-root ${dragHover ? "is-drag-hover" : ""} ${
+          showRulers && doc ? "has-rulers" : ""
+        }`}
+      >
         {/* Full-bleed WebGL2 Canvas Viewport (100% of window) */}
         <main
           ref={(el) => {
@@ -10084,6 +10447,25 @@ export const App: React.FC = () => {
           onClose={() => setImageSizeOpen(false)}
           onApply={handleScaleImage}
         />
+      )}
+
+      {doc && (
+        <ColorProfileDialog
+          open={colorProfileOpen}
+          doc={doc}
+          busy={busyCmd}
+          simulationLabel={simulationLabel}
+          onClose={() => setColorProfileOpen(false)}
+          onConvertMode={handleConvertMode}
+          onConvertPrecision={handleConvertPrecision}
+          onColorProfileAction={handleColorProfileAction}
+        />
+      )}
+
+      {printBlobUrl && (
+        <div className="aimp-print-sheet" aria-hidden="true">
+          <img src={printBlobUrl} alt="" />
+        </div>
       )}
 
       {doc && (

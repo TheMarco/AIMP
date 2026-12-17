@@ -42,6 +42,8 @@
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
+#include "core/gimpimage-convert-precision.h"
+#include "core/gimpimage-convert-type.h"
 #include "core/gimpimage-crop.h"
 #include "core/gimpimage-flip.h"
 #include "core/gimpimage-merge.h"
@@ -4605,6 +4607,232 @@ resize_canvas (Request *r)
 }
 
 static gboolean
+convert_mode_cmd (Request *r)
+{
+  GimpImage         *image = r->doc->image;
+  const gchar       *mode = get_string (r->args, "mode");
+  GimpImageBaseType  target_type;
+  GError            *error = NULL;
+
+  if (! mode)
+    return invalid (r, "mode");
+  if (g_str_equal (mode, "rgb"))
+    target_type = GIMP_RGB;
+  else if (g_str_equal (mode, "grayscale"))
+    target_type = GIMP_GRAY;
+  else
+    return invalid (r, "mode");
+
+  if (gimp_image_get_base_type (image) != target_type)
+    {
+      if (! gimp_image_convert_type (image, target_type, NULL, NULL, &error))
+        return native_error (r, error, "mode");
+      r->doc->revision++;
+    }
+  return TRUE;
+}
+
+static gboolean
+convert_precision_cmd (Request *r)
+{
+  GimpImage     *image = r->doc->image;
+  const gchar   *prec = get_string (r->args, "precision");
+  GimpPrecision  target;
+
+  if (! prec)
+    return invalid (r, "precision");
+  if (g_str_equal (prec, "u8"))
+    target = GIMP_PRECISION_U8_NON_LINEAR;
+  else if (g_str_equal (prec, "u16"))
+    target = GIMP_PRECISION_U16_NON_LINEAR;
+  else if (g_str_equal (prec, "f32"))
+    target = GIMP_PRECISION_FLOAT_LINEAR;
+  else if (g_str_equal (prec, "f32-non-linear"))
+    target = GIMP_PRECISION_FLOAT_NON_LINEAR;
+  else
+    return invalid (r, "precision");
+
+  if (gimp_image_get_precision (image) != target)
+    {
+      gimp_image_convert_precision (image, target,
+                                    GEGL_DITHER_NONE, GEGL_DITHER_NONE, GEGL_DITHER_NONE,
+                                    NULL);
+      r->doc->revision++;
+    }
+  return TRUE;
+}
+
+static GimpColorProfile *
+load_preset_color_profile (const gchar  *preset,
+                           const gchar  *icc_path,
+                           GError      **error)
+{
+  if (icc_path && *icc_path)
+    {
+      g_autoptr (GFile) f = g_file_new_for_path (icc_path);
+      return gimp_color_profile_new_from_file (f, error);
+    }
+  if (! preset || g_str_equal (preset, "srgb"))
+    return gimp_color_profile_new_rgb_srgb ();
+  if (g_str_equal (preset, "linear-srgb"))
+    return gimp_color_profile_new_rgb_srgb_linear ();
+  if (g_str_equal (preset, "adobe-rgb"))
+    return gimp_color_profile_new_rgb_adobe ();
+  if (g_str_equal (preset, "gray-srgb"))
+    return gimp_color_profile_new_d65_gray_srgb_trc ();
+  if (g_str_equal (preset, "display-p3"))
+    {
+      const gchar *p3_paths[] = {
+        "/System/Library/ColorSync/Profiles/Display P3.icc",
+        "/Library/ColorSync/Profiles/Display P3.icc",
+        NULL
+      };
+      guint i;
+      for (i = 0; p3_paths[i]; i++)
+        if (g_file_test (p3_paths[i], G_FILE_TEST_IS_REGULAR))
+          {
+            g_autoptr (GFile) f = g_file_new_for_path (p3_paths[i]);
+            return gimp_color_profile_new_from_file (f, error);
+          }
+      return gimp_color_profile_new_rgb_adobe ();
+    }
+  return NULL;
+}
+
+static gboolean
+color_profile_cmd (Request *r)
+{
+  GimpImage                *image = r->doc->image;
+  const gchar              *action = optional_string (r->args, "action", "info");
+  const gchar              *preset = get_string (r->args, "preset");
+  const gchar              *icc_path = get_string (r->args, "iccPath");
+  const gchar              *intent_s = optional_string (r->args, "intent", "relative");
+  gboolean                  bpc = TRUE;
+  GimpColorRenderingIntent  intent = GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC;
+  GError                   *error = NULL;
+
+  if (json_object_has_member (r->args, "bpc") && ! get_bool (r->args, "bpc", &bpc))
+    return invalid (r, "bpc");
+  if (g_str_equal (intent_s, "perceptual"))
+    intent = GIMP_COLOR_RENDERING_INTENT_PERCEPTUAL;
+  else if (g_str_equal (intent_s, "relative"))
+    intent = GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC;
+  else if (g_str_equal (intent_s, "saturation"))
+    intent = GIMP_COLOR_RENDERING_INTENT_SATURATION;
+  else if (g_str_equal (intent_s, "absolute"))
+    intent = GIMP_COLOR_RENDERING_INTENT_ABSOLUTE_COLORIMETRIC;
+  else
+    return invalid (r, "intent");
+
+  if (g_str_equal (action, "convert") || g_str_equal (action, "assign"))
+    {
+      g_autoptr (GimpColorProfile) dest = load_preset_color_profile (preset, icc_path, &error);
+
+      if (! dest)
+        return error ? native_error (r, error, "preset") : invalid (r, "preset");
+      if (g_str_equal (action, "convert"))
+        {
+          if (! gimp_image_convert_color_profile (image, dest, intent, bpc, NULL, &error))
+            return native_error (r, error, "preset");
+        }
+      else
+        {
+          if (! gimp_image_assign_color_profile (image, dest, NULL, &error))
+            return native_error (r, error, "preset");
+        }
+      r->doc->revision++;
+    }
+  else if (g_str_equal (action, "softProof"))
+    {
+      if (preset && g_str_equal (preset, "none"))
+        {
+          gimp_image_set_simulation_profile (image, NULL);
+        }
+      else
+        {
+          g_autoptr (GimpColorProfile) sim = load_preset_color_profile (preset, icc_path, &error);
+          if (! sim)
+            return error ? native_error (r, error, "preset") : invalid (r, "preset");
+          gimp_image_set_simulation_profile (image, sim);
+          gimp_image_set_simulation_intent (image, intent);
+          gimp_image_set_simulation_bpc (image, bpc);
+        }
+    }
+  else if (! g_str_equal (action, "info"))
+    return invalid (r, "action");
+
+  {
+    GimpColorProfile *cur = gimp_image_get_color_profile (image);
+    GimpColorProfile *sim = gimp_image_get_simulation_profile (image);
+    const gchar      *label;
+    const gchar      *summary;
+
+    if (! cur)
+      cur = gimp_image_get_builtin_color_profile (image);
+    label = cur ? gimp_color_profile_get_label (cur) : "Built-in sRGB";
+    summary = cur ? gimp_color_profile_get_summary (cur) : "";
+    json_object_set_string_member (r->data, "profileLabel", label ? label : "Built-in sRGB");
+    json_object_set_string_member (r->data, "profileSummary", summary ? summary : "");
+    json_object_set_boolean_member (r->data, "isLinear", cur ? gimp_color_profile_is_linear (cur) : FALSE);
+    json_object_set_string_member (r->data, "simulationLabel",
+                                   sim && gimp_color_profile_get_label (sim)
+                                     ? gimp_color_profile_get_label (sim)
+                                     : "");
+  }
+  return TRUE;
+}
+
+static gboolean
+export_layer_png_cmd (Request   *r,
+                      GimpLayer *layer)
+{
+  const gchar *path = get_string (r->args, "path");
+  gboolean     raw = FALSE;
+  gint         ox = 0, oy = 0, w, h;
+  guchar      *rgba;
+  GError      *error = NULL;
+
+  if (! path || ! g_path_is_absolute (path))
+    return invalid (r, "path");
+  if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
+    return invalid (r, "raw");
+  gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+  w = gimp_item_get_width (GIMP_ITEM (layer));
+  h = gimp_item_get_height (GIMP_ITEM (layer));
+  if (w < 1 || h < 1)
+    return fail (r, "FAILED", "Layer has zero size", "layerId");
+
+  rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
+  {
+    GeglRectangle rect = { 0, 0, w, h };
+    GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+    gegl_buffer_get (buf, &rect, 1.0, babl_format ("R'G'B'A u8"),
+                     rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+  }
+  if (raw)
+    {
+      gboolean ok = g_file_set_contents (path, (const gchar *) rgba, (gssize) ((gsize) w * (gsize) h * 4u), &error);
+      g_free (rgba);
+      if (! ok)
+        return native_error (r, error, "path");
+    }
+  else
+    {
+      GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data (rgba, GDK_COLORSPACE_RGB, TRUE, 8,
+                                                    w, h, w * 4,
+                                                    (GdkPixbufDestroyNotify) g_free, NULL);
+      gboolean saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+      g_object_unref (pixbuf);
+      if (! saved)
+        return native_error (r, error, "path");
+    }
+
+  set_rect (r->data, ox, oy, w, h);
+  json_object_set_string_member (r->data, "path", path);
+  return TRUE;
+}
+
+static gboolean
 scale_image (Request *r)
 {
   JsonObject            *args = r->args;
@@ -5444,6 +5672,8 @@ layer_command (Request *r)
   layer = lookup_layer (r, "layerId");
   if (! layer)
     return FALSE;
+  if (g_str_equal (cmd, "layer.exportPng"))
+    return export_layer_png_cmd (r, layer);
   if (g_str_equal (cmd, "layer.mergeDown"))
     return merge_down_cmd (r, layer);
   if (g_str_equal (cmd, "layer.ungroup"))
@@ -5546,6 +5776,9 @@ static const CommandSpec commands[] =
   { "color.sample",           RUN_QUERY,   sample_color,        0,        { "read:document" } },
   { "image.histogram",        RUN_QUERY,   histogram,           0,        { "read:document" } },
   { "image.setResolution",    RUN_IDLE,    set_resolution,      UNDOABLE, { "edit:document" } },
+  { "image.convertMode",      RUN_EDIT,    convert_mode_cmd,    UNDOABLE, { "edit:document" } },
+  { "image.convertPrecision", RUN_EDIT,    convert_precision_cmd, UNDOABLE, { "edit:document" } },
+  { "image.colorProfile",     RUN_EDIT,    color_profile_cmd,   UNDOABLE, { "edit:document" } },
   { "image.resizeCanvas",     RUN_EDIT,    resize_canvas,       UNDOABLE, { "edit:document" } },
   { "image.scale",            RUN_EDIT,    scale_image,         UNDOABLE, { "edit:document" } },
   { "image.flip",             RUN_EDIT,    flip_image,          UNDOABLE, { "edit:document" } },
@@ -5554,6 +5787,7 @@ static const CommandSpec commands[] =
   { "image.crop",             RUN_EDIT,    crop_image,          UNDOABLE, { "edit:document" } },
   { "edit.copyToPng",         RUN_EDIT,    copy_to_png_cmd,     UNDOABLE, { "read:document", "write:destination", "edit:document" } },
   { "layer.pastePng",         RUN_EDIT,    paste_png_layer_cmd, UNDOABLE, { "read:file", "edit:document" } },
+  { "layer.exportPng",        RUN_IDLE,    layer_command,       0,        { "read:document", "write:destination" } },
   { "layer.thumbnail",        RUN_QUERY,   read_thumbnail,      0,        { "read:document" } },
   { "layer.create",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.duplicate",        RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },

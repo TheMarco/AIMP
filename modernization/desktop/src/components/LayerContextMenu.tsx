@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowsHorizontal,
   ArrowsOut,
@@ -95,6 +95,7 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
   onDeleteLayer,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
+  const [clampedPos, setClampedPos] = useState<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     if (!menu) return;
@@ -114,6 +115,22 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
     };
   }, [menu, onClose]);
 
+  useLayoutEffect(() => {
+    if (!menu || !ref.current) {
+      setClampedPos(null);
+      return;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = ref.current.getBoundingClientRect();
+    const menuW = rect.width || 268;
+    const menuH = rect.height || 520;
+    const margin = 12;
+    const left = Math.max(margin, Math.min(menu.clientX, vw - menuW - margin));
+    const top = Math.max(margin, Math.min(menu.clientY, vh - menuH - margin));
+    setClampedPos({ left, top });
+  }, [menu, layer?.id, layer?.hasMask, layer?.kind, selectedCount]);
+
   if (!menu || !layer) return null;
 
   const isGroup = layer.kind === "group";
@@ -123,10 +140,10 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
 
   const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
   const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-  const menuW = 264;
-  const menuH = 520;
-  const left = Math.max(10, Math.min(menu.clientX, vw - menuW - 10));
-  const top = Math.max(10, Math.min(menu.clientY, vh - menuH - 10));
+  const menuW = 268;
+  const estMenuH = 620;
+  const left = clampedPos?.left ?? Math.max(12, Math.min(menu.clientX, vw - menuW - 12));
+  const top = clampedPos?.top ?? Math.max(12, Math.min(menu.clientY, vh - estMenuH - 12));
 
   const run = (fn: () => void) => {
     onClose();
@@ -141,34 +158,34 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
       role="menu"
       aria-label={`Layer options for ${layer.name}`}
     >
-      <div className="canvas-ctx-header">
+      <div className="ctx-label layer-ctx-header">
         <span className="truncate">{layer.name}</span>
-        <span className="canvas-ctx-meta">
+        <span className="layer-ctx-meta">
           {selectedCount > 1 ? `${selectedCount} selected` : layer.kind}
         </span>
       </div>
 
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(onNewLayer)}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onNewLayer)}>
         <Plus size={14} aria-hidden="true" />
         <span>New Layer</span>
         <kbd>⇧⌘N</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onDuplicateLayer(layer.id))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onDuplicateLayer(layer.id))}>
         <Copy size={14} aria-hidden="true" />
         <span>Duplicate Layer</span>
         <kbd>⌘J</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onStartRename(layer.id))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onStartRename(layer.id))}>
         <PencilSimple size={14} aria-hidden="true" />
         <span>Rename Layer</span>
         <kbd>F2</kbd>
       </button>
 
-      <div className="canvas-ctx-sep" />
+      <div className="ctx-sep" />
 
       {/* Photoshop Merge & Flatten Core */}
       {selectedCount > 1 ? (
-        <button type="button" className="canvas-ctx-item is-accent-item" role="menuitem" onClick={() => run(onMergeSelected)}>
+        <button type="button" className="ctx-item is-accent" role="menuitem" onClick={() => run(onMergeSelected)}>
           <GitMerge size={14} aria-hidden="true" />
           <span>Merge Selected ({selectedCount})</span>
           <kbd>⌘E</kbd>
@@ -176,7 +193,7 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
       ) : (
         <button
           type="button"
-          className="canvas-ctx-item is-accent-item"
+          className="ctx-item is-accent"
           role="menuitem"
           disabled={!isGroup && !canMergeDown}
           onClick={() => run(() => onMergeDown(layer.id))}
@@ -186,109 +203,109 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
           <kbd>⌘E</kbd>
         </button>
       )}
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(onMergeVisible)}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onMergeVisible)}>
         <Stack size={14} aria-hidden="true" />
         <span>Merge Visible</span>
         <kbd>⇧⌘E</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(onStampVisible)}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onStampVisible)}>
         <Sparkle size={14} weight="duotone" aria-hidden="true" />
         <span>Stamp Visible to New Layer</span>
         <kbd>⌥⇧⌘E</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(onFlattenImage)}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onFlattenImage)}>
         <ImageSquare size={14} aria-hidden="true" />
         <span>Flatten Image</span>
       </button>
 
-      <div className="canvas-ctx-sep" />
+      <div className="ctx-sep" />
 
       {/* Grouping & Rasterizing */}
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(onGroupSelected)}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onGroupSelected)}>
         <FolderPlus size={14} aria-hidden="true" />
         <span>Group Layers</span>
         <kbd>⌘G</kbd>
       </button>
       {isGroup && (
-        <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onUngroupLayer(layer.id))}>
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onUngroupLayer(layer.id))}>
           <FolderMinus size={14} aria-hidden="true" />
           <span>Ungroup Layers</span>
           <kbd>⇧⌘G</kbd>
         </button>
       )}
       {isRasterizable && !isGroup && (
-        <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onRasterizeLayer(layer.id))}>
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onRasterizeLayer(layer.id))}>
           <StackSimple size={14} aria-hidden="true" />
           <span>Rasterize Layer</span>
         </button>
       )}
 
-      <div className="canvas-ctx-sep" />
+      <div className="ctx-sep" />
 
       {/* Selection, Solo & Quick Transforms */}
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onSelectTransparency(layer.id))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onSelectTransparency(layer.id))}>
         <Selection size={14} aria-hidden="true" />
         <span>Select Pixels (Alpha)</span>
         <kbd>⌘Click</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onSoloLayer(layer.id))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onSoloLayer(layer.id))}>
         <Eye size={14} aria-hidden="true" />
         <span>Solo / Unsolo Layer</span>
         <kbd>⌥Eye</kbd>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onFlipLayer(layer.id, "horizontal"))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onFlipLayer(layer.id, "horizontal"))}>
         <ArrowsHorizontal size={14} aria-hidden="true" />
         <span>Flip Horizontal</span>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onFlipLayer(layer.id, "vertical"))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onFlipLayer(layer.id, "vertical"))}>
         <ArrowsVertical size={14} aria-hidden="true" />
         <span>Flip Vertical</span>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onRotateLayer90(layer.id, "cw"))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onRotateLayer90(layer.id, "cw"))}>
         <ArrowClockwise size={14} aria-hidden="true" />
         <span>Rotate 90° CW</span>
       </button>
-      <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onRotateLayer90(layer.id, "ccw"))}>
+      <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onRotateLayer90(layer.id, "ccw"))}>
         <ArrowCounterClockwise size={14} aria-hidden="true" />
         <span>Rotate 90° CCW</span>
       </button>
       {!isGroup && !isText && (
-        <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onExpandToCanvas(layer.id))}>
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onExpandToCanvas(layer.id))}>
           <ArrowsOut size={14} aria-hidden="true" />
           <span>Expand Layer to Canvas</span>
         </button>
       )}
 
-      <div className="canvas-ctx-sep" />
+      <div className="ctx-sep" />
 
       {/* Mask Actions */}
       {!layer.hasMask ? (
-        <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onAddMask(layer.id, "white"))}>
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onAddMask(layer.id, "white"))}>
           <MaskHappy size={14} aria-hidden="true" />
           <span>Add Layer Mask</span>
         </button>
       ) : (
         <>
           {!isGroup && (
-            <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onApplyMask(layer.id))}>
+            <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onApplyMask(layer.id))}>
               <MaskHappy size={14} aria-hidden="true" />
               <span>Apply Layer Mask</span>
             </button>
           )}
-          <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onInvertMask(layer.id))}>
+          <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onInvertMask(layer.id))}>
             <Checkerboard size={14} aria-hidden="true" />
             <span>Invert Layer Mask</span>
           </button>
           <button
             type="button"
-            className="canvas-ctx-item"
+            className="ctx-item"
             role="menuitem"
             onClick={() => run(() => onToggleMaskDisabled(layer.id, layer.maskApplied !== false))}
           >
             <Eye size={14} aria-hidden="true" />
             <span>{layer.maskApplied === false ? "Enable Layer Mask" : "Disable Layer Mask"}</span>
           </button>
-          <button type="button" className="canvas-ctx-item is-danger-item" role="menuitem" onClick={() => run(() => onDeleteMask(layer.id))}>
+          <button type="button" className="ctx-item is-danger" role="menuitem" onClick={() => run(() => onDeleteMask(layer.id))}>
             <Trash size={14} aria-hidden="true" />
             <span>Delete Layer Mask</span>
           </button>
@@ -296,17 +313,17 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
       )}
 
       {!isGroup && !layer.hasAlpha && (
-        <button type="button" className="canvas-ctx-item" role="menuitem" onClick={() => run(() => onEnableTransparency(layer.id))}>
+        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onEnableTransparency(layer.id))}>
           <Checkerboard size={14} aria-hidden="true" />
           <span>Enable Transparency (Alpha)</span>
         </button>
       )}
 
-      <div className="canvas-ctx-sep" />
+      <div className="ctx-sep" />
 
       <button
         type="button"
-        className="canvas-ctx-item"
+        className="ctx-item"
         role="menuitem"
         onClick={() => run(() => onToggleLock(layer.id, !layer.lockContent))}
       >
@@ -315,7 +332,7 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
       </button>
       <button
         type="button"
-        className="canvas-ctx-item is-danger-item"
+        className="ctx-item is-danger"
         role="menuitem"
         onClick={() => run(() => onDeleteLayer(layer.id))}
       >

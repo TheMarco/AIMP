@@ -3809,6 +3809,61 @@ dialog::backdrop {
   color: var(--ink-error);
 }
 
+.ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
+.layer-context-menu {
+  width: 268px;
+  gap: 1px;
+}
+
+.layer-context-menu .ctx-item {
+  padding: 4.5px 9px;
+  font-size: 12px;
+}
+
+.layer-ctx-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px 4px;
+}
+
+.layer-ctx-meta {
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: capitalize;
+  letter-spacing: 0.02em;
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+/* Interactive Pixel Rulers (⌘R): inset floating islands cleanly outside the 22px ruler bars */
+.studio-stage-root.has-rulers .floating-top-chrome {
+  top: 30px;
+  left: 30px;
+}
+
+.studio-stage-root.has-rulers .floating-alert-stack {
+  top: 80px;
+}
+
+.studio-stage-root.has-rulers .floating-tool-island {
+  left: 30px;
+}
+
+.studio-stage-root.has-rulers .canvas-zoom-hud {
+  left: 30px;
+}
+
+.studio-stage-root.has-rulers .floating-inspector-shell {
+  top: 80px;
+}
+
 @media (hover: hover) {
   .ctx-item:hover {
     background: var(--accent-fill);
@@ -7473,5 +7528,28 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   }
   100% {
     background-position: 0% 50%;
+  }
+}
+
+/* Native macOS Print Sheet (⌘P) */
+.aimp-print-sheet {
+  display: none;
+}
+
+@media print {
+  body > * {
+    visibility: hidden !important;
+  }
+  .aimp-print-sheet,
+  .aimp-print-sheet img {
+    display: flex !important;
+    visibility: visible !important;
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    object-fit: contain !important;
+    background: #ffffff !important;
+    z-index: 99999 !important;
   }
 }

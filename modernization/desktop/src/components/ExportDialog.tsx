@@ -3,7 +3,7 @@ import { DocumentSnapshot } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
-  format: "png" | "jpeg" | "webp" | "tiff";
+  format: "png" | "jpeg" | "webp" | "tiff" | "psd" | "heic" | "pdf";
   quality: number;
   matteHex: string;
   bitDepth: 8 | 16;
@@ -33,7 +33,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   onOverwriteOriginal,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [format, setFormat] = useState<"png" | "jpeg" | "webp" | "tiff">("png");
+  const [format, setFormat] = useState<ExportRequest["format"]>("png");
   const [quality, setQuality] = useState(90);
   const [matteHex, setMatteHex] = useState("#ffffff");
   const [bitDepth, setBitDepth] = useState<8 | 16>(8);
@@ -52,8 +52,15 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   }, [doc.precision, open]);
 
   useEffect(() => {
-    if (!open || !onEstimateSize) {
+    if (
+      !open ||
+      !onEstimateSize ||
+      format === "psd" ||
+      format === "heic" ||
+      format === "pdf"
+    ) {
       setEstimatedBytes(null);
+      setEstimating(false);
       return;
     }
     let cancelled = false;
@@ -127,13 +134,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               className="select-input"
               value={format}
               onChange={(e) =>
-                setFormat(e.target.value as "png" | "jpeg" | "webp" | "tiff")
+                setFormat(e.target.value as ExportRequest["format"])
               }
             >
               <option value="png">PNG (Lossless · Transparent Alpha)</option>
+              <option value="psd">PSD (Adobe Photoshop Multi-Layer)</option>
               <option value="tiff">TIFF (8/16-bit Lossless · Print / Photo)</option>
+              <option value="heic">HEIC (Apple High-Efficiency Photo)</option>
               <option value="jpeg">JPEG (Lossy · Matte Flattened)</option>
               <option value="webp">WebP (Alpha Supported)</option>
+              <option value="pdf">PDF (Print-Ready Document)</option>
             </select>
 
             {(format === "png" || format === "tiff") && (
@@ -155,7 +165,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               </>
             )}
 
-            {(format === "jpeg" || format === "webp") && (
+            {(format === "jpeg" || format === "webp" || format === "heic") && (
               <>
                 <span className="field-label">Quality</span>
                 <StudioSlider

@@ -285,6 +285,15 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         aria-selected={isSelected}
         aria-expanded={isGroup ? !isCollapsed : undefined}
         className="layer-branch"
+        onContextMenu={(ev) => {
+          if (!onOpenContextMenu) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!isSelected) {
+            onSelectTarget({ layerId: node.id, component: "layer" });
+          }
+          onOpenContextMenu(ev.clientX, ev.clientY, node.id);
+        }}
       >
         <div
           className={`layer-row ${isSelected ? "is-selected" : ""} ${

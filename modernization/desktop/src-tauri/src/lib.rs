@@ -1,5 +1,6 @@
 mod assist;
 mod automation;
+mod formats;
 mod mcp;
 mod mcp_auth;
 mod prefs;
@@ -13,6 +14,10 @@ use assist::{
 };
 use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
+};
+use formats::{
+    convert_png_to_external_format, prepare_external_import, write_psd_multilayer,
+    ExternalImportResult, PsdExportLayer,
 };
 use mcp::{
     base64_encode, connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions,
@@ -1227,6 +1232,232 @@ fn layer_thumbnail(
 }
 
 #[tauri::command]
+fn import_external_image(app: AppHandle, path: String) -> Result<ExternalImportResult, String> {
+    let work_root = resolve_config_dir(&app).join("external-imports");
+    std::fs::create_dir_all(&work_root)
+        .map_err(|e| format!("Failed creating external import directory: {e}"))?;
+    prepare_external_import(std::path::Path::new(&path), &work_root)
+}
+
+fn collect_leaf_layers_bottom_up(nodes: &[Value], out: &mut Vec<Value>) {
+    // GIMP snapshot lists top-to-bottom; PSD wants bottom-to-top
+    for node in nodes.iter().rev() {
+        let kind = node.get("kind").and_then(Value::as_str).unwrap_or("layer");
+        if kind == "group" {
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                collect_leaf_layers_bottom_up(children, out);
+            }
+        } else {
+            out.push(node.clone());
+        }
+    }
+}
+
+#[tauri::command]
+fn export_external_format(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    dest_path: String,
+    format: String,
+    quality: Option<u32>,
+) -> Result<Value, String> {
+    let fmt = format.to_ascii_lowercase();
+    let work_dir = resolve_config_dir(&app).join("external-exports");
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("Failed creating export scratch dir: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    if fmt == "psd" {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (snap_env, _, _) = host
+            .request("document.snapshot", Some(&document), Some(incarnation), None, json!({}))
+            .map_err(|e| e.message)?;
+        if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Could not read document snapshot for PSD export".into());
+        }
+        let snap = snap_env.get("data").and_then(|d| d.get("snapshot")).ok_or("Missing snapshot")?;
+        let doc_w = snap.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let doc_h = snap.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if doc_w == 0 || doc_h == 0 {
+            return Err("Document has zero dimensions".into());
+        }
+
+        let mut leaf_nodes = Vec::new();
+        if let Some(arr) = snap.get("layers").and_then(Value::as_array) {
+            collect_leaf_layers_bottom_up(arr, &mut leaf_nodes);
+        }
+
+        let mut psd_layers = Vec::with_capacity(leaf_nodes.len());
+        for (idx, node) in leaf_nodes.iter().enumerate() {
+            let lid = node.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = node.get("name").and_then(Value::as_str).unwrap_or("Layer").to_string();
+            let opacity = node.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
+            let visible = node.get("visible").and_then(Value::as_bool).unwrap_or(true);
+            let mode = node.get("mode").and_then(Value::as_str).unwrap_or("normal").to_string();
+            let raw_path = work_dir.join(format!("psd-l-{ts}-{idx}.rgba"));
+            let (exp_env, _, _) = host
+                .request(
+                    "layer.exportPng",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({ "layerId": lid, "path": raw_path.to_string_lossy(), "raw": true }),
+                )
+                .map_err(|e| e.message)?;
+            if exp_env.get("ok").and_then(Value::as_bool) != Some(true) {
+                let _ = std::fs::remove_file(&raw_path);
+                continue;
+            }
+            let d = exp_env.get("data").unwrap_or(&Value::Null);
+            let lx = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let ly = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let lw = d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let lh = d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let rgba = std::fs::read(&raw_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&raw_path);
+            if lw > 0 && lh > 0 && rgba.len() >= (lw as usize) * (lh as usize) * 4 {
+                psd_layers.push(PsdExportLayer {
+                    name,
+                    x: lx,
+                    y: ly,
+                    width: lw,
+                    height: lh,
+                    opacity,
+                    visible,
+                    mode,
+                    rgba,
+                });
+            }
+        }
+
+        // Read composite projection RGBA (single request for <= 2048px or tiled chunks)
+        let mut composite = vec![0u8; (doc_w as usize) * (doc_h as usize) * 4];
+        let tile = 1024u32;
+        let mut ty = 0u32;
+        while ty < doc_h {
+            let th = tile.min(doc_h - ty);
+            let mut tx = 0u32;
+            while tx < doc_w {
+                let tw = tile.min(doc_w - tx);
+                let (tile_env, bin, _) = host
+                    .request(
+                        "projection.readRect",
+                        Some(&document),
+                        Some(incarnation),
+                        None,
+                        json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0 }),
+                    )
+                    .map_err(|e| e.message)?;
+                if tile_env.get("ok").and_then(Value::as_bool) == Some(true)
+                    && bin.len() >= (tw as usize) * (th as usize) * 4
+                {
+                    for row in 0..(th as usize) {
+                        let dst_off = (((ty as usize) + row) * (doc_w as usize) + (tx as usize)) * 4;
+                        let src_off = row * (tw as usize) * 4;
+                        let row_len = (tw as usize) * 4;
+                        composite[dst_off..dst_off + row_len]
+                            .copy_from_slice(&bin[src_off..src_off + row_len]);
+                    }
+                }
+                tx += tw;
+            }
+            ty += th;
+        }
+        drop(host);
+
+        let dest = std::path::Path::new(&dest_path);
+        write_psd_multilayer(dest, doc_w, doc_h, &psd_layers, &composite)?;
+        let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        return Ok(json!({
+            "path": dest_path,
+            "format": "psd",
+            "bytes": bytes,
+            "layerCount": psd_layers.len(),
+            "width": doc_w,
+            "height": doc_h,
+        }));
+    }
+
+    if fmt == "heic" || fmt == "pdf" {
+        let tmp_png = work_dir.join(format!("export-{ts}.png"));
+        {
+            let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+            let (env, _, _) = host
+                .request(
+                    "document.exportImage",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({
+                        "destPath": tmp_png.to_string_lossy(),
+                        "format": "png",
+                        "quality": 100,
+                        "bitDepth": 8
+                    }),
+                )
+                .map_err(|e| e.message)?;
+            if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err("GIMP worker failed exporting intermediate PNG".into());
+            }
+        }
+        let dest = std::path::Path::new(&dest_path);
+        let bytes = convert_png_to_external_format(&tmp_png, dest, &fmt, quality.unwrap_or(92))?;
+        let _ = std::fs::remove_file(&tmp_png);
+        return Ok(json!({
+            "path": dest_path,
+            "format": fmt,
+            "bytes": bytes,
+        }));
+    }
+
+    Err(format!("Unsupported external export format: {format}"))
+}
+
+#[tauri::command]
+fn prepare_print_png(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+) -> Result<Vec<u8>, String> {
+    let dir = resolve_config_dir(&app).join("print");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating print dir: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_png = dir.join(format!("print-{ts}.png"));
+    {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "path": tmp_png.to_string_lossy(),
+                    "format": "png",
+                    "quality": 100,
+                    "bitDepth": 8
+                }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed preparing document image for printing".into());
+        }
+    }
+    let bytes = std::fs::read(&tmp_png).map_err(|e| format!("Failed reading print PNG: {e}"))?;
+    let _ = std::fs::remove_file(&tmp_png);
+    Ok(bytes)
+}
+
+#[tauri::command]
 fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
@@ -1373,6 +1604,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("file.recipes", "Export Recipes…", None)?)
         .item(&item("file.batch", "Batch Automation…", None)?)
         .separator()
+        .item(&item("file.print", "Print…", Some("CmdOrCtrl+P"))?)
+        .separator()
         .item(&item("file.close", "Close Document", Some("CmdOrCtrl+W"))?)
         .build()?;
 
@@ -1394,6 +1627,15 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let image_menu = SubmenuBuilder::new(app, "Image")
+        .item(&item("image.modeRgb", "Mode: RGB Color", None)?)
+        .item(&item("image.modeGray", "Mode: Grayscale", None)?)
+        .separator()
+        .item(&item("image.prec8", "Bit Depth: 8-bit/Channel", None)?)
+        .item(&item("image.prec16", "Bit Depth: 16-bit/Channel", None)?)
+        .item(&item("image.prec32", "Bit Depth: 32-bit Float (Linear)", None)?)
+        .separator()
+        .item(&item("image.colorProfile", "Color Profile & Soft Proofing…", None)?)
+        .separator()
         .item(&item("image.imageSize", "Image Size…", Some("CmdOrCtrl+Alt+I"))?)
         .item(&item("image.canvasSize", "Canvas Size…", Some("CmdOrCtrl+Alt+C"))?)
         .item(&item("image.cropTool", "Crop Canvas", None)?)
@@ -1567,6 +1809,9 @@ pub fn run() {
             mcp_import_local_apps,
             mcp_quick_add,
             open_external_url,
+            import_external_image,
+            export_external_format,
+            prepare_print_png,
             clipboard_temp_png_path,
             clipboard_write_png,
             clipboard_read_png,

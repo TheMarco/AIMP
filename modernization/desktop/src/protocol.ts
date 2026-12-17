@@ -1213,3 +1213,53 @@ export async function clipboardWritePng(path: string): Promise<boolean> {
 export async function clipboardReadPng(): Promise<string | null> {
   return invoke<string | null>("clipboard_read_png");
 }
+
+export interface ImportedPsdLayer {
+  name: string;
+  pngPath: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number;
+  visible: boolean;
+  mode: string;
+}
+
+export interface ExternalImportResult {
+  kind: "raster" | "psd-layers";
+  name: string;
+  width: number;
+  height: number;
+  rasterPath?: string | null;
+  layers: ImportedPsdLayer[];
+  formatLabel: string;
+}
+
+export async function importExternalImage(path: string): Promise<ExternalImportResult> {
+  return invoke<ExternalImportResult>("import_external_image", { path });
+}
+
+export async function exportExternalFormat(params: {
+  document: string;
+  incarnation: number;
+  destPath: string;
+  format: "psd" | "heic" | "pdf";
+  quality?: number;
+}): Promise<{ path: string; format: string; bytes: number; layerCount?: number }> {
+  return invoke("export_external_format", {
+    document: params.document,
+    incarnation: params.incarnation,
+    destPath: params.destPath,
+    format: params.format,
+    quality: params.quality ?? 92,
+  });
+}
+
+export async function preparePrintPng(
+  document: string,
+  incarnation: number
+): Promise<Uint8Array> {
+  const arr = await invoke<number[]>("prepare_print_png", { document, incarnation });
+  return new Uint8Array(arr);
+}
