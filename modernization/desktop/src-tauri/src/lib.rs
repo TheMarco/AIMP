@@ -15,9 +15,10 @@ use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
 use mcp::{
-    base64_encode, connect_and_list_tools, convert_white_mask_to_alpha_png, delete_mcp_server,
-    load_mcp_servers, parse_mcp_servers_json, query_mcp_tool, upload_scenario_asset,
-    upsert_mcp_server, McpCapturedRegion, McpConnectResult, McpManager, McpRunJob, McpServerConfig,
+    base64_encode, connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions,
+    load_mcp_servers, parse_mcp_servers_json, query_mcp_tool, upsert_mcp_server,
+    McpCapturedRegion, McpConnectResult, McpDeferredUpload, McpManager, McpRunJob,
+    McpServerConfig,
 };
 use mcp_auth::{
     import_local_mcp_servers, open_external_url as open_url_in_browser, parse_quick_connect_input,
@@ -360,6 +361,7 @@ fn mcp_run_tool(
         .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
 
     let mut captured_region: Option<McpCapturedRegion> = None;
+    let mut deferred_uploads: Vec<McpDeferredUpload> = Vec::new();
 
     if let Some(bind_map) = bindings {
         if !bind_map.is_empty() {
@@ -533,59 +535,73 @@ fn mcp_run_tool(
                     }
                 };
 
-                let encoded_val: Value = match binding.format.as_str() {
-                    "file-path" => Value::String(png_path.display().to_string()),
-                    "base64" => {
-                        let bytes = std::fs::read(&png_path)
-                            .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                        Value::String(base64_encode(&bytes))
-                    }
+                match binding.format.as_str() {
                     "scenario-asset" | "scenario-asset-array" | "scenario-alpha-mask" => {
-                        let team_id = args_obj
-                            .get("team_id")
-                            .and_then(Value::as_str)
-                            .map(|s| s.to_string());
-                        let project_id = args_obj
-                            .get("project_id")
-                            .and_then(Value::as_str)
-                            .map(|s| s.to_string());
-                        let upload_src = if binding.format == "scenario-alpha-mask" {
-                            let alpha_dst = stage_dir.join("selection_alpha_mask.png");
-                            convert_white_mask_to_alpha_png(&png_path, &alpha_dst)?;
-                            alpha_dst
-                        } else {
-                            png_path.clone()
+                        // Queue upload to execute inside background thread so UI gets instant shimmer feedback!
+                        deferred_uploads.push(McpDeferredUpload {
+                            param_name,
+                            file_path: png_path,
+                            format: binding.format.clone(),
+                            stage_dir: stage_dir.clone(),
+                        });
+                    }
+                    other_fmt => {
+                        let encoded_val: Value = match other_fmt {
+                            "file-path" => Value::String(png_path.display().to_string()),
+                            "base64" => {
+                                let bytes = std::fs::read(&png_path)
+                                    .map_err(|e| format!("Failed to read bound image: {e}"))?;
+                                Value::String(base64_encode(&bytes))
+                            }
+                            _ => {
+                                let bytes = std::fs::read(&png_path)
+                                    .map_err(|e| format!("Failed to read bound image: {e}"))?;
+                                Value::String(format!(
+                                    "data:image/png;base64,{}",
+                                    base64_encode(&bytes)
+                                ))
+                            }
                         };
-                        let asset_id = upload_scenario_asset(
-                            &dir,
-                            &server,
-                            &upload_src,
-                            team_id.as_deref(),
-                            project_id.as_deref(),
-                        )?;
-                        if binding.format == "scenario-asset-array" {
-                            json!([asset_id])
+                        if let Some((parent_key, child_key)) = param_name.split_once('.') {
+                            let entry = args_obj
+                                .entry(parent_key.to_string())
+                                .or_insert_with(|| json!({}));
+                            if let Some(nested) = entry.as_object_mut() {
+                                nested.insert(child_key.to_string(), encoded_val);
+                            }
                         } else {
-                            Value::String(asset_id)
+                            args_obj.insert(param_name, encoded_val);
                         }
                     }
-                    _ => {
-                        let bytes = std::fs::read(&png_path)
-                            .map_err(|e| format!("Failed to read bound image: {e}"))?;
-                        Value::String(format!("data:image/png;base64,{}", base64_encode(&bytes)))
-                    }
-                };
-                if let Some((parent_key, child_key)) = param_name.split_once('.') {
-                    let entry = args_obj
-                        .entry(parent_key.to_string())
-                        .or_insert_with(|| json!({}));
-                    if let Some(nested) = entry.as_object_mut() {
-                        nested.insert(child_key.to_string(), encoded_val);
-                    }
-                } else {
-                    args_obj.insert(param_name, encoded_val);
                 }
             }
+        }
+    }
+
+    // If inline edit requested aspect-matched dimensions (e.g. GPT Image 2 width/height in multiples of 16),
+    // automatically match the captured selection's exact aspect ratio so there is zero stretching!
+    if let (Some(region), Some(params_obj)) = (
+        captured_region.as_ref(),
+        arguments
+            .get_mut("parameters")
+            .and_then(Value::as_object_mut),
+    ) {
+        if params_obj.remove("__aimp_match_aspect__").is_some() {
+            let rw = (region.width.max(1)) as f64;
+            let rh = (region.height.max(1)) as f64;
+            let min_side = rw.min(rh);
+            let max_side = rw.max(rh);
+            let scale = if min_side < 512.0 {
+                (512.0 / min_side).min(1536.0 / max_side)
+            } else if max_side > 1536.0 {
+                1536.0 / max_side
+            } else {
+                1.0
+            };
+            let w16 = ((((rw * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
+            let h16 = ((((rh * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
+            params_obj.insert("width".to_string(), json!(w16));
+            params_obj.insert("height".to_string(), json!(h16));
         }
     }
 
@@ -594,10 +610,43 @@ fn mcp_run_tool(
         server,
         tool_name,
         arguments,
+        deferred_uploads,
         document,
         incarnation,
         captured_region,
     )
+}
+
+#[tauri::command]
+fn mcp_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<Option<McpRunJob>, String> {
+    state.mcp.cancel_job(&job_id)
+}
+
+#[tauri::command]
+fn mcp_fit_candidate(
+    app: AppHandle,
+    asset_path: String,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let root = McpManager::jobs_root(&resolve_config_dir(&app));
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|_| "MCP jobs root not initialized".to_string())?;
+    let canon_src = std::fs::canonicalize(&asset_path)
+        .map_err(|e| format!("Candidate asset not found: {e}"))?;
+    if !canon_src.starts_with(&canon_root) {
+        return Err("Refused to process image outside mcp-jobs directory".to_string());
+    }
+    let parent = canon_src
+        .parent()
+        .ok_or_else(|| "Invalid asset parent directory".to_string())?;
+    let stem = canon_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let dst = parent.join(format!("{stem}_fit_{width}x{height}.png"));
+    fit_image_to_png_dimensions(&canon_src, &dst, width, height)?;
+    Ok(dst.display().to_string())
 }
 
 #[tauri::command]
@@ -1347,6 +1396,8 @@ pub fn run() {
             mcp_connect_server,
             mcp_run_tool,
             mcp_query_tool,
+            mcp_cancel_job,
+            mcp_fit_candidate,
             mcp_list_jobs,
             mcp_discard_job,
             mcp_read_asset,

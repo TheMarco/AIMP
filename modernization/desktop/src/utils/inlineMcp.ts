@@ -42,6 +42,7 @@ interface CachedModelMapping {
   maskKey: string | null;
   maskIsArray: boolean;
   maskNeedsAlpha: boolean;
+  supportsWidthHeight: boolean;
   defaults: Record<string, unknown>;
 }
 
@@ -329,6 +330,8 @@ async function resolveScenarioModelMapping(
   let maskKey: string | null = null;
   let maskIsArray = false;
   let maskNeedsAlpha = false;
+  let hasWidth = false;
+  let hasHeight = false;
   const defaults: Record<string, unknown> = {};
 
   for (const { name, def } of entries) {
@@ -337,6 +340,13 @@ async function resolveScenarioModelMapping(
     const desc = pickStr(def, "description", "help").toLowerCase();
     const k = name.toLowerCase();
     const isArray = Boolean(def.array) || rawType.includes("array");
+
+    if (k === "width" && (rawType === "number" || rawType === "integer")) {
+      hasWidth = true;
+    }
+    if (k === "height" && (rawType === "number" || rawType === "integer")) {
+      hasHeight = true;
+    }
 
     // Never confuse video/audio/3d file slots with image inputs!
     if (
@@ -390,6 +400,7 @@ async function resolveScenarioModelMapping(
     maskKey,
     maskIsArray,
     maskNeedsAlpha,
+    supportsWidthHeight: hasWidth && hasHeight,
     defaults,
   };
   scenarioModelSchemaCache.set(cacheKey, mapping);
@@ -471,6 +482,9 @@ export async function executeInlineAiTarget(params: {
               ? "scenario-asset-array"
               : "scenario-asset",
           };
+        }
+        if (mapping.supportsWidthHeight) {
+          modelParams["__aimp_match_aspect__"] = true;
         }
       } else if (scope === "layer" && activeLayerId) {
         bindings[`parameters.${mapping.imageKey}`] = {

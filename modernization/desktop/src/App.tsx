@@ -99,6 +99,7 @@ import {
   docCommand,
   findLayerById,
   findLayerLocation,
+  fitMcpCandidate,
   flattenLayers,
   getAssistConfig,
   getDefaultFixtures,
@@ -144,7 +145,7 @@ import { DiagnosticsDialog } from "./components/DiagnosticsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { McpStudioDialog } from "./components/McpStudioDialog";
-import { InlineAiBar } from "./components/InlineAiBar";
+import { InlineAiBar, InlineAiLiveProgress } from "./components/InlineAiBar";
 import { InlineAiScope } from "./utils/inlineMcp";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
@@ -424,6 +425,7 @@ export const App: React.FC = () => {
   } | null>(null);
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
   const [inlineAiScope, setInlineAiScope] = useState<InlineAiScope | null>(null);
+  const [inlineAiProgress, setInlineAiProgress] = useState<InlineAiLiveProgress | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -3249,6 +3251,12 @@ export const App: React.FC = () => {
       try {
         if (masked && job.capturedRegion?.maskPath) {
           const region = job.capturedRegion;
+          // Normalize & resize any AI output (1024x1024, JPEG, WebP, etc.) to exact PNG selection crop bounds!
+          const fittedPath = await fitMcpCandidate({
+            assetPath: asset.path,
+            width: Math.max(1, region.width),
+            height: Math.max(1, region.height),
+          });
           const env = await docCommand<{
             layerId: string;
             maskId: string;
@@ -3258,7 +3266,7 @@ export const App: React.FC = () => {
             document: doc.document,
             incarnation: doc.incarnation,
             arguments: {
-              candidatePath: asset.path,
+              candidatePath: fittedPath,
               maskPath: region.maskPath,
               x: region.x,
               y: region.y,
@@ -6074,6 +6082,72 @@ export const App: React.FC = () => {
                 );
               })()}
 
+            {doc &&
+              inlineAiProgress &&
+              inlineAiProgress.bounds &&
+              (() => {
+                const screenRect = controllerRef.current
+                  ? controllerRef.current.docToScreenRect(inlineAiProgress.bounds)
+                  : {
+                      left: 160,
+                      top: 140,
+                      width: 640,
+                      height: 360,
+                    };
+                const clampedW = Math.max(88, screenRect.width);
+                const clampedH = Math.max(64, screenRect.height);
+                const pct = Math.min(
+                  96,
+                  Math.round(
+                    ((inlineAiProgress.step - 0.35) / Math.max(1, inlineAiProgress.total)) * 100
+                  )
+                );
+                return (
+                  <div
+                    className="canvas-ai-shimmer-region"
+                    style={{
+                      left: `${screenRect.left}px`,
+                      top: `${screenRect.top}px`,
+                      width: `${clampedW}px`,
+                      height: `${clampedH}px`,
+                    }}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <div className="canvas-ai-shimmer-veil" aria-hidden="true" />
+                    <div className="canvas-ai-shimmer-card">
+                      <div className="canvas-ai-shimmer-head">
+                        <span className="inline-ai-pulse" aria-hidden="true" />
+                        <strong className="truncate">{inlineAiProgress.stage}</strong>
+                        <span className="inline-ai-timer tabular">
+                          {Math.floor(inlineAiProgress.elapsedSec / 60)}:
+                          {String(inlineAiProgress.elapsedSec % 60).padStart(2, "0")}
+                        </span>
+                      </div>
+                      <div className="canvas-ai-shimmer-track" aria-hidden="true">
+                        <div
+                          className="canvas-ai-shimmer-fill"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <div className="canvas-ai-shimmer-foot">
+                        <span className="truncate">
+                          Step {inlineAiProgress.step}/{inlineAiProgress.total} ·{" "}
+                          {inlineAiProgress.targetLabel}
+                        </span>
+                        <button
+                          type="button"
+                          className="text-btn inline-ai-cancel-link"
+                          onClick={inlineAiProgress.onCancel}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
             {!doc && (
               <WelcomeStudio
                 locale={activeLocale}
@@ -7409,6 +7483,7 @@ export const App: React.FC = () => {
                   onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
                   onDiscardLayer={handleDeleteLayer}
                   onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
+                  onLiveProgressChange={setInlineAiProgress}
                 />
               </div>
             )}

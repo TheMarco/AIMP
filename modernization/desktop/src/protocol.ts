@@ -1050,6 +1050,9 @@ export interface McpCapturedRegion {
 export interface McpRunJob {
   jobId: string;
   state: "running" | "completed" | "failed" | "canceled";
+  stage?: string;
+  stageStep?: number;
+  stageTotal?: number;
   serverId: string;
   serverName: string;
   toolName: string;
@@ -1118,6 +1121,22 @@ export async function listMcpJobs(): Promise<McpRunJob[]> {
 
 export async function discardMcpJob(jobId: string): Promise<void> {
   return invoke<void>("mcp_discard_job", { jobId });
+}
+
+export async function cancelMcpJob(jobId: string): Promise<McpRunJob | null> {
+  return invoke<McpRunJob | null>("mcp_cancel_job", { jobId });
+}
+
+export async function fitMcpCandidate(params: {
+  assetPath: string;
+  width: number;
+  height: number;
+}): Promise<string> {
+  return invoke<string>("mcp_fit_candidate", {
+    assetPath: params.assetPath,
+    width: params.width,
+    height: params.height,
+  });
 }
 
 export async function readMcpAsset(path: string): Promise<Uint8Array> {

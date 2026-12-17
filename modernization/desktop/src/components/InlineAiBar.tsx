@@ -17,6 +17,7 @@ import {
   McpOutputAsset,
   McpRunJob,
   McpServerConfig,
+  cancelMcpJob,
   listMcpJobs,
   readMcpAsset,
 } from "../protocol";
@@ -28,6 +29,19 @@ import {
   isCatalogModelServer,
   loadScenarioInlineCatalog,
 } from "../utils/inlineMcp";
+
+export interface InlineAiLiveProgress {
+  jobId: string | null;
+  targetLabel: string;
+  prompt: string;
+  stage: string;
+  step: number;
+  total: number;
+  elapsedSec: number;
+  scope: InlineAiScope;
+  bounds: { x: number; y: number; width: number; height: number } | null;
+  onCancel: () => void;
+}
 
 interface InlineAiBarProps {
   open: boolean;
@@ -45,6 +59,7 @@ interface InlineAiBarProps {
   ) => Promise<string | null>;
   onDiscardLayer: (layerId: string) => Promise<void>;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
+  onLiveProgressChange?: (progress: InlineAiLiveProgress | null) => void;
 }
 
 const LAST_TARGET_KEY = "aimp:inline-ai-target:v1";
@@ -98,6 +113,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   onInsertAssetAsLayer,
   onDiscardLayer,
   onOpenAssetAsDocument,
+  onLiveProgressChange,
 }) => {
   const isTauri =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -123,8 +139,12 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const [activeAssetIdx, setActiveAssetIdx] = useState<number>(0);
   const [previewLayerId, setPreviewLayerId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [applyingAsset, setApplyingAsset] = useState(false);
+  const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const autoAppliedJobIdRef = useRef<string | null>(null);
+  const demoTimersRef = useRef<number[]>([]);
 
   const directTargets = useMemo(() => buildDirectInlineTargets(servers), [servers]);
   const allTargets = useMemo(
@@ -230,14 +250,21 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           ) {
             autoAppliedJobIdRef.current = fresh.jobId;
             setActiveAssetIdx(0);
-            const masked = Boolean(fresh.capturedRegion?.maskPath);
-            const createdLayerId = await onInsertAssetAsLayer(
-              fresh,
-              fresh.assets[0],
-              masked
-            );
-            if (!cancelled) {
-              setPreviewLayerId(createdLayerId);
+            setApplyingAsset(true);
+            try {
+              const masked = Boolean(fresh.capturedRegion?.maskPath);
+              const createdLayerId = await onInsertAssetAsLayer(
+                fresh,
+                fresh.assets[0],
+                masked
+              );
+              if (!cancelled) {
+                setPreviewLayerId(createdLayerId);
+              }
+            } finally {
+              if (!cancelled) {
+                setApplyingAsset(false);
+              }
             }
           } else if (fresh.state === "completed" && fresh.assets.length === 0) {
             setInlineError(
@@ -266,21 +293,57 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
 
     if (!isTauri) {
       setInlineError(null);
+      demoTimersRef.current.forEach((id) => window.clearTimeout(id));
+      demoTimersRef.current = [];
+      const demoId = `demo-${Date.now()}`;
+      const now = Date.now();
+      setStartedAtMs(now);
+      setElapsedSec(0);
       setActiveJob({
-        jobId: `demo-${Date.now()}`,
-        state: "completed",
+        jobId: demoId,
+        state: "running",
+        stage: `Uploading ${scope === "selection" ? "selection" : "canvas"} to ${selectedTarget.serverName}…`,
+        stageStep: 1,
+        stageTotal: 3,
         serverId: selectedTarget.serverId,
         serverName: selectedTarget.serverName,
         toolName: selectedTarget.shortLabel,
-        createdAtMs: Date.now(),
-        durationMs: 2400,
+        createdAtMs: now,
         assets: [],
-        textOutput: `Preview mode: would run "${selectedTarget.label}" (${scope}) with prompt "${prompt.trim() || "(auto)"}".`,
+        textOutput: "",
       });
+      const t1 = window.setTimeout(() => {
+        setActiveJob((cur) =>
+          cur && cur.jobId === demoId && cur.state === "running"
+            ? {
+                ...cur,
+                stage: `Generating with ${selectedTarget.label}…`,
+                stageStep: 2,
+              }
+            : cur
+        );
+      }, 1400);
+      const t2 = window.setTimeout(() => {
+        setActiveJob((cur) =>
+          cur && cur.jobId === demoId && cur.state === "running"
+            ? {
+                ...cur,
+                state: "completed",
+                stage: "Done",
+                stageStep: 3,
+                durationMs: 3200,
+                textOutput: `Preview mode: would run "${selectedTarget.label}" (${scope}) with prompt "${prompt.trim() || "(auto)"}".`,
+              }
+            : cur
+        );
+      }, 3400);
+      demoTimersRef.current = [t1, t2];
       return;
     }
 
     setSubmitting(true);
+    setStartedAtMs(Date.now());
+    setElapsedSec(0);
     try {
       // If regenerating over an unkept preview layer, remove the old preview first so stack stays tidy
       if (previewLayerId) {
@@ -302,6 +365,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       setActiveAssetIdx(0);
     } catch (err) {
       setInlineError(String(err));
+      setStartedAtMs(null);
     } finally {
       setSubmitting(false);
     }
@@ -353,8 +417,103 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setActiveJob(null);
   }, [onDiscardLayer, previewLayerId]);
 
-  const isRunning = submitting || activeJob?.state === "running";
+  const handleCancelRunning = useCallback(() => {
+    demoTimersRef.current.forEach((id) => window.clearTimeout(id));
+    demoTimersRef.current = [];
+    if (isTauri && activeJob?.jobId) {
+      void cancelMcpJob(activeJob.jobId).catch(() => {});
+    }
+    setActiveJob(null);
+    setSubmitting(false);
+    setApplyingAsset(false);
+    setStartedAtMs(null);
+  }, [activeJob?.jobId, isTauri]);
+
+  const isRunning = submitting || applyingAsset || activeJob?.state === "running";
   const hasReadyProviders = servers.some((s) => s.cachedTools.length > 0);
+
+  // Live 1-second elapsed timer while generating so the user ALWAYS sees real motion
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedSec(0);
+      return;
+    }
+    const base = startedAtMs ?? activeJob?.createdAtMs ?? Date.now();
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [activeJob?.createdAtMs, isRunning, startedAtMs]);
+
+  const liveStageText = submitting
+    ? `Preparing ${scope === "selection" ? "selection" : "canvas"}…`
+    : applyingAsset
+    ? "Fitting & blending into canvas…"
+    : activeJob?.stage || `Generating with ${selectedTarget?.label ?? "AI Studio"}…`;
+  const liveStep = submitting ? 1 : applyingAsset ? (activeJob?.stageTotal ?? 3) : (activeJob?.stageStep ?? 1);
+  const liveTotal = activeJob?.stageTotal ?? 3;
+
+  // Broadcast live progress to App.tsx for the on-canvas aurora shimmer overlay!
+  useEffect(() => {
+    if (!onLiveProgressChange) return;
+    if (!isRunning) {
+      onLiveProgressChange(null);
+      return;
+    }
+    const selBounds =
+      scope === "selection" && doc.selection && !doc.selection.empty
+        ? {
+            x: doc.selection.x,
+            y: doc.selection.y,
+            width: doc.selection.width,
+            height: doc.selection.height,
+          }
+        : activeJob?.capturedRegion
+        ? {
+            x: activeJob.capturedRegion.x,
+            y: activeJob.capturedRegion.y,
+            width: activeJob.capturedRegion.width,
+            height: activeJob.capturedRegion.height,
+          }
+        : { x: 0, y: 0, width: doc.width, height: doc.height };
+
+    onLiveProgressChange({
+      jobId: activeJob?.jobId ?? null,
+      targetLabel: selectedTarget?.label ?? activeJob?.serverName ?? "AI Studio",
+      prompt: prompt.trim(),
+      stage: liveStageText,
+      step: liveStep,
+      total: liveTotal,
+      elapsedSec,
+      scope,
+      bounds: selBounds,
+      onCancel: handleCancelRunning,
+    });
+  }, [
+    activeJob?.capturedRegion,
+    activeJob?.jobId,
+    activeJob?.serverName,
+    doc.height,
+    doc.selection,
+    doc.width,
+    elapsedSec,
+    handleCancelRunning,
+    isRunning,
+    liveStageText,
+    liveStep,
+    liveTotal,
+    onLiveProgressChange,
+    prompt,
+    scope,
+    selectedTarget?.label,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      demoTimersRef.current.forEach((id) => window.clearTimeout(id));
+      onLiveProgressChange?.(null);
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Group dropdown options cleanly by server name (must stay above early return!)
   const groupedTargets = useMemo(() => {
@@ -413,11 +572,20 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       {isRunning && (
         <div className="inline-ai-status-pill is-running" role="status">
           <span className="inline-ai-pulse" aria-hidden="true" />
-          <span>
-            {submitting
-              ? "Preparing canvas & starting…"
-              : `Generating with ${selectedTarget?.label ?? "AI Studio"}…`}
+          <span className="inline-ai-step-tag tabular">
+            {liveStep}/{liveTotal}
           </span>
+          <span className="truncate">{liveStageText}</span>
+          <span className="inline-ai-timer tabular">
+            {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, "0")}
+          </span>
+          <button
+            type="button"
+            className="text-btn inline-ai-cancel-link"
+            onClick={handleCancelRunning}
+          >
+            Cancel
+          </button>
         </div>
       )}
 
@@ -527,7 +695,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         )}
 
       {/* Main Floating Glass Prompt Bar */}
-      <div className="glass-island inline-ai-bar">
+      <div className={`glass-island inline-ai-bar ${isRunning ? "is-busy" : ""}`}>
         {!hasReadyProviders ? (
           <div className="inline-ai-empty">
             <Sparkle size={15} weight="duotone" style={{ color: "#a78bfa" }} aria-hidden="true" />

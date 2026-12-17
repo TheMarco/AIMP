@@ -188,6 +188,12 @@ pub struct McpCapturedRegion {
 pub struct McpRunJob {
     pub job_id: String,
     pub state: String, // "running" | "completed" | "failed" | "canceled"
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub stage_step: u8,
+    #[serde(default)]
+    pub stage_total: u8,
     pub server_id: String,
     pub server_name: String,
     pub tool_name: String,
@@ -200,6 +206,14 @@ pub struct McpRunJob {
     pub assets: Vec<McpOutputAsset>,
     pub text_output: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpDeferredUpload {
+    pub param_name: String,
+    pub file_path: PathBuf,
+    pub format: String, // "scenario-asset" | "scenario-asset-array" | "scenario-alpha-mask"
+    pub stage_dir: PathBuf,
 }
 
 pub struct McpManager {
@@ -222,6 +236,20 @@ impl McpManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Result<Option<McpRunJob>, String> {
+        if let Ok(mut guard) = self.jobs.lock() {
+            if let Some(job) = guard.iter_mut().find(|j| j.job_id == job_id) {
+                if job.state == "running" {
+                    job.state = "canceled".to_string();
+                    job.stage = "Canceled".to_string();
+                    job.finished_at_ms = Some(now_ms());
+                }
+                return Ok(Some(job.clone()));
+            }
+        }
+        Ok(None)
     }
 
     pub fn discard_job(&self, config_dir: &Path, job_id: &str) -> Result<(), String> {
@@ -248,6 +276,7 @@ impl McpManager {
         server: McpServerConfig,
         tool_name: String,
         arguments: Value,
+        deferred_uploads: Vec<McpDeferredUpload>,
         document_id: Option<String>,
         incarnation: Option<u64>,
         captured_region: Option<McpCapturedRegion>,
@@ -258,9 +287,20 @@ impl McpManager {
         fs::create_dir_all(&job_dir)
             .map_err(|e| format!("Cannot create MCP job directory: {e}"))?;
 
+        let has_uploads = !deferred_uploads.is_empty();
+        let stage_total: u8 = if has_uploads { 3 } else { 2 };
+        let initial_stage = if has_uploads {
+            format!("Uploading canvas to {}…", server.name)
+        } else {
+            format!("Generating with {}…", server.name)
+        };
+
         let initial = McpRunJob {
             job_id: job_id.clone(),
             state: "running".to_string(),
+            stage: initial_stage,
+            stage_step: 1,
+            stage_total,
             server_id: server.id.clone(),
             server_name: server.name.clone(),
             tool_name: tool_name.clone(),
@@ -287,27 +327,145 @@ impl McpManager {
         let cfg_dir_owned = config_dir.to_path_buf();
         thread::spawn(move || {
             let started = Instant::now();
+            let set_stage = |step: u8, text: String| {
+                if let Ok(mut guard) = jobs_arc.lock() {
+                    if let Some(job) = guard.iter_mut().find(|j| j.job_id == jid) {
+                        if job.state == "running" {
+                            job.stage_step = step;
+                            job.stage = text;
+                        }
+                    }
+                }
+            };
+            let is_canceled = || -> bool {
+                jobs_arc
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.iter().find(|j| j.job_id == jid).map(|j| j.state == "canceled"))
+                    .unwrap_or(false)
+            };
+
             let mut active_server = server;
             if active_server.transport != "stdio" {
                 let _ = crate::mcp_auth::maybe_refresh_oauth_token(&cfg_dir_owned, &mut active_server, false);
             }
-            let outcome = invoke_mcp_tool(&active_server, &tool_name, arguments, &job_dir);
+
+            let mut final_args = arguments;
+
+            // Phase 1 (Background): Upload bound canvas/mask images without blocking UI!
+            let mut upload_err: Option<String> = None;
+            if !deferred_uploads.is_empty() {
+                let team_id = final_args
+                    .get("team_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let project_id = final_args
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let total_u = deferred_uploads.len();
+
+                for (idx, up) in deferred_uploads.iter().enumerate() {
+                    if is_canceled() {
+                        return;
+                    }
+                    let label = if up.format == "scenario-alpha-mask" {
+                        format!("Uploading selection mask ({}/{total_u})…", idx + 1)
+                    } else {
+                        format!("Uploading canvas image ({}/{total_u})…", idx + 1)
+                    };
+                    set_stage(1, label);
+
+                    let src_path = if up.format == "scenario-alpha-mask" {
+                        let alpha_dst = up.stage_dir.join("selection_alpha_mask.png");
+                        if let Err(e) = convert_white_mask_to_alpha_png(&up.file_path, &alpha_dst) {
+                            upload_err = Some(e);
+                            break;
+                        }
+                        alpha_dst
+                    } else {
+                        up.file_path.clone()
+                    };
+
+                    match upload_scenario_asset(
+                        &cfg_dir_owned,
+                        &active_server,
+                        &src_path,
+                        team_id.as_deref(),
+                        project_id.as_deref(),
+                    ) {
+                        Ok(asset_id) => {
+                            let val = if up.format == "scenario-asset-array" {
+                                json!([asset_id])
+                            } else {
+                                Value::String(asset_id)
+                            };
+                            if let Some(args_obj) = final_args.as_object_mut() {
+                                if let Some((parent_key, child_key)) = up.param_name.split_once('.') {
+                                    let entry = args_obj
+                                        .entry(parent_key.to_string())
+                                        .or_insert_with(|| json!({}));
+                                    if let Some(nested) = entry.as_object_mut() {
+                                        nested.insert(child_key.to_string(), val);
+                                    }
+                                } else {
+                                    args_obj.insert(up.param_name.clone(), val);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            upload_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if is_canceled() {
+                return;
+            }
+
+            let outcome = if let Some(err) = upload_err {
+                Err(err)
+            } else {
+                let gen_step = if has_uploads { 2 } else { 1 };
+                let dl_step = stage_total;
+                set_stage(gen_step, format!("Generating with {}…", active_server.name));
+                invoke_mcp_tool_with_progress(
+                    &active_server,
+                    &tool_name,
+                    final_args,
+                    &job_dir,
+                    |msg| set_stage(dl_step, msg),
+                )
+            };
+
+            if is_canceled() {
+                return;
+            }
+
             let elapsed = started.elapsed().as_millis() as u64;
             let done_ms = now_ms();
 
             if let Ok(mut guard) = jobs_arc.lock() {
                 if let Some(job) = guard.iter_mut().find(|j| j.job_id == jid) {
+                    if job.state == "canceled" {
+                        return;
+                    }
                     job.finished_at_ms = Some(done_ms);
                     job.duration_ms = Some(elapsed);
                     match outcome {
                         Ok((assets, text_output)) => {
                             job.state = "completed".to_string();
+                            job.stage_step = stage_total;
+                            job.stage = "Done".to_string();
                             job.assets = assets;
                             job.text_output = text_output;
                             job.error = None;
                         }
                         Err(err) => {
                             job.state = "failed".to_string();
+                            job.stage = "Failed".to_string();
                             job.error = Some(err);
                         }
                     }
@@ -1026,12 +1184,65 @@ fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Converts and resizes any image (PNG/JPEG/WebP) into a guaranteed valid PNG at exact
+/// `(target_w, target_h)` dimensions so masked selection placement (`assist.insertCandidate`) always succeeds.
+pub fn fit_image_to_png_dimensions(
+    src: &Path,
+    dst: &Path,
+    target_w: u32,
+    target_h: u32,
+) -> Result<(), String> {
+    let w = target_w.clamp(1, 16384);
+    let h = target_h.clamp(1, 16384);
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/sips")
+            .arg("-s")
+            .arg("format")
+            .arg("png")
+            .arg("-z")
+            .arg(h.to_string())
+            .arg(w.to_string())
+            .arg(src)
+            .arg("--out")
+            .arg(dst)
+            .output()
+            .map_err(|e| format!("Failed resizing generated image via sips: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Image resize failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::copy(src, dst).map_err(|e| format!("Cannot stage candidate PNG: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn invoke_mcp_tool(
     server: &McpServerConfig,
     tool_name: &str,
     arguments: Value,
     job_dir: &Path,
 ) -> Result<(Vec<McpOutputAsset>, String), String> {
+    invoke_mcp_tool_with_progress(server, tool_name, arguments, job_dir, |_| {})
+}
+
+fn invoke_mcp_tool_with_progress<F>(
+    server: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    job_dir: &Path,
+    mut on_stage: F,
+) -> Result<(Vec<McpOutputAsset>, String), String>
+where
+    F: FnMut(String),
+{
     let params = json!({
         "name": tool_name,
         "arguments": arguments
@@ -1083,6 +1294,7 @@ fn invoke_mcp_tool(
             })
             .map(|s| s.to_string());
         if let Some(jid) = pending_job_id {
+            on_stage("Waiting for AI model to finish…".to_string());
             let mut wait_args = serde_json::Map::new();
             wait_args.insert("job_ids".to_string(), json!([jid]));
             wait_args.insert("response_format".to_string(), json!("json"));
@@ -1126,6 +1338,7 @@ fn invoke_mcp_tool(
             .any(|t| t.name == "asset_download")
     {
         let mut seen_urls = Vec::new();
+        on_stage("Downloading generated image…".to_string());
 
         for aid in asset_ids.into_iter().take(4) {
             let mut dl_args = serde_json::Map::new();
@@ -2789,6 +3002,24 @@ assert dec[0] == 0 and dec[4] == 0 and dec[8] == 255, f'unexpected pixels: {list
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = srv_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fits_generated_image_to_exact_selection_png_dimensions() {
+        let tmp = std::env::temp_dir().join(format!("aimp-fit-png-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("raw_1x1.png");
+        let dst = tmp.join("fitted_64x48.png");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+
+        fit_image_to_png_dimensions(&src, &dst, 64, 48).expect("fit image to 64x48 PNG");
+        let bytes = fs::read(&dst).unwrap();
+        assert_eq!(&bytes[..8], PNG_MAGIC);
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        assert_eq!((w, h), (64, 48));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

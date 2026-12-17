@@ -3333,6 +3333,11 @@ dialog::backdrop {
   max-width: calc(100% - 390px);
 }
 
+.bottom-tool-hud.has-inline-ai.with-inspector {
+  left: calc(50% - 36px);
+  max-width: calc(100% - 620px);
+}
+
 .bottom-tool-hud .context-pill {
   height: 42px;
   padding: 0 12px;
@@ -7099,7 +7104,7 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  width: min(690px, calc(100vw - 440px));
+  width: min(680px, calc(100vw - 620px));
   min-width: 440px;
   max-width: calc(100vw - 36px);
 }
@@ -7304,4 +7309,163 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+}
+
+/* On-Canvas Animated Aurora Shimmer Overlay & Live Progress Card */
+.inline-ai-bar.is-busy {
+  position: relative;
+  overflow: hidden;
+  border-color: light-dark(rgba(109, 40, 217, 0.45), rgba(167, 139, 250, 0.58));
+}
+
+.inline-ai-bar.is-busy::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -40%;
+  width: 45%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #a78bfa, #38bdf8, transparent);
+  animation: aimp-bar-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes aimp-bar-sweep {
+  0% {
+    left: -45%;
+  }
+  100% {
+    left: 105%;
+  }
+}
+
+.inline-ai-step-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: light-dark(rgba(124, 58, 237, 0.14), rgba(167, 139, 250, 0.24));
+  color: light-dark(#5b21b6, #ede9fe);
+  flex-shrink: 0;
+}
+
+.inline-ai-timer {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.inline-ai-cancel-link {
+  font-size: 11px;
+  color: light-dark(#dc2626, #fca5a5);
+  flex-shrink: 0;
+}
+
+.canvas-ai-shimmer-region {
+  position: absolute;
+  z-index: 22;
+  pointer-events: none;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow:
+    0 0 0 1.5px rgba(167, 139, 250, 0.78),
+    0 0 28px rgba(124, 58, 237, 0.34);
+  overflow: visible;
+}
+
+.canvas-ai-shimmer-veil {
+  position: absolute;
+  inset: 0;
+  border-radius: 9px;
+  background: linear-gradient(
+    118deg,
+    rgba(124, 58, 237, 0.18) 0%,
+    rgba(56, 189, 248, 0.24) 35%,
+    rgba(167, 139, 250, 0.32) 52%,
+    rgba(37, 99, 235, 0.18) 72%,
+    rgba(124, 58, 237, 0.18) 100%
+  );
+  background-size: 240% 240%;
+  backdrop-filter: blur(2.5px) saturate(130%);
+  animation: aimp-aurora-sweep 2.4s ease-in-out infinite;
+}
+
+@keyframes aimp-aurora-sweep {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.canvas-ai-shimmer-card {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  width: min(340px, calc(100vw - 440px));
+  min-width: 240px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: light-dark(rgba(252, 252, 255, 0.92), rgba(16, 18, 28, 0.9));
+  backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid light-dark(rgba(109, 40, 217, 0.32), rgba(167, 139, 250, 0.44));
+  box-shadow:
+    inset 0 1px 0 var(--bezel-rim),
+    0 14px 36px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.canvas-ai-shimmer-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.canvas-ai-shimmer-head strong {
+  flex: 1;
+  min-width: 0;
+  font-weight: 620;
+}
+
+.canvas-ai-shimmer-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: light-dark(rgba(15, 23, 42, 0.1), rgba(255, 255, 255, 0.12));
+  overflow: hidden;
+}
+
+.canvas-ai-shimmer-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #7c3aed, #3b82f6, #38bdf8);
+  transition: width 450ms ease;
+}
+
+.canvas-ai-shimmer-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  animation: aimp-bar-sweep 1.2s linear infinite;
+}
+
+.canvas-ai-shimmer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
 }
