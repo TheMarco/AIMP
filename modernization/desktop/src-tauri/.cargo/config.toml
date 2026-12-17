@@ -1,0 +1,5 @@
+[build]
+# Keep build output paths clean across release builds on macOS, Linux, and Windows
+rustflags = [
+  "--remap-path-prefix=src=src",
+]

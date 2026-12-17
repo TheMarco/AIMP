@@ -166,17 +166,19 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       .then(async (res) => {
         const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
         const bmp = await createImageBitmap(blob);
+        const fullW = bmp.width;
+        const fullH = bmp.height;
         const fullC = document.createElement("canvas");
-        fullC.width = bmp.width;
-        fullC.height = bmp.height;
+        fullC.width = fullW;
+        fullC.height = fullH;
         const fctx = fullC.getContext("2d")!;
         fctx.drawImage(bmp, 0, 0);
-        const fullData = fctx.getImageData(0, 0, bmp.width, bmp.height).data;
+        const fullData = fctx.getImageData(0, 0, fullW, fullH).data;
 
         const maxP = 520;
-        const sc = Math.min(1, maxP / Math.max(bmp.width, bmp.height, 1));
-        const pw = Math.max(1, Math.round(bmp.width * sc));
-        const ph = Math.max(1, Math.round(bmp.height * sc));
+        const sc = Math.min(1, maxP / Math.max(fullW, fullH, 1));
+        const pw = Math.max(1, Math.round(fullW * sc));
+        const ph = Math.max(1, Math.round(fullH * sc));
         const prevC = document.createElement("canvas");
         prevC.width = pw;
         prevC.height = ph;
@@ -186,8 +188,8 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         bmp.close();
 
         srcImageRef.current = {
-          w: bmp.width,
-          h: bmp.height,
+          w: fullW,
+          h: fullH,
           rgba: fullData,
           previewW: pw,
           previewH: ph,

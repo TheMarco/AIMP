@@ -122,6 +122,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   if (!open) return null;
 
   const endpoint = status?.endpoint ?? `http://127.0.0.1:${portInput || "47321"}/mcp`;
+  const authToken = status?.authToken ?? "<start-server-to-reveal-token>";
 
   const claudeConfig = JSON.stringify(
     {
@@ -129,6 +130,9 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
         neuralchroma: {
           type: "http",
           url: endpoint,
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
         },
       },
     },
@@ -142,6 +146,9 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
         "neuralchroma-studio": {
           url: endpoint,
           transport: "streamable-http",
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
         },
       },
     },

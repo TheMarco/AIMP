@@ -666,6 +666,22 @@ export const BLEND_MODES: BlendModeOption[] = [
   { nick: "difference", label: "Difference" },
 ];
 
+export async function setDirtyDocsCount(count: number): Promise<void> {
+  try {
+    await invoke<void>("set_dirty_docs_count", { count });
+  } catch {
+    // Non-Tauri browser preview fallback
+  }
+}
+
+export async function confirmAppExit(): Promise<void> {
+  try {
+    await invoke<void>("confirm_app_exit");
+  } catch {
+    // Non-Tauri browser preview fallback
+  }
+}
+
 export async function getSafeModeStatus(): Promise<SafeModeStatus> {
   return invoke<SafeModeStatus>("get_safe_mode_status");
 }
@@ -1329,6 +1345,11 @@ export async function importExternalImage(path: string): Promise<ExternalImportR
   return invoke<ExternalImportResult>("import_external_image", { path });
 }
 
+export async function cleanupExternalImportFiles(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  await invoke("cleanup_external_import_files", { paths }).catch(() => {});
+}
+
 export async function exportExternalFormat(params: {
   document: string;
   incarnation: number;
@@ -1621,6 +1642,7 @@ export interface LlmConfigPublic {
   hasApiKey: boolean;
   apiKeyHint: string;
   temperature: number;
+  storedInKeychain?: boolean;
 }
 
 export interface LlmConfigSaveInput {

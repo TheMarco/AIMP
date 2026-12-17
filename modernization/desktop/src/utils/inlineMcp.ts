@@ -6,6 +6,7 @@ import {
   queryMcpTool,
   runMcpTool,
 } from "../protocol";
+import { classifyMcpField } from "./mcpIntelligence";
 
 export type InlineAiScope = "selection" | "canvas" | "layer" | "generate";
 
@@ -102,47 +103,32 @@ function inspectDirectToolSchema(tool: McpToolSpec): {
   );
 
   let promptKey: string | null = null;
+  let promptPrio = -1;
   let imageKey: string | null = null;
+  let imagePrio = -1;
   let maskKey: string | null = null;
+  let maskPrio = -1;
   const defaults: Record<string, unknown> = {};
 
   for (const [key, def] of Object.entries(propsObj)) {
-    const rawType = Array.isArray(def.type)
-      ? String(def.type.find((t) => t !== "null") ?? "string")
-      : String(def.type ?? "string");
-    const desc = typeof def.description === "string" ? def.description.toLowerCase() : "";
-    const k = key.toLowerCase();
-
-    if (rawType === "string") {
-      if (!maskKey && (k.includes("mask") || desc.includes("inpaint mask"))) {
-        maskKey = key;
-        continue;
-      }
-      if (
-        !imageKey &&
-        (k === "image" ||
-          k.includes("image_") ||
-          k.includes("_image") ||
-          k.includes("imageurl") ||
-          k.includes("photo") ||
-          k.includes("reference") ||
-          k.includes("init_") ||
-          desc.includes("input image"))
-      ) {
-        imageKey = key;
-        continue;
-      }
-      if (
-        !promptKey &&
-        (k === "prompt" ||
-          k.includes("prompt") ||
-          k.includes("instruction") ||
-          k.includes("caption") ||
-          k.includes("scene"))
-      ) {
-        promptKey = key;
-        continue;
-      }
+    const cls = classifyMcpField(key, def ?? {});
+    if (cls.role === "mask" && cls.priority > maskPrio) {
+      maskKey = key;
+      maskPrio = cls.priority;
+      continue;
+    }
+    if (cls.role === "image" && cls.priority > imagePrio) {
+      imageKey = key;
+      imagePrio = cls.priority;
+      continue;
+    }
+    if (cls.role === "prompt" && cls.priority > promptPrio) {
+      promptKey = key;
+      promptPrio = cls.priority;
+      continue;
+    }
+    if (cls.role === "negative-prompt") {
+      continue;
     }
 
     if (def.default !== undefined) {
@@ -325,9 +311,12 @@ async function resolveScenarioModelMapping(
   }
 
   let promptKey: string | null = null;
+  let promptPrio = -1;
   let imageKey: string | null = null;
+  let imagePrio = -1;
   let imageIsArray = false;
   let maskKey: string | null = null;
+  let maskPrio = -1;
   let maskIsArray = false;
   let maskNeedsAlpha = false;
   let hasWidth = false;
@@ -336,10 +325,7 @@ async function resolveScenarioModelMapping(
 
   for (const { name, def } of entries) {
     const rawType = String(def.type ?? "string").toLowerCase();
-    const kind = String(def.kind ?? "").toLowerCase();
-    const desc = pickStr(def, "description", "help").toLowerCase();
     const k = name.toLowerCase();
-    const isArray = Boolean(def.array) || rawType.includes("array");
 
     if (k === "width" && (rawType === "number" || rawType === "integer")) {
       hasWidth = true;
@@ -348,44 +334,26 @@ async function resolveScenarioModelMapping(
       hasHeight = true;
     }
 
-    // Never confuse video/audio/3d file slots with image inputs!
-    if (
-      kind === "video" ||
-      kind === "audio" ||
-      kind === "3d" ||
-      k.includes("video") ||
-      k.includes("audio")
-    ) {
-      continue;
-    }
-
-    if (!maskKey && (k.includes("mask") || desc.includes("inpaint mask"))) {
+    const cls = classifyMcpField(name, def);
+    if (cls.role === "mask" && cls.priority > maskPrio) {
       maskKey = name;
-      maskIsArray = isArray;
-      maskNeedsAlpha =
-        String(def.background_behavior ?? "").toLowerCase() === "transparent" ||
-        desc.includes("alpha channel") ||
-        desc.includes("transparent pixels are edited");
+      maskPrio = cls.priority;
+      maskIsArray = cls.isArray;
+      maskNeedsAlpha = cls.maskNeedsAlpha;
       continue;
     }
-    if (
-      !imageKey &&
-      (kind === "image" ||
-        rawType === "file" ||
-        rawType === "file_array" ||
-        rawType === "image" ||
-        rawType === "asset" ||
-        rawType.includes("file") ||
-        k === "image" ||
-        k.includes("image") ||
-        k.includes("reference"))
-    ) {
+    if (cls.role === "image" && cls.priority > imagePrio) {
       imageKey = name;
-      imageIsArray = isArray;
+      imagePrio = cls.priority;
+      imageIsArray = cls.isArray;
       continue;
     }
-    if (!promptKey && (k === "prompt" || k.includes("prompt") || k.includes("instruction"))) {
+    if (cls.role === "prompt" && cls.priority > promptPrio) {
       promptKey = name;
+      promptPrio = cls.priority;
+      continue;
+    }
+    if (cls.role === "negative-prompt") {
       continue;
     }
     if (def.default !== undefined) {

@@ -20,13 +20,21 @@ jobs:
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
 
-      - uses: actions/setup-node@v4
+      - name: Setup Node (Linux / macOS with pnpm cache)
+        if: runner.os != 'Windows'
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: modernization/desktop/pnpm-lock.yaml
+
+      - name: Setup Node (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Install Linux WebKitGTK deps
         if: runner.os == 'Linux'
@@ -37,10 +45,11 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install frontend dependencies & build bundle
+      - name: Install frontend dependencies, run Vitest & build bundle
         working-directory: modernization/desktop
         run: |
           pnpm install --frozen-lockfile
+          pnpm test
           pnpm build
 
       - name: Run A11 automated accessibility & 200%-scale UI audit
@@ -80,8 +89,8 @@ jobs:
             -Dc_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib" \
             -Dcpp_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib"
 
-      - name: Build zero-GTK worker and harness
-        run: ninja -C _build-ci modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness
+      - name: Build zero-GTK worker, harness, and console reference oracle
+        run: ninja -C _build-ci modernization/adapter/gimp-next-worker modernization/adapter/gimp-next-m1-harness app/gimp-console-3.2
 
       - name: Verify zero GTK/GDK3 linkage in worker
         run: |

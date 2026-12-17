@@ -416,7 +416,21 @@ pub fn default_fixtures() -> DefaultFixtures {
     let repo_root = locate_repo_root().unwrap_or_else(|| PathBuf::from("."));
     let f0_path = repo_root.join("modernization/fixtures/f0/f0.xcf");
     let f0_missing_op_path = repo_root.join("modernization/fixtures/f0/f0-missing-op.xcf");
-    let default_save_dir = env::temp_dir().join("gimp-next-copies");
+    // D7 fix: NEVER default user saves to /tmp (which macOS/OSes purge)! Use ~/Documents/NeuralChroma.
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let default_save_dir = match home {
+        Some(h) => {
+            let docs = h.join("Documents");
+            if docs.is_dir() {
+                docs.join("NeuralChroma")
+            } else {
+                h.join("NeuralChroma")
+            }
+        }
+        None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
     let _ = std::fs::create_dir_all(&default_save_dir);
 
     DefaultFixtures {
@@ -772,6 +786,7 @@ impl WorkerHost {
     }
 
     fn exchange_frame(&mut self, json_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let child_pid = self.child.as_ref().map(|c| c.id());
         let stdin = self
             .stdin
             .as_mut()
@@ -785,50 +800,90 @@ impl WorkerHost {
         header[0..4].copy_from_slice(&(json_bytes.len() as u32).to_le_bytes());
         header[4..8].copy_from_slice(&0u32.to_le_bytes());
 
-        stdin
-            .write_all(&header)
-            .and_then(|_| stdin.write_all(json_bytes))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| format!("Write to worker failed: {e}"))?;
-
-        let mut resp_header = [0u8; 8];
-        stdout
-            .read_exact(&mut resp_header)
-            .map_err(|e| format!("Read frame header from worker failed: {e}"))?;
-
-        let resp_json_len = u32::from_le_bytes([
-            resp_header[0],
-            resp_header[1],
-            resp_header[2],
-            resp_header[3],
-        ]) as usize;
-        let resp_bin_len = u32::from_le_bytes([
-            resp_header[4],
-            resp_header[5],
-            resp_header[6],
-            resp_header[7],
-        ]) as usize;
-
-        if resp_json_len == 0 || resp_json_len > MAX_JSON_BYTES {
-            return Err(format!("Invalid response JSON length: {resp_json_len}"));
+        // D10 fix: arm a 90s watchdog so a hung C worker filter breaks read_exact instead of deadlocking forever
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(pid) = child_pid {
+            let done_w = Arc::clone(&done);
+            let timed_w = Arc::clone(&timed_out);
+            thread::spawn(move || {
+                let deadline = Instant::now() + std::time::Duration::from_secs(90);
+                while Instant::now() < deadline {
+                    if done_w.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(200));
+                }
+                if !done_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    timed_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(unix)]
+                    {
+                        let _ = Command::new("/bin/kill")
+                            .args(["-9", &pid.to_string()])
+                            .status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = Command::new("taskkill")
+                            .args(["/F", "/PID", &pid.to_string()])
+                            .status();
+                    }
+                }
+            });
         }
-        if resp_bin_len > MAX_BIN_BYTES {
-            return Err(format!("Invalid response binary length: {resp_bin_len}"));
-        }
 
-        let mut resp_json = vec![0u8; resp_json_len];
-        stdout
-            .read_exact(&mut resp_json)
-            .map_err(|e| format!("Read JSON payload from worker failed: {e}"))?;
+        let res = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
+            stdin
+                .write_all(&header)
+                .and_then(|_| stdin.write_all(json_bytes))
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("Write to worker failed: {e}"))?;
 
-        let mut resp_bin = vec![0u8; resp_bin_len];
-        if resp_bin_len > 0 {
+            let mut resp_header = [0u8; 8];
             stdout
-                .read_exact(&mut resp_bin)
-                .map_err(|e| format!("Read binary payload from worker failed: {e}"))?;
-        }
+                .read_exact(&mut resp_header)
+                .map_err(|e| format!("Read frame header from worker failed: {e}"))?;
 
-        Ok((resp_json, resp_bin))
+            let resp_json_len = u32::from_le_bytes([
+                resp_header[0],
+                resp_header[1],
+                resp_header[2],
+                resp_header[3],
+            ]) as usize;
+            let resp_bin_len = u32::from_le_bytes([
+                resp_header[4],
+                resp_header[5],
+                resp_header[6],
+                resp_header[7],
+            ]) as usize;
+
+            if resp_json_len == 0 || resp_json_len > MAX_JSON_BYTES {
+                return Err(format!("Invalid response JSON length: {resp_json_len}"));
+            }
+            if resp_bin_len > MAX_BIN_BYTES {
+                return Err(format!("Invalid response binary length: {resp_bin_len}"));
+            }
+
+            let mut resp_json = vec![0u8; resp_json_len];
+            stdout
+                .read_exact(&mut resp_json)
+                .map_err(|e| format!("Read JSON payload from worker failed: {e}"))?;
+
+            let mut resp_bin = vec![0u8; resp_bin_len];
+            if resp_bin_len > 0 {
+                stdout
+                    .read_exact(&mut resp_bin)
+                    .map_err(|e| format!("Read binary payload from worker failed: {e}"))?;
+            }
+
+            Ok((resp_json, resp_bin))
+        })();
+
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Worker request timed out after 90s and was terminated cleanly; restart engine to continue.".to_string());
+        }
+        res
     }
 
     fn handle_transport_failure(&mut self, reason: &str) -> String {

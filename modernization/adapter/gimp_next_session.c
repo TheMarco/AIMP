@@ -1024,18 +1024,30 @@ write_atomic (GimpImage       *image,
   g_autoptr (GOutputStream) output = NULL;
   g_autofree gchar         *uuid = NULL;
   g_autofree gchar         *name = NULL;
+  g_autoptr (GFileInfo)     existing_info = NULL;
+  guint32                   target_mode = 0;
+  gboolean                  has_target_mode = FALSE;
   gboolean                  success;
 
   if (! check_destination (image, file, parent, replace_project, error))
     return FALSE;
 
+  /* D11 fix: preserve existing file permissions (e.g. 0644) instead of forcing 0600 on every save! */
+  existing_info = g_file_query_info (file, G_FILE_ATTRIBUTE_UNIX_MODE,
+                                     G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+  if (existing_info && g_file_info_has_attribute (existing_info, G_FILE_ATTRIBUTE_UNIX_MODE))
+    {
+      target_mode = g_file_info_get_attribute_uint32 (existing_info, G_FILE_ATTRIBUTE_UNIX_MODE) & 07777;
+      has_target_mode = TRUE;
+    }
+
   /* A direct g_file_replace() can truncate the target in place. Stage both
-   * encoders in a private sibling. XCF still uses the final path for links.
+   * encoders in a sibling file respecting user umask (not G_FILE_CREATE_PRIVATE 0600).
    */
   uuid = g_uuid_string_random ();
   name = g_strconcat (".gimp-next-", uuid, ".tmp", NULL);
   stage = g_file_get_child (parent, name);
-  output = G_OUTPUT_STREAM (g_file_create (stage, G_FILE_CREATE_PRIVATE, NULL, error));
+  output = G_OUTPUT_STREAM (g_file_create (stage, G_FILE_CREATE_NONE, NULL, error));
   if (! output)
     return FALSE;
 
@@ -1052,6 +1064,9 @@ write_atomic (GimpImage       *image,
       if (! g_output_stream_close (output, NULL, success ? error : NULL))
         success = FALSE;
     }
+  if (success && has_target_mode)
+    g_file_set_attribute_uint32 (stage, G_FILE_ATTRIBUTE_UNIX_MODE, target_mode,
+                                 G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
   if (success)
     success = g_file_move (stage, file,
                            G_FILE_COPY_OVERWRITE | G_FILE_COPY_NO_FALLBACK_FOR_MOVE,

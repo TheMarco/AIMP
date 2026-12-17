@@ -339,19 +339,29 @@ export function estimateToolCost(
 
   const hint = (server.providerHint || "").toLowerCase();
   const url = (server.url || "").toLowerCase();
-  const isLocal =
+  const isLocalHttp =
     hint === "comfyui" ||
-    server.transport === "stdio" ||
     url.includes("127.0.0.1") ||
-    url.includes("localhost");
+    url.includes("localhost") ||
+    url.includes("[::1]");
 
-  if (isLocal) {
+  if (isLocalHttp) {
     return {
       usd: 0,
       credits: 0,
       source: "free",
       label: "Free · Local",
-      detail: "Runs locally on your machine with zero API cost",
+      detail: "Runs locally on your machine with zero cloud API cost",
+    };
+  }
+
+  if (server.transport === "stdio") {
+    return {
+      usd: null,
+      credits: null,
+      source: "unknown",
+      label: "Local / Custom CLI",
+      detail: "Runs via local stdio process — may incur API charges if configured with paid cloud keys",
     };
   }
 
@@ -638,8 +648,191 @@ export function getContextAwareAiRecommendations(
 }
 
 /* ============================================================================
-   4. Unified Cross-Provider Parameter Normalization
+   4. Unified Cross-Provider Parameter Classification & Normalization (P2)
    ============================================================================ */
+
+export type McpFieldRole = "prompt" | "negative-prompt" | "image" | "mask" | "other";
+
+export interface McpFieldClassification {
+  role: McpFieldRole;
+  priority: number; // higher = stronger exact match
+  isArray: boolean;
+  maskNeedsAlpha: boolean;
+}
+
+const NON_IMAGE_SETTING_KEYS = new Set([
+  "image_size",
+  "image_format",
+  "image_count",
+  "image_quality",
+  "image_width",
+  "image_height",
+  "image_aspect",
+  "image_ratio",
+  "image_style",
+  "image_guidance",
+  "image_strength",
+  "image_scale",
+  "image_type",
+  "image_mode",
+  "image_encoding",
+  "output_format",
+  "num_images",
+  "num_frames",
+  "frame_rate",
+  "fps",
+  "aspect_ratio",
+]);
+
+const NON_IMAGE_SETTING_SUFFIX =
+  /(?:_size|_format|_count|_quality|_width|_height|_ratio|_aspect|_style|_strength|_scale|_guidance|_mode|_type|_encoding|_blur|_expand|_dilation|_feather|_margin|_padding|_threshold)$/;
+
+/**
+ * Single source of truth for classifying an MCP tool or model schema field across
+ * Inline AI Bar, MCP Studio, Scenario Guided Studio, and Workflow Chains.
+ * Guarantees:
+ * - `negative_prompt` / `neg_prompt` is NEVER classified as `prompt`.
+ * - `image_size` / `image_format` / `image_count` / `image_quality` / numeric & enum
+ *   settings are NEVER classified as `image` inputs.
+ */
+export function classifyMcpField(
+  key: string,
+  def: Record<string, unknown>
+): McpFieldClassification {
+  const rawType = Array.isArray(def.type)
+    ? String(def.type.find((t) => t !== "null") ?? "string").toLowerCase()
+    : String(def.type ?? "string").toLowerCase();
+  const kind = String(def.kind ?? "").toLowerCase();
+  const desc = (
+    typeof def.description === "string"
+      ? def.description
+      : typeof def.help === "string"
+      ? def.help
+      : ""
+  ).toLowerCase();
+  const k = key.toLowerCase();
+  const isArray = Boolean(def.array) || rawType.includes("array");
+  const hasEnum = Array.isArray(def.enum) && def.enum.length > 0;
+
+  // Never confuse video/audio/3D slots with image inputs
+  const isNonImageMedia =
+    kind === "video" ||
+    kind === "audio" ||
+    kind === "3d" ||
+    k.includes("video") ||
+    k.includes("audio");
+  if (isNonImageMedia) {
+    return { role: "other", priority: 0, isArray, maskNeedsAlpha: false };
+  }
+
+  // Explicitly detect negative prompts FIRST so they never steal the primary prompt slot
+  if (
+    rawType === "string" &&
+    (k === "negative_prompt" ||
+      k === "neg_prompt" ||
+      k === "negative" ||
+      k.includes("negative") ||
+      k.startsWith("neg_") ||
+      k.includes("_neg_") ||
+      k.includes("uncond"))
+  ) {
+    return {
+      role: "negative-prompt",
+      priority: k === "negative_prompt" ? 100 : 80,
+      isArray: false,
+      maskNeedsAlpha: false,
+    };
+  }
+
+  // Non-image scalar/config settings (image_size, image_format, mask_blur, etc.)
+  const explicitFileType =
+    kind === "image" ||
+    rawType === "file" ||
+    rawType === "file_array" ||
+    rawType === "image" ||
+    rawType === "asset" ||
+    rawType.includes("file");
+  const isScalarNonString = rawType === "number" || rawType === "integer" || rawType === "boolean";
+  const isSettingKey =
+    !explicitFileType &&
+    (NON_IMAGE_SETTING_KEYS.has(k) || NON_IMAGE_SETTING_SUFFIX.test(k) || hasEnum || isScalarNonString);
+
+  // Mask inputs
+  if (!isSettingKey && (k === "mask" || k === "mask_url" || k === "mask_image" || k === "inpaint_mask" || k === "alpha_mask" || k.includes("mask") || desc.includes("inpaint mask"))) {
+    const maskNeedsAlpha =
+      String(def.background_behavior ?? "").toLowerCase() === "transparent" ||
+      desc.includes("alpha channel") ||
+      desc.includes("transparent pixels are edited");
+    const prio =
+      k === "mask_url" || k === "mask_image" || k === "mask" || k === "inpaint_mask" ? 100 : 75;
+    return { role: "mask", priority: prio, isArray, maskNeedsAlpha };
+  }
+
+  // Image / canvas inputs
+  if (!isSettingKey) {
+    const exactImageKeys: Record<string, number> = {
+      image_url: 100,
+      image: 98,
+      input_image: 96,
+      source_image: 94,
+      init_image: 92,
+      image_path: 90,
+      image_urls: 88,
+      images: 86,
+      reference_image: 84,
+      reference_images: 82,
+    };
+    if (k in exactImageKeys) {
+      return { role: "image", priority: exactImageKeys[k], isArray, maskNeedsAlpha: false };
+    }
+    if (
+      explicitFileType ||
+      k.includes("image_url") ||
+      k.includes("_image") ||
+      k.includes("imageurl") ||
+      k.includes("img_url") ||
+      k.includes("photo") ||
+      k.includes("init_img") ||
+      k.includes("source_file") ||
+      (k.includes("reference") && !k.includes("strength") && !k.includes("weight") && !k.includes("scale")) ||
+      desc.includes("input image") ||
+      desc.includes("asset_id") ||
+      desc.includes("data uri") ||
+      desc.includes("base64")
+    ) {
+      return {
+        role: "image",
+        priority: explicitFileType ? 85 : 70,
+        isArray,
+        maskNeedsAlpha: false,
+      };
+    }
+  }
+
+  // Primary prompt inputs
+  if (rawType === "string" && !hasEnum) {
+    const exactPromptKeys: Record<string, number> = {
+      prompt: 100,
+      positive_prompt: 95,
+      text_prompt: 92,
+      instruction: 90,
+      edit_instruction: 88,
+    };
+    if (k in exactPromptKeys) {
+      return { role: "prompt", priority: exactPromptKeys[k], isArray: false, maskNeedsAlpha: false };
+    }
+    if (
+      k.includes("prompt") ||
+      k.includes("instruction") ||
+      k.includes("caption") ||
+      k.includes("scene")
+    ) {
+      return { role: "prompt", priority: 70, isArray: false, maskNeedsAlpha: false };
+    }
+  }
+
+  return { role: "other", priority: 0, isArray, maskNeedsAlpha: false };
+}
 
 export interface UnifiedSchemaMap {
   promptKey: string | null;
@@ -660,30 +853,63 @@ export function extractUnifiedParams(inputSchema: Record<string, unknown> | unde
     inputSchema && typeof inputSchema.properties === "object" && inputSchema.properties
       ? (inputSchema.properties as Record<string, Record<string, unknown>>)
       : {};
+  const entries = Object.entries(props);
   const keys = Object.keys(props);
 
-  const pick = (candidates: string[]): string | null => {
+  let promptKey: string | null = null;
+  let promptPrio = -1;
+  let negativePromptKey: string | null = null;
+  let negPrio = -1;
+  let imageKey: string | null = null;
+  let imagePrio = -1;
+  let maskKey: string | null = null;
+  let maskPrio = -1;
+
+  for (const [k, def] of entries) {
+    const c = classifyMcpField(k, def ?? {});
+    if (c.role === "prompt" && c.priority > promptPrio) {
+      promptKey = k;
+      promptPrio = c.priority;
+    } else if (c.role === "negative-prompt" && c.priority > negPrio) {
+      negativePromptKey = k;
+      negPrio = c.priority;
+    } else if (c.role === "image" && c.priority > imagePrio) {
+      imageKey = k;
+      imagePrio = c.priority;
+    } else if (c.role === "mask" && c.priority > maskPrio) {
+      maskKey = k;
+      maskPrio = c.priority;
+    }
+  }
+
+  const pick = (candidates: string[], exclude?: Set<string>): string | null => {
     for (const c of candidates) {
-      const exact = keys.find((k) => k.toLowerCase() === c);
+      const exact = keys.find((k) => !exclude?.has(k) && k.toLowerCase() === c);
       if (exact) return exact;
     }
     for (const c of candidates) {
-      const partial = keys.find((k) => k.toLowerCase().includes(c));
+      const partial = keys.find((k) => !exclude?.has(k) && k.toLowerCase().includes(c));
       if (partial) return partial;
     }
     return null;
   };
 
-  const promptKey = pick(["prompt", "positive_prompt", "instruction", "text_prompt", "description", "query"]);
-  const negativePromptKey = pick(["negative_prompt", "neg_prompt", "negative"]);
-  const imageKey = pick(["image_url", "image", "input_image", "source_image", "init_image", "image_path"]);
-  const maskKey = pick(["mask_url", "mask_image", "mask", "inpaint_mask", "alpha_mask"]);
-  const seedKey = pick(["seed", "random_seed"]);
-  const guidanceKey = pick(["guidance_scale", "cfg_scale", "guidance", "cfg", "creativity"]);
-  const strengthKey = pick(["strength", "denoising_strength", "denoise", "image_strength", "resemblance"]);
-  const stepsKey = pick(["num_inference_steps", "inference_steps", "steps"]);
-  const countKey = pick(["num_images", "num_outputs", "batch_size", "samples", "n"]);
-  const aspectKey = pick(["aspect_ratio", "image_size", "size", "resolution"]);
+  if (!promptKey) {
+    const excludePrompt = new Set<string>(
+      [negativePromptKey, imageKey, maskKey].filter((x): x is string => Boolean(x))
+    );
+    promptKey = pick(["description", "query"], excludePrompt);
+  }
+
+  const taken = new Set<string>(
+    [promptKey, negativePromptKey, imageKey, maskKey].filter((x): x is string => Boolean(x))
+  );
+  const seedKey = pick(["seed", "random_seed"], taken);
+  const guidanceKey = pick(["guidance_scale", "cfg_scale", "guidance", "cfg", "creativity"], taken);
+  const strengthKey = pick(["strength", "denoising_strength", "denoise", "image_strength", "resemblance"], taken);
+  const stepsKey = pick(["num_inference_steps", "inference_steps", "steps"], taken);
+  const countKey = pick(["num_images", "num_outputs", "batch_size", "samples", "n"], taken);
+  const aspectKey = pick(["aspect_ratio", "image_size", "size", "resolution"], taken);
 
   const mappedKeys = new Set<string>();
   for (const k of [
@@ -958,6 +1184,14 @@ export interface AiLayerVariation {
   costLabel: string;
 }
 
+export interface AiLayerSourceBinding {
+  paramKey: string;
+  source: McpCanvasSource;
+  format: McpImageFormat;
+  maskParamKey?: string | null;
+  maskFormat?: McpImageFormat;
+}
+
 export interface AiLayerRecipe {
   documentId: string;
   layerId: string;
@@ -973,6 +1207,7 @@ export interface AiLayerRecipe {
   bounds?: { x: number; y: number; width: number; height: number } | null;
   maskPath?: string | null;
   sourceLayerId?: string | null;
+  sourceBinding?: AiLayerSourceBinding | null;
   costLabel: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -1048,6 +1283,10 @@ export function parseAiRecipeFromParasite(
         : null,
     maskPath: typeof raw.maskPath === "string" ? raw.maskPath : null,
     sourceLayerId: typeof raw.sourceLayerId === "string" ? raw.sourceLayerId : null,
+    sourceBinding:
+      raw.sourceBinding && typeof raw.sourceBinding === "object"
+        ? (raw.sourceBinding as AiLayerSourceBinding)
+        : null,
     costLabel: typeof raw.costLabel === "string" ? raw.costLabel : "Provider-billed",
     createdAtMs: typeof raw.createdAtMs === "number" ? raw.createdAtMs : Date.now(),
     updatedAtMs: typeof raw.updatedAtMs === "number" ? raw.updatedAtMs : Date.now(),

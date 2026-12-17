@@ -156,6 +156,20 @@ for mod in "${STAGE_DIR}/gegl-0.4/"*.so "${STAGE_DIR}/babl-0.1/"*.so; do
   [[ -f "${mod}" ]] && patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${mod}" 2>/dev/null || true
 done
 
+echo "==> Verifying zero missing shared libraries on staged Linux worker (LD_LIBRARY_PATH cleared)"
+if env -u LD_LIBRARY_PATH ldd "${STAGE_DIR}/gimp-next-worker" | grep -q "not found"; then
+  echo "ERROR: Unresolved shared library dependency in staged gimp-next-worker:" >&2
+  env -u LD_LIBRARY_PATH ldd "${STAGE_DIR}/gimp-next-worker" | grep "not found" >&2
+  exit 1
+fi
+for so in "${STAGE_DIR}/lib/"*.so*; do
+  if [[ -f "${so}" ]] && env -u LD_LIBRARY_PATH ldd "${so}" 2>/dev/null | grep -q "not found"; then
+    echo "ERROR: Unresolved shared library dependency in ${so}:" >&2
+    env -u LD_LIBRARY_PATH ldd "${so}" | grep "not found" >&2
+    exit 1
+  fi
+done
+
 echo "==> Smoke-testing staged Linux worker (LD_LIBRARY_PATH cleared)"
 env -u LD_LIBRARY_PATH \
   GEGL_PATH="${STAGE_DIR}/gegl-0.4" \

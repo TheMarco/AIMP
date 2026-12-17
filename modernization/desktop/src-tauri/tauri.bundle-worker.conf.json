@@ -3,6 +3,40 @@
     "active": true,
     "resources": {
       "resources/worker": "worker"
+    },
+    "fileAssociations": [
+      {
+        "ext": ["xcf"],
+        "name": "NeuralChroma / GIMP Project",
+        "mimeType": "image/x-xcf",
+        "role": "Editor"
+      },
+      {
+        "ext": ["psd", "psb"],
+        "name": "Photoshop Document",
+        "mimeType": "image/vnd.adobe.photoshop",
+        "role": "Editor"
+      },
+      {
+        "ext": ["png", "jpg", "jpeg", "webp", "tif", "tiff", "heic", "hdr"],
+        "name": "Raster & HDR Image",
+        "mimeType": "image/png",
+        "role": "Editor"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libc6",
+          "libglib2.0-0",
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libcairo2",
+          "libpango-1.0-0",
+          "libgdk-pixbuf-2.0-0",
+          "libayatana-appindicator3-1"
+        ]
+      }
     }
   }
 }

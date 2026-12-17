@@ -510,6 +510,7 @@ export class TileCanvasController {
     distSq: number;
   }> = [];
   private docGeneration = 0;
+  private staleInFlightKeys = new Set<string>();
   private totalTilesFetched = 0;
   private lruTick = 0;
 
@@ -529,9 +530,10 @@ export class TileCanvasController {
 
   private isPainting = false;
   private paintStarting = false;
+  private paintBeginPromise: Promise<boolean> | null = null;
+  private paintFlushPromise: Promise<void> | null = null;
   private paintPointerId: number | null = null;
   private pendingPaintPoints: PaintCoord[] = [];
-  private paintFlushing = false;
   private provisionalStroke: Array<{ x: number; y: number }> = [];
 
   private rafId: number | null = null;
@@ -1238,34 +1240,49 @@ export class TileCanvasController {
           count += 1;
         }
       }
+      for (const key of this.inFlight) {
+        this.staleInFlightKeys.add(key);
+      }
       this.callbacks.onInvalidated(0, count);
       this.requestVisibleTiles();
       this.scheduleDraw();
       return;
     }
 
+    const tileIntersectsRegions = (scale: number, tx: number, ty: number): boolean => {
+      const tileDocX0 = (tx * TILE_SIZE) / scale;
+      const tileDocY0 = (ty * TILE_SIZE) / scale;
+      const tileDocX1 = ((tx + 1) * TILE_SIZE) / scale;
+      const tileDocY1 = ((ty + 1) * TILE_SIZE) / scale;
+      for (const r of regions) {
+        if (
+          r.x < tileDocX1 &&
+          r.x + r.width > tileDocX0 &&
+          r.y < tileDocY1 &&
+          r.y + r.height > tileDocY0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     let invalidated = 0;
     for (const tile of this.tiles.values()) {
       if (tile.incarnation !== this.doc.incarnation) continue;
-      const tileDocX0 = (tile.tx * TILE_SIZE) / tile.scale;
-      const tileDocY0 = (tile.ty * TILE_SIZE) / tile.scale;
-      const tileDocX1 = ((tile.tx + 1) * TILE_SIZE) / tile.scale;
-      const tileDocY1 = ((tile.ty + 1) * TILE_SIZE) / tile.scale;
-
-      for (const r of regions) {
-        const rx0 = r.x;
-        const ry0 = r.y;
-        const rx1 = r.x + r.width;
-        const ry1 = r.y + r.height;
-        if (
-          rx0 < tileDocX1 &&
-          rx1 > tileDocX0 &&
-          ry0 < tileDocY1 &&
-          ry1 > tileDocY0
-        ) {
-          tile.dirty = true;
-          invalidated += 1;
-          break;
+      if (tileIntersectsRegions(tile.scale, tile.tx, tile.ty)) {
+        tile.dirty = true;
+        invalidated += 1;
+      }
+    }
+    for (const key of this.inFlight) {
+      const parts = key.split(":");
+      if (parts.length === 4 && Number(parts[0]) === this.doc.incarnation) {
+        const sc = Number(parts[1]);
+        const tx = Number(parts[2]);
+        const ty = Number(parts[3]);
+        if (Number.isFinite(sc) && Number.isFinite(tx) && Number.isFinite(ty) && tileIntersectsRegions(sc, tx, ty)) {
+          this.staleInFlightKeys.add(key);
         }
       }
     }
@@ -1935,12 +1952,14 @@ export class TileCanvasController {
       }
       this.scheduleDraw();
 
-      void this.callbacks.onStrokeBegin(coord).then((accepted) => {
+      this.paintBeginPromise = this.callbacks.onStrokeBegin(coord).then((accepted) => {
+        this.paintBeginPromise = null;
         if (!this.paintStarting) {
+          // Stroke was explicitly canceled while beginning (Escape / pointercancel)
           if (accepted) {
             void this.callbacks.onStrokeCancel();
           }
-          return;
+          return false;
         }
         this.paintStarting = false;
         if (!accepted) {
@@ -1956,12 +1975,13 @@ export class TileCanvasController {
             this.paintPointerId = null;
           }
           this.scheduleDraw();
-          return;
+          return false;
         }
         this.isPainting = true;
         if (this.pendingPaintPoints.length > 0) {
           void this.flushPaintQueue();
         }
+        return true;
       });
     }
   };
@@ -2423,16 +2443,23 @@ export class TileCanvasController {
   };
 
   private async flushPaintQueue(): Promise<void> {
-    if (this.paintFlushing || !this.isPainting) return;
-    this.paintFlushing = true;
-    try {
-      while (this.isPainting && this.pendingPaintPoints.length > 0) {
-        const batch = this.pendingPaintPoints.splice(0, 64);
-        await this.callbacks.onStrokeAppend(batch);
-      }
-    } finally {
-      this.paintFlushing = false;
+    if (!this.isPainting) return;
+    if (this.paintFlushPromise) {
+      await this.paintFlushPromise;
+      return;
     }
+    const run = (async () => {
+      try {
+        while (this.isPainting && this.pendingPaintPoints.length > 0) {
+          const batch = this.pendingPaintPoints.splice(0, 64);
+          await this.callbacks.onStrokeAppend(batch);
+        }
+      } finally {
+        this.paintFlushPromise = null;
+      }
+    })();
+    this.paintFlushPromise = run;
+    await run;
   }
 
   private onPointerUp = (ev: PointerEvent): void => {
@@ -2764,8 +2791,6 @@ export class TileCanvasController {
   };
 
   private async finishStroke(pointerId: number): Promise<void> {
-    const wasStarting = this.paintStarting;
-    this.paintStarting = false;
     try {
       this.glCanvas.releasePointerCapture(pointerId);
     } catch {
@@ -2773,18 +2798,25 @@ export class TileCanvasController {
     }
     this.paintPointerId = null;
 
-    if (wasStarting) {
-      // Wait one microtask if begin is still settling
-      this.provisionalStroke = [];
-      this.pendingPaintPoints = [];
-      this.isPainting = false;
-      this.scheduleDraw();
-      return;
+    // Wait for in-flight paint.begin so quick brush taps/dabs commit cleanly instead of being canceled!
+    if (this.paintBeginPromise) {
+      const accepted = await this.paintBeginPromise;
+      if (!accepted) {
+        this.provisionalStroke = [];
+        this.pendingPaintPoints = [];
+        this.isPainting = false;
+        this.scheduleDraw();
+        return;
+      }
     }
 
     if (!this.isPainting) return;
-    if (this.pendingPaintPoints.length > 0) {
-      await this.flushPaintQueue();
+    while (this.paintFlushPromise || this.pendingPaintPoints.length > 0) {
+      if (this.paintFlushPromise) {
+        await this.paintFlushPromise;
+      } else {
+        await this.flushPaintQueue();
+      }
     }
     const recorded = this.recordedStrokePoints.slice();
     this.recordedStrokePoints = [];
@@ -2939,7 +2971,9 @@ export class TileCanvasController {
     const cssX = ev.clientX - rect.left;
     const cssY = ev.clientY - rect.top;
 
-    if (ev.ctrlKey || ev.metaKey || Math.abs(ev.deltaX) < 0.01) {
+    // Pinch-to-zoom (ctrlKey), Cmd/Ctrl+scroll, or discrete stepped mouse wheel zooms;
+    // two-finger trackpad scroll (both vertical & horizontal) pans smoothly.
+    if (ev.ctrlKey || ev.metaKey || (ev.deltaMode !== 0 && Math.abs(ev.deltaX) < 0.01)) {
       const factor = Math.exp(-ev.deltaY * 0.0022);
       this.zoomByFactor(factor, cssX, cssY);
     } else {
@@ -3009,7 +3043,7 @@ export class TileCanvasController {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const key = this.tileKey(doc.incarnation, scale, tx, ty);
         const cached = this.tiles.get(key);
-        if (cached && !cached.dirty && cached.generation === this.docGeneration) {
+        if (cached && !cached.dirty) {
           cached.lastUsed = ++this.lruTick;
           continue;
         }
@@ -3105,7 +3139,8 @@ export class TileCanvasController {
       // Errors (stale incarnation or worker exit) are handled by doc commands
     } finally {
       this.inFlight.delete(job.key);
-      if (this.doc && this.doc.incarnation === job.incarnation && job.generation < this.docGeneration) {
+      const becameStale = this.staleInFlightKeys.delete(job.key);
+      if (this.doc && this.doc.incarnation === job.incarnation && becameStale) {
         const existing = this.tiles.get(job.key);
         if (existing) existing.dirty = true;
         this.requestVisibleTiles();
@@ -3173,7 +3208,7 @@ export class TileCanvasController {
     entry.height = height;
     entry.pixels = pixels;
     entry.generation = job.generation;
-    entry.dirty = job.generation < this.docGeneration;
+    entry.dirty = this.staleInFlightKeys.has(job.key);
     entry.lastUsed = ++this.lruTick;
   }
 

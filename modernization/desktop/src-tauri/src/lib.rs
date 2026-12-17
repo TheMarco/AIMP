@@ -63,6 +63,26 @@ struct AppState {
     safe_mode: Mutex<Option<SafeModeStatus>>,
     agent: Arc<agent_server::AgentServerManager>,
     startup_open_paths: Mutex<Vec<String>>,
+    dirty_docs_count: Arc<std::sync::atomic::AtomicUsize>,
+    allow_exit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[tauri::command]
+fn set_dirty_docs_count(state: State<'_, AppState>, count: usize) {
+    state
+        .dirty_docs_count
+        .store(count, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
+    state
+        .allow_exit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .dirty_docs_count
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
 }
 
 #[allow(dead_code)]
@@ -106,10 +126,46 @@ struct UserPluginSpec {
     kernel_js: String,
 }
 
+#[derive(Clone)]
+struct AsyncHandles {
+    worker: Arc<Mutex<WorkerHost>>,
+    agent: Arc<agent_server::AgentServerManager>,
+}
+
+impl AppState {
+    fn async_handles(&self) -> AsyncHandles {
+        AsyncHandles {
+            worker: Arc::clone(&self.worker),
+            agent: Arc::clone(&self.agent),
+        }
+    }
+}
+
 #[tauri::command]
-fn local_generative_expand(
+#[allow(clippy::too_many_arguments)]
+async fn local_generative_expand(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        local_generative_expand_sync(app, state, document, incarnation, layer_id, x, y, width, height)
+    })
+    .await
+    .map_err(|e| format!("Generative expand task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_generative_expand_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     layer_id: String,
@@ -180,7 +236,7 @@ fn local_generative_expand(
         }
     }
 
-    // Seed expanded borders via edge mirror/clamp first so multi-scale PatchMatch converges crisply on large expansions
+    // Seed expanded borders via edge mirror/clamp first so multi-scale border diffusion converges crisply on large expansions
     for dy in 0..nh {
         let clamp_sy = (dy as i32 - off_y).clamp(0, (old_h as i32 - 1).max(0)) as usize;
         for dx in 0..nw {
@@ -199,23 +255,33 @@ fn local_generative_expand(
     let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("Failed writing expanded PNG: {e}"))?;
 
-    // 3. Resize document canvas + replace layer pixels cleanly
+    // 3. Resize document canvas + replace layer pixels + align layer back to (0, 0)
     let final_env = {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let _ = host.request(
-            "image.resizeCanvas",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({
-                "width": width,
-                "height": height,
-                "offsetX": off_x,
-                "offsetY": off_y,
-                "fill": "transparent"
-            }),
-        );
-        let (env, _, _) = host
+        let (resize_env, _, _) = host
+            .request(
+                "image.resizeCanvas",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "width": width,
+                    "height": height,
+                    "offsetX": off_x,
+                    "offsetY": off_y,
+                    "fill": "transparent"
+                }),
+            )
+            .map_err(|e| e.message)?;
+        if resize_env.get("ok").and_then(Value::as_bool) != Some(true) {
+            let _ = std::fs::remove_file(&out_png);
+            return Err(resize_env
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Failed resizing canvas")
+                .to_string());
+        }
+        let (mut env, _, _) = host
             .request(
                 "layer.replacePixels",
                 Some(&document),
@@ -224,11 +290,25 @@ fn local_generative_expand(
                 json!({ "layerId": layer_id, "path": out_png.to_string_lossy() }),
             )
             .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) == Some(true) && (off_x != 0 || off_y != 0) {
+            // image.resizeCanvas shifted the layer to (off_x, off_y); align the expanded full-canvas buffer back to (0, 0)
+            if let Ok((t_env, _, _)) = host.request(
+                "layer.translate",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "dx": -off_x, "dy": -off_y }),
+            ) {
+                if t_env.get("ok").and_then(Value::as_bool) == Some(true) {
+                    env = t_env;
+                }
+            }
+        }
         env
     };
     let _ = std::fs::remove_file(&out_png);
     Ok(json!({
-        "engine": "Pure-Rust Multi-Scale PatchMatch Outpaint",
+        "engine": "Pure-Rust Multi-Scale Border-Diffusion Outpaint",
         "width": width,
         "height": height,
         "envelope": final_env
@@ -236,31 +316,50 @@ fn local_generative_expand(
 }
 
 #[tauri::command]
-fn export_animated_gif(
+async fn export_animated_gif(
     dest_path: String,
     width: u16,
     height: u16,
     delay_cs: u16,
     frames_rgba: Vec<Vec<u8>>,
 ) -> Result<Value, String> {
-    let bytes = formats::write_animated_gif89a(
-        Path::new(&dest_path),
-        width,
-        height,
-        delay_cs,
-        &frames_rgba,
-    )?;
-    Ok(json!({
-        "path": dest_path,
-        "bytes": bytes,
-        "frameCount": frames_rgba.len()
-    }))
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = formats::write_animated_gif89a(
+            Path::new(&dest_path),
+            width,
+            height,
+            delay_cs,
+            &frames_rgba,
+        )?;
+        Ok(json!({
+            "path": dest_path,
+            "bytes": bytes,
+            "frameCount": frames_rgba.len()
+        }))
+    })
+    .await
+    .map_err(|e| format!("GIF export task failed: {e}"))?
 }
 
 #[tauri::command]
-fn photo_merge_files(
+async fn photo_merge_files(
     app: AppHandle,
     state: State<'_, AppState>,
+    mode: String,
+    paths: Vec<String>,
+    output_name: Option<String>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        photo_merge_files_sync(app, state, mode, paths, output_name)
+    })
+    .await
+    .map_err(|e| format!("Photo merge task failed: {e}"))?
+}
+
+fn photo_merge_files_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     mode: String,
     paths: Vec<String>,
     output_name: Option<String>,
@@ -281,6 +380,12 @@ fn photo_merge_files(
             .to_ascii_lowercase();
         let (w, h, rgba) = if ext == "png" {
             formats::decode_png_to_rgba(&pb)?
+        } else if matches!(ext.as_str(), "psd" | "psb") {
+            let tmp_comp = work_dir.join(format!("pm-psd-{}-{}.png", now_millis(), decoded_frames.len()));
+            formats::decode_psd_composite_to_png(&pb, &tmp_comp)?;
+            let res = formats::decode_png_to_rgba(&tmp_comp);
+            let _ = std::fs::remove_file(&tmp_comp);
+            res?
         } else {
             let imp = prepare_external_import(&pb, &work_dir)?;
             let rpath = imp
@@ -289,6 +394,12 @@ fn photo_merge_files(
                 .ok_or_else(|| format!("Failed decoding '{p}'"))?;
             let res = formats::decode_png_to_rgba(Path::new(&rpath))?;
             let _ = std::fs::remove_file(&rpath);
+            for l in &imp.layers {
+                let _ = std::fs::remove_file(&l.png_path);
+                if let Some(ref mp) = l.mask_png_path {
+                    let _ = std::fs::remove_file(mp);
+                }
+            }
             res
         };
         decoded_frames.push((w as usize, h as usize, rgba));
@@ -349,11 +460,11 @@ fn photo_merge_files(
     let png = formats::encode_rgba_png(out_w as u32, out_h as u32, &out_rgba);
     std::fs::write(&out_png, png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
 
-    // Open directly in worker as a new document (and upgrade HDR Merge to float-linear!)
+    // Import merged PNG as a new document (document.open is XCF-only) and upgrade HDR Merge to float-linear!
     let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
     let (mut open_env, _, _) = host
         .request(
-            "document.open",
+            "document.importImage",
             None,
             None,
             None,
@@ -491,9 +602,29 @@ struct AiBatchFolderReport {
 }
 
 #[tauri::command]
-fn ai_batch_folder_run(
+#[allow(clippy::too_many_arguments)]
+async fn ai_batch_folder_run(
     app: AppHandle,
     state: State<'_, AppState>,
+    input_dir: String,
+    output_dir: String,
+    preset: String,
+    skill_id: Option<String>,
+    output_format: String,
+    quality: Option<u32>,
+) -> Result<AiBatchFolderReport, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        ai_batch_folder_run_sync(app, state, input_dir, output_dir, preset, skill_id, output_format, quality)
+    })
+    .await
+    .map_err(|e| format!("AI batch task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ai_batch_folder_run_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     input_dir: String,
     output_dir: String,
     preset: String,
@@ -585,19 +716,43 @@ fn ai_batch_folder_run(
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        // Open image in worker (via external converter if HEIC/PSD)
+        // Open image in worker (use composite PNG for PSD/PSB, external import for HEIC,
+        // document.open for XCF, and document.importImage for all raster formats)
         let mut temp_converted: Option<PathBuf> = None;
-        let open_target = if matches!(ext_in.as_str(), "heic" | "psd") {
+        let open_target = if matches!(ext_in.as_str(), "psd" | "psb") {
+            let tmp_comp = work_dir.join(format!("batch-psd-{}.png", now_millis()));
+            match formats::decode_psd_composite_to_png(&file_path, &tmp_comp) {
+                Ok(_) => {
+                    temp_converted = Some(tmp_comp.clone());
+                    tmp_comp
+                }
+                Err(err) => {
+                    failed += 1;
+                    items.push(AiBatchItemResult {
+                        file: fname,
+                        status: "failed".into(),
+                        output_path: None,
+                        detail: err,
+                    });
+                    continue;
+                }
+            }
+        } else if matches!(ext_in.as_str(), "heic" | "heif" | "avif") {
             match prepare_external_import(&file_path, &work_dir) {
                 Ok(imp) => {
                     if let Some(rp) = imp.raster_path {
                         let pb = PathBuf::from(&rp);
                         temp_converted = Some(pb.clone());
                         pb
-                    } else if let Some(first) = imp.layers.first() {
-                        PathBuf::from(&first.png_path)
                     } else {
-                        file_path.clone()
+                        failed += 1;
+                        items.push(AiBatchItemResult {
+                            file: fname,
+                            status: "failed".into(),
+                            output_path: None,
+                            detail: "Converter produced no raster image".into(),
+                        });
+                        continue;
                     }
                 }
                 Err(err) => {
@@ -615,13 +770,18 @@ fn ai_batch_folder_run(
             file_path.clone()
         };
 
+        let open_cmd = if ext_in == "xcf" {
+            "document.open"
+        } else {
+            "document.importImage"
+        };
         let open_res = {
             let mut host = state
                 .worker
                 .lock()
                 .map_err(|_| "Worker host lock poisoned".to_string())?;
             host.request(
-                "document.open",
+                open_cmd,
                 None,
                 None,
                 None,
@@ -697,7 +857,25 @@ fn ai_batch_folder_run(
                 steps,
                 "ai-batch-skill",
             ) {
-                Ok(_) => detail_note = format!("Applied macro skill ({} steps)", steps.len()),
+                Ok(res) => {
+                    let failed_step = res
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|r| r.get("ok").and_then(Value::as_bool) != Some(true))
+                        });
+                    if let Some(fs) = failed_step {
+                        let cmd_name = fs.get("command").and_then(Value::as_str).unwrap_or("step");
+                        let msg = fs
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Macro step failed");
+                        step_err = Some(format!("{cmd_name}: {msg}"));
+                    } else {
+                        detail_note = format!("Applied macro skill ({} steps)", steps.len());
+                    }
+                }
                 Err(err) => step_err = Some(err),
             }
         } else if !active_lid.is_empty() {
@@ -810,7 +988,15 @@ fn ai_batch_folder_run(
             "cmyk-tiff" => ("tif", true),
             _ => ("png", false),
         };
-        let dest_file = out_path.join(format!("{stem}.{ext_out}"));
+        let mut dest_file = out_path.join(format!("{stem}.{ext_out}"));
+        let same_as_input = std::fs::canonicalize(&dest_file)
+            .ok()
+            .zip(std::fs::canonicalize(&file_path).ok())
+            .map(|(a, b)| a == b)
+            .unwrap_or_else(|| dest_file == file_path);
+        if same_as_input {
+            dest_file = out_path.join(format!("{stem}-processed.{ext_out}"));
+        }
 
         let exp_res: Result<(), String> = if is_cmyk_tiff {
             let tmp_flat = work_dir.join(format!("b-cmyk-{}.png", now_millis()));
@@ -979,7 +1165,15 @@ fn get_workspace_prefs(app: AppHandle, state: State<'_, AppState>) -> WorkspaceP
 }
 
 #[tauri::command]
-fn save_workspace_prefs(app: AppHandle, prefs: WorkspacePrefs) -> Result<WorkspacePrefs, String> {
+fn save_workspace_prefs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prefs: WorkspacePrefs,
+) -> Result<WorkspacePrefs, String> {
+    // D11 fix: Safe Mode returns default prefs on load; NEVER overwrite real user prefs on disk while in Safe Mode!
+    if ensure_safe_mode_evaluated(&app, &state).active {
+        return Ok(prefs);
+    }
     save_prefs(&resolve_config_dir(&app), prefs)
 }
 
@@ -1153,6 +1347,9 @@ struct McpCanvasBinding {
 #[tauri::command]
 fn mcp_list_servers(app: AppHandle) -> Vec<McpServerConfig> {
     load_mcp_servers(&resolve_config_dir(&app))
+        .into_iter()
+        .map(|s| s.redacted_for_ui())
+        .collect()
 }
 
 #[tauri::command]
@@ -1161,11 +1358,13 @@ fn mcp_upsert_server(
     server: McpServerConfig,
 ) -> Result<Vec<McpServerConfig>, String> {
     upsert_mcp_server(&resolve_config_dir(&app), server)
+        .map(|list| list.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
 fn mcp_delete_server(app: AppHandle, server_id: String) -> Result<Vec<McpServerConfig>, String> {
     delete_mcp_server(&resolve_config_dir(&app), &server_id)
+        .map(|list| list.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
@@ -1176,18 +1375,24 @@ fn mcp_import_json(app: AppHandle, raw_json: String) -> Result<Vec<McpServerConf
     for srv in parsed {
         latest = upsert_mcp_server(&dir, srv)?;
     }
-    Ok(latest)
+    Ok(latest.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
-fn mcp_connect_server(app: AppHandle, server_id: String) -> Result<McpConnectResult, String> {
-    let dir = resolve_config_dir(&app);
-    let servers = load_mcp_servers(&dir);
-    let target = servers
-        .into_iter()
-        .find(|s| s.id == server_id)
-        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
-    Ok(connect_and_list_tools(&dir, target))
+async fn mcp_connect_server(app: AppHandle, server_id: String) -> Result<McpConnectResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app);
+        let servers = load_mcp_servers(&dir);
+        let target = servers
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+        let mut res = connect_and_list_tools(&dir, target);
+        res.server = res.server.redacted_for_ui();
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("MCP connect task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1497,18 +1702,22 @@ fn mcp_fit_candidate(
 }
 
 #[tauri::command]
-fn mcp_query_tool(
+async fn mcp_query_tool(
     app: AppHandle,
     server_id: String,
     tool_name: String,
     arguments: Value,
 ) -> Result<Value, String> {
-    let dir = resolve_config_dir(&app);
-    let server = load_mcp_servers(&dir)
-        .into_iter()
-        .find(|s| s.id == server_id)
-        .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
-    query_mcp_tool(&dir, server, &tool_name, arguments)
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app);
+        let server = load_mcp_servers(&dir)
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+        query_mcp_tool(&dir, server, &tool_name, arguments)
+    })
+    .await
+    .map_err(|e| format!("MCP query task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1550,7 +1759,12 @@ fn mcp_start_oauth(
 
 #[tauri::command]
 fn mcp_oauth_status(state: State<'_, AppState>) -> Option<McpOAuthSession> {
-    state.mcp_oauth.current_session()
+    state.mcp_oauth.current_session().map(|mut s| {
+        if let Some(ref mut conn) = s.connect_result {
+            conn.server = conn.server.redacted_for_ui();
+        }
+        s
+    })
 }
 
 #[tauri::command]
@@ -1565,6 +1779,7 @@ fn mcp_sign_out_oauth(
 ) -> Result<Vec<McpServerConfig>, String> {
     let config_dir = resolve_config_dir(&app);
     sign_out_oauth(&config_dir, &server_id)
+        .map(|list| list.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
@@ -1580,6 +1795,7 @@ fn mcp_import_local_apps(
 ) -> Result<Vec<McpServerConfig>, String> {
     let config_dir = resolve_config_dir(&app);
     import_local_mcp_servers(&config_dir, &picks)
+        .map(|list| list.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
@@ -1590,7 +1806,7 @@ fn mcp_quick_add(app: AppHandle, raw_input: String) -> Result<Vec<McpServerConfi
     for srv in parsed {
         updated = upsert_mcp_server(&config_dir, srv)?;
     }
-    Ok(updated)
+    Ok(updated.into_iter().map(|s| s.redacted_for_ui()).collect())
 }
 
 #[tauri::command]
@@ -2129,11 +2345,39 @@ fn layer_thumbnail(
 }
 
 #[tauri::command]
-fn import_external_image(app: AppHandle, path: String) -> Result<ExternalImportResult, String> {
+async fn import_external_image(app: AppHandle, path: String) -> Result<ExternalImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let work_root = resolve_config_dir(&app).join("external-imports");
+        std::fs::create_dir_all(&work_root)
+            .map_err(|e| format!("Failed creating external import directory: {e}"))?;
+        prepare_external_import(std::path::Path::new(&path), &work_root)
+    })
+    .await
+    .map_err(|e| format!("External import task failed: {e}"))?
+}
+
+#[tauri::command]
+fn cleanup_external_import_files(app: AppHandle, paths: Vec<String>) {
     let work_root = resolve_config_dir(&app).join("external-imports");
-    std::fs::create_dir_all(&work_root)
-        .map_err(|e| format!("Failed creating external import directory: {e}"))?;
-    prepare_external_import(std::path::Path::new(&path), &work_root)
+    let Ok(canon_root) = std::fs::canonicalize(&work_root) else {
+        return;
+    };
+    let mut parent_dirs = std::collections::HashSet::new();
+    for p in paths {
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            if canon.starts_with(&canon_root) && canon.is_file() {
+                if let Some(parent) = canon.parent() {
+                    if parent != canon_root && parent.starts_with(&canon_root) {
+                        parent_dirs.insert(parent.to_path_buf());
+                    }
+                }
+                let _ = std::fs::remove_file(&canon);
+            }
+        }
+    }
+    for dir in parent_dirs {
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 fn bytes_to_u16_ne(bytes: &[u8]) -> Vec<u16> {
@@ -2502,9 +2746,29 @@ fn export_document_psd_internal(
 }
 
 #[tauri::command]
-fn export_external_format(
+#[allow(clippy::too_many_arguments)]
+async fn export_external_format(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    dest_path: String,
+    format: String,
+    quality: Option<u32>,
+    bit_depth: Option<u32>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        export_external_format_sync(app, state, document, incarnation, dest_path, format, quality, bit_depth)
+    })
+    .await
+    .map_err(|e| format!("External export task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_external_format_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     dest_path: String,
@@ -2654,9 +2918,30 @@ fn get_platform_capabilities() -> vision::PlatformCapabilities {
 }
 
 #[tauri::command]
-fn local_vision_action(
+#[allow(clippy::too_many_arguments)]
+async fn local_vision_action(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    action: String,
+    scale: Option<f32>,
+    denoise: Option<f32>,
+    invert_mask: Option<bool>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        local_vision_action_sync(app, state, document, incarnation, layer_id, action, scale, denoise, invert_mask)
+    })
+    .await
+    .map_err(|e| format!("Local vision task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_vision_action_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     layer_id: String,
@@ -2883,7 +3168,7 @@ fn local_content_aware_fill(
         document_id: document,
         actor: "apple-vision".into(),
         action: "content-aware-fill".into(),
-        detail: format!("Offline PatchMatch inpaint [{rect_x},{rect_y},{rect_w}x{rect_h}]"),
+        detail: format!("Offline multi-scale border-diffusion inpaint [{rect_x},{rect_y},{rect_w}x{rect_h}]"),
         layer_id: Some(layer_id),
     });
     Ok(env)
@@ -3684,6 +3969,33 @@ fn layer_commit_rgba_bytes(
         .unwrap_or(0);
     let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
     if let Some(name) = as_new_layer_name {
+        // Preserve source layer offset when committing a WebGL/studio edit as a new layer
+        let (ox, oy) = host
+            .request("document.snapshot", Some(&document), Some(incarnation), None, json!({}))
+            .ok()
+            .and_then(|(s_env, _, _)| {
+                fn find_offset(layers: &[Value], target_id: &str) -> Option<(i64, i64)> {
+                    for l in layers {
+                        if l.get("id").and_then(Value::as_str) == Some(target_id) {
+                            let x = l.get("offsetX").and_then(Value::as_i64).unwrap_or(0);
+                            let y = l.get("offsetY").and_then(Value::as_i64).unwrap_or(0);
+                            return Some((x, y));
+                        }
+                        if let Some(ch) = l.get("children").and_then(Value::as_array) {
+                            if let Some(found) = find_offset(ch, target_id) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    None
+                }
+                s_env
+                    .pointer("/data/snapshot/layers")
+                    .and_then(Value::as_array)
+                    .and_then(|layers| find_offset(layers, &layer_id))
+            })
+            .unwrap_or((0, 0));
+
         let png_path = dir.join(format!("commit-{ts}.png"));
         let png = formats::encode_rgba_png(width, height, &rgba);
         std::fs::write(&png_path, &png).map_err(|e| format!("Failed writing PNG: {e}"))?;
@@ -3693,7 +4005,7 @@ fn layer_commit_rgba_bytes(
                 Some(&document),
                 Some(incarnation),
                 None,
-                json!({ "path": png_path.to_string_lossy(), "name": name, "x": 0, "y": 0 }),
+                json!({ "path": png_path.to_string_lossy(), "name": name, "x": ox, "y": oy }),
             )
             .map_err(|e| e.message)?;
         let _ = std::fs::remove_file(&png_path);
@@ -3798,6 +4110,7 @@ fn export_artboards_batch(
         _ => "png",
     };
     let mut written = Vec::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (idx, ab) in artboards.iter().enumerate() {
         let aw = ab.width.max(1) as usize;
         let ah = ab.height.max(1) as usize;
@@ -3822,28 +4135,36 @@ fn export_artboards_batch(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let base = if safe.trim_matches('_').is_empty() {
+        let raw_base = if safe.trim_matches('_').is_empty() {
             format!("artboard_{}", idx + 1)
         } else {
             safe.trim_matches('_').to_string()
         };
+        // D11 fix: deduplicate colliding artboard names (e.g. "Hero é" vs "Hero ü") so none are overwritten!
+        let mut base = raw_base.clone();
+        let mut suffix = 2usize;
+        while used_names.contains(&base.to_ascii_lowercase())
+            || std::path::Path::new(&dest_dir).join(format!("{base}.{ext}")).exists()
+        {
+            base = format!("{raw_base}_{suffix}");
+            suffix += 1;
+        }
+        used_names.insert(base.to_ascii_lowercase());
         let out_path = std::path::Path::new(&dest_dir).join(format!("{base}.{ext}"));
         if ext == "png" {
             let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
             std::fs::write(&out_path, &bytes).map_err(|e| format!("write artboard failed: {e}"))?;
         } else {
-            let tmp_ab = work_dir.join(format!("ab-tmp-{ts}-{idx}.png"));
-            let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
-            std::fs::write(&tmp_ab, &bytes).map_err(|e| format!("write tmp artboard failed: {e}"))?;
-            let fmt_arg = if ext == "jpg" { "jpeg" } else { "webp" };
-            let status = std::process::Command::new("sips")
-                .args(["-s", "format", fmt_arg, &tmp_ab.to_string_lossy(), "--out", &out_path.to_string_lossy()])
-                .status()
-                .map_err(|e| format!("sips failed: {e}"))?;
-            let _ = std::fs::remove_file(&tmp_ab);
-            if !status.success() {
-                return Err(format!("Failed converting artboard {} to {ext}", ab.name));
-            }
+            let img_buf = image::RgbaImage::from_raw(ab.width.max(1), ab.height.max(1), crop)
+                .ok_or_else(|| "Invalid artboard crop buffer".to_string())?;
+            let dyn_img = if ext == "jpg" {
+                image::DynamicImage::ImageRgba8(img_buf).into_rgb8().into()
+            } else {
+                image::DynamicImage::ImageRgba8(img_buf)
+            };
+            dyn_img
+                .save(&out_path)
+                .map_err(|e| format!("Failed saving artboard {} to {ext}: {e}", ab.name))?;
         }
         written.push(out_path.to_string_lossy().to_string());
     }
@@ -3963,7 +4284,7 @@ fn clipboard_read_png(app: AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-// --- Agent-Native Local MCP Server, Macro Skills, C2PA Provenance & Multimodal Vision-LLM ---
+// --- Agent-Native Local MCP Server, Macro Skills, Edit Provenance Ledger & Multimodal Vision-LLM ---
 
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -4262,7 +4583,7 @@ fn execute_agent_steps_impl(
                 }
             }
             "opacity.commit" if args.get("layerId").is_some() && args.get("opacity").is_some() => {
-                // Allow MCP agents & Vision-LLM to set layer opacity in a single atomic step
+                // Allow MCP agents & Vision-LLM to set layer opacity in a single atomic step with proper gestureId
                 let lid = args.get("layerId").and_then(Value::as_str).unwrap_or("");
                 let op = args.get("opacity").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0);
                 let mut host = worker
@@ -4273,17 +4594,41 @@ fn execute_agent_steps_impl(
                     .map_err(|e| e.message)?;
                 if b_env.get("ok").and_then(Value::as_bool) != Some(true) {
                     b_env
-                } else {
-                    let _ = host.request("opacity.update", Some(document), Some(incarnation), None, json!({ "opacity": op }));
+                } else if let Some(gid) = b_env.pointer("/data/gestureId").and_then(Value::as_str).map(String::from) {
+                    let upd = host.request(
+                        "opacity.update",
+                        Some(document),
+                        Some(incarnation),
+                        None,
+                        json!({ "gestureId": gid, "opacity": op }),
+                    );
+                    if upd.is_err() || upd.as_ref().ok().and_then(|(e, _, _)| e.get("ok").and_then(Value::as_bool)) != Some(true) {
+                        let _ = host.request("opacity.cancel", Some(document), Some(incarnation), None, json!({ "gestureId": gid }));
+                    }
                     let (c_env, _, _) = host
-                        .request("opacity.commit", Some(document), Some(incarnation), None, json!({}))
+                        .request("opacity.commit", Some(document), Some(incarnation), None, json!({ "gestureId": gid }))
                         .map_err(|e| e.message)?;
                     c_env
+                } else {
+                    b_env
                 }
             }
             _ => {
                 if !is_allowed_json_command(cmd) {
                     return Err(format!("Disallowed command '{cmd}' in step {}", idx + 1));
+                }
+                if actor == "external-agent" {
+                    // Block arbitrary file open/save/export path traversal or sensitive dotfiles from external agents
+                    for key in ["path", "targetPath", "sourcePath", "filePath", "outputPath"] {
+                        if let Some(p) = args.get(key).and_then(Value::as_str) {
+                            agent_server::validate_external_agent_path(p)?;
+                        }
+                    }
+                    if matches!(cmd, "document.open" | "document.save" | "document.saveCopy" | "document.export" | "layer.exportPng" | "edit.copyToPng") {
+                        return Err(format!(
+                            "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
+                        ));
+                    }
                 }
                 if let Err(err) = validate_command_arguments(cmd, &args) {
                     return Err(format!("Step {} ({cmd}) invalid args: {}", idx + 1, err.message));
@@ -4365,7 +4710,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.2.0",
+                "version": "1.2.1",
                 "activeDocument": st.active_document,
                 "skillCount": st.skill_count
             })
@@ -4404,7 +4749,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.0" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.2.1" },
                 "capabilities": { "tools": { "listChanged": true } }
             }
         }),
@@ -4616,10 +4961,11 @@ fn agent_server_start(
     let worker_clone = Arc::clone(&state.worker);
     let agent_clone = Arc::clone(&state.agent);
     let running_flag = Arc::clone(&state.agent.running);
+    let expected_token = state.agent.auth_token();
     let handler = Arc::new(move |method: &str, path: &str, body: &str| {
         handle_neuralchroma_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_dir, method, path, body)
     });
-    agent_server::spawn_mcp_http_server(listen_port, running_flag, handler)?;
+    agent_server::spawn_mcp_http_server(listen_port, running_flag, expected_token, handler)?;
     Ok(state.agent.status())
 }
 
@@ -4734,7 +5080,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.2.0 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.2.1 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -4823,26 +5169,46 @@ fn llm_save_config(
 }
 
 #[tauri::command]
-fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
-    let cfg = llm::load_llm_config(&resolve_config_dir(&app));
-    let reply = llm::call_vision_llm(
-        &cfg,
-        "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
-        "Ping from NeuralChroma Vision-LLM Studio",
-        &[],
-    )?;
-    Ok(json!({
-        "ok": true,
-        "provider": cfg.provider,
-        "model": cfg.effective_model(),
-        "reply": reply.chars().take(180).collect::<String>()
-    }))
+async fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = llm::load_llm_config(&resolve_config_dir(&app));
+        let reply = llm::call_vision_llm(
+            &cfg,
+            "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
+            "Ping from NeuralChroma Vision-LLM Studio",
+            &[],
+        )?;
+        Ok(json!({
+            "ok": true,
+            "provider": cfg.provider,
+            "model": cfg.effective_model(),
+            "reply": reply.chars().take(180).collect::<String>()
+        }))
+    })
+    .await
+    .map_err(|e| format!("LLM connection test failed: {e}"))?
 }
 
 #[tauri::command]
-fn llm_art_director_plan(
+async fn llm_art_director_plan(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    prompt: String,
+    include_image: Option<bool>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        llm_art_director_plan_sync(app, state, document, incarnation, prompt, include_image)
+    })
+    .await
+    .map_err(|e| format!("LLM Art Director task failed: {e}"))?
+}
+
+fn llm_art_director_plan_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     prompt: String,
@@ -4877,9 +5243,26 @@ fn llm_art_director_plan(
 }
 
 #[tauri::command]
-fn llm_execute_and_verify(
+async fn llm_execute_and_verify(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    goal: String,
+    steps: Vec<Value>,
+    run_verify: bool,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        llm_execute_and_verify_sync(app, state, document, incarnation, goal, steps, run_verify)
+    })
+    .await
+    .map_err(|e| format!("LLM execute/verify task failed: {e}"))?
+}
+
+fn llm_execute_and_verify_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     goal: String,
@@ -4934,9 +5317,26 @@ fn llm_execute_and_verify(
 }
 
 #[tauri::command]
-fn llm_semantic_select(
+async fn llm_semantic_select(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    description: String,
+    feather: Option<f32>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        llm_semantic_select_sync(app, state, document, incarnation, layer_id, description, feather)
+    })
+    .await
+    .map_err(|e| format!("LLM semantic select task failed: {e}"))?
+}
+
+fn llm_semantic_select_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     layer_id: String,
@@ -4994,9 +5394,24 @@ fn llm_semantic_select(
 }
 
 #[tauri::command]
-fn llm_auto_name_layers(
+async fn llm_auto_name_layers(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    rename_all: Option<bool>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        llm_auto_name_layers_sync(app, state, document, incarnation, rename_all)
+    })
+    .await
+    .map_err(|e| format!("LLM auto-name layers task failed: {e}"))?
+}
+
+fn llm_auto_name_layers_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     rename_all: Option<bool>,
@@ -5058,9 +5473,25 @@ fn llm_auto_name_layers(
 }
 
 #[tauri::command]
-fn llm_reverse_engineer_look(
+async fn llm_reverse_engineer_look(
     app: AppHandle,
     state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    reference_path: String,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        llm_reverse_engineer_look_sync(app, state, document, incarnation, layer_id, reference_path)
+    })
+    .await
+    .map_err(|e| format!("LLM look transfer task failed: {e}"))?
+}
+
+fn llm_reverse_engineer_look_sync(
+    app: AppHandle,
+    state: AsyncHandles,
     document: String,
     incarnation: u64,
     layer_id: String,
@@ -5284,7 +5715,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.variants", "A/B Visual Variant Contact Sheet…", None)?)
         .item(&item("effect.agentHub", "Agent Hub, Local MCP Server & Skills…", None)?)
         .item(&item("effect.voiceStudio", "Push-to-Talk Voice Studio", Some("CmdOrCtrl+Shift+V"))?)
-        .item(&item("effect.provenance", "C2PA Edit & AI Provenance Ledger…", None)?)
+        .item(&item("effect.provenance", "Edit & AI Provenance Ledger (JSON)…", None)?)
         .separator()
         .item(&item("effect.liveSketch", "Live AI Sketch / ControlNet Layer", None)?)
         .item(&item("effect.inlineAi", "Inline Generative Fill…", None)?)
@@ -5371,6 +5802,23 @@ pub fn run() {
         .on_menu_event(|app, event| {
             let _ = app.emit("menu-action", event.id().as_ref());
         })
+        .on_window_event(|window, event| {
+            // D1 fix: intercept window close when unsaved documents exist and ask UI to prompt user!
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    let dirty = state
+                        .dirty_docs_count
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let allowed = state
+                        .allow_exit
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if dirty > 0 && !allowed {
+                        api.prevent_close();
+                        let _ = window.app_handle().emit("app-close-requested", dirty);
+                    }
+                }
+            }
+        })
         .manage(AppState {
             worker: Arc::new(Mutex::new(WorkerHost::new())),
             assist: AssistJobManager::new(),
@@ -5380,8 +5828,12 @@ pub fn run() {
             safe_mode: Mutex::new(None),
             agent: Arc::new(agent_server::AgentServerManager::new()),
             startup_open_paths: Mutex::new(cli_paths),
+            dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
+            set_dirty_docs_count,
+            confirm_app_exit,
             get_safe_mode_status,
             mark_startup_healthy,
             reset_safe_mode,
@@ -5429,6 +5881,7 @@ pub fn run() {
             mcp_quick_add,
             open_external_url,
             import_external_image,
+            cleanup_external_import_files,
             export_external_format,
             prepare_print_png,
             get_platform_capabilities,
@@ -5486,6 +5939,21 @@ pub fn run() {
         .expect("error while building NeuralChroma Tauri application");
 
     app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            // D1 fix: intercept Cmd+Q / app quit when dirty tabs exist!
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let dirty = state
+                    .dirty_docs_count
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let allowed = state
+                    .allow_exit
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if dirty > 0 && !allowed {
+                    api.prevent_exit();
+                    let _ = app_handle.emit("app-close-requested", dirty);
+                }
+            }
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {
             let paths: Vec<String> = urls
@@ -5502,8 +5970,6 @@ pub fn run() {
                 let _ = app_handle.emit("open-file-paths", paths);
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (app_handle, event);
     });
 }
 
@@ -6304,6 +6770,8 @@ mod m3_recovery_rehearsal {
             safe_mode: Mutex::new(None),
             agent: Arc::new(agent_server::AgentServerManager::new()),
             startup_open_paths: Mutex::new(Vec::new()),
+            dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         {
             let mut h = state.worker.lock().unwrap();

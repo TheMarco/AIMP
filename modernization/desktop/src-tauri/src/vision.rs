@@ -58,10 +58,6 @@ pub fn find_macos_helper() -> Option<PathBuf> {
             }
         }
     }
-    let fallback = PathBuf::from("/Users/marcovhv/projects/GIT/gimp/gimp-3.2.8/_build-ref/modernization/neuralchroma-macos-helper");
-    if fallback.is_file() {
-        return Some(fallback);
-    }
     None
 }
 
@@ -1355,15 +1351,19 @@ pub fn photo_merge_panorama_stitch_rgba(
     if frames.is_empty() {
         return Err("Panorama stitch requires at least 1 image".into());
     }
-    let (mut cur_w, cur_h, mut cur_buf) = frames[0].clone();
+    let (mut cur_w, mut cur_h, mut cur_buf) = frames[0].clone();
+    if cur_w == 0 || cur_h == 0 || cur_buf.len() < cur_w.saturating_mul(cur_h).saturating_mul(4) {
+        return Err("Invalid base frame dimensions for panorama stitch".into());
+    }
     for (nw, nh, nbuf) in &frames[1..] {
         let h = cur_h.min(*nh);
-        if h == 0 || *nw == 0 {
+        if h == 0 || *nw == 0 || nbuf.len() < nw.saturating_mul(*nh).saturating_mul(4) {
             continue;
         }
-        let min_ov = (*nw / 10).max(8).min(cur_w.min(*nw) / 2);
-        let max_ov = (*nw * 45 / 100).max(min_ov + 1).min(cur_w.min(*nw));
-        let step_ov = ((max_ov - min_ov) / 36).max(1);
+        let max_common = cur_w.min(*nw);
+        let min_ov = (*nw / 10).max(1).min((max_common / 2).max(1));
+        let max_ov = (*nw * 45 / 100).max(min_ov + 1).min(max_common);
+        let step_ov = ((max_ov.saturating_sub(min_ov)) / 36).max(1);
         let y_step = (h / 48).max(1);
         let mut best_ov = min_ov;
         let mut best_err = f64::MAX;
@@ -1422,6 +1422,7 @@ pub fn photo_merge_panorama_stitch_rgba(
             }
         }
         cur_w = out_w;
+        cur_h = h;
         cur_buf = merged;
     }
     Ok((cur_w, cur_h, cur_buf))
@@ -1445,9 +1446,23 @@ mod tests {
         let focus = photo_merge_focus_stack_rgba(&[mid.clone(), mid.clone()], w, h).expect("focus");
         assert_eq!(focus.len(), w * h * 4);
 
-        let (pw, ph, pano) = photo_merge_panorama_stitch_rgba(&[(w, h, mid.clone()), (w, h, mid)]).expect("pano");
+        let (pw, ph, pano) = photo_merge_panorama_stitch_rgba(&[(w, h, mid.clone()), (w, h, mid.clone())]).expect("pano");
         assert!(pw > w && pw < w * 2);
         assert_eq!(ph, h);
+        assert_eq!(pano.len(), pw * ph * 4);
+
+        // Regression test (F2): stitching 3 frames with differing heights (tall -> short -> medium) must not panic
+        let tall = vec![100u8, 110, 120, 255].repeat(24 * 20);
+        let short = vec![105u8, 112, 122, 255].repeat(24 * 12);
+        let med = vec![110u8, 115, 125, 255].repeat(24 * 16);
+        let (pw3, ph3, pano3) = photo_merge_panorama_stitch_rgba(&[
+            (24, 20, tall),
+            (24, 12, short),
+            (24, 16, med),
+        ])
+        .expect("mixed-height 3-frame panorama must not panic");
+        assert_eq!(ph3, 12);
+        assert_eq!(pano3.len(), pw3 * ph3 * 4);
         assert_eq!(pano.len(), pw * ph * 4);
     }
 

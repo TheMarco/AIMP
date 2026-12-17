@@ -70,11 +70,22 @@ pub struct AgentServerManager {
 
 impl AgentServerManager {
     pub fn new() -> Self {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tok = format!("neuralchroma-{:x}", ts & 0xFFFF_FFFF_FFFF);
+        let mut raw = [0u8; 32];
+        if getrandom::getrandom(&mut raw).is_err() {
+            // Fallback should never happen on supported OSes, still avoid predictable 48-bit timestamp
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = ((ts >> ((i % 16) * 8)) as u8) ^ (std::process::id() as u8).wrapping_mul((i as u8).wrapping_add(17));
+            }
+        }
+        let mut hex = String::with_capacity(64);
+        for b in raw {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let tok = format!("nc_{hex}");
         Self {
             config_dir: Mutex::new(std::env::temp_dir().join("neuralchroma-agent")),
             port: Mutex::new(47321),
@@ -84,6 +95,10 @@ impl AgentServerManager {
             active_doc: Arc::new(Mutex::new(None)),
             provenance: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn auth_token(&self) -> String {
+        self.token.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn set_config_dir(&self, dir: PathBuf) {
@@ -614,10 +629,89 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
     tools
 }
 
-/// Minimal, zero-dependency HTTP/1.1 Streamable MCP transport bound strictly to 127.0.0.1.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed == "tauri://localhost" || trimmed == "https://tauri.localhost" {
+        return true;
+    }
+    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates file paths supplied by external MCP agents so they cannot touch sensitive dot-config files
+/// or perform path traversal attacks.
+pub fn validate_external_agent_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid empty or NUL file path".to_string());
+    }
+    let pb = PathBuf::from(trimmed);
+    for comp in pb.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Path traversal ('..') is forbidden for external MCP agents".to_string());
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
+    for blocked in [
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "/.kube/",
+        "/.bashrc",
+        "/.zshrc",
+        "/.profile",
+        "/.bash_profile",
+        "/.zprofile",
+        "/etc/passwd",
+        "/etc/shadow",
+        "/library/keychains/",
+    ] {
+        if lower.contains(blocked) {
+            return Err(format!("Refused external agent access to sensitive path: {trimmed}"));
+        }
+    }
+    Ok(pb)
+}
+
+/// Minimal, zero-dependency HTTP/1.1 Streamable MCP transport bound strictly to 127.0.0.1
+/// with mandatory Bearer token authentication, Host validation, and strict Origin rejection.
 pub fn spawn_mcp_http_server<F>(
     port: u16,
     running: Arc<AtomicBool>,
+    expected_token: String,
     handler: Arc<F>,
 ) -> Result<(), String>
 where
@@ -629,14 +723,16 @@ where
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
     running.store(true, Ordering::SeqCst);
+    let token_arc = Arc::new(expected_token);
 
     std::thread::spawn(move || {
         while running.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let h = Arc::clone(&handler);
+                    let tok = Arc::clone(&token_arc);
                     std::thread::spawn(move || {
-                        let _ = handle_http_conn(stream, &*h);
+                        let _ = handle_http_conn(stream, &tok, &*h);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -649,7 +745,7 @@ where
     Ok(())
 }
 
-fn handle_http_conn<F>(mut stream: TcpStream, handler: &F) -> std::io::Result<()>
+fn handle_http_conn<F>(mut stream: TcpStream, expected_token: &str, handler: &F) -> std::io::Result<()>
 where
     F: Fn(&str, &str, &str) -> (u16, String, String),
 {
@@ -667,42 +763,115 @@ where
     let method = parts[0];
     let path = parts[1];
     let mut content_len = 0usize;
+    let mut auth_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
+        header_count += 1;
+        if header_count > 128 {
+            break;
+        }
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
         }
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((name, val)) = line.split_once(':') {
+            let k = name.trim().to_ascii_lowercase();
+            let v = val.trim().to_string();
+            match k.as_str() {
+                "content-length" => content_len = v.parse().unwrap_or(0),
+                "authorization" => auth_header = Some(v),
+                "host" => host_header = Some(v),
+                "origin" => origin_header = Some(v),
+                _ => {}
+            }
         }
     }
+
+    let write_resp = |stream: &mut TcpStream, code: u16, ctype: &str, resp_body: &str, extra_hdr: &str| -> std::io::Result<()> {
+        let status_text = match code {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            _ => "Internal Server Error",
+        };
+        let header = format!(
+            "HTTP/1.1 {code} {status_text}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n",
+            resp_body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(resp_body.as_bytes())?;
+        stream.flush()
+    };
+
+    // 1. Reject DNS rebinding (non-loopback Host header)
+    if let Some(ref host) = host_header {
+        if !is_allowed_loopback_host(host) {
+            return write_resp(
+                &mut stream,
+                403,
+                "application/json",
+                r#"{"error":"Forbidden Host header — loopback only"}"#,
+                "",
+            );
+        }
+    }
+
+    // 2. Reject cross-origin browser requests (no wildcard CORS!)
+    if let Some(ref origin) = origin_header {
+        if !is_allowed_origin(origin) {
+            return write_resp(
+                &mut stream,
+                403,
+                "application/json",
+                r#"{"error":"Forbidden cross-origin request"}"#,
+                "",
+            );
+        }
+    }
+
+    if method == "OPTIONS" {
+        return write_resp(&mut stream, 405, "text/plain", "Method Not Allowed", "");
+    }
+
+    // 3. Enforce constant-time Bearer token verification on every request
+    let provided_token = auth_header
+        .as_deref()
+        .and_then(|h| {
+            let trimmed = h.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    if expected_token.is_empty()
+        || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
+    {
+        return write_resp(
+            &mut stream,
+            401,
+            "application/json",
+            r#"{"error":"Unauthorized — provide Authorization: Bearer <token> from NeuralChroma Agent Hub"}"#,
+            "WWW-Authenticate: Bearer realm=\"NeuralChroma\"\r\n",
+        );
+    }
+
     let mut body_buf = vec![0u8; content_len.min(8 * 1024 * 1024)];
     if content_len > 0 {
         reader.read_exact(&mut body_buf)?;
     }
     let body = String::from_utf8_lossy(&body_buf);
-    let (code, ctype, resp_body) = if method == "OPTIONS" {
-        (204u16, "text/plain".to_string(), String::new())
-    } else {
-        handler(method, path, &body)
-    };
-    let status_text = match code {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        _ => "Internal Server Error",
-    };
-    let header = format!(
-        "HTTP/1.1 {code} {status_text}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id\r\nConnection: close\r\n\r\n",
-        resp_body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(resp_body.as_bytes())?;
-    stream.flush()?;
-    Ok(())
+    let (code, ctype, resp_body) = handler(method, path, &body);
+    write_resp(&mut stream, code, &ctype, &resp_body, "")
 }
 
 /// Applies a normalized Vision-LLM bounding box [nx, ny, nw, nh] onto a foreground matte
@@ -778,9 +947,10 @@ mod tests {
     }
 
     #[test]
-    fn mcp_http_server_responds_to_initialize_and_tools_list() {
+    fn mcp_http_server_enforces_bearer_auth_host_origin_and_no_wildcard_cors() {
         let running = Arc::new(AtomicBool::new(false));
         let port = 47491u16;
+        let expected_token = "nc_test_secret_token_0123456789abcdef".to_string();
         let handler = Arc::new(|method: &str, path: &str, body: &str| -> (u16, String, String) {
             if method == "GET" && path == "/health" {
                 return (200, "application/json".into(), "{\"ok\":true}".into());
@@ -789,32 +959,84 @@ mod tests {
             let id = req.get("id").cloned().unwrap_or(json!(1));
             let m = req.get("method").and_then(Value::as_str).unwrap_or("");
             let res = match m {
-                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"neuralchroma-mcp","version":"1.2.0"},"capabilities":{"tools":{}}}}),
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"neuralchroma-mcp","version":"1.2.1"},"capabilities":{"tools":{}}}}),
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools": build_mcp_tools_list(&[])}}),
                 _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"not found"}}),
             };
             (200, "application/json".into(), res.to_string())
         });
-        spawn_mcp_http_server(port, Arc::clone(&running), handler).expect("spawn mcp server");
+        spawn_mcp_http_server(port, Arc::clone(&running), expected_token.clone(), handler)
+            .expect("spawn mcp server");
         std::thread::sleep(std::time::Duration::from_millis(60));
 
-        // Send real HTTP POST /mcp tools/list
-        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let send_raw = |raw_req: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
         let payload = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
-        let req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+
+        // 1. Missing Authorization header MUST return 401 Unauthorized
+        let unauth = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             payload.len(),
             payload
-        );
-        s.write_all(req.as_bytes()).unwrap();
-        let mut resp = String::new();
-        s.read_to_string(&mut resp).unwrap();
+        ));
+        assert!(unauth.starts_with("HTTP/1.1 401"), "unauth={unauth}");
+        assert!(!unauth.contains("Access-Control-Allow-Origin: *"));
+
+        // 2. Wrong Bearer token MUST return 401 Unauthorized
+        let bad_tok = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer wrong\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
+        assert!(bad_tok.starts_with("HTTP/1.1 401"), "bad_tok={bad_tok}");
+
+        // 3. Foreign Origin header MUST return 403 Forbidden (even with valid token)
+        let bad_origin = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {expected_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
+        assert!(bad_origin.starts_with("HTTP/1.1 403"), "bad_origin={bad_origin}");
+
+        // 4. Non-loopback Host header (DNS rebinding) MUST return 403 Forbidden
+        let bad_host = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: attacker.example:{port}\r\nAuthorization: Bearer {expected_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
+        assert!(bad_host.starts_with("HTTP/1.1 403"), "bad_host={bad_host}");
+
+        // 5. Valid Bearer token + loopback Host returns 200 OK with no wildcard CORS
+        let ok_resp = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {expected_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
         running.store(false, Ordering::SeqCst);
 
-        assert!(resp.contains("200 OK"), "resp={resp}");
-        assert!(resp.contains("neuralchroma_scene_graph"), "resp={resp}");
-        assert!(resp.contains("neuralchroma_render_annotated"), "resp={resp}");
-        assert!(resp.contains("neuralchroma_batch_execute"), "resp={resp}");
-        assert!(resp.contains("neuralchroma_visual_diff"), "resp={resp}");
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "ok_resp={ok_resp}");
+        assert!(!ok_resp.contains("Access-Control-Allow-Origin: *"));
+        assert!(ok_resp.contains("neuralchroma_scene_graph"));
+        assert!(ok_resp.contains("neuralchroma_render_annotated"));
+        assert!(ok_resp.contains("neuralchroma_batch_execute"));
+        assert!(ok_resp.contains("neuralchroma_visual_diff"));
+
+        // 6. Verify AgentServerManager generates high-entropy 256-bit tokens
+        let mgr1 = AgentServerManager::new();
+        let mgr2 = AgentServerManager::new();
+        assert!(mgr1.auth_token().starts_with("nc_"));
+        assert_eq!(mgr1.auth_token().len(), 67);
+        assert_ne!(mgr1.auth_token(), mgr2.auth_token());
+
+        // 7. Verify external path validation blocks traversal and sensitive dotfiles
+        assert!(validate_external_agent_path("/Users/test/.ssh/authorized_keys").is_err());
+        assert!(validate_external_agent_path("/tmp/../../etc/passwd").is_err());
+        assert!(validate_external_agent_path("/tmp/render.png").is_ok());
     }
 }

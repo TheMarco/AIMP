@@ -136,9 +136,11 @@ def main() -> None:
     worker_bin = Path(sys.argv[1]).resolve()
     root = Path(__file__).resolve().parents[2]
     schemas = check_frozen_schemas(root)
-    check_live_worker_schema_and_host_parity(worker_bin, root, schemas["protocol-v1.schema.json"])
+    proto = schemas["protocol-v1.schema.json"]
+    expected_count = proto["properties"]["expectedCommandCount"]["const"]
+    check_live_worker_schema_and_host_parity(worker_bin, root, proto)
     check_i18n_and_keyboard_help(root)
-    print("M8_SCHEMA_FREEZE_PARITY_AND_I18N_PASS (5 frozen schemas, 84 commands verified, 3 locales)")
+    print(f"M8_SCHEMA_FREEZE_PARITY_AND_I18N_PASS (5 frozen schemas, {expected_count} commands verified, 3 locales)")
 
 
 if __name__ == "__main__":

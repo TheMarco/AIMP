@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""v1.2.1 regression tests against the live zero-GTK gimp-next-worker binary.
+
+Covers:
+  - D8: Wrong JSON types (null/int/object) on string enum arguments never SIGSEGV
+  - F8: hue-saturation & color-balance adjustment layers attach real live GEGL filters
+  - F9: groupSelected & mergeSelected preserve stack order regardless of input click order
+  - F10: invalid afterLayerId / layerId in adjustment, frequencySeparation, select.byRange fail cleanly without mutating
+  - F11: shape.update with omitted fields preserves existing shape metadata cleanly
+  - F12: mask.fromPng writes linear Y u8 values (50% gray == 128, not gamma-crushed ~55)
+"""
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+from test_m4_acceptance import Client
+from test_worker_protocol import HEADER, read_exact
+
+
+def make_solid_png(path: Path, width: int, height: int, rgba: tuple[int, int, int, int]) -> None:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    row = bytes(rgba) * width
+    for _ in range(height):
+        raw.append(0)
+        raw.extend(row)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def send_raw(client: Client, command: str, arguments: dict) -> dict:
+    client.sequence += 1
+    req = dict(
+        protocol=1,
+        session="v121",
+        requestId=str(client.sequence),
+        document=client.state.get("document"),
+        incarnation=client.state.get("incarnation", 0),
+        baseRevision=client.state.get("revision", -1),
+        command=command,
+        arguments=arguments,
+    )
+    msg = json.dumps(req).encode()
+    client.process.stdin.write(HEADER.pack(len(msg), 0) + msg)
+    client.process.stdin.flush()
+    size, length = HEADER.unpack(read_exact(client.process.stdout, HEADER.size))
+    resp = json.loads(read_exact(client.process.stdout, size))
+    if length:
+        read_exact(client.process.stdout, length)
+    return resp
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        sys.exit("Usage: test_v121_regressions.py <gimp-next-worker>")
+    worker_bin = Path(sys.argv[1]).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="nc-v121-reg-") as tmp:
+        tmp_dir = Path(tmp)
+        with subprocess.Popen(
+            [str(worker_bin)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=dict(os.environ, G_DEBUG="fatal-warnings"),
+        ) as proc:
+            try:
+                client = Client(proc)
+
+                created = client.call(
+                    "document.create",
+                    name="V121Reg",
+                    width=64,
+                    height=64,
+                    fill="white",
+                )
+                base_layer = created["snapshot"]["layers"][0]["id"]
+
+                # D8: Wrong JSON types for string fields must return structured errors and NOT SIGSEGV
+                bad_calls = [
+                    ("document.create", {"name": "Bad", "width": 32, "height": 32, "fill": 123}),
+                    ("layer.create", {"kind": None, "name": "BadKind"}),
+                    ("layer.setMode", {"layerId": base_layer, "mode": 42}),
+                    ("image.convertMode", {"mode": None}),
+                    ("image.convertPrecision", {"precision": 99}),
+                    ("layer.addAdjustment", {"kind": None}),
+                ]
+                for cmd, args in bad_calls:
+                    env = send_raw(client, cmd, args)
+                    assert env.get("ok") is False, f"D8 expected error for {cmd}({args}), got {env}"
+                    assert proc.poll() is None, f"D8 worker crashed on {cmd}({args})!"
+
+                # Verify worker still alive & responsive after malformed calls
+                ping = client.call("session.ping")
+                assert ping.get("pong") is True
+
+                # F8: hue-saturation & color-balance adjustment layers must succeed and attach live filters
+                hs = client.call(
+                    "layer.addAdjustment",
+                    kind="hue-saturation",
+                    afterLayerId=base_layer,
+                )
+                hs_id = hs["layerId"]
+                hs_node = next(l for l in hs["snapshot"]["layers"] if l["id"] == hs_id)
+                assert len(hs_node.get("filters", [])) >= 1, f"F8 hue-saturation attached no filter: {hs_node}"
+                assert hs_node["filters"][0]["operation"] == "gegl:hue-chroma", hs_node["filters"]
+
+                cb = client.call(
+                    "layer.addAdjustment",
+                    kind="color-balance",
+                    afterLayerId=hs_id,
+                )
+                cb_id = cb["layerId"]
+                cb_node = next(l for l in cb["snapshot"]["layers"] if l["id"] == cb_id)
+                assert len(cb_node.get("filters", [])) >= 1, f"F8 color-balance attached no filter: {cb_node}"
+                assert cb_node["filters"][0]["operation"] == "gimp:color-balance", cb_node["filters"]
+
+                # F10: Invalid afterLayerId / layerId must fail cleanly without mutating document
+                rev_before = cb["snapshot"]["revision"]
+                n_layers_before = len(cb["snapshot"]["layers"])
+                for cmd, args in [
+                    ("layer.addAdjustment", {"kind": "exposure", "afterLayerId": "nonexistent-layer"}),
+                    ("layer.frequencySeparation", {"layerId": "nonexistent-layer", "radius": 3.0}),
+                    ("select.byRange", {"layerId": "nonexistent-layer", "range": "highlights"}),
+                ]:
+                    env = send_raw(client, cmd, args)
+                    assert env.get("ok") is False, f"F10 expected failure for {cmd}, got {env}"
+                snap_after = client.call("document.snapshot")["snapshot"]
+                assert snap_after["revision"] == rev_before, "F10 failed command mutated revision"
+                assert len(snap_after["layers"]) == n_layers_before, "F10 failed command mutated layer list"
+
+                # F9: groupSelected must preserve top-to-bottom stack order even when IDs are supplied bottom-to-top
+                l_a = client.call("layer.create", kind="layer", name="BottomA", position=0)["layerId"]
+                l_b = client.call("layer.create", kind="layer", name="TopB", position=0)["layerId"]
+                # Stack top-to-bottom is [TopB, BottomA, ...]; pass reversed click order [BottomA, TopB]
+                grp = client.call(
+                    "layer.groupSelected",
+                    layerIds=[l_a, l_b],
+                    name="OrderedGroup",
+                )
+                grp_id = grp.get("groupId") or grp.get("layerId")
+                assert grp_id, f"Missing group ID in {grp}"
+                grp_node = next(l for l in grp["snapshot"]["layers"] if l["id"] == grp_id)
+                child_names = [c["name"] for c in grp_node["children"]]
+                assert child_names == ["TopB", "BottomA"], f"F9 expected ['TopB', 'BottomA'], got {child_names}"
+
+                # F11: shape.update omitting optional fields must preserve existing fill/stroke without UAF
+                sh = client.call(
+                    "shape.create",
+                    kind="rounded-rect",
+                    x=8,
+                    y=8,
+                    width=32,
+                    height=24,
+                    fillHex="#12ab34",
+                    strokeHex="#ff0088",
+                    strokeWidth=3.0,
+                    cornerRadius=6.0,
+                )
+                sh_id = sh["layerId"]
+                sh2 = client.call(
+                    "shape.update",
+                    layerId=sh_id,
+                    cornerRadius=12.0,
+                )
+                sh_node = next(l for l in sh2["snapshot"]["layers"] if l["id"] == sh_id)
+                shape_meta = sh_node.get("shape") or {}
+                assert shape_meta.get("fillHex") == "#12ab34", f"F11 corrupted fillHex: {shape_meta}"
+                assert shape_meta.get("strokeHex") == "#ff0088", f"F11 corrupted strokeHex: {shape_meta}"
+                assert abs(float(shape_meta.get("cornerRadius", 0)) - 12.0) < 0.01, shape_meta
+
+                # F12: mask.fromPng must write linear Y u8 (50% gray == 128, not gamma-crushed ~55)
+                gray_png = tmp_dir / "gray128.png"
+                make_solid_png(gray_png, 64, 64, (128, 128, 128, 255))
+                m_layer = client.call("layer.create", kind="layer", name="MaskLinearTest", position=0)["layerId"]
+                client.call(
+                    "mask.fromPng",
+                    layerId=m_layer,
+                    path=str(gray_png),
+                )
+                mask_raw = tmp_dir / "mask_out.gray"
+                client.call(
+                    "layer.exportPng",
+                    layerId=m_layer,
+                    path=str(mask_raw),
+                    raw=True,
+                    mask=True,
+                    bitDepth=8,
+                )
+                exported = mask_raw.read_bytes()
+                assert len(exported) == 64 * 64
+                center_val = exported[32 * 64 + 32]
+                assert 126 <= center_val <= 130, f"F12 expected linear mask ~128, got {center_val} (gamma crush!)"
+
+                proc.stdin.close()
+                assert proc.wait(timeout=60) == 0, proc.returncode
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    print("V121_WORKER_REGRESSIONS_PASS (D8, F8, F9, F10, F11, F12 verified)")
+
+
+if __name__ == "__main__":
+    main()

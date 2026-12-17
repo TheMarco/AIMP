@@ -22,6 +22,7 @@ import {
   runMcpTool,
 } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
+import { classifyMcpField, estimateToolCost, recordSessionSpend } from "../utils/mcpIntelligence";
 
 interface ScenarioGuidedStudioProps {
   server: McpServerConfig;
@@ -29,6 +30,7 @@ interface ScenarioGuidedStudioProps {
   activeLayer: LayerNode | null;
   hasSelection: boolean;
   onJobStarted: (job: McpRunJob) => void;
+  onSpendUpdated?: () => void;
   onStatus: (tone: "info" | "ok" | "err", text: string) => void;
 }
 
@@ -168,40 +170,13 @@ function parseModelSchemaParams(raw: Record<string, unknown>): ModelParamSpec[] 
 
   return items.map(({ name, def, req }) => {
     const rawType = String(def.type ?? "string").toLowerCase();
-    const kind = String(def.kind ?? "").toLowerCase();
     const desc = pickStr(def, "description", "help");
-    const lower = `${name} ${rawType} ${desc}`.toLowerCase();
-    const keyLower = name.toLowerCase();
-    const isArray = Boolean(def.array) || rawType.includes("array");
-    const isNonImageMedia =
-      kind === "video" || kind === "audio" || kind === "3d" || keyLower.includes("video") || keyLower.includes("audio");
-    const isMask =
-      !isNonImageMedia &&
-      (keyLower.includes("mask") || lower.includes("inpaint mask"));
-    const maskNeedsAlpha =
-      isMask &&
-      (String(def.background_behavior ?? "").toLowerCase() === "transparent" ||
-        lower.includes("alpha channel") ||
-        lower.includes("transparent pixels are edited"));
-    const isImage =
-      !isMask &&
-      !isNonImageMedia &&
-      (kind === "image" ||
-        rawType === "file" ||
-        rawType === "file_array" ||
-        rawType === "image" ||
-        rawType === "asset" ||
-        rawType.includes("file") ||
-        keyLower === "image" ||
-        keyLower.includes("image") ||
-        keyLower.includes("reference") ||
-        lower.includes("asset_id"));
-    const isPrompt =
-      !isImage &&
-      !isMask &&
-      (keyLower === "prompt" ||
-        keyLower.includes("prompt") ||
-        keyLower.includes("instruction"));
+    const cls = classifyMcpField(name, def);
+    const isArray = cls.isArray;
+    const isMask = cls.role === "mask";
+    const maskNeedsAlpha = cls.maskNeedsAlpha;
+    const isImage = cls.role === "image";
+    const isPrompt = cls.role === "prompt";
 
     const enumRaw = def.enum ?? def.values ?? def.allowed_values ?? def.allowedValues ?? def.options;
     const enumValues = Array.isArray(enumRaw)
@@ -251,6 +226,7 @@ export const ScenarioGuidedStudio: React.FC<ScenarioGuidedStudioProps> = ({
   activeLayer,
   hasSelection,
   onJobStarted,
+  onSpendUpdated,
   onStatus,
 }) => {
   const isTauri =
@@ -659,6 +635,9 @@ export const ScenarioGuidedStudio: React.FC<ScenarioGuidedStudioProps> = ({
         incarnation: doc?.incarnation ?? null,
         activeLayerId: activeLayer?.id ?? null,
       });
+      const modelRunTool = server.cachedTools.find((t) => t.name === "model_run") ?? null;
+      recordSessionSpend(estimateToolCost(server, modelRunTool, modelPayload));
+      onSpendUpdated?.();
       onJobStarted(job);
       onStatus(
         "ok",

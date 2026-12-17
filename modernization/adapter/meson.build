@@ -136,6 +136,17 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  test('v121-regressions',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_v121_regressions.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
   test('m5-a11-accessibility',
     python,
     args: [

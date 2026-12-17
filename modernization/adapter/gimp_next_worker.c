@@ -19,6 +19,7 @@
 #include "libgimpconfig/gimpconfig.h"
 #include "operations/operations-types.h"
 #include "operations/gimpcurvesconfig.h"
+#include "operations/gimpcolorbalanceconfig.h"
 #include "core/gimpcurve.h"
 #include "core/gimp.h"
 #include "core/gimp-utils.h"
@@ -53,6 +54,14 @@
 #include "core/gimpimage-rotate.h"
 #include "core/gimpimage-scale.h"
 #include "core/gimpimage-undo.h"
+
+/* Null-safe string equality helper (fixes D8 SIGSEGV when JSON passes wrong types). */
+static inline gboolean
+str_eq (const gchar *a,
+        const gchar *b)
+{
+  return a != NULL && b != NULL && strcmp (a, b) == 0;
+}
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
 #include "core/gimplayer-floating-selection.h"
@@ -160,7 +169,7 @@ native_error (Request     *r,
   else if (g_error_matches (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE))
     {
       code = "INVALID_ARGUMENT";
-      if (g_str_equal (r->command, "document.save"))
+      if (str_eq (r->command, "document.save"))
         code = r->doc->protected_open ? "PROTECTED_DOCUMENT" : "IMPORTED_DOCUMENT";
     }
 
@@ -208,8 +217,8 @@ valid_hex (const gchar *color)
 static gboolean
 valid_fill (const gchar *fill)
 {
-  return fill && (g_str_equal (fill, "transparent") ||
-                  g_str_equal (fill, "white") || g_str_equal (fill, "black"));
+  return fill && (str_eq (fill, "transparent") ||
+                  str_eq (fill, "white") || str_eq (fill, "black"));
 }
 
 static gboolean
@@ -535,7 +544,7 @@ session_inventory (Request *r)
   for (i = 0; i < G_N_ELEMENTS (codecs); i++)
     {
       JsonObject *entry = json_object_new ();
-      gboolean    native = g_str_equal (codecs[i].format, "xcf");
+      gboolean    native = str_eq (codecs[i].format, "xcf");
 
       json_object_set_string_member (entry, "format", codecs[i].format);
       json_object_set_string_member (entry, "loaderOp", codecs[i].loader);
@@ -657,7 +666,7 @@ snapshot_filters (GimpDrawable *drawable)
       json_object_set_string_member (entry, "operation", operation);
       json_object_set_boolean_member (entry, "visible", gimp_filter_get_active (GIMP_FILTER (filter)));
       spec = filter_spec (operation);
-      if (g_str_equal (operation, "gimp:curves"))
+      if (str_eq (operation, "gimp:curves"))
         snapshot_curves (node, props);
       for (j = 0; spec && j < MAX_FILTER_PROPERTIES && spec->properties[j].key; j++)
         {
@@ -1476,13 +1485,13 @@ open_document (Request *r)
     return invalid (r, "path");
 
   gimp_next_session_clear_warnings (session);
-  if (g_str_equal (r->command, "document.importImage"))
+  if (str_eq (r->command, "document.importImage"))
     image = gimp_next_import_image (session, path, &error);
   else
     image = gimp_next_open_xcf (session, path, &error);
   if (! image)
     return native_error (r, error, "path");
-  return register_document (r, image, path, g_str_equal (r->command, "document.open"));
+  return register_document (r, image, path, str_eq (r->command, "document.open"));
 }
 
 static gboolean
@@ -1596,9 +1605,9 @@ parse_output (Request        *r,
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "destPath");
-  if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
-                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff") &&
-                   ! g_str_equal (format, "hdr")))
+  if (! format || (! str_eq (format, "png") && ! str_eq (format, "jpeg") &&
+                   ! str_eq (format, "webp") && ! str_eq (format, "tiff") &&
+                   ! str_eq (format, "hdr")))
     return invalid (r, "format");
   if (json_object_has_member (args, "quality") &&
       (! get_int (args, "quality", &quality) || quality < 1 || quality > 100))
@@ -1608,8 +1617,8 @@ parse_output (Request        *r,
   if (json_object_has_member (args, "bitDepth") &&
       (! get_int (args, "bitDepth", &depth) ||
        (depth != 8 && depth != 16 && depth != 32) ||
-       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff")) ||
-       (depth == 32 && ! g_str_equal (format, "tiff") && ! g_str_equal (format, "hdr"))))
+       (depth == 16 && ! str_eq (format, "png") && ! str_eq (format, "tiff")) ||
+       (depth == 32 && ! str_eq (format, "tiff") && ! str_eq (format, "hdr"))))
     return invalid (r, "bitDepth");
   out->dest_path = path;
   out->format = format;
@@ -1642,9 +1651,9 @@ export_estimate_size (Request *r)
   GError         *error = NULL;
   gboolean        ok;
 
-  if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
-                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff") &&
-                   ! g_str_equal (format, "hdr")))
+  if (! format || (! str_eq (format, "png") && ! str_eq (format, "jpeg") &&
+                   ! str_eq (format, "webp") && ! str_eq (format, "tiff") &&
+                   ! str_eq (format, "hdr")))
     return invalid (r, "format");
   if (json_object_has_member (r->args, "quality") &&
       (! get_int (r->args, "quality", &quality) || quality < 1 || quality > 100))
@@ -1654,14 +1663,14 @@ export_estimate_size (Request *r)
   if (json_object_has_member (r->args, "bitDepth") &&
       (! get_int (r->args, "bitDepth", &depth) ||
        (depth != 8 && depth != 16 && depth != 32) ||
-       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff")) ||
-       (depth == 32 && ! g_str_equal (format, "tiff") && ! g_str_equal (format, "hdr"))))
+       (depth == 16 && ! str_eq (format, "png") && ! str_eq (format, "tiff")) ||
+       (depth == 32 && ! str_eq (format, "tiff") && ! str_eq (format, "hdr"))))
     return invalid (r, "bitDepth");
 
   tmp_path = g_strdup_printf ("%s%cgimp-next-est-%" G_GINT64_FORMAT ".%s",
                               g_get_tmp_dir (), G_DIR_SEPARATOR,
                               g_get_monotonic_time (),
-                              g_str_equal (format, "jpeg") ? "jpg" : format);
+                              str_eq (format, "jpeg") ? "jpg" : format);
   ok = gimp_next_export_image (image, tmp_path, format, (gint) quality, matte, (gint) depth,
                                &bytes, &error);
   g_unlink (tmp_path);
@@ -1695,7 +1704,7 @@ export_image (Request *r)
   output_result (r->data, &out);
   json_object_set_double_member (r->data, "resolutionX", x);
   json_object_set_double_member (r->data, "resolutionY", y);
-  json_object_set_boolean_member (r->data, "hasAlpha", ! g_str_equal (out.format, "jpeg"));
+  json_object_set_boolean_member (r->data, "hasAlpha", ! str_eq (out.format, "jpeg"));
   return TRUE;
 }
 
@@ -1772,7 +1781,7 @@ batch_resize_export (Request *r)
   json_object_set_int_member (r->data, "outHeight", out.height);
   json_object_set_boolean_member (r->data, "resized", out.scale < 1.0);
   json_object_set_boolean_member (r->data, "upscaled", FALSE);
-  json_object_set_boolean_member (r->data, "matteApplied", g_str_equal (out.format, "jpeg"));
+  json_object_set_boolean_member (r->data, "matteApplied", str_eq (out.format, "jpeg"));
   if (! dry_run)
     json_object_set_int_member (r->data, "bytes", out.bytes);
   return TRUE;
@@ -1846,7 +1855,7 @@ export_recipe (Request *r)
       layer = find_layer (image, id);
       if (! layer)
         return fail (r, "MISSING_TARGET", "Recipe target no longer exists", "layerId");
-      if (GIMP_IS_GROUP_LAYER (layer) != g_str_equal (kind, "group"))
+      if (GIMP_IS_GROUP_LAYER (layer) != str_eq (kind, "group"))
         return fail (r, "INVALID_TARGET", "Recipe target has a different kind", "layerId");
     }
   else if (g_strcmp0 (kind, "document") != 0)
@@ -2277,11 +2286,11 @@ change_layer (Request   *r,
   GimpItem *target = GIMP_ITEM (layer);
   gboolean  value;
 
-  if (g_str_equal (r->command, "layer.duplicate"))
+  if (str_eq (r->command, "layer.duplicate"))
     return add_layer (r, layer);
-  if (g_str_equal (r->command, "layer.delete"))
+  if (str_eq (r->command, "layer.delete"))
     gimp_image_remove_layer (r->doc->image, layer, TRUE, NULL);
-  else if (g_str_equal (r->command, "layer.addAlpha"))
+  else if (str_eq (r->command, "layer.addAlpha"))
     {
       if (GIMP_IS_GROUP_LAYER (layer))
         return fail (r, "INVALID_TARGET", "Cannot add alpha to a layer group", "layerId");
@@ -2290,7 +2299,7 @@ change_layer (Request   *r,
       if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
         gimp_layer_add_alpha (layer);
     }
-  else if (g_str_equal (r->command, "layer.resizeToImage"))
+  else if (str_eq (r->command, "layer.resizeToImage"))
     {
       if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
         return fail (r, "INVALID_TARGET", "Expand to canvas requires a raster layer", "layerId");
@@ -2299,7 +2308,7 @@ change_layer (Request   *r,
       gimp_layer_resize_to_image (layer, gimp_get_user_context (r->doc->image->gimp),
                                   GIMP_FILL_TRANSPARENT);
     }
-  else if (g_str_equal (r->command, "layer.rotate"))
+  else if (str_eq (r->command, "layer.rotate"))
     {
       gdouble     angle_deg = 0.0;
       gdouble     rad;
@@ -2333,19 +2342,19 @@ change_layer (Request   *r,
                            GIMP_INTERPOLATION_CUBIC,
                            GIMP_TRANSFORM_RESIZE_ADJUST, NULL);
     }
-  else if (g_str_equal (r->command, "layer.rename"))
+  else if (str_eq (r->command, "layer.rename"))
     {
       const gchar *name = get_string (r->args, "name");
       GError      *error = NULL;
 
       if (! valid_name (name))
         return invalid (r, "name");
-      if (g_str_equal (gimp_object_get_name (layer), name))
+      if (str_eq (gimp_object_get_name (layer), name))
         return TRUE;
       if (! gimp_item_rename (target, name, &error))
         return native_error (r, error, "name");
     }
-  else if (g_str_equal (r->command, "layer.reorder"))
+  else if (str_eq (r->command, "layer.reorder"))
     {
       GimpLayer *parent;
       gint       position;
@@ -2358,7 +2367,7 @@ change_layer (Request   *r,
                                      position, TRUE, "Reorder layer"))
         return fail (r, "FAILED", "Cannot reorder layer", "layerId");
     }
-  else if (g_str_equal (r->command, "layer.setMode"))
+  else if (str_eq (r->command, "layer.setMode"))
     {
       GimpLayerModeContext context = GIMP_IS_GROUP_LAYER (layer) ?
                                      GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
@@ -2371,7 +2380,7 @@ change_layer (Request   *r,
         return TRUE;
       gimp_layer_set_mode (layer, mode, TRUE);
     }
-  else if (g_str_equal (r->command, "layer.alignCenter"))
+  else if (str_eq (r->command, "layer.alignCenter"))
     {
       GimpImage *image = r->doc->image;
       gint       x, y, dx, dy;
@@ -2384,7 +2393,7 @@ change_layer (Request   *r,
       if (dx || dy)
         gimp_item_translate (target, dx, dy, TRUE);
     }
-  else if (g_str_equal (r->command, "layer.translate"))
+  else if (str_eq (r->command, "layer.translate"))
     {
       gint64 dx, dy;
 
@@ -2398,7 +2407,7 @@ change_layer (Request   *r,
         return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
       gimp_item_translate (target, dx, dy, TRUE);
     }
-  else if (g_str_equal (r->command, "layer.setVisibility"))
+  else if (str_eq (r->command, "layer.setVisibility"))
     {
       if (! get_bool (r->args, "visible", &value))
         return invalid (r, "visible");
@@ -2430,7 +2439,7 @@ change_mask (Request   *r,
   GimpLayerMask *mask = gimp_layer_get_mask (layer);
   gboolean       value = FALSE;
 
-  if (g_str_equal (r->command, "mask.add"))
+  if (str_eq (r->command, "mask.add"))
     {
       const gchar    *init = optional_string (r->args, "init", "white");
       GimpAddMaskType type;
@@ -2457,7 +2466,7 @@ change_mask (Request   *r,
     }
   else if (! mask)
     return fail (r, "INVALID_TARGET", "Layer has no mask", "layerId");
-  else if (g_str_equal (r->command, "mask.delete"))
+  else if (str_eq (r->command, "mask.delete"))
     {
       if (json_object_has_member (r->args, "apply") && ! get_bool (r->args, "apply", &value))
         return invalid (r, "apply");
@@ -2465,14 +2474,14 @@ change_mask (Request   *r,
         return invalid (r, "apply");
       gimp_layer_apply_mask (layer, value ? GIMP_MASK_APPLY : GIMP_MASK_DISCARD, TRUE);
     }
-  else if (g_str_equal (r->command, "mask.setShow"))
+  else if (str_eq (r->command, "mask.setShow"))
     {
       if (! get_bool (r->args, "show", &value))
         return invalid (r, "show");
       gimp_layer_set_show_mask (layer, value, FALSE);
       return TRUE; /* Inspection changes the projection only. */
     }
-  else if (g_str_equal (r->command, "mask.invert"))
+  else if (str_eq (r->command, "mask.invert"))
     {
       gimp_channel_invert (GIMP_CHANNEL (mask), TRUE);
     }
@@ -2538,13 +2547,13 @@ history_jump (Request *r)
   gboolean     redo;
   gint64       i;
 
-  if (! dir || (! g_str_equal (dir, "undo") && ! g_str_equal (dir, "redo")))
+  if (! dir || (! str_eq (dir, "undo") && ! str_eq (dir, "redo")))
     return invalid (r, "direction");
   if (! get_int (r->args, "steps", &steps) || steps < 1 || steps > 128)
     return invalid (r, "steps");
 
   cancel_interaction (doc);
-  redo = g_str_equal (dir, "redo");
+  redo = str_eq (dir, "redo");
   {
     gboolean moved = FALSE;
 
@@ -2569,7 +2578,7 @@ history (Request *r)
 {
   Document      *doc = r->doc;
   GimpImage     *image = doc->image;
-  gboolean       redo = g_str_equal (r->command, "history.redo");
+  gboolean       redo = str_eq (r->command, "history.redo");
   GimpUndoStack *stack;
 
   cancel_interaction (doc);
@@ -2614,7 +2623,7 @@ opacity_command (Request *r)
   if (! check_interaction (r, "gestureId", doc->opacity != NULL))
     return FALSE;
 
-  if (g_str_equal (r->command, "opacity.update"))
+  if (str_eq (r->command, "opacity.update"))
     {
       gdouble value;
 
@@ -2623,7 +2632,7 @@ opacity_command (Request *r)
       gimp_next_opacity_update (doc->opacity, value);
       json_object_set_double_member (r->data, "opacity", gimp_layer_get_opacity (doc->opacity_layer));
     }
-  else if (g_str_equal (r->command, "opacity.cancel"))
+  else if (str_eq (r->command, "opacity.cancel"))
     {
       cancel_interaction (doc);
       json_object_set_boolean_member (r->data, "canceled", TRUE);
@@ -2733,7 +2742,7 @@ paint_begin (Request   *r,
       source.drawable = GIMP_DRAWABLE (src);
       source.x = floor (x);
       source.y = floor (y);
-      tool = g_str_equal (name, "clone") ? GIMP_NEXT_CLONE : GIMP_NEXT_HEAL;
+      tool = str_eq (name, "clone") ? GIMP_NEXT_CLONE : GIMP_NEXT_HEAL;
     }
   else if (g_strcmp0 (name, "brush") != 0)
     return invalid (r, "tool");
@@ -2792,10 +2801,10 @@ paint_command (Request *r)
 
   if (! check_interaction (r, "strokeId", doc->paint != NULL))
     return FALSE;
-  if (g_str_equal (r->command, "paint.append"))
+  if (str_eq (r->command, "paint.append"))
     return paint_append (r);
 
-  if (g_str_equal (r->command, "paint.cancel"))
+  if (str_eq (r->command, "paint.cancel"))
     {
       cancel_interaction (doc);
       json_object_set_boolean_member (r->data, "canceled", TRUE);
@@ -2941,7 +2950,7 @@ update_filter (Request            *r,
   GError           *error = NULL;
   gboolean          ok;
 
-  if (spec && g_str_equal (spec->operation, "gimp:curves"))
+  if (spec && str_eq (spec->operation, "gimp:curves"))
     {
       g_autoptr (GObject) config = parse_curves (r, node);
       GimpDrawable       *drawable = gimp_drawable_filter_get_drawable (filter);
@@ -2978,7 +2987,7 @@ preview_begin (Request      *r,
   GError           *error = NULL;
   g_autoptr (GObject) config = NULL;
 
-  if (spec && g_str_equal (spec->operation, "gimp:curves"))
+  if (spec && str_eq (spec->operation, "gimp:curves"))
     {
       config = parse_curves (r, NULL);
       if (! config)
@@ -3013,9 +3022,9 @@ preview_command (Request *r)
 
   if (! check_interaction (r, "previewId", doc->preview != NULL))
     return FALSE;
-  if (g_str_equal (r->command, "filter.previewUpdate"))
+  if (str_eq (r->command, "filter.previewUpdate"))
     return update_filter (r, doc->preview, TRUE);
-  else if (g_str_equal (r->command, "filter.previewAbort"))
+  else if (str_eq (r->command, "filter.previewAbort"))
     {
       cancel_interaction (doc);
       json_object_set_boolean_member (r->data, "aborted", TRUE);
@@ -3047,12 +3056,12 @@ change_filter (Request      *r,
     return FALSE;
 
   set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (filter));
-  if (g_str_equal (r->command, "filter.remove"))
+  if (str_eq (r->command, "filter.remove"))
     {
       if (! gimp_next_filter_remove (filter))
         return fail (r, "FAILED", "Cannot record filter removal", "filterId");
     }
-  else if (g_str_equal (r->command, "filter.setVisible"))
+  else if (str_eq (r->command, "filter.setVisible"))
     {
       gboolean visible;
 
@@ -3387,14 +3396,14 @@ align_layers (Request *r)
   gint         ref_h = gimp_image_get_height (image);
   gboolean     moved = FALSE;
 
-  if (! alignment || (! g_str_equal (alignment, "left") &&
-                      ! g_str_equal (alignment, "centerH") &&
-                      ! g_str_equal (alignment, "right") &&
-                      ! g_str_equal (alignment, "top") &&
-                      ! g_str_equal (alignment, "centerV") &&
-                      ! g_str_equal (alignment, "bottom") &&
-                      ! g_str_equal (alignment, "distributeH") &&
-                      ! g_str_equal (alignment, "distributeV")))
+  if (! alignment || (! str_eq (alignment, "left") &&
+                      ! str_eq (alignment, "centerH") &&
+                      ! str_eq (alignment, "right") &&
+                      ! str_eq (alignment, "top") &&
+                      ! str_eq (alignment, "centerV") &&
+                      ! str_eq (alignment, "bottom") &&
+                      ! str_eq (alignment, "distributeH") &&
+                      ! str_eq (alignment, "distributeV")))
     return invalid (r, "alignment");
 
   items = g_array_new (FALSE, FALSE, sizeof (AlignItem));
@@ -3478,7 +3487,7 @@ align_layers (Request *r)
     }
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_DISPLACE, "Align layers");
-  if (g_str_equal (alignment, "distributeH") && items->len >= 3)
+  if (str_eq (alignment, "distributeH") && items->len >= 3)
     {
       gint    total_w = 0;
       gdouble cursor;
@@ -3502,7 +3511,7 @@ align_layers (Request *r)
           cursor += ai->w + gap;
         }
     }
-  else if (g_str_equal (alignment, "distributeV") && items->len >= 3)
+  else if (str_eq (alignment, "distributeV") && items->len >= 3)
     {
       gint    total_h = 0;
       gdouble cursor;
@@ -3533,17 +3542,17 @@ align_layers (Request *r)
           AlignItem *ai = &g_array_index (items, AlignItem, i);
           gint       dx = 0, dy = 0;
 
-          if (g_str_equal (alignment, "left"))
+          if (str_eq (alignment, "left"))
             dx = ref_x - ai->x;
-          else if (g_str_equal (alignment, "centerH"))
+          else if (str_eq (alignment, "centerH"))
             dx = ref_x + (ref_w - ai->w) / 2 - ai->x;
-          else if (g_str_equal (alignment, "right"))
+          else if (str_eq (alignment, "right"))
             dx = ref_x + ref_w - ai->w - ai->x;
-          else if (g_str_equal (alignment, "top"))
+          else if (str_eq (alignment, "top"))
             dy = ref_y - ai->y;
-          else if (g_str_equal (alignment, "centerV"))
+          else if (str_eq (alignment, "centerV"))
             dy = ref_y + (ref_h - ai->h) / 2 - ai->y;
-          else if (g_str_equal (alignment, "bottom"))
+          else if (str_eq (alignment, "bottom"))
             dy = ref_y + ref_h - ai->h - ai->y;
 
           if (dx != 0 || dy != 0)
@@ -3815,7 +3824,7 @@ render_shape_cairo (const gchar *kind,
                     gint        *out_bw,
                     gint        *out_bh)
 {
-  gboolean         is_open = g_str_equal (kind, "line") || g_str_equal (kind, "arrow");
+  gboolean         is_open = str_eq (kind, "line") || str_eq (kind, "arrow");
   gdouble          min_x, min_y, max_x, max_y, pad;
   gint             ox, oy, bw, bh;
   cairo_surface_t *surface;
@@ -3828,7 +3837,7 @@ render_shape_cairo (const gchar *kind,
       min_y = MIN (y1, y2);
       max_x = MAX (x1, x2);
       max_y = MAX (y1, y2);
-      pad = ceil (stroke_width * 2.5 + (g_str_equal (kind, "arrow") ? MAX (18.0, stroke_width * 4.5) : 4.0));
+      pad = ceil (stroke_width * 2.5 + (str_eq (kind, "arrow") ? MAX (18.0, stroke_width * 4.5) : 4.0));
     }
   else
     {
@@ -3858,9 +3867,9 @@ render_shape_cairo (const gchar *kind,
   parse_hex_rgb (fill_hex, &fr, &fg, &fb);
   parse_hex_rgb (stroke_hex, &sr, &sg, &sb);
 
-  if (g_str_equal (kind, "rect") || g_str_equal (kind, "rounded-rect"))
+  if (str_eq (kind, "rect") || str_eq (kind, "rounded-rect"))
     {
-      cairo_rounded_rect (cr, x, y, w, h, g_str_equal (kind, "rounded-rect") ? corner_radius : 0.0);
+      cairo_rounded_rect (cr, x, y, w, h, str_eq (kind, "rounded-rect") ? corner_radius : 0.0);
       if (fill_enabled)
         {
           cairo_set_source_rgba (cr, fr, fg, fb, 1.0);
@@ -3876,7 +3885,7 @@ render_shape_cairo (const gchar *kind,
       else
         cairo_new_path (cr);
     }
-  else if (g_str_equal (kind, "ellipse"))
+  else if (str_eq (kind, "ellipse"))
     {
       cairo_save (cr);
       cairo_translate (cr, x + w * 0.5, y + h * 0.5);
@@ -3901,8 +3910,8 @@ render_shape_cairo (const gchar *kind,
     {
       gdouble angle = atan2 (y2 - y1, x2 - x1);
       gdouble head_len = MAX (14.0, stroke_width * 3.4);
-      gdouble line_end_x = g_str_equal (kind, "arrow") ? x2 - cos (angle) * (head_len * 0.65) : x2;
-      gdouble line_end_y = g_str_equal (kind, "arrow") ? y2 - sin (angle) * (head_len * 0.65) : y2;
+      gdouble line_end_x = str_eq (kind, "arrow") ? x2 - cos (angle) * (head_len * 0.65) : x2;
+      gdouble line_end_y = str_eq (kind, "arrow") ? y2 - sin (angle) * (head_len * 0.65) : y2;
       gdouble col_r = stroke_enabled ? sr : fr;
       gdouble col_g = stroke_enabled ? sg : fg;
       gdouble col_b = stroke_enabled ? sb : fb;
@@ -3915,7 +3924,7 @@ render_shape_cairo (const gchar *kind,
       cairo_line_to (cr, line_end_x, line_end_y);
       cairo_stroke (cr);
 
-      if (g_str_equal (kind, "arrow"))
+      if (str_eq (kind, "arrow"))
         {
           gdouble wing = 0.44;
           cairo_move_to (cr, x2, y2);
@@ -3956,14 +3965,14 @@ create_shape (Request *r)
   GimpLayer       *layer;
   GeglRectangle    rect;
 
-  if (! kind || (! g_str_equal (kind, "rect") &&
-                 ! g_str_equal (kind, "rounded-rect") &&
-                 ! g_str_equal (kind, "ellipse") &&
-                 ! g_str_equal (kind, "line") &&
-                 ! g_str_equal (kind, "arrow")))
+  if (! kind || (! str_eq (kind, "rect") &&
+                 ! str_eq (kind, "rounded-rect") &&
+                 ! str_eq (kind, "ellipse") &&
+                 ! str_eq (kind, "line") &&
+                 ! str_eq (kind, "arrow")))
     return invalid (r, "kind");
 
-  is_open = g_str_equal (kind, "line") || g_str_equal (kind, "arrow");
+  is_open = str_eq (kind, "line") || str_eq (kind, "arrow");
   fill_enabled = ! is_open;
   stroke_enabled = is_open;
 
@@ -3985,7 +3994,7 @@ create_shape (Request *r)
   if (json_object_has_member (args, "cornerRadius") &&
       (! get_number (args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
     return invalid (r, "cornerRadius");
-  if (g_str_equal (kind, "rounded-rect") && ! json_object_has_member (args, "cornerRadius"))
+  if (str_eq (kind, "rounded-rect") && ! json_object_has_member (args, "cornerRadius"))
     corner_radius = 18.0;
 
   if (is_open)
@@ -4026,10 +4035,10 @@ create_shape (Request *r)
 
   if (! name)
     {
-      name = g_str_equal (kind, "rect") ? "Rectangle" :
-             g_str_equal (kind, "rounded-rect") ? "Rounded Rectangle" :
-             g_str_equal (kind, "ellipse") ? "Ellipse" :
-             g_str_equal (kind, "line") ? "Line" : "Arrow";
+      name = str_eq (kind, "rect") ? "Rectangle" :
+             str_eq (kind, "rounded-rect") ? "Rounded Rectangle" :
+             str_eq (kind, "ellipse") ? "Ellipse" :
+             str_eq (kind, "line") ? "Line" : "Arrow";
     }
   layer = gimp_layer_new (image, bw, bh, gimp_image_get_layer_format (image, TRUE),
                           name, 1.0, gimp_image_get_default_new_layer_mode (image));
@@ -4116,6 +4125,36 @@ update_shape (Request *r)
   x1 += cur_ox; y1 += cur_oy;
   x2 += cur_ox; y2 += cur_oy;
 
+  if (json_object_has_member (r->args, "x") && ! get_number (r->args, "x", &x))
+    {
+      json_object_unref (existing);
+      return invalid (r, "x");
+    }
+  if (json_object_has_member (r->args, "y") && ! get_number (r->args, "y", &y))
+    {
+      json_object_unref (existing);
+      return invalid (r, "y");
+    }
+  if (json_object_has_member (r->args, "x1") && ! get_number (r->args, "x1", &x1))
+    {
+      json_object_unref (existing);
+      return invalid (r, "x1");
+    }
+  if (json_object_has_member (r->args, "y1") && ! get_number (r->args, "y1", &y1))
+    {
+      json_object_unref (existing);
+      return invalid (r, "y1");
+    }
+  if (json_object_has_member (r->args, "x2") && ! get_number (r->args, "x2", &x2))
+    {
+      json_object_unref (existing);
+      return invalid (r, "x2");
+    }
+  if (json_object_has_member (r->args, "y2") && ! get_number (r->args, "y2", &y2))
+    {
+      json_object_unref (existing);
+      return invalid (r, "y2");
+    }
   if (json_object_has_member (r->args, "width") &&
       (! get_number (r->args, "width", &w) || w < 2.0 || w > GIMP_MAX_IMAGE_SIZE))
     {
@@ -4149,9 +4188,11 @@ update_shape (Request *r)
   surface = render_shape_cairo (kind, x, y, w, h, x1, y1, x2, y2, corner_radius,
                                 fill_enabled, fill_hex, stroke_enabled, stroke_hex,
                                 stroke_width, &new_ox, &new_oy, &bw, &bh);
-  json_object_unref (existing);
   if (! surface)
-    return fail (r, "FAILED", "Cannot re-render shape", "layerId");
+    {
+      json_object_unref (existing);
+      return fail (r, "FAILED", "Cannot re-render shape", "layerId");
+    }
 
   rect.x = 0; rect.y = 0; rect.width = bw; rect.height = bh;
   bounds.x = new_ox; bounds.y = new_oy; bounds.width = bw; bounds.height = bh;
@@ -4163,10 +4204,12 @@ update_shape (Request *r)
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Edit shape");
   gimp_drawable_set_buffer_full (GIMP_DRAWABLE (layer), TRUE, "Edit shape", new_buf, &bounds, TRUE);
+  /* F11 fix: attach_shape_parasite reads kind/fill_hex/stroke_hex BEFORE unreffing `existing`! */
   attach_shape_parasite (layer, kind, x - new_ox, y - new_oy, w, h,
                          x1 - new_ox, y1 - new_oy, x2 - new_ox, y2 - new_oy,
                          corner_radius, fill_enabled, fill_hex,
                          stroke_enabled, stroke_hex, stroke_width, TRUE);
+  json_object_unref (existing);
   gimp_image_undo_group_end (image);
   g_object_unref (new_buf);
   r->doc->revision++;
@@ -4234,6 +4277,54 @@ pick_layer_at (Request *r)
   return TRUE;
 }
 
+/* Collect layers in exact visual top-to-bottom stack order (fixes F9 click-order dependency). */
+static void
+collect_stack_order_recursive (GimpContainer *container,
+                               GPtrArray     *order)
+{
+  gint i;
+
+  if (! container)
+    return;
+  for (i = 0; i < gimp_container_get_n_children (container); i++)
+    {
+      GimpItem      *it = GIMP_ITEM (gimp_container_get_child_by_index (container, i));
+      GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (it));
+
+      g_ptr_array_add (order, it);
+      if (children)
+        collect_stack_order_recursive (children, order);
+    }
+}
+
+static void
+sort_items_by_stack_order (GimpImage *image,
+                           GPtrArray *items)
+{
+  g_autoptr (GPtrArray) stack = g_ptr_array_new ();
+  g_autoptr (GPtrArray) sorted = g_ptr_array_new ();
+  guint i, j;
+
+  collect_stack_order_recursive (gimp_image_get_layers (image), stack);
+  for (i = 0; i < stack->len; i++)
+    {
+      gpointer cur = g_ptr_array_index (stack, i);
+      for (j = 0; j < items->len; j++)
+        {
+          if (g_ptr_array_index (items, j) == cur)
+            {
+              g_ptr_array_add (sorted, cur);
+              break;
+            }
+        }
+    }
+  if (sorted->len == items->len)
+    {
+      for (i = 0; i < items->len; i++)
+        g_ptr_array_index (items, i) = g_ptr_array_index (sorted, i);
+    }
+}
+
 static gboolean
 group_selected_layers (Request *r)
 {
@@ -4273,6 +4364,8 @@ group_selected_layers (Request *r)
       g_ptr_array_add (targets, item);
     }
 
+  /* F9 fix: sort by visual top-to-bottom stack order so click order never changes stacking. */
+  sort_items_by_stack_order (image, targets);
   first = GIMP_LAYER (g_ptr_array_index (targets, 0));
   parent = gimp_layer_get_parent (first);
   insert_idx = gimp_item_get_index (GIMP_ITEM (first));
@@ -4407,35 +4500,35 @@ change_selection (Request *r)
   const gchar *cmd = r->command;
   gint         op;
 
-  if (g_str_equal (cmd, "select.all"))
+  if (str_eq (cmd, "select.all"))
     gimp_channel_all (selection, TRUE);
-  else if (g_str_equal (cmd, "select.clear"))
+  else if (str_eq (cmd, "select.clear"))
     gimp_channel_clear (selection, NULL, TRUE);
-  else if (g_str_equal (cmd, "select.invert"))
+  else if (str_eq (cmd, "select.invert"))
     gimp_channel_invert (selection, TRUE);
-  else if (g_str_equal (cmd, "select.refine"))
+  else if (str_eq (cmd, "select.refine"))
     {
       const gchar *refine_mode = get_string (args, "mode");
       gdouble      radius = 4.0;
 
       if (gimp_channel_is_empty (selection))
         return fail (r, "NO_SELECTION", "No active selection to refine", "selection");
-      if (! refine_mode || (! g_str_equal (refine_mode, "feather") &&
-                            ! g_str_equal (refine_mode, "grow") &&
-                            ! g_str_equal (refine_mode, "shrink")))
+      if (! refine_mode || (! str_eq (refine_mode, "feather") &&
+                            ! str_eq (refine_mode, "grow") &&
+                            ! str_eq (refine_mode, "shrink")))
         return invalid (r, "mode");
       if (! get_number (args, "radius", &radius) || radius < 1.0 || radius > 200.0)
         return invalid (r, "radius");
-      if (g_str_equal (refine_mode, "feather"))
+      if (str_eq (refine_mode, "feather"))
         gimp_channel_feather (selection, radius, radius, TRUE, TRUE);
-      else if (g_str_equal (refine_mode, "grow"))
+      else if (str_eq (refine_mode, "grow"))
         gimp_channel_grow (selection, (gint) llround (radius), (gint) llround (radius), TRUE);
       else
         gimp_channel_shrink (selection, (gint) llround (radius), (gint) llround (radius), FALSE, TRUE);
     }
   else if (! enum_by_nick (GIMP_TYPE_CHANNEL_OPS, optional_string (args, "mode", "replace"), &op))
     return invalid (r, "mode");
-  else if (g_str_equal (cmd, "select.rect"))
+  else if (str_eq (cmd, "select.rect"))
     {
       gint64  x, y, w, h;
       gdouble feather = 0.0;
@@ -4453,7 +4546,7 @@ change_selection (Request *r)
         return invalid (r, "feather");
       gimp_channel_select_rectangle (selection, x, y, w, h, op, feather > 0, feather, feather, TRUE);
     }
-  else if (g_str_equal (cmd, "select.ellipse"))
+  else if (str_eq (cmd, "select.ellipse"))
     {
       gint64  x, y, w, h;
       gdouble feather = 0.0;
@@ -4472,7 +4565,7 @@ change_selection (Request *r)
       gimp_channel_select_ellipse (selection, x, y, w, h, op, TRUE,
                                    feather > 0, feather, feather, TRUE);
     }
-  else if (g_str_equal (cmd, "select.fromLayerAlpha"))
+  else if (str_eq (cmd, "select.fromLayerAlpha"))
     {
       GimpLayer *layer = lookup_layer (r, "layerId");
 
@@ -4480,12 +4573,12 @@ change_selection (Request *r)
         return FALSE;
       gimp_channel_select_alpha (selection, GIMP_DRAWABLE (layer), op, FALSE, 0.0, 0.0);
     }
-  else if (g_str_equal (cmd, "select.contiguous"))
+  else if (str_eq (cmd, "select.contiguous"))
     {
       if (! select_contiguous (r, op))
         return FALSE;
     }
-  else if (g_str_equal (cmd, "select.lasso"))
+  else if (str_eq (cmd, "select.lasso"))
     {
       JsonNode              *node = json_object_get_member (args, "points");
       JsonArray             *arr;
@@ -4637,9 +4730,9 @@ change_path (Request *r)
 
   if (! GIMP_IS_PATH (item) || gimp_item_get_image (item) != image || ! gimp_item_is_attached (item))
     return fail (r, "INVALID_TARGET", "Path not found in document", "pathId");
-  if (g_str_equal (r->command, "path.delete"))
+  if (str_eq (r->command, "path.delete"))
     gimp_image_remove_path (image, GIMP_PATH (item), TRUE, NULL);
-  else if (g_str_equal (r->command, "path.toSelection"))
+  else if (str_eq (r->command, "path.toSelection"))
     {
       gint op;
 
@@ -4725,11 +4818,11 @@ load_preset_color_profile (const gchar  *preset,
       g_autoptr (GFile) f = g_file_new_for_path (icc_path);
       return gimp_color_profile_new_from_file (f, error);
     }
-  if (! preset || g_str_equal (preset, "srgb"))
+  if (! preset || str_eq (preset, "srgb"))
     return gimp_color_profile_new_rgb_srgb ();
-  if (g_str_equal (preset, "linear-srgb"))
+  if (str_eq (preset, "linear-srgb"))
     return gimp_color_profile_new_rgb_srgb_linear ();
-  if (g_str_equal (preset, "adobe-rgb"))
+  if (str_eq (preset, "adobe-rgb"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/AdobeRGB1998.icc",
@@ -4738,9 +4831,9 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_adobe ();
     }
-  if (g_str_equal (preset, "gray-srgb"))
+  if (str_eq (preset, "gray-srgb"))
     return gimp_color_profile_new_d65_gray_srgb_trc ();
-  if (g_str_equal (preset, "display-p3"))
+  if (str_eq (preset, "display-p3"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/Display P3.icc",
@@ -4750,7 +4843,7 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_adobe ();
     }
-  if (g_str_equal (preset, "dci-p3"))
+  if (str_eq (preset, "dci-p3"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/DCI(P3) RGB.icc",
@@ -4760,7 +4853,7 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_adobe ();
     }
-  if (g_str_equal (preset, "prophoto-rgb"))
+  if (str_eq (preset, "prophoto-rgb"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/ROMM RGB.icc",
@@ -4769,7 +4862,7 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_adobe ();
     }
-  if (g_str_equal (preset, "rec2020"))
+  if (str_eq (preset, "rec2020"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/ITU-2020.icc",
@@ -4778,7 +4871,7 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_srgb_linear ();
     }
-  if (g_str_equal (preset, "acescg"))
+  if (str_eq (preset, "acescg"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/ACESCG Linear.icc",
@@ -4787,7 +4880,7 @@ load_preset_color_profile (const gchar  *preset,
       GimpColorProfile *p = load_icc_from_candidates (paths, error);
       return p ? p : gimp_color_profile_new_rgb_srgb_linear ();
     }
-  if (g_str_equal (preset, "cmyk"))
+  if (str_eq (preset, "cmyk"))
     {
       const gchar *paths[] = {
         "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc",
@@ -4809,7 +4902,7 @@ convert_mode_cmd (Request *r)
 
   if (! mode)
     return invalid (r, "mode");
-  if (g_str_equal (mode, "cmyk-proof"))
+  if (str_eq (mode, "cmyk-proof"))
     {
       g_autoptr (GimpColorProfile) cmyk = load_preset_color_profile ("cmyk", NULL, &error);
       if (! cmyk)
@@ -4825,7 +4918,7 @@ convert_mode_cmd (Request *r)
       r->doc->revision++;
       return TRUE;
     }
-  if (g_str_equal (mode, "indexed"))
+  if (str_eq (mode, "indexed"))
     {
       gint64 max_colors = 256;
       if (json_object_has_member (r->args, "maxColors"))
@@ -4852,9 +4945,9 @@ convert_mode_cmd (Request *r)
       r->doc->revision++;
       return TRUE;
     }
-  if (g_str_equal (mode, "rgb"))
+  if (str_eq (mode, "rgb"))
     target_type = GIMP_RGB;
-  else if (g_str_equal (mode, "grayscale"))
+  else if (str_eq (mode, "grayscale"))
     target_type = GIMP_GRAY;
   else
     return invalid (r, "mode");
@@ -4877,19 +4970,19 @@ convert_precision_cmd (Request *r)
 
   if (! prec)
     return invalid (r, "precision");
-  if (g_str_equal (prec, "u8"))
+  if (str_eq (prec, "u8"))
     target = GIMP_PRECISION_U8_NON_LINEAR;
-  else if (g_str_equal (prec, "u16"))
+  else if (str_eq (prec, "u16"))
     target = GIMP_PRECISION_U16_NON_LINEAR;
-  else if (g_str_equal (prec, "u16-linear"))
+  else if (str_eq (prec, "u16-linear"))
     target = GIMP_PRECISION_U16_LINEAR;
-  else if (g_str_equal (prec, "f16"))
+  else if (str_eq (prec, "f16"))
     target = GIMP_PRECISION_HALF_LINEAR;
-  else if (g_str_equal (prec, "u32"))
+  else if (str_eq (prec, "u32"))
     target = GIMP_PRECISION_U32_LINEAR;
-  else if (g_str_equal (prec, "f32"))
+  else if (str_eq (prec, "f32"))
     target = GIMP_PRECISION_FLOAT_LINEAR;
-  else if (g_str_equal (prec, "f32-non-linear"))
+  else if (str_eq (prec, "f32-non-linear"))
     target = GIMP_PRECISION_FLOAT_NON_LINEAR;
   else
     return invalid (r, "precision");
@@ -4918,24 +5011,24 @@ color_profile_cmd (Request *r)
 
   if (json_object_has_member (r->args, "bpc") && ! get_bool (r->args, "bpc", &bpc))
     return invalid (r, "bpc");
-  if (g_str_equal (intent_s, "perceptual"))
+  if (str_eq (intent_s, "perceptual"))
     intent = GIMP_COLOR_RENDERING_INTENT_PERCEPTUAL;
-  else if (g_str_equal (intent_s, "relative"))
+  else if (str_eq (intent_s, "relative"))
     intent = GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC;
-  else if (g_str_equal (intent_s, "saturation"))
+  else if (str_eq (intent_s, "saturation"))
     intent = GIMP_COLOR_RENDERING_INTENT_SATURATION;
-  else if (g_str_equal (intent_s, "absolute"))
+  else if (str_eq (intent_s, "absolute"))
     intent = GIMP_COLOR_RENDERING_INTENT_ABSOLUTE_COLORIMETRIC;
   else
     return invalid (r, "intent");
 
-  if (g_str_equal (action, "convert") || g_str_equal (action, "assign"))
+  if (str_eq (action, "convert") || str_eq (action, "assign"))
     {
       g_autoptr (GimpColorProfile) dest = load_preset_color_profile (preset, icc_path, &error);
 
       if (! dest)
         return error ? native_error (r, error, "preset") : invalid (r, "preset");
-      if (g_str_equal (action, "convert"))
+      if (str_eq (action, "convert"))
         {
           if (! gimp_image_convert_color_profile (image, dest, intent, bpc, NULL, &error))
             return native_error (r, error, "preset");
@@ -4947,9 +5040,9 @@ color_profile_cmd (Request *r)
         }
       r->doc->revision++;
     }
-  else if (g_str_equal (action, "softProof"))
+  else if (str_eq (action, "softProof"))
     {
-      if (preset && g_str_equal (preset, "none"))
+      if (preset && str_eq (preset, "none"))
         {
           gimp_image_set_simulation_profile (image, NULL);
         }
@@ -4964,7 +5057,7 @@ color_profile_cmd (Request *r)
         }
       r->doc->revision++;
     }
-  else if (! g_str_equal (action, "info"))
+  else if (! str_eq (action, "info"))
     return invalid (r, "action");
 
   {
@@ -5438,7 +5531,7 @@ mask_from_png_cmd (Request   *r,
   {
     GeglRectangle rect = { 0, 0, lw, lh };
     GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
-    gegl_buffer_set (buf, &rect, 0, babl_format ("Y' u8"), gray, GEGL_AUTO_ROWSTRIDE);
+    gegl_buffer_set (buf, &rect, 0, babl_format ("Y u8"), gray, GEGL_AUTO_ROWSTRIDE);
   }
   gimp_drawable_update (GIMP_DRAWABLE (mask), 0, 0, lw, lh);
   gimp_image_undo_group_end (image);
@@ -5477,11 +5570,15 @@ add_adjustment_cmd (Request *r)
       ! get_bool (r->args, "clipToBelow", &clip_to_below))
     return invalid (r, "clipToBelow");
   if (json_object_has_member (r->args, "afterLayerId"))
-    anchor = lookup_layer (r, "afterLayerId");
+    {
+      anchor = lookup_layer (r, "afterLayerId");
+      if (! anchor)
+        return FALSE;
+    }
 
-  if (g_str_equal (kind, "curves"))
+  if (str_eq (kind, "curves"))
     { op_name = "gimp:curves"; default_label = "Curves Adjustment"; }
-  else if (g_str_equal (kind, "levels"))
+  else if (str_eq (kind, "levels"))
     {
       op_name = "gegl:levels"; default_label = "Levels Adjustment";
       prop_names[0] = "in-low";  prop_vals[0] = 0.0;
@@ -5490,37 +5587,35 @@ add_adjustment_cmd (Request *r)
       prop_names[3] = "out-high"; prop_vals[3] = 1.0;
       n_props = 4;
     }
-  else if (g_str_equal (kind, "hue-saturation"))
+  else if (str_eq (kind, "hue-saturation"))
     {
-      op_name = "gimp:hue-saturation"; default_label = "Hue / Saturation";
+      /* F8 fix: gegl:hue-chroma accepts direct scalar hue/chroma/lightness properties */
+      op_name = "gegl:hue-chroma"; default_label = "Hue / Saturation";
       prop_names[0] = "hue"; prop_vals[0] = 0.0;
-      prop_names[1] = "saturation"; prop_vals[1] = 0.0;
+      prop_names[1] = "chroma"; prop_vals[1] = 0.0;
       prop_names[2] = "lightness"; prop_vals[2] = 0.0;
       n_props = 3;
     }
-  else if (g_str_equal (kind, "color-balance"))
+  else if (str_eq (kind, "color-balance"))
     {
+      /* F8 fix: gimp:color-balance uses GimpColorBalanceConfig (instantiated below) */
       op_name = "gimp:color-balance"; default_label = "Color Balance";
-      prop_names[0] = "cyan-red"; prop_vals[0] = 0.0;
-      prop_names[1] = "magenta-green"; prop_vals[1] = 0.0;
-      prop_names[2] = "yellow-blue"; prop_vals[2] = 0.0;
-      n_props = 3;
     }
-  else if (g_str_equal (kind, "brightness-contrast"))
+  else if (str_eq (kind, "brightness-contrast"))
     {
       op_name = "gegl:brightness-contrast"; default_label = "Brightness / Contrast";
       prop_names[0] = "brightness"; prop_vals[0] = 0.0;
       prop_names[1] = "contrast"; prop_vals[1] = 1.0;
       n_props = 2;
     }
-  else if (g_str_equal (kind, "exposure"))
+  else if (str_eq (kind, "exposure"))
     {
       op_name = "gegl:exposure"; default_label = "Exposure Adjustment";
       prop_names[0] = "exposure"; prop_vals[0] = 0.0;
       prop_names[1] = "black-level"; prop_vals[1] = 0.0;
       n_props = 2;
     }
-  else if (g_str_equal (kind, "bw-mono"))
+  else if (str_eq (kind, "bw-mono"))
     {
       op_name = "gegl:mono-mixer"; default_label = "Black & White";
       prop_names[0] = "red"; prop_vals[0] = 0.35;
@@ -5528,15 +5623,15 @@ add_adjustment_cmd (Request *r)
       prop_names[2] = "blue"; prop_vals[2] = 0.15;
       n_props = 3;
     }
-  else if (g_str_equal (kind, "vibrance"))
+  else if (str_eq (kind, "vibrance"))
     {
       op_name = "gegl:saturation"; default_label = "Vibrance / Saturation";
       prop_names[0] = "scale"; prop_vals[0] = 1.15;
       n_props = 1;
     }
-  else if (g_str_equal (kind, "invert"))
+  else if (str_eq (kind, "invert"))
     { op_name = "gegl:invert-gamma"; default_label = "Invert Adjustment"; }
-  else if (g_str_equal (kind, "color-temperature"))
+  else if (str_eq (kind, "color-temperature"))
     {
       op_name = "gegl:color-temperature"; default_label = "White Balance / Temp";
       prop_names[0] = "original-temperature"; prop_vals[0] = 6500.0;
@@ -5613,10 +5708,18 @@ add_adjustment_cmd (Request *r)
     gimp_layer_add_mask (adj_layer, mask, FALSE, TRUE, NULL);
 
   /* Attach live editable GEGL/GIMP filter onto the adjustment layer. */
-  if (g_str_equal (op_name, "gimp:curves"))
+  if (str_eq (op_name, "gimp:curves"))
     {
       GimpCurvesConfig *cfg = g_object_new (GIMP_TYPE_CURVES_CONFIG, NULL);
       GeglNode         *node = gegl_node_new_child (NULL, "operation", "gimp:curves", "config", cfg, NULL);
+      filter = gimp_drawable_filter_new (GIMP_DRAWABLE (adj_layer), default_label, node, NULL);
+      g_object_unref (node);
+      g_object_unref (cfg);
+    }
+  else if (str_eq (op_name, "gimp:color-balance"))
+    {
+      GimpColorBalanceConfig *cfg = g_object_new (GIMP_TYPE_COLOR_BALANCE_CONFIG, NULL);
+      GeglNode               *node = gegl_node_new_child (NULL, "operation", "gimp:color-balance", "config", cfg, NULL);
       filter = gimp_drawable_filter_new (GIMP_DRAWABLE (adj_layer), default_label, node, NULL);
       g_object_unref (node);
       g_object_unref (cfg);
@@ -5629,12 +5732,16 @@ add_adjustment_cmd (Request *r)
                                                prop_names, prop_vals, n_props,
                                                &error);
     }
-  if (filter)
+  if (! filter)
     {
-      gimp_next_filter_commit_live (filter);
-      set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (filter));
-      g_object_unref (filter);
+      gimp_image_remove_layer (image, adj_layer, TRUE, NULL);
+      gimp_image_undo_group_end (image);
+      return error ? native_error (r, error, "kind")
+                   : fail (r, "FAILED", "Could not attach live adjustment filter", "kind");
     }
+  gimp_next_filter_commit_live (filter);
+  set_id (r->data, "filterId", "filter", gimp_drawable_filter_get_id (filter));
+  g_object_unref (filter);
   g_clear_error (&error);
 
   {
@@ -5674,7 +5781,11 @@ frequency_separation_cmd (Request *r)
       (! get_number (r->args, "radius", &radius) || radius < 0.5 || radius > 60.0))
     return invalid (r, "radius");
   if (json_object_has_member (r->args, "layerId"))
-    source = lookup_layer (r, "layerId");
+    {
+      source = lookup_layer (r, "layerId");
+      if (! source)
+        return FALSE;
+    }
 
   if (source && ! gimp_viewable_get_children (GIMP_VIEWABLE (source)))
     {
@@ -5799,12 +5910,16 @@ select_by_range_cmd (Request *r)
   if (json_object_has_member (r->args, "invert") && ! get_bool (r->args, "invert", &invert))
     return invalid (r, "invert");
   if (json_object_has_member (r->args, "layerId"))
-    layer = lookup_layer (r, "layerId");
+    {
+      layer = lookup_layer (r, "layerId");
+      if (! layer)
+        return FALSE;
+    }
 
-  if (g_str_equal (target, "mask") && ! layer)
+  if (str_eq (target, "mask") && ! layer)
     return invalid (r, "layerId");
 
-  if (g_str_equal (target, "mask") && layer && ! gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+  if (str_eq (target, "mask") && layer && ! gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     {
       w = gimp_item_get_width (GIMP_ITEM (layer));
       h = gimp_item_get_height (GIMP_ITEM (layer));
@@ -5850,23 +5965,23 @@ select_by_range_cmd (Request *r)
             hue = 60.0 * ((rr - gg) / delta + 4.0);
         }
 
-      if (g_str_equal (mode, "highlights"))
+      if (str_eq (mode, "highlights"))
         v = smoothstep_d (0.50 - feather * 0.5, 0.85 + feather * 0.25, lum);
-      else if (g_str_equal (mode, "shadows"))
+      else if (str_eq (mode, "shadows"))
         v = 1.0 - smoothstep_d (0.15 - feather * 0.25, 0.50 + feather * 0.5, lum);
-      else if (g_str_equal (mode, "midtones"))
+      else if (str_eq (mode, "midtones"))
         {
           gdouble lo = smoothstep_d (0.15, 0.45, lum);
           gdouble hi = 1.0 - smoothstep_d (0.55, 0.85, lum);
           v = lo * hi;
         }
-      else if (g_str_equal (mode, "luminosity"))
+      else if (str_eq (mode, "luminosity"))
         {
           gdouble lo = smoothstep_d (min_v - feather, min_v + feather * 0.5, lum);
           gdouble hi = 1.0 - smoothstep_d (max_v - feather * 0.5, max_v + feather, lum);
           v = lo * hi;
         }
-      else if (g_str_equal (mode, "skin"))
+      else if (str_eq (mode, "skin"))
         {
           gdouble hd = fabs (hue - 24.0);
           if (hd > 180.0) hd = 360.0 - hd;
@@ -5874,14 +5989,14 @@ select_by_range_cmd (Request *r)
               smoothstep_d (0.10, 0.22, sat) * (1.0 - smoothstep_d (0.72, 0.90, sat)) *
               smoothstep_d (0.18, 0.30, lum);
         }
-      else if (g_str_equal (mode, "sky"))
+      else if (str_eq (mode, "sky"))
         {
           gdouble hd = fabs (hue - 210.0);
           if (hd > 180.0) hd = 360.0 - hd;
           v = (1.0 - smoothstep_d (18.0, 38.0 + feather * 45.0, hd)) *
               smoothstep_d (0.15, 0.30, sat) * smoothstep_d (0.25, 0.42, lum);
         }
-      else if (g_str_equal (mode, "hue"))
+      else if (str_eq (mode, "hue"))
         {
           gdouble center = (min_v + max_v) * 0.5 * 360.0;
           gdouble half = MAX (5.0, fabs (max_v - min_v) * 0.5 * 360.0);
@@ -5905,7 +6020,7 @@ select_by_range_cmd (Request *r)
 
   g_free (rgba);
 
-  if (g_str_equal (target, "mask"))
+  if (str_eq (target, "mask"))
     {
       GimpLayerMask *mask;
       GError        *error = NULL;
@@ -5925,7 +6040,7 @@ select_by_range_cmd (Request *r)
       {
         GeglRectangle rect = { 0, 0, w, h };
         gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)),
-                         &rect, 0, babl_format ("Y' u8"), matte, GEGL_AUTO_ROWSTRIDE);
+                         &rect, 0, babl_format ("Y u8"), matte, GEGL_AUTO_ROWSTRIDE);
       }
       gimp_drawable_update (GIMP_DRAWABLE (mask), 0, 0, w, h);
       gimp_image_undo_group_end (image);
@@ -5937,7 +6052,7 @@ select_by_range_cmd (Request *r)
       {
         GeglRectangle rect = { 0, 0, w, h };
         gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (sel)),
-                         &rect, 0, babl_format ("Y' u8"), matte, GEGL_AUTO_ROWSTRIDE);
+                         &rect, 0, babl_format ("Y u8"), matte, GEGL_AUTO_ROWSTRIDE);
       }
       gimp_drawable_update (GIMP_DRAWABLE (sel), 0, 0, w, h);
     }
@@ -6060,7 +6175,7 @@ eval_preset_lut (const gchar *preset,
   gdouble lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   gdouble nr = r, ng = g, nb = b;
 
-  if (g_str_equal (preset, "teal-orange"))
+  if (str_eq (preset, "teal-orange"))
     {
       gdouble sh = 1.0 - smoothstep_d (0.15, 0.65, lum);
       gdouble hi = smoothstep_d (0.35, 0.85, lum);
@@ -6071,13 +6186,13 @@ eval_preset_lut (const gchar *preset,
       ng = (ng - 0.5) * 1.10 + 0.5;
       nb = (nb - 0.5) * 1.12 + 0.5;
     }
-  else if (g_str_equal (preset, "kodak-portra"))
+  else if (str_eq (preset, "kodak-portra"))
     {
       nr = 0.03 + r * 0.96 + smoothstep_d (0.2, 0.8, lum) * 0.05;
       ng = 0.03 + g * 0.95 + 0.015;
       nb = 0.05 + b * 0.88;
     }
-  else if (g_str_equal (preset, "fuji-velvia"))
+  else if (str_eq (preset, "fuji-velvia"))
     {
       gdouble sat = 1.38;
       nr = lum + (r - lum) * sat;
@@ -6087,20 +6202,20 @@ eval_preset_lut (const gchar *preset,
       ng = pow (CLAMP (ng, 0.0, 1.0), 1.02);
       nb = pow (CLAMP (nb, 0.0, 1.0), 1.06);
     }
-  else if (g_str_equal (preset, "matte-film"))
+  else if (str_eq (preset, "matte-film"))
     {
       nr = 0.08 + r * 0.84;
       ng = 0.075 + g * 0.83;
       nb = 0.09 + b * 0.80;
     }
-  else if (g_str_equal (preset, "noir-bw"))
+  else if (str_eq (preset, "noir-bw"))
     {
       gdouble bw = 0.34 * r + 0.56 * g + 0.10 * b;
       bw = smoothstep_d (0.04, 0.96, bw);
       bw = pow (CLAMP (bw, 0.0, 1.0), 1.08);
       nr = bw; ng = bw; nb = bw * 1.02;
     }
-  else if (g_str_equal (preset, "bleach-bypass"))
+  else if (str_eq (preset, "bleach-bypass"))
     {
       gdouble s = 0.42;
       nr = lum + (r - lum) * s;
@@ -6607,12 +6722,12 @@ apply_style_cmd (Request   *r,
             gdouble b0 = blur_tmp[(gsize) y * ow + x];
             gdouble ring = 0.0;
 
-            if (g_str_equal (pos_str, "outside"))
+            if (str_eq (pos_str, "outside"))
               {
                 gdouble dilated = smoothstep_d (0.04, 0.22, b0);
                 ring = dilated * (1.0 - a0);
               }
-            else if (g_str_equal (pos_str, "inside"))
+            else if (str_eq (pos_str, "inside"))
               {
                 gdouble eroded = smoothstep_d (0.78, 0.96, b0);
                 ring = a0 * (1.0 - eroded);
@@ -6678,15 +6793,15 @@ scale_image (Request *r)
     return invalid (r, "width");
   if (! get_int (args, "height", &h) || h < 1 || h > 32768)
     return invalid (r, "height");
-  if (g_str_equal (interp_name, "none"))
+  if (str_eq (interp_name, "none"))
     interp = GIMP_INTERPOLATION_NONE;
-  else if (g_str_equal (interp_name, "linear"))
+  else if (str_eq (interp_name, "linear"))
     interp = GIMP_INTERPOLATION_LINEAR;
-  else if (g_str_equal (interp_name, "cubic"))
+  else if (str_eq (interp_name, "cubic"))
     interp = GIMP_INTERPOLATION_CUBIC;
-  else if (g_str_equal (interp_name, "nohalo"))
+  else if (str_eq (interp_name, "nohalo"))
     interp = GIMP_INTERPOLATION_NOHALO;
-  else if (g_str_equal (interp_name, "lohalo"))
+  else if (str_eq (interp_name, "lohalo"))
     interp = GIMP_INTERPOLATION_LOHALO;
   else
     return invalid (r, "interpolation");
@@ -6702,9 +6817,9 @@ flip_image (Request *r)
   const gchar         *dir = optional_string (r->args, "direction", "horizontal");
   GimpOrientationType  orient;
 
-  if (g_str_equal (dir, "horizontal"))
+  if (str_eq (dir, "horizontal"))
     orient = GIMP_ORIENTATION_HORIZONTAL;
-  else if (g_str_equal (dir, "vertical"))
+  else if (str_eq (dir, "vertical"))
     orient = GIMP_ORIENTATION_VERTICAL;
   else
     return invalid (r, "direction");
@@ -6720,11 +6835,11 @@ rotate90_image (Request *r)
   const gchar      *dir = optional_string (r->args, "direction", "cw");
   GimpRotationType  rot;
 
-  if (g_str_equal (dir, "cw"))
+  if (str_eq (dir, "cw"))
     rot = GIMP_ROTATE_DEGREES90;
-  else if (g_str_equal (dir, "ccw"))
+  else if (str_eq (dir, "ccw"))
     rot = GIMP_ROTATE_DEGREES270;
-  else if (g_str_equal (dir, "180"))
+  else if (str_eq (dir, "180"))
     rot = GIMP_ROTATE_DEGREES180;
   else
     return invalid (r, "direction");
@@ -6873,6 +6988,8 @@ merge_selected_cmd (Request *r)
   if (layers->len == 1)
     return merge_down_cmd (r, g_ptr_array_index (layers, 0));
 
+  /* F9 fix: sort by visual top-to-bottom stack order so click order never flips merged pixels! */
+  sort_items_by_stack_order (image, layers);
   first = g_ptr_array_index (layers, 0);
   parent = gimp_layer_get_parent (first);
   insert_idx = gimp_item_get_index (GIMP_ITEM (first));
@@ -6973,12 +7090,12 @@ flip_layer_cmd (Request   *r,
   gimp_item_get_offset (target, &ox, &oy);
   lw = gimp_item_get_width (target);
   lh = gimp_item_get_height (target);
-  if (g_str_equal (dir, "horizontal"))
+  if (str_eq (dir, "horizontal"))
     {
       orient = GIMP_ORIENTATION_HORIZONTAL;
       axis = ox + lw * 0.5;
     }
-  else if (g_str_equal (dir, "vertical"))
+  else if (str_eq (dir, "vertical"))
     {
       orient = GIMP_ORIENTATION_VERTICAL;
       axis = oy + lh * 0.5;
@@ -7002,11 +7119,11 @@ rotate90_layer_cmd (Request   *r,
 
   if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
     return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
-  if (g_str_equal (dir, "cw"))
+  if (str_eq (dir, "cw"))
     rot = GIMP_ROTATE_DEGREES90;
-  else if (g_str_equal (dir, "ccw"))
+  else if (str_eq (dir, "ccw"))
     rot = GIMP_ROTATE_DEGREES270;
-  else if (g_str_equal (dir, "180"))
+  else if (str_eq (dir, "180"))
     rot = GIMP_ROTATE_DEGREES180;
   else
     return invalid (r, "direction");
@@ -7118,7 +7235,8 @@ bucket_fill_cmd (Request   *r,
   gimp_drawable_bucket_fill (GIMP_DRAWABLE (layer), options,
                              fill_transparent, GIMP_SELECT_CRITERION_COMPOSITE,
                              threshold / 255.0, sample_merged, FALSE,
-                             x - ox, y - oy);
+                             sample_merged ? x : (x - ox),
+                             sample_merged ? y : (y - oy));
   g_object_unref (options);
   r->doc->revision++;
   return TRUE;
@@ -7160,20 +7278,20 @@ gradient_cmd (Request   *r,
       ! get_bool (r->args, "reverse", &reverse))
     return invalid (r, "reverse");
 
-  if (g_str_equal (shape_str, "linear"))
+  if (str_eq (shape_str, "linear"))
     gtype = GIMP_GRADIENT_LINEAR;
-  else if (g_str_equal (shape_str, "radial"))
+  else if (str_eq (shape_str, "radial"))
     gtype = GIMP_GRADIENT_RADIAL;
-  else if (g_str_equal (shape_str, "bilinear"))
+  else if (str_eq (shape_str, "bilinear"))
     gtype = GIMP_GRADIENT_BILINEAR;
-  else if (g_str_equal (shape_str, "conical"))
+  else if (str_eq (shape_str, "conical"))
     gtype = GIMP_GRADIENT_CONICAL_SYMMETRIC;
   else
     return invalid (r, "shape");
 
   grad = GIMP_GRADIENT (gimp_gradient_new (context, "NeuralChroma Gradient"));
   c_left = gegl_color_new (fg_hex);
-  if (g_str_equal (mode_str, "fg-transparent"))
+  if (str_eq (mode_str, "fg-transparent"))
     {
       gdouble rgba[4] = { 0, 0, 0, 0 };
       c_right = gegl_color_new (fg_hex);
@@ -7501,58 +7619,58 @@ layer_command (Request *r)
   const gchar *cmd = r->command;
   GimpLayer   *layer;
 
-  if (g_str_equal (cmd, "layer.placeLinked"))
+  if (str_eq (cmd, "layer.placeLinked"))
     return link_asset (r, NULL);
-  if (g_str_equal (cmd, "layer.create"))
+  if (str_eq (cmd, "layer.create"))
     return add_layer (r, NULL);
-  if (g_str_equal (cmd, "text.create"))
+  if (str_eq (cmd, "text.create"))
     return change_text (r, NULL);
   layer = lookup_layer (r, "layerId");
   if (! layer)
     return FALSE;
-  if (g_str_equal (cmd, "layer.exportPng"))
+  if (str_eq (cmd, "layer.exportPng"))
     return export_layer_png_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.setClipping"))
+  if (str_eq (cmd, "layer.setClipping"))
     return set_clipping_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.replacePixels"))
+  if (str_eq (cmd, "layer.replacePixels"))
     return replace_layer_pixels_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.setAiRecipe"))
+  if (str_eq (cmd, "layer.setAiRecipe"))
     return set_ai_recipe_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.applyLut"))
+  if (str_eq (cmd, "layer.applyLut"))
     return apply_lut_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.applyStyle"))
+  if (str_eq (cmd, "layer.applyStyle"))
     return apply_style_cmd (r, layer);
-  if (g_str_equal (cmd, "mask.fromPng"))
+  if (str_eq (cmd, "mask.fromPng"))
     return mask_from_png_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.mergeDown"))
+  if (str_eq (cmd, "layer.mergeDown"))
     return merge_down_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.ungroup"))
+  if (str_eq (cmd, "layer.ungroup"))
     return ungroup_layer_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.rasterize"))
+  if (str_eq (cmd, "layer.rasterize"))
     return rasterize_layer_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.flip"))
+  if (str_eq (cmd, "layer.flip"))
     return flip_layer_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.rotate90"))
+  if (str_eq (cmd, "layer.rotate90"))
     return rotate90_layer_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.viaCopy"))
+  if (str_eq (cmd, "layer.viaCopy"))
     return layer_via_copy_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.fill"))
+  if (str_eq (cmd, "layer.fill"))
     return fill_layer_cmd (r, layer);
-  if (g_str_equal (cmd, "select.clearPixels"))
+  if (str_eq (cmd, "select.clearPixels"))
     return clear_selection_pixels_cmd (r, layer);
-  if (g_str_equal (cmd, "paint.bucketFill"))
+  if (str_eq (cmd, "paint.bucketFill"))
     return bucket_fill_cmd (r, layer);
-  if (g_str_equal (cmd, "paint.gradient"))
+  if (str_eq (cmd, "paint.gradient"))
     return gradient_cmd (r, layer);
-  if (g_str_equal (cmd, "layer.setTransform"))
+  if (str_eq (cmd, "layer.setTransform"))
     return set_transform (r, layer);
-  if (g_str_equal (cmd, "layer.repairLink"))
+  if (str_eq (cmd, "layer.repairLink"))
     return link_asset (r, layer);
-  if (g_str_equal (cmd, "text.update"))
+  if (str_eq (cmd, "text.update"))
     return change_text (r, layer);
-  if (g_str_equal (cmd, "select.maskBackground"))
+  if (str_eq (cmd, "select.maskBackground"))
     return mask_background (r, layer);
-  if (g_str_equal (cmd, "opacity.begin"))
+  if (str_eq (cmd, "opacity.begin"))
     {
       doc->opacity_layer = layer;
       doc->baseline = gimp_layer_get_opacity (layer);
@@ -7561,9 +7679,9 @@ layer_command (Request *r)
       json_object_set_double_member (r->data, "baseline", doc->baseline);
       return TRUE;
     }
-  if (g_str_equal (cmd, "paint.begin"))
+  if (str_eq (cmd, "paint.begin"))
     return paint_begin (r, layer);
-  if (g_str_equal (cmd, "filter.previewBegin"))
+  if (str_eq (cmd, "filter.previewBegin"))
     return preview_begin (r, GIMP_DRAWABLE (layer));
   if (g_str_has_prefix (cmd, "filter."))
     return change_filter (r, GIMP_DRAWABLE (layer));
@@ -7785,11 +7903,11 @@ dispatch (Request    *r,
 
   if (! worker->session_id)
     worker->session_id = session && *session ? g_strdup (session) : g_uuid_string_random ();
-  if (session && *session && ! g_str_equal (session, worker->session_id))
+  if (session && *session && ! str_eq (session, worker->session_id))
     return fail (r, "STALE_SESSION", "Session does not match this worker", "session");
 
   for (i = 0; i < G_N_ELEMENTS (commands); i++)
-    if (g_str_equal (r->command, commands[i].id))
+    if (str_eq (r->command, commands[i].id))
       {
         spec = &commands[i];
         break;
@@ -8074,7 +8192,7 @@ main (int    argc,
 
   if (argc == 1)
     dir = g_dir_make_tmp ("gimp-next-worker-XXXXXX", &error);
-  else if (argc == 3 && g_str_equal (argv[1], "--gimpdir") && *argv[2])
+  else if (argc == 3 && str_eq (argv[1], "--gimpdir") && *argv[2])
     dir = g_canonicalize_filename (argv[2], NULL);
   else
     g_printerr ("Usage: gimp-next-worker [--gimpdir DIR]\n");

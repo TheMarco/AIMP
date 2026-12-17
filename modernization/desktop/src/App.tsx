@@ -97,6 +97,7 @@ import {
   LayerNode,
   LayerShapeInfo,
   LayerStylesConfig,
+  McpCanvasBinding,
   McpOutputAsset,
   McpRunJob,
   McpServerConfig,
@@ -134,6 +135,7 @@ import {
   getWorkerStatus,
   getWorkspacePrefs,
   importAbrBrushes,
+  cleanupExternalImportFiles,
   importExternalImage,
   layerCommitRgbaBytes,
   listAssistJobs,
@@ -156,9 +158,11 @@ import {
   preparePrintPng,
   resetSafeMode,
   restartWorker,
+  confirmAppExit,
   saveExportRecipe,
   saveRecoveryCheckpoint,
   saveWorkspacePrefs,
+  setDirtyDocsCount,
 } from "./protocol";
 import { resolveLocale, t } from "./i18n";
 import {
@@ -244,8 +248,8 @@ import { InlineAiBar, InlineAiLiveProgress } from "./components/InlineAiBar";
 import { AiLayerInspectorCard } from "./components/AiLayerInspectorCard";
 import {
   AiLayerRecipe,
+  AiLayerSourceBinding,
   AiLayerVariation,
-  appendAiLayerVariation,
   estimateToolCost,
   extractUnifiedParams,
   getAiLayerIdsForDocument,
@@ -253,7 +257,6 @@ import {
   parseAiRecipeFromParasite,
   recordSessionSpend,
   saveAiLayerRecipe,
-  setActiveAiLayerVariation,
 } from "./utils/mcpIntelligence";
 import { InlineAiScope } from "./utils/inlineMcp";
 import { AutomationDialog } from "./components/AutomationDialog";
@@ -291,6 +294,21 @@ interface OpenTab {
   target: ActiveTarget | null;
   selectedIds: string[];
   selectedFilterId: string | null;
+  /** Persistent collision-free recovery key (UUID for untitled/imported docs, never session doc-1). */
+  recoveryKey?: string;
+  /** True when opened from a crash-recovery checkpoint — forces Save As so Cmd+S never overwrites recovery/. */
+  recoveredFromCheckpoint?: boolean;
+  /** Original source path suggested in Save As when saving a recovered document. */
+  suggestedSavePath?: string;
+}
+
+function makeRecoveryKey(snap: DocumentSnapshot, explicitKey?: string): string {
+  if (explicitKey) return explicitKey;
+  if (snap.path && !snap.imported) return snap.path;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `rec-${crypto.randomUUID()}`;
+  }
+  return `rec-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 interface ActionBanner {
@@ -312,6 +330,7 @@ interface OpacityGestureState {
   baseline: number;
   pendingValue: number | null;
   inFlight: boolean;
+  flushPromise: Promise<void> | null;
   canceling: boolean;
 }
 
@@ -701,6 +720,8 @@ export const App: React.FC = () => {
 
   const activeStrokeIdRef = useRef<string | null>(null);
   const opacityGestureRef = useRef<OpacityGestureState | null>(null);
+  const opacityBeginPromiseRef = useRef<Promise<OpacityGestureState | null> | null>(null);
+  const opacityPendingPreBeginRef = useRef<number | null>(null);
   const blurPreviewRef = useRef<EffectPreviewState | null>(null);
   const flushBlurUpdateRef = useRef<() => Promise<void>>(async () => {});
   const blendPreviewOrigRef = useRef<{ layerId: string; mode: string } | null>(null);
@@ -2423,7 +2444,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     controllerRef.current?.setDocument(doc, true);
-  }, [doc?.document, doc?.incarnation]);
+  }, [doc?.document, doc?.incarnation, doc?.width, doc?.height]);
 
   useEffect(() => {
     if (activeLayer) {
@@ -2547,29 +2568,82 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [assistConfig.enabled, assistJobs, assistOpen]);
 
-  // Periodic idle crash-recovery checkpoint for dirty documents (Section 8)
+  // D1 fix: sync dirty tab count to native Tauri quit/close guard + browser beforeunload + handle app-close-requested
+  const pendingAppExitRef = useRef(false);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+
   useEffect(() => {
-    if (!doc || !doc.dirty) return;
-    const docKey = doc.path || doc.document;
-    const timer = window.setTimeout(() => {
-      void saveRecoveryCheckpoint({
-        document: doc.document,
-        incarnation: doc.incarnation,
-        docKey,
-        displayName: doc.name,
-        sourcePath: doc.path,
-        revision: doc.revision,
-        width: doc.width,
-        height: doc.height,
+    const dirtyCount = tabs.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint).length;
+    void setDirtyDocsCount(dirtyCount);
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      if (dirtyCount > 0) {
+        ev.preventDefault();
+        ev.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [tabs]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<number>("app-close-requested", () => {
+      const firstDirty = tabsRef.current.find(
+        (t) => t.snapshot.dirty || t.recoveredFromCheckpoint
+      );
+      if (!firstDirty) {
+        void confirmAppExit();
+        return;
+      }
+      pendingAppExitRef.current = true;
+      setActiveDocId(firstDirty.snapshot.document);
+      setPendingCloseDocId(firstDirty.snapshot.document);
+    })
+      .then((fn) => {
+        unlisten = fn;
       })
-        .then((entry) => {
-          setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
-          void listRecoverable().then(setRecoverable).catch(() => {});
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // D6 fix: continuous 15-second max-interval checkpointing across ALL dirty tabs (even during steady editing!)
+  const checkpointedRevRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const dirtyTabs = tabsRef.current.filter((t) => t.snapshot.dirty);
+      for (const tab of dirtyTabs) {
+        const s = tab.snapshot;
+        if (checkpointedRevRef.current[s.document] === s.revision) continue;
+        const docKey = tab.recoveryKey || makeRecoveryKey(s);
+        checkpointedRevRef.current[s.document] = s.revision;
+        void saveRecoveryCheckpoint({
+          document: s.document,
+          incarnation: s.incarnation,
+          docKey,
+          displayName: s.name,
+          sourcePath: tab.recoveredFromCheckpoint ? (tab.suggestedSavePath || "") : s.path,
+          revision: s.revision,
+          width: s.width,
+          height: s.height,
         })
-        .catch(() => {});
+          .then((entry) => {
+            setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+            void listRecoverable().then(setRecoverable).catch(() => {});
+          })
+          .catch((err) => {
+            delete checkpointedRevRef.current[s.document];
+            setBanner({
+              severity: "warning",
+              message: `Autosave recovery checkpoint failed for ${s.name}: ${String(err)}`,
+            });
+          });
+      }
     }, 15000);
-    return () => window.clearTimeout(timer);
-  }, [doc?.document, doc?.incarnation, doc?.revision, doc?.dirty, doc?.name, doc?.path, doc?.width, doc?.height]);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Document lifecycle
   const addRecentFile = useCallback(
@@ -2764,6 +2838,14 @@ export const App: React.FC = () => {
               });
               if (del.ok && del.data?.snapshot) latestSnap = del.data.snapshot;
             }
+            // Clean up staged PSD layer & mask PNGs now that the worker holds them in memory
+            const stagedPaths: string[] = [];
+            for (const pl of extRes.layers) {
+              if (pl.pngPath) stagedPaths.push(pl.pngPath);
+              if (pl.maskPngPath) stagedPaths.push(pl.maskPngPath);
+            }
+            void cleanupExternalImportFiles(stagedPaths);
+
             const defaultLayer = pickDefaultLayer(latestSnap.layers);
             const initialTarget: ActiveTarget | null = defaultLayer
               ? { layerId: defaultLayer.id, component: "layer" }
@@ -2775,6 +2857,7 @@ export const App: React.FC = () => {
                 target: initialTarget,
                 selectedIds: initialTarget ? [initialTarget.layerId] : [],
                 selectedFilterId: null,
+                recoveryKey: makeRecoveryKey(latestSnap),
               },
             ]);
             setActiveDocId(latestSnap.document);
@@ -2813,6 +2896,7 @@ export const App: React.FC = () => {
             target: initialTarget,
             selectedIds: initialTarget ? [initialTarget.layerId] : [],
             selectedFilterId: null,
+            recoveryKey: makeRecoveryKey(snap),
           },
         ]);
         setActiveDocId(snap.document);
@@ -3541,72 +3625,102 @@ export const App: React.FC = () => {
     }
   }, [announce, applySnapshot, doc, fixtures, handleProtocolFailure, recordCommandTiming]);
 
-  const handleSaveProject = useCallback(async () => {
-    if (!doc) return;
-    if (doc.compatibility?.protectedOpen) {
-      setBanner({
-        severity: "warning",
-        code: "PROTECTED_DOCUMENT",
-        message:
-          "This project opened protected due to missing operations. Use Save Converted Copy instead of overwriting the original.",
-        offerSaveCopy: true,
-      });
-      setCompatOpen(true);
-      return;
-    }
-    let destPath: string | undefined;
-    if (!doc.path || doc.imported) {
-      const stem = doc.name.replace(/\.(xcf|png|jpe?g|webp)$/i, "");
-      const suggested = fixtures
-        ? `${fixtures.defaultSaveDir}/${stem}.xcf`
-        : `${stem}.xcf`;
-      const picked = await saveDialog({
-        title: `Save Project — ${doc.name}`,
-        defaultPath: suggested,
-        filters: [{ name: "GIMP XCF", extensions: ["xcf"] }],
-      });
-      if (!picked) return;
-      destPath = picked;
-    }
-    setBusyCmd(true);
-    try {
-      const args: Record<string, unknown> = { expectedRevision: doc.revision };
-      if (destPath) args.destPath = destPath;
-      const env = await docCommand<{
-        destPath: string;
-        savedRevision: number;
-        snapshot: DocumentSnapshot;
-      }>("document.save", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        arguments: args,
-      });
-      recordCommandTiming("document.save", env);
-      if (!env.ok || !env.data?.snapshot) {
-        handleProtocolFailure("document.save", env);
-        return;
+  const handleSaveProject = useCallback(
+    async (targetDocId?: string): Promise<boolean> => {
+      // D2 fix: save the exact requested tab (not always the currently active doc!)
+      const targetTab = targetDocId
+        ? tabsRef.current.find((t) => t.snapshot.document === targetDocId) ?? null
+        : tabsRef.current.find((t) => t.snapshot.document === activeDocId) ?? null;
+      const targetDoc = targetTab?.snapshot ?? doc;
+      if (!targetDoc) return false;
+      if (targetDoc.compatibility?.protectedOpen) {
+        setBanner({
+          severity: "warning",
+          code: "PROTECTED_DOCUMENT",
+          message:
+            "This project opened protected due to missing operations. Use Save Converted Copy instead of overwriting the original.",
+          offerSaveCopy: true,
+        });
+        setCompatOpen(true);
+        return false;
       }
-      applySnapshot(env.data.snapshot);
-      const docKey = doc.path || doc.document;
-      void discardRecovery(docKey).then(() =>
-        setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
-      );
-      setBanner({
-        severity: "info",
-        message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
-      });
-      announce(`Saved ${env.data.snapshot.name}`);
-    } finally {
-      setBusyCmd(false);
-    }
-  }, [
-    announce,
-    applySnapshot,
-    doc,
-    fixtures,
-    handleProtocolFailure,
-    recordCommandTiming,
-  ]);
+      let destPath: string | undefined;
+      // D5 fix: recovered checkpoints MUST prompt Save As (defaulting to original sourcePath), never write back into recovery/!
+      const mustChooseDest =
+        !targetDoc.path ||
+        targetDoc.imported ||
+        Boolean(targetTab?.recoveredFromCheckpoint) ||
+        targetDoc.path.includes("/recovery/");
+      if (mustChooseDest) {
+        const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|ps[db])$/i, "");
+        const suggested = targetTab?.suggestedSavePath
+          ? targetTab.suggestedSavePath
+          : fixtures
+          ? `${fixtures.defaultSaveDir}/${stem}.xcf`
+          : `${stem}.xcf`;
+        const picked = await saveDialog({
+          title: `Save Project — ${targetDoc.name}`,
+          defaultPath: suggested,
+          filters: [{ name: "GIMP XCF", extensions: ["xcf"] }],
+        });
+        if (!picked) return false;
+        destPath = picked;
+      }
+      setBusyCmd(true);
+      try {
+        const args: Record<string, unknown> = { expectedRevision: targetDoc.revision };
+        if (destPath) args.destPath = destPath;
+        const env = await docCommand<{
+          destPath: string;
+          savedRevision: number;
+          snapshot: DocumentSnapshot;
+        }>("document.save", {
+          document: targetDoc.document,
+          incarnation: targetDoc.incarnation,
+          arguments: args,
+        });
+        recordCommandTiming("document.save", env);
+        if (!env.ok || !env.data?.snapshot) {
+          handleProtocolFailure("document.save", env);
+          return false;
+        }
+        applySnapshot(env.data.snapshot);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.snapshot.document === targetDoc.document
+              ? {
+                  ...t,
+                  recoveredFromCheckpoint: false,
+                  suggestedSavePath: undefined,
+                  recoveryKey: env.data?.destPath || t.recoveryKey,
+                }
+              : t
+          )
+        );
+        const docKey = targetTab?.recoveryKey || targetDoc.path || targetDoc.document;
+        void discardRecovery(docKey).then(() =>
+          setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
+        );
+        setBanner({
+          severity: "info",
+          message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
+        });
+        announce(`Saved ${env.data.snapshot.name}`);
+        return true;
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [
+      activeDocId,
+      announce,
+      applySnapshot,
+      doc,
+      fixtures,
+      handleProtocolFailure,
+      recordCommandTiming,
+    ]
+  );
 
   const handleAddAlphaChannel = useCallback(
     async (layerId: string) => {
@@ -4081,9 +4195,24 @@ export const App: React.FC = () => {
         seed?: number | null;
         params?: Record<string, unknown>;
         costLabel?: string;
+        sourceBinding?: AiLayerSourceBinding | null;
       }
     ): Promise<string | null> => {
-      if (!doc) return null;
+      // P1: Target the exact document tab that originated the MCP job — never silently drop into an unrelated tab!
+      const allTabs = tabsRef.current;
+      let targetTab = job.documentId
+        ? allTabs.find((t) => t.snapshot.document === job.documentId) ?? null
+        : activeTab;
+      if (job.documentId && !targetTab) {
+        const msg =
+          "The document that started this AI job was closed — use 'Open as New Document' instead.";
+        setBanner({ severity: "warning", message: msg });
+        announce(msg);
+        return null;
+      }
+      if (!targetTab) return null;
+      const targetDoc = targetTab.snapshot;
+      const recipeDocKey = targetTab.recoveryKey ?? targetDoc.document;
       setBusyCmd(true);
       const persistRecipe = async (layerId: string) => {
         const now = Date.now();
@@ -4094,7 +4223,7 @@ export const App: React.FC = () => {
           recipeHint?.costLabel || estimateToolCost(srv, tool, recipeHint?.params).label;
         const prompt = recipeHint?.prompt?.trim() || `${job.serverName}: ${job.toolName}`;
         const recipeObj: AiLayerRecipe = {
-          documentId: doc.document,
+          documentId: recipeDocKey,
           layerId,
           serverId: job.serverId,
           serverName: job.serverName,
@@ -4114,6 +4243,7 @@ export const App: React.FC = () => {
             : null,
           maskPath: job.capturedRegion?.maskPath ?? null,
           sourceLayerId: job.capturedRegion?.sourceLayerId ?? null,
+          sourceBinding: recipeHint?.sourceBinding ?? null,
           costLabel,
           createdAtMs: now,
           updatedAtMs: now,
@@ -4138,8 +4268,8 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("layer.setAiRecipe", {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            document: targetDoc.document,
+            incarnation: targetDoc.incarnation,
             arguments: { layerId, recipe: recipeObj },
           });
           if (pEnv.ok && pEnv.data?.snapshot) {
@@ -4167,8 +4297,8 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("assist.insertCandidate", {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            document: targetDoc.document,
+            incarnation: targetDoc.incarnation,
             arguments: {
               candidatePath: fittedPath,
               maskPath: region.maskPath,
@@ -4178,7 +4308,7 @@ export const App: React.FC = () => {
               height: region.height,
               name: `${job.serverName}: ${job.toolName}`.slice(0, 48),
               ...(region.sourceLayerId ? { sourceLayerId: region.sourceLayerId } : {}),
-              expectedRevision: doc.revision,
+              expectedRevision: targetDoc.revision,
               allowStalePlacement: true,
             },
           });
@@ -4202,9 +4332,8 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.placeLinked", {
-          document: doc.document,
-          incarnation: doc.incarnation,
-          baseRevision: doc.revision,
+          document: targetDoc.document,
+          incarnation: targetDoc.incarnation,
           arguments: { path: asset.path, x: 0, y: 0 },
         });
         recordCommandTiming("layer.placeLinked", env);
@@ -4224,7 +4353,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, mcpServers, recordCommandTiming]
+    [activeTab, announce, applySnapshot, handleProtocolFailure, mcpServers, recordCommandTiming]
   );
 
   const swapAiLayerAssetInPlace = useCallback(
@@ -4232,8 +4361,8 @@ export const App: React.FC = () => {
       recipe: AiLayerRecipe,
       assetPath: string,
       nextRecipe: AiLayerRecipe
-    ): Promise<void> => {
-      if (!doc) return;
+    ): Promise<boolean> => {
+      if (!doc || !activeTab) return false;
       const targetLayer = findLayerById(doc.layers, recipe.layerId);
       setBusyCmd(true);
       try {
@@ -4248,12 +4377,14 @@ export const App: React.FC = () => {
             incarnation: doc.incarnation,
             arguments: { layerId: recipe.layerId, path: assetPath },
           });
-          if (env.ok && env.data?.snapshot) {
-            applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-              layerId: recipe.layerId,
-              component: "layer",
-            });
+          if (!env.ok || !env.data?.snapshot) {
+            handleProtocolFailure("layer.repairLink", env);
+            return false;
           }
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+            layerId: recipe.layerId,
+            component: "layer",
+          });
         } else {
           const targetW = Math.max(1, targetLayer?.width ?? recipe.bounds?.width ?? doc.width);
           const targetH = Math.max(1, targetLayer?.height ?? recipe.bounds?.height ?? doc.height);
@@ -4270,16 +4401,22 @@ export const App: React.FC = () => {
             incarnation: doc.incarnation,
             arguments: { layerId: recipe.layerId, path: fitted },
           });
-          if (env.ok && env.data?.snapshot) {
-            applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-              layerId: recipe.layerId,
-              component: "layer",
-            });
+          if (!env.ok || !env.data?.snapshot) {
+            handleProtocolFailure("layer.replacePixels", env);
+            return false;
           }
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+            layerId: recipe.layerId,
+            component: "layer",
+          });
         }
 
-        // Persist updated recipe both locally and natively inside the .xcf layer parasite
-        saveAiLayerRecipe(nextRecipe);
+        // Persist updated recipe ONLY after the pixel/link replacement actually succeeded!
+        const normalizedRecipe: AiLayerRecipe = {
+          ...nextRecipe,
+          documentId: activeTab.recoveryKey ?? doc.document,
+        };
+        saveAiLayerRecipe(normalizedRecipe);
         setAiRecipesRev((n) => n + 1);
         const pEnv = await docCommand<{
           snapshot: DocumentSnapshot;
@@ -4287,7 +4424,7 @@ export const App: React.FC = () => {
         }>("layer.setAiRecipe", {
           document: doc.document,
           incarnation: doc.incarnation,
-          arguments: { layerId: recipe.layerId, recipe: nextRecipe },
+          arguments: { layerId: recipe.layerId, recipe: normalizedRecipe },
         });
         if (pEnv.ok && pEnv.data?.snapshot) {
           applySnapshot(pEnv.data.snapshot, pEnv.data.dirtyRegions, {
@@ -4295,11 +4432,15 @@ export const App: React.FC = () => {
             component: "layer",
           });
         }
+        return true;
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+        return false;
       } finally {
         setBusyCmd(false);
       }
     },
-    [applySnapshot, doc]
+    [activeTab, applySnapshot, doc, handleProtocolFailure]
   );
 
   const handleRegenerateAiLayer = useCallback(
@@ -4309,7 +4450,7 @@ export const App: React.FC = () => {
       seed: number | null;
       asNewVariation: boolean;
     }) => {
-      if (!doc) return;
+      if (!doc || !activeTab) return;
       const srv = mcpServers.find((s) => s.id === opts.recipe.serverId);
       const tool = srv?.cachedTools.find((t) => t.name === opts.recipe.toolName);
       if (!srv || !tool) {
@@ -4326,12 +4467,34 @@ export const App: React.FC = () => {
       if (opts.seed !== null) {
         args[uMap.seedKey || "seed"] = opts.seed;
       }
+      // P4: Re-bind the original canvas/layer/selection source image so img2img & inpaint layers don't degrade into blind text2img!
+      const bindings: Record<string, McpCanvasBinding> = {};
+      if (opts.recipe.sourceBinding) {
+        const sb = opts.recipe.sourceBinding;
+        bindings[sb.paramKey] = { source: sb.source, format: sb.format };
+        if (sb.maskParamKey) {
+          bindings[sb.maskParamKey] = {
+            source: "selection-mask",
+            format: sb.maskFormat || sb.format,
+          };
+        }
+      } else if (uMap.imageKey && (opts.recipe.sourceLayerId || opts.recipe.masked)) {
+        bindings[uMap.imageKey] = {
+          source: opts.recipe.masked ? "selection-crop" : "active-layer",
+          format: "data-uri",
+        };
+        if (opts.recipe.masked && uMap.maskKey) {
+          bindings[uMap.maskKey] = { source: "selection-mask", format: "data-uri" };
+        }
+      }
+
       const costEst = estimateToolCost(srv, tool, args);
       announce(`Regenerating AI layer via ${srv.name} (${costEst.label})…`);
       const started = await runMcpTool({
         serverId: srv.id,
         toolName: tool.name,
         arguments: args,
+        bindings: Object.keys(bindings).length > 0 ? bindings : undefined,
         document: doc.document,
         incarnation: doc.incarnation,
         activeLayerId: opts.recipe.sourceLayerId ?? opts.recipe.layerId,
@@ -4359,48 +4522,63 @@ export const App: React.FC = () => {
         createdAtMs: Date.now(),
         costLabel: costEst.label,
       };
-      const updated = appendAiLayerVariation(
-        doc.document,
-        opts.recipe.layerId,
-        newVar,
-        opts.prompt,
-        opts.seed
-      );
-      if (updated) {
-        await swapAiLayerAssetInPlace(opts.recipe, asset.path, updated);
+      // Build candidate updated recipe WITHOUT mutating storage until pixel replacement succeeds (P8)
+      const tabRecipeKey = activeTab.recoveryKey ?? doc.document;
+      const baseRecipe: AiLayerRecipe = {
+        ...opts.recipe,
+        documentId: tabRecipeKey,
+      };
+      const candidateRecipe: AiLayerRecipe = {
+        ...baseRecipe,
+        prompt: opts.prompt,
+        seed: opts.seed,
+        updatedAtMs: Date.now(),
+        activeVariationId: varId,
+        variations: [...baseRecipe.variations, newVar].slice(-8),
+      };
+      const swapped = await swapAiLayerAssetInPlace(baseRecipe, asset.path, candidateRecipe);
+      if (swapped) {
         announce(`Updated AI layer (${opts.asNewVariation ? "new variation" : "regenerated"})`);
       }
     },
-    [announce, doc, mcpServers, swapAiLayerAssetInPlace]
+    [activeTab, announce, doc, mcpServers, swapAiLayerAssetInPlace]
   );
 
   const handleSelectAiVariation = useCallback(
     async (recipe: AiLayerRecipe, variation: AiLayerVariation) => {
-      if (!doc || variation.id === recipe.activeVariationId) return;
-      const updated = setActiveAiLayerVariation(doc.document, recipe.layerId, variation.id);
-      if (updated) {
-        await swapAiLayerAssetInPlace(recipe, variation.assetPath, updated);
+      if (!doc || !activeTab || variation.id === recipe.activeVariationId) return;
+      const candidate: AiLayerRecipe = {
+        ...recipe,
+        documentId: activeTab.recoveryKey ?? doc.document,
+        prompt: variation.prompt,
+        seed: variation.seed,
+        activeVariationId: variation.id,
+        updatedAtMs: Date.now(),
+      };
+      const swapped = await swapAiLayerAssetInPlace(recipe, variation.assetPath, candidate);
+      if (swapped) {
         announce(`Switched AI layer to take (seed ${variation.seed ?? "auto"})`);
       }
     },
-    [announce, doc, swapAiLayerAssetInPlace]
+    [activeTab, announce, doc, swapAiLayerAssetInPlace]
   );
 
   const activeAiLayerRecipe = useMemo(() => {
     void aiRecipesRev;
-    if (!doc || !activeLayer) return null;
-    const fromXcf = parseAiRecipeFromParasite(doc.document, activeLayer.id, activeLayer.aiRecipe);
-    const fromLocal = getAiLayerRecipe(doc.document, activeLayer.id);
+    if (!doc || !activeTab || !activeLayer) return null;
+    const tabKey = activeTab.recoveryKey ?? doc.document;
+    const fromXcf = parseAiRecipeFromParasite(tabKey, activeLayer.id, activeLayer.aiRecipe);
+    const fromLocal = getAiLayerRecipe(tabKey, activeLayer.id);
     if (fromXcf && fromLocal) {
       return (fromLocal.updatedAtMs ?? 0) >= (fromXcf.updatedAtMs ?? 0) ? fromLocal : fromXcf;
     }
     return fromXcf ?? fromLocal;
-  }, [activeLayer, aiRecipesRev, doc]);
+  }, [activeLayer, activeTab, aiRecipesRev, doc]);
 
   const docAiLayerIds = useMemo(() => {
     void aiRecipesRev;
-    if (!doc) return new Set<string>();
-    const ids = getAiLayerIdsForDocument(doc.document);
+    if (!doc || !activeTab) return new Set<string>();
+    const ids = getAiLayerIdsForDocument(activeTab.recoveryKey ?? doc.document);
     const walk = (nodes: LayerNode[]) => {
       for (const n of nodes) {
         if (n.aiRecipe) ids.add(n.id);
@@ -4409,7 +4587,7 @@ export const App: React.FC = () => {
     };
     walk(doc.layers);
     return ids;
-  }, [aiRecipesRev, doc]);
+  }, [activeTab, aiRecipesRev, doc]);
 
   const handleOpenMcpAssetAsDocument = useCallback(
     async (asset: McpOutputAsset) => {
@@ -4458,6 +4636,16 @@ export const App: React.FC = () => {
   );
 
   const handleRestartWorker = useCallback(async () => {
+    // D11 fix: never discard unsaved documents silently on Restart Engine!
+    const dirtyTabs = tabsRef.current.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint);
+    if (
+      dirtyTabs.length > 0 &&
+      !window.confirm(
+        `Restarting the engine will close ${dirtyTabs.length} unsaved document(s) without saving. Continue?`
+      )
+    ) {
+      return;
+    }
     setBusyCmd(true);
     setBanner(null);
     try {
@@ -5864,12 +6052,16 @@ export const App: React.FC = () => {
           rgba,
           asNewLayerName,
         });
-        if (env.ok && env.data?.snapshot) {
-          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        if (!env.ok || !env.data?.snapshot) {
+          const msg = env.error?.message ?? `Failed to commit ${label}`;
+          setBanner({ severity: "error", message: msg });
+          throw new Error(msg);
         }
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
         announce(`Committed ${label} to layer`);
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
+        throw err;
       } finally {
         setBusyCmd(false);
       }
@@ -6198,6 +6390,7 @@ export const App: React.FC = () => {
 
   // Live co-editing sync: when an external MCP agent or Vision-LLM mutates the document, update canvas instantly!
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<{
       document: string;
@@ -6207,6 +6400,7 @@ export const App: React.FC = () => {
       actor?: string;
       stepCount?: number;
     }>("agent-doc-updated", (event) => {
+      if (disposed) return;
       const p = event.payload;
       if (p?.snapshot) {
         applySnapshot(p.snapshot, p.dirtyRegions && p.dirtyRegions.length > 0 ? p.dirtyRegions : undefined);
@@ -6218,9 +6412,14 @@ export const App: React.FC = () => {
         announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [announce, applySnapshot]);
@@ -6873,13 +7072,13 @@ export const App: React.FC = () => {
         );
         return;
       }
+      const currentDoc = stateRef.current.doc ?? doc;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setMode", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        baseRevision: doc.revision,
+        document: currentDoc.document,
+        incarnation: currentDoc.incarnation,
         arguments: { layerId: activeLayer.id, mode },
       });
       recordCommandTiming("layer.setMode", env);
@@ -6895,7 +7094,8 @@ export const App: React.FC = () => {
 
   const handleBlendModeHover = useCallback(
     (mode: string | null) => {
-      if (!doc || !activeLayer) return;
+      const currentDoc = stateRef.current.doc ?? doc;
+      if (!currentDoc || !activeLayer) return;
       const isTauri =
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (!isTauri) return;
@@ -6910,12 +7110,24 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.setMode", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
           arguments: { layerId: activeLayer.id, mode },
         }).then((env) => {
-          if (env.ok && env.data?.dirtyRegions) {
-            controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          if (env.ok && env.data?.snapshot) {
+            // Keep document revision synchronized without changing the picker's selected label while hovering
+            const nextRev = env.data.snapshot.revision;
+            const docKey = env.data.snapshot.document;
+            setTabs((prev) =>
+              prev.map((tab) =>
+                tab.snapshot.document === docKey
+                  ? { ...tab, snapshot: { ...tab.snapshot, revision: nextRev } }
+                  : tab
+              )
+            );
+            if (env.data.dirtyRegions) {
+              controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+            }
           }
         });
       } else if (blendPreviewOrigRef.current) {
@@ -6925,8 +7137,8 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.setMode", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
           arguments: { layerId: orig.layerId, mode: orig.mode },
         }).then((env) => {
           if (env.ok && env.data?.snapshot) {
@@ -7086,65 +7298,90 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
-  // Opacity scrub gesture (A02)
+  // Opacity scrub gesture (A02) — serialized single-flight begin/update/commit so typed values & fast resets never leak BUSY_INTERACTION
   const flushOpacityUpdate = useCallback(async () => {
     const g = opacityGestureRef.current;
     const currentDoc = stateRef.current.doc;
-    if (!g || !currentDoc || g.inFlight || g.canceling) return;
+    if (!g || !currentDoc || g.canceling) return;
+    if (g.flushPromise) {
+      await g.flushPromise;
+      return;
+    }
     if (g.pendingValue === null) return;
 
-    g.inFlight = true;
-    try {
-      while (
-        opacityGestureRef.current === g &&
-        !g.canceling &&
-        g.pendingValue !== null
-      ) {
-        const nextVal = g.pendingValue;
-        g.pendingValue = null;
-        const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
-          "opacity.update",
-          {
-            document: currentDoc.document,
-            incarnation: currentDoc.incarnation,
-            arguments: { gestureId: g.gestureId, opacity: nextVal },
+    const run = (async () => {
+      g.inFlight = true;
+      try {
+        while (
+          opacityGestureRef.current === g &&
+          !g.canceling &&
+          g.pendingValue !== null
+        ) {
+          const nextVal = g.pendingValue;
+          g.pendingValue = null;
+          const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
+            "opacity.update",
+            {
+              document: currentDoc.document,
+              incarnation: currentDoc.incarnation,
+              arguments: { gestureId: g.gestureId, opacity: nextVal },
+            }
+          );
+          recordCommandTiming("opacity.update", env);
+          if (env.ok && env.data?.dirtyRegions) {
+            controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
           }
-        );
-        recordCommandTiming("opacity.update", env);
-        if (env.ok && env.data?.dirtyRegions) {
-          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
         }
+      } finally {
+        g.inFlight = false;
+        g.flushPromise = null;
       }
-    } finally {
-      g.inFlight = false;
-    }
+    })();
+    g.flushPromise = run;
+    await run;
   }, [recordCommandTiming]);
 
   const beginOpacityGesture = useCallback(
-    async (layer: LayerNode) => {
-      if (!doc || opacityGestureRef.current) return;
-      const env = await docCommand<{ gestureId: string; baseline: number }>(
-        "opacity.begin",
-        {
-          document: doc.document,
-          incarnation: doc.incarnation,
-          arguments: { layerId: layer.id },
+    async (layer: LayerNode): Promise<OpacityGestureState | null> => {
+      const currentDoc = stateRef.current.doc ?? doc;
+      if (!currentDoc) return null;
+      if (opacityGestureRef.current) return opacityGestureRef.current;
+      if (opacityBeginPromiseRef.current) return opacityBeginPromiseRef.current;
+
+      const p = (async (): Promise<OpacityGestureState | null> => {
+        const env = await docCommand<{ gestureId: string; baseline: number }>(
+          "opacity.begin",
+          {
+            document: currentDoc.document,
+            incarnation: currentDoc.incarnation,
+            arguments: { layerId: layer.id },
+          }
+        );
+        recordCommandTiming("opacity.begin", env);
+        if (!env.ok || !env.data?.gestureId) {
+          handleProtocolFailure("opacity.begin", env);
+          opacityPendingPreBeginRef.current = null;
+          return null;
         }
-      );
-      recordCommandTiming("opacity.begin", env);
-      if (!env.ok || !env.data?.gestureId) {
-        handleProtocolFailure("opacity.begin", env);
-        return;
-      }
-      opacityGestureRef.current = {
-        gestureId: env.data.gestureId,
-        layerId: layer.id,
-        baseline: env.data.baseline,
-        pendingValue: null,
-        inFlight: false,
-        canceling: false,
-      };
-      setOpacityDraft(env.data.baseline);
+        const preVal = opacityPendingPreBeginRef.current;
+        opacityPendingPreBeginRef.current = null;
+        const g: OpacityGestureState = {
+          gestureId: env.data.gestureId,
+          layerId: layer.id,
+          baseline: env.data.baseline,
+          pendingValue: preVal,
+          inFlight: false,
+          flushPromise: null,
+          canceling: false,
+        };
+        opacityGestureRef.current = g;
+        setOpacityDraft(preVal ?? env.data.baseline);
+        return g;
+      })().finally(() => {
+        opacityBeginPromiseRef.current = null;
+      });
+      opacityBeginPromiseRef.current = p;
+      return p;
     },
     [doc, handleProtocolFailure, recordCommandTiming]
   );
@@ -7153,31 +7390,53 @@ export const App: React.FC = () => {
     async (nextOpacity: number) => {
       if (!doc || !activeLayer) return;
       setOpacityDraft(nextOpacity);
-      if (!opacityGestureRef.current) {
-        await beginOpacityGesture(activeLayer);
+      let g = opacityGestureRef.current;
+      if (!g) {
+        opacityPendingPreBeginRef.current = nextOpacity;
+        g = await beginOpacityGesture(activeLayer);
       }
-      const g = opacityGestureRef.current;
-      if (!g) return;
+      if (!g || g.canceling) return;
       g.pendingValue = nextOpacity;
       void flushOpacityUpdate();
     },
     [activeLayer, beginOpacityGesture, doc, flushOpacityUpdate]
   );
 
-  const commitOpacityGesture = useCallback(async () => {
-    const g = opacityGestureRef.current;
-    if (!g || !doc || g.canceling) return;
-    if (g.pendingValue !== null) {
-      await flushOpacityUpdate();
+  const commitOpacityGesture = useCallback(async (finalValue?: number) => {
+    const currentDoc = stateRef.current.doc ?? doc;
+    if (!currentDoc) return;
+    if (finalValue !== undefined) {
+      opacityPendingPreBeginRef.current = finalValue;
     }
+    if (opacityBeginPromiseRef.current) {
+      await opacityBeginPromiseRef.current;
+    }
+    const g = opacityGestureRef.current;
+    if (!g || g.canceling) {
+      setOpacityDraft(null);
+      opacityPendingPreBeginRef.current = null;
+      return;
+    }
+    if (finalValue !== undefined) {
+      g.pendingValue = finalValue;
+    }
+    while (g.flushPromise || g.pendingValue !== null) {
+      if (g.flushPromise) {
+        await g.flushPromise;
+      } else {
+        await flushOpacityUpdate();
+      }
+    }
+    if (opacityGestureRef.current !== g || g.canceling) return;
     opacityGestureRef.current = null;
+    opacityPendingPreBeginRef.current = null;
     const env = await docCommand<{
       committed: boolean;
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("opacity.commit", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      document: currentDoc.document,
+      incarnation: currentDoc.incarnation,
       arguments: { gestureId: g.gestureId },
     });
     recordCommandTiming("opacity.commit", env);
@@ -7200,17 +7459,25 @@ export const App: React.FC = () => {
   ]);
 
   const cancelOpacityGesture = useCallback(async (): Promise<boolean> => {
+    const currentDoc = stateRef.current.doc ?? doc;
+    opacityPendingPreBeginRef.current = null;
+    if (opacityBeginPromiseRef.current) {
+      await opacityBeginPromiseRef.current;
+    }
     const g = opacityGestureRef.current;
-    if (!g || !doc) return false;
+    if (!g || !currentDoc) return false;
     g.canceling = true;
     g.pendingValue = null;
+    if (g.flushPromise) {
+      await g.flushPromise;
+    }
     opacityGestureRef.current = null;
     const env = await docCommand<{
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("opacity.cancel", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      document: currentDoc.document,
+      incarnation: currentDoc.incarnation,
       arguments: { gestureId: g.gestureId },
     });
     recordCommandTiming("opacity.cancel", env);
@@ -7855,7 +8122,7 @@ export const App: React.FC = () => {
         label: "Export Image (PNG / JPEG / WebP)…",
         category: "File",
         synonyms: ["png", "jpeg", "jpg", "webp", "render", "transparent"],
-        shortcut: "⇧⌘E",
+        shortcut: "⌥⇧⌘W",
         enabled: !!doc,
         disabledReason: "Open a document first",
         run: () => setExportOpen(true),
@@ -8092,7 +8359,7 @@ export const App: React.FC = () => {
               activeLayer.id,
               "gegl:color-temperature",
               "White Balance",
-              { originalTemp: 6500, intendedTemp: 7600 }
+              { originalTemperature: 6500, intendedTemperature: 7600 }
             );
           }
         },
@@ -9764,7 +10031,19 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (paletteOpen || newDocOpen || compatOpen || exportOpen || canvasSizeOpen || keyboardHelpOpen || aboutOpen || mcpOpen) return;
+      if (
+        paletteOpen ||
+        newDocOpen ||
+        compatOpen ||
+        exportOpen ||
+        canvasSizeOpen ||
+        keyboardHelpOpen ||
+        aboutOpen ||
+        mcpOpen ||
+        Boolean(document.querySelector("dialog[open]"))
+      ) {
+        return;
+      }
 
       if (e.key === "F6") {
         e.preventDefault();
@@ -10365,10 +10644,12 @@ export const App: React.FC = () => {
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
 
+    let disposed = false;
     let unlistenMenu: (() => void) | null = null;
     let unlistenDrop: (() => void) | null = null;
 
     void listen<string>("menu-action", (event) => {
+      if (disposed) return;
       const id = event.payload;
       if (id === "file.new") setNewDocOpen(true);
       else if (id === "file.newFromClipboard") void handleNewFromClipboard();
@@ -10599,11 +10880,16 @@ export const App: React.FC = () => {
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
       else if (id === "help.diagnostics") setDiagnosticsOpen(true);
     }).then((fn) => {
-      unlistenMenu = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenMenu = fn;
+      }
     });
 
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (disposed) return;
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setDragHover(true);
         } else if (event.payload.type === "leave") {
@@ -10625,11 +10911,16 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenDrop = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenDrop = fn;
+        }
       })
       .catch(() => {});
 
     return () => {
+      disposed = true;
       unlistenMenu?.();
       unlistenDrop?.();
     };
@@ -10857,13 +11148,31 @@ export const App: React.FC = () => {
                 onBrowseOpen={() => void handleBrowseOpen()}
                 onOpenPath={(p) => void openAnyPath(p)}
                 onOpenRecovery={(rec, alsoSource) => {
-                  if (alsoSource && rec.sourcePath) {
-                    void openAnyPath(rec.sourcePath).then(() =>
-                      openAnyPath(rec.checkpointPath)
+                  // D5 fix: open recovery checkpoint flagged as recoveredFromCheckpoint so Cmd+S triggers Save As to rec.sourcePath!
+                  const openRec = async () => {
+                    if (alsoSource && rec.sourcePath) {
+                      await openAnyPath(rec.sourcePath);
+                    }
+                    await openAnyPath(rec.checkpointPath);
+                    setTabs((prev) =>
+                      prev.map((t) =>
+                        t.snapshot.path === rec.checkpointPath
+                          ? {
+                              ...t,
+                              recoveredFromCheckpoint: true,
+                              suggestedSavePath: rec.sourcePath || "",
+                              recoveryKey: rec.docKey,
+                              snapshot: {
+                                ...t.snapshot,
+                                name: rec.displayName || t.snapshot.name,
+                                dirty: true,
+                              },
+                            }
+                          : t
+                      )
                     );
-                  } else {
-                    void openAnyPath(rec.checkpointPath);
-                  }
+                  };
+                  void openRec();
                 }}
                 onDiscardRecovery={(docKey) =>
                   void discardRecovery(docKey).then(() =>
@@ -10904,7 +11213,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.0 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.2.1 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -11065,7 +11374,7 @@ export const App: React.FC = () => {
                       className="studio-pill-btn is-accent"
                       disabled={busyCmd}
                       onClick={() => setExportOpen(true)}
-                      title="Export PNG, TIFF, JPEG, or WebP (⇧⌘E)"
+                      title="Export PNG, TIFF, JPEG, or WebP (⌥⇧⌘W)"
                     >
                       <Export size={14} weight="bold" aria-hidden="true" />
                       <span>{t(activeLocale, "app.export")}</span>
@@ -12816,7 +13125,7 @@ export const App: React.FC = () => {
                               if (activeLayer) void beginOpacityGesture(activeLayer);
                             }}
                             onChange={(v) => void handleOpacityChange(v)}
-                            onEnd={() => void commitOpacityGesture()}
+                            onEnd={(v) => void commitOpacityGesture(v)}
                             onCancel={() => void cancelOpacityGesture()}
                           />
 
@@ -13465,26 +13774,60 @@ export const App: React.FC = () => {
             ? exportRecords[pendingCloseTab.snapshot.document] ?? null
             : null
         }
-        onCancel={() => setPendingCloseDocId(null)}
+        onCancel={() => {
+          pendingAppExitRef.current = false;
+          setPendingCloseDocId(null);
+        }}
         onSaveProjectAndClose={() => {
           const targetId = pendingCloseDocId;
           setPendingCloseDocId(null);
           if (!targetId) return;
-          void handleSaveProject().then(() => {
-            const current = tabs.find((x) => x.snapshot.document === targetId);
-            if (!current || !current.snapshot.dirty) {
-              void handleCloseDoc(targetId);
+          // D2 fix: save the exact closing tab and inspect the real boolean result (not stale closure)!
+          void handleSaveProject(targetId).then(async (savedOk) => {
+            if (!savedOk) {
+              pendingAppExitRef.current = false;
+              return;
+            }
+            await handleCloseDoc(targetId);
+            if (pendingAppExitRef.current) {
+              const nextDirty = tabsRef.current.find(
+                (t) =>
+                  t.snapshot.document !== targetId &&
+                  (t.snapshot.dirty || t.recoveredFromCheckpoint)
+              );
+              if (nextDirty) {
+                setActiveDocId(nextDirty.snapshot.document);
+                setPendingCloseDocId(nextDirty.snapshot.document);
+              } else {
+                void confirmAppExit();
+              }
             }
           });
         }}
         onExportInstead={() => {
+          pendingAppExitRef.current = false;
           setPendingCloseDocId(null);
           setExportOpen(true);
         }}
         onCloseWithoutSaving={() => {
           const targetId = pendingCloseDocId;
           setPendingCloseDocId(null);
-          if (targetId) void handleCloseDoc(targetId);
+          if (!targetId) return;
+          void handleCloseDoc(targetId).then(() => {
+            if (pendingAppExitRef.current) {
+              const nextDirty = tabsRef.current.find(
+                (t) =>
+                  t.snapshot.document !== targetId &&
+                  (t.snapshot.dirty || t.recoveredFromCheckpoint)
+              );
+              if (nextDirty) {
+                setActiveDocId(nextDirty.snapshot.document);
+                setPendingCloseDocId(nextDirty.snapshot.document);
+              } else {
+                void confirmAppExit();
+              }
+            }
+          });
         }}
       />
 
@@ -14348,8 +14691,9 @@ export const App: React.FC = () => {
         onClose={() => setMcpOpen(false)}
         onServersChanged={setMcpServers}
         onInsertAssetAsLayer={(job, asset, masked, recipeHint) =>
-          void handleInsertMcpAssetAsLayer(job, asset, masked, recipeHint)
+          handleInsertMcpAssetAsLayer(job, asset, masked, recipeHint)
         }
+        onApplySnapshot={applySnapshot}
         onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
         onOpenLocalComfy={() => setAssistOpen(true)}
       />

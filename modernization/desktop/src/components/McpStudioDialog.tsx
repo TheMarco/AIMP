@@ -36,6 +36,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  DirtyRect,
   DiscoveredLocalMcp,
   DocumentSnapshot,
   LayerNode,
@@ -71,10 +72,12 @@ import { StudioSlider } from "./StudioSlider";
 import { ScenarioGuidedStudio } from "./ScenarioGuidedStudio";
 import { McpWorkflowChainsTab } from "./McpWorkflowChainsTab";
 import {
+  AiLayerSourceBinding,
   MARKETPLACE_CATEGORIES,
   MARKETPLACE_PROVIDERS,
   MarketplaceCategory,
   MarketplaceProvider,
+  classifyMcpField,
   estimateToolCost,
   extractUnifiedParams,
   formatUsd,
@@ -187,8 +190,10 @@ interface McpStudioDialogProps {
       seed?: number | null;
       params?: Record<string, unknown>;
       costLabel?: string;
+      sourceBinding?: AiLayerSourceBinding | null;
     }
-  ) => void;
+  ) => Promise<string | null>;
+  onApplySnapshot?: (snapshot: DocumentSnapshot, dirtyRegions?: DirtyRect[]) => void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onOpenLocalComfy?: () => void;
 }
@@ -261,37 +266,10 @@ function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMe
       ? String(def.type.find((t) => t !== "null") ?? "string")
       : String(def.type ?? "string");
     const desc = typeof def.description === "string" ? def.description : "";
-    const lower = `${key} ${desc}`.toLowerCase();
-    const keyLower = key.toLowerCase();
-
-    const isMaskLike =
-      rawType === "string" &&
-      (keyLower.includes("mask") || lower.includes("inpaint mask"));
-    const isImageLike =
-      rawType === "string" &&
-      !isMaskLike &&
-      (keyLower === "image" ||
-        keyLower.includes("image_") ||
-        keyLower.includes("_image") ||
-        keyLower.includes("imageurl") ||
-        keyLower.includes("img") ||
-        keyLower.includes("photo") ||
-        keyLower.includes("frame") ||
-        keyLower.includes("init_") ||
-        keyLower.includes("reference") ||
-        keyLower.includes("source_file") ||
-        lower.includes("base64") ||
-        lower.includes("data uri") ||
-        lower.includes("input image"));
-    const isPromptLike =
-      rawType === "string" &&
-      !isImageLike &&
-      !isMaskLike &&
-      (keyLower.includes("prompt") ||
-        keyLower.includes("instruction") ||
-        keyLower.includes("caption") ||
-        keyLower.includes("description") ||
-        keyLower.includes("scene"));
+    const cls = classifyMcpField(key, def ?? {});
+    const isMaskLike = cls.role === "mask";
+    const isImageLike = cls.role === "image";
+    const isPromptLike = cls.role === "prompt";
 
     const enumValues = Array.isArray(def.enum)
       ? def.enum.map((v) => String(v))
@@ -423,6 +401,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   onClose,
   onServersChanged,
   onInsertAssetAsLayer,
+  onApplySnapshot,
   onOpenAssetAsDocument,
   onOpenLocalComfy,
 }) => {
@@ -438,7 +417,16 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   const [marketSearch, setMarketSearch] = useState("");
   const [sessionSpend, setSessionSpend] = useState(() => getSessionSpend());
   const [lastRunParamsByJob, setLastRunParamsByJob] = useState<
-    Record<string, { prompt?: string; seed?: number | null; params?: Record<string, unknown>; costLabel?: string }>
+    Record<
+      string,
+      {
+        prompt?: string;
+        seed?: number | null;
+        params?: Record<string, unknown>;
+        costLabel?: string;
+        sourceBinding?: AiLayerSourceBinding | null;
+      }
+    >
   >({});
   const [selectedServerId, setSelectedServerId] = useState<string>("");
   const [selectedToolName, setSelectedToolName] = useState<string>("");
@@ -616,11 +604,11 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             : "[]";
       } else if (prop.defaultValue !== undefined) {
         defaults[prop.key] = prop.defaultValue;
-      } else if (prop.enumValues && prop.enumValues.length > 0) {
+      } else if (prop.required && prop.enumValues && prop.enumValues.length > 0) {
         defaults[prop.key] = prop.enumValues[0];
-      } else if (prop.type === "boolean") {
+      } else if (prop.required && prop.type === "boolean") {
         defaults[prop.key] = false;
-      } else if (prop.type === "number" || prop.type === "integer") {
+      } else if (prop.required && (prop.type === "number" || prop.type === "integer")) {
         defaults[prop.key] = prop.minimum ?? 1;
       } else {
         defaults[prop.key] = "";
@@ -1301,6 +1289,18 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       const rawSeed = uMap.seedKey ? payloadArgs[uMap.seedKey] : null;
       const seedVal =
         typeof rawSeed === "number" && Number.isFinite(rawSeed) ? Math.floor(rawSeed) : null;
+      const boundEntries = Object.entries(bindings);
+      const imgBound = boundEntries.find(([k]) => !k.toLowerCase().includes("mask"));
+      const maskBound = boundEntries.find(([k]) => k.toLowerCase().includes("mask"));
+      const sourceBinding: AiLayerSourceBinding | null = imgBound
+        ? {
+            paramKey: imgBound[0],
+            source: imgBound[1].source,
+            format: imgBound[1].format,
+            maskParamKey: maskBound?.[0] ?? null,
+            maskFormat: maskBound?.[1]?.format,
+          }
+        : null;
       setLastRunParamsByJob((prev) => ({
         ...prev,
         [job.jobId]: {
@@ -1308,6 +1308,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           seed: seedVal,
           params: payloadArgs,
           costLabel: estCost.label,
+          sourceBinding,
         },
       }));
       setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
@@ -2520,6 +2521,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   onJobStarted={(job) =>
                     setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)])
                   }
+                  onSpendUpdated={() => setSessionSpend(getSessionSpend())}
                   onStatus={(tone, text) => setStatusMsg({ tone, text })}
                 />
                 {jobs.filter((j) => j.serverId === activeServer.id).slice(0, 2).length > 0 && (
@@ -3239,14 +3241,14 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         </div>
       )}
 
-      {/* TAB 3: MULTI-PROVIDER WORKFLOW CHAINING */}
-      {tab === "chains" && (
+      {/* TAB 3: MULTI-PROVIDER WORKFLOW CHAINING (kept mounted while dialog is open so tab switches never orphan paid runs) */}
+      <div style={{ display: tab === "chains" ? "contents" : "none" }}>
         <McpWorkflowChainsTab
           doc={doc}
           activeLayer={activeLayer}
           servers={servers}
-          onInsertAssetAsLayer={(job, asset, masked) => {
-            onInsertAssetAsLayer(job, asset, masked, {
+          onInsertAssetAsLayer={async (job, asset, masked, closeAfter = true) => {
+            const layerId = await onInsertAssetAsLayer(job, asset, masked, {
               prompt: `${job.serverName}: ${job.toolName}`,
               costLabel: estimateToolCost(
                 servers.find((s) => s.id === job.serverId),
@@ -3255,8 +3257,12 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   ?.cachedTools.find((t) => t.name === job.toolName)
               ).label,
             });
-            onClose();
+            if (closeAfter && layerId) {
+              onClose();
+            }
+            return layerId;
           }}
+          onApplySnapshot={onApplySnapshot}
           onOpenAssetAsDocument={(asset) => {
             onOpenAssetAsDocument(asset);
             onClose();
@@ -3264,7 +3270,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           onSpendUpdated={() => setSessionSpend(getSessionSpend())}
           onSwitchToConnect={() => setTab("connect")}
         />
-      )}
+      </div>
 
       {/* TAB 3: BACKGROUND JOBS & NON-DESTRUCTIVE CANDIDATE GALLERY */}
       {tab === "jobs" && (

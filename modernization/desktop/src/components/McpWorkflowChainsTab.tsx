@@ -17,6 +17,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import {
+  DirtyRect,
   DocumentSnapshot,
   LayerNode,
   McpCanvasBinding,
@@ -46,7 +47,13 @@ interface McpWorkflowChainsTabProps {
   doc: DocumentSnapshot | null;
   activeLayer: LayerNode | null;
   servers: McpServerConfig[];
-  onInsertAssetAsLayer: (job: McpRunJob, asset: McpOutputAsset, masked: boolean) => void;
+  onInsertAssetAsLayer: (
+    job: McpRunJob,
+    asset: McpOutputAsset,
+    masked: boolean,
+    closeAfter?: boolean
+  ) => Promise<string | null>;
+  onApplySnapshot?: (snapshot: DocumentSnapshot, dirtyRegions?: DirtyRect[]) => void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onSpendUpdated?: () => void;
   onSwitchToConnect: () => void;
@@ -161,6 +168,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
   activeLayer,
   servers,
   onInsertAssetAsLayer,
+  onApplySnapshot,
   onOpenAssetAsDocument,
   onSpendUpdated,
   onSwitchToConnect,
@@ -357,6 +365,16 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
     }
   };
 
+  // Prevent orphaned paid cloud steps if this tab unmounts mid-run
+  useEffect(() => {
+    return () => {
+      cancelRef.current = true;
+      if (activeJobIdRef.current) {
+        void cancelMcpJob(activeJobIdRef.current).catch(() => {});
+      }
+    };
+  }, []);
+
   const handleRunChain = async () => {
     if (!activeChain || running) return;
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -399,24 +417,39 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
         );
 
         if (step.kind === "local-vision") {
-          if (!doc || !activeLayer) {
-            throw new Error(`Step ${i + 1} (${step.label}) requires an active document layer.`);
+          if (!doc) {
+            throw new Error(`Step ${i + 1} (${step.label}) requires an active document.`);
           }
-          // If a previous MCP step generated an asset, insert it first so local vision operates on it!
+          let targetLayerId = activeLayer?.id ?? null;
+          // If a previous MCP step generated an asset, await its insertion and run local vision on that new layer!
           if (carryAsset && lastCompletedJob) {
-            onInsertAssetAsLayer(
+            const insertedId = await onInsertAssetAsLayer(
               lastCompletedJob,
               carryAsset,
-              activeChain.outputMode === "masked-layer" && Boolean(lastCompletedJob.capturedRegion?.maskPath)
+              activeChain.outputMode === "masked-layer" && Boolean(lastCompletedJob.capturedRegion?.maskPath),
+              false
             );
+            if (!insertedId) {
+              throw new Error(`Step ${i + 1} could not insert previous AI output layer before running local vision.`);
+            }
+            targetLayerId = insertedId;
           }
-          await localVisionAction({
+          if (!targetLayerId) {
+            throw new Error(`Step ${i + 1} (${step.label}) requires an active document layer.`);
+          }
+          const visRes = await localVisionAction({
             document: doc.document,
             incarnation: doc.incarnation,
-            layerId: activeLayer.id,
+            layerId: targetLayerId,
             action: step.localAction || "lift-subject",
             scale: step.localAction === "super-res" ? 2 : undefined,
           });
+          if (!visRes.envelope?.ok) {
+            throw new Error(visRes.envelope?.error?.message || `Local vision step "${step.label}" failed.`);
+          }
+          if (visRes.envelope.data?.snapshot) {
+            onApplySnapshot?.(visRes.envelope.data.snapshot, visRes.envelope.data.dirtyRegions);
+          }
           recordSessionSpend({ usd: 0, credits: 0, source: "free", label: "Free · Local", detail: "Local Vision" });
           onSpendUpdated?.();
           setStepProgress((prev) =>

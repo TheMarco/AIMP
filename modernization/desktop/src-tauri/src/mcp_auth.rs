@@ -1,7 +1,7 @@
 use crate::mcp::{
     connect_and_list_tools, detect_provider_hint, extract_header, http_get_raw, http_post_form_raw,
     http_post_raw, load_mcp_servers, now_ms, parse_mcp_servers_json, title_case, upsert_mcp_server,
-    url_origin, McpConnectResult, McpOAuthState, McpServerConfig,
+    url_origin, validate_http_url, McpConnectResult, McpOAuthState, McpServerConfig,
 };
 use crate::recovery::sha256_bytes;
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,8 @@ pub fn discover_oauth_metadata(
     www_authenticate: Option<&str>,
 ) -> Result<OAuthMetadata, String> {
     let url = server_url.trim();
+    // S4 fix: require strict https:// (or exact loopback http://) and zero control chars on MCP server URL
+    validate_http_url(url, false)?;
     let origin = url_origin(url)
         .ok_or_else(|| "Invalid MCP server URL for OAuth discovery".to_string())?;
     let empty_hdrs = HashMap::new();
@@ -209,7 +211,14 @@ pub fn discover_oauth_metadata(
     let mut prm_candidates: Vec<String> = Vec::new();
     if let Some(wa) = www_authenticate {
         if let Some(rm) = extract_www_auth_param(wa, "resource_metadata") {
-            prm_candidates.push(rm);
+            // S4 fix: only accept resource_metadata on HTTPS/loopback and matching server origin
+            if validate_http_url(&rm, false).is_ok()
+                && url_origin(&rm)
+                    .map(|o| o.eq_ignore_ascii_case(&origin))
+                    .unwrap_or(false)
+            {
+                prm_candidates.push(rm);
+            }
         }
     }
     let path_part = &url[origin.len()..];
@@ -228,6 +237,16 @@ pub fn discover_oauth_metadata(
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
                     if let Some(res) = val.get("resource").and_then(Value::as_str) {
+                        // S4 fix: advertised RFC 9728 `resource` MUST match configured server origin!
+                        if validate_http_url(res, false).is_err()
+                            || !url_origin(res)
+                                .map(|o| o.eq_ignore_ascii_case(&origin))
+                                .unwrap_or(false)
+                        {
+                            return Err(format!(
+                                "OAuth security error: server advertised mismatched resource '{res}' (expected origin '{origin}')"
+                            ));
+                        }
                         resource_uri = Some(res.to_string());
                     }
                     if let Some(arr) = val.get("scopes_supported").and_then(Value::as_array) {
@@ -239,7 +258,11 @@ pub fn discover_oauth_metadata(
                     if let Some(arr) = val.get("authorization_servers").and_then(Value::as_array) {
                         for item in arr {
                             if let Some(base) = item.as_str() {
-                                auth_server_bases.push(base.trim_end_matches('/').to_string());
+                                let clean_base = base.trim().trim_end_matches('/');
+                                // S1/S4 fix: strictly validate every authorization_server URL before querying
+                                if validate_http_url(clean_base, false).is_ok() {
+                                    auth_server_bases.push(clean_base.to_string());
+                                }
                             }
                         }
                     }
@@ -257,18 +280,19 @@ pub fn discover_oauth_metadata(
 
     // 2. Try RFC 8414 OAuth Authorization Server Metadata (+ OIDC fallback)
     for base in &auth_server_bases {
+        let Some(base_origin) = url_origin(base) else {
+            continue;
+        };
         let mut as_urls: Vec<String> = Vec::new();
-        if let Some(base_origin) = url_origin(base) {
-            let base_path = base[base_origin.len()..].trim_end_matches('/');
-            if !base_path.is_empty() && base_path != "/" {
-                as_urls.push(format!(
-                    "{base_origin}/.well-known/oauth-authorization-server{base_path}"
-                ));
-                as_urls.push(format!(
-                    "{base_origin}/.well-known/openid-configuration{base_path}"
-                ));
-                as_urls.push(format!("{base}/.well-known/openid-configuration"));
-            }
+        let base_path = base[base_origin.len()..].trim_end_matches('/');
+        if !base_path.is_empty() && base_path != "/" {
+            as_urls.push(format!(
+                "{base_origin}/.well-known/oauth-authorization-server{base_path}"
+            ));
+            as_urls.push(format!(
+                "{base_origin}/.well-known/openid-configuration{base_path}"
+            ));
+            as_urls.push(format!("{base}/.well-known/openid-configuration"));
         }
         as_urls.push(format!("{base}/.well-known/oauth-authorization-server"));
         as_urls.push(format!("{base}/.well-known/openid-configuration"));
@@ -277,21 +301,35 @@ pub fn discover_oauth_metadata(
             if let Ok((status, _, body)) = http_get_raw(&as_url, &empty_hdrs, 10) {
                 if (200..300).contains(&status) {
                     if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        // S4 fix: validate RFC 8414 `issuer` matches the queried authorization server!
+                        if let Some(issuer) = val.get("issuer").and_then(Value::as_str) {
+                            let clean_iss = issuer.trim().trim_end_matches('/');
+                            if !clean_iss.eq_ignore_ascii_case(base)
+                                && !url_origin(clean_iss)
+                                    .map(|o| o.eq_ignore_ascii_case(&base_origin))
+                                    .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                        }
                         let auth_ep = val
                             .get("authorization_endpoint")
                             .and_then(Value::as_str)
-                            .map(|s| s.to_string());
+                            .map(|s| s.trim().to_string())
+                            .filter(|u| validate_http_url(u, false).is_ok());
                         let tok_ep = val
                             .get("token_endpoint")
                             .and_then(Value::as_str)
-                            .map(|s| s.to_string());
+                            .map(|s| s.trim().to_string())
+                            .filter(|u| validate_http_url(u, false).is_ok());
                         if let (Some(authorization_endpoint), Some(token_endpoint)) =
                             (auth_ep, tok_ep)
                         {
                             let registration_endpoint = val
                                 .get("registration_endpoint")
                                 .and_then(Value::as_str)
-                                .map(|s| s.to_string());
+                                .map(|s| s.trim().to_string())
+                                .filter(|u| validate_http_url(u, false).is_ok());
                             let as_scopes = val
                                 .get("scopes_supported")
                                 .and_then(Value::as_array)
@@ -307,7 +345,7 @@ pub fn discover_oauth_metadata(
                                 token_endpoint,
                                 registration_endpoint,
                                 scopes: prm_scopes.or(as_scopes),
-                                resource: resource_uri,
+                                resource: resource_uri.or_else(|| Some(url.to_string())),
                             });
                         }
                     }
@@ -893,22 +931,27 @@ pub fn parse_quick_connect_input(raw: &str) -> Result<Vec<McpServerConfig>, Stri
 }
 
 fn build_url_server(url: &str, explicit_name: Option<&str>) -> McpServerConfig {
-    let host = url
+    let authority = url
         .split("://")
         .nth(1)
         .unwrap_or(url)
         .split('/')
         .next()
-        .unwrap_or("custom")
-        .split(':')
-        .next()
         .unwrap_or("custom");
+    let host = authority.split(':').next().unwrap_or("custom");
     let clean_host = host
         .trim_start_matches("mcp.")
         .trim_start_matches("api.")
         .trim_start_matches("www.");
     let base_slug = clean_host.split('.').next().unwrap_or("custom");
-    let id = explicit_name.unwrap_or(base_slug).to_string();
+    // S3 fix: prevent cross-host ID collisions (e.g. mcp.foo.com vs api.foo.evil.net) by hashing full origin
+    let id = if let Some(name) = explicit_name {
+        name.to_string()
+    } else {
+        let origin_str = url_origin(url).unwrap_or_else(|| url.to_string());
+        let h = sha256_bytes(origin_str.to_ascii_lowercase().as_bytes());
+        format!("{base_slug}-{:02x}{:02x}{:02x}", h[0], h[1], h[2])
+    };
     let display = explicit_name
         .map(title_case)
         .unwrap_or_else(|| title_case(base_slug));
@@ -938,12 +981,7 @@ fn build_url_server(url: &str, explicit_name: Option<&str>) -> McpServerConfig {
 /// Safely opens an http/https URL in the user's default browser without shell execution.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs can be opened in the browser.".to_string());
-    }
-    if trimmed.contains(['\r', '\n', '\0']) {
-        return Err("Invalid URL characters.".to_string());
-    }
+    validate_http_url(trimmed, true)?;
     #[cfg(target_os = "macos")]
     {
         Command::new("/usr/bin/open")
@@ -952,7 +990,16 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map_err(|e| format!("Failed to open browser: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // S8 fix: rundll32 passes URL directly without cmd.exe shell parsing (&, |, ^ safe)
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         Command::new("xdg-open")
             .arg(trimmed)
@@ -1041,12 +1088,15 @@ fn extract_www_auth_param(header: &str, key: &str) -> Option<String> {
 
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
+    // S8 fix: cross-platform OS CSPRNG (macOS SecRandomCopyBytes, Windows BCryptGenRandom, Linux getrandom)
+    if getrandom::getrandom(&mut buf).is_ok() {
+        return buf;
+    }
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         if f.read_exact(&mut buf).is_ok() {
             return buf;
         }
     }
-    // Fallback deterministic-free mix if /dev/urandom unavailable
     let mut seed = now_ms() ^ ((std::process::id() as u64) << 32);
     for b in &mut buf {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1371,9 +1421,39 @@ mod tests {
                 let Ok((mut post_stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut pbuf = vec![0u8; 8192];
-                let n = post_stream.read(&mut pbuf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&pbuf[..n]);
+                let _ = post_stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw_post = Vec::new();
+                let mut pbuf = [0u8; 4096];
+                let mut hdr_end: Option<usize> = None;
+                let mut clen: usize = 0;
+                loop {
+                    match post_stream.read(&mut pbuf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw_post.extend_from_slice(&pbuf[..n]);
+                            if hdr_end.is_none() {
+                                if let Some(pos) = raw_post.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hdr_end = Some(pos + 4);
+                                    let hdr = String::from_utf8_lossy(&raw_post[..pos]);
+                                    for l in hdr.lines() {
+                                        if let Some((k, v)) = l.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                clen = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = hdr_end {
+                                if raw_post.len() >= end + clen {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw_post);
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");

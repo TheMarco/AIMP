@@ -346,10 +346,26 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             if (srcId === node.id || isDescendant(srcId, node.id)) return;
             if (pos === "inside" && isGroup) {
               onMoveLayerTo(srcId, node.id, 0);
-            } else if (pos === "after") {
-              onMoveLayerTo(srcId, parentId, siblingIndex + 1);
             } else {
-              onMoveLayerTo(srcId, parentId, siblingIndex);
+              const findLoc = (
+                nodes: LayerNode[],
+                curParent: string | null
+              ): { parentId: string | null; index: number } | null => {
+                for (let i = 0; i < nodes.length; i++) {
+                  if (nodes[i].id === srcId) return { parentId: curParent, index: i };
+                  if (nodes[i].children.length > 0) {
+                    const found = findLoc(nodes[i].children, nodes[i].id);
+                    if (found) return found;
+                  }
+                }
+                return null;
+              };
+              let targetIndex = pos === "after" ? siblingIndex + 1 : siblingIndex;
+              const srcLoc = findLoc(layers, null);
+              if (srcLoc && srcLoc.parentId === parentId && srcLoc.index < targetIndex) {
+                targetIndex = Math.max(0, targetIndex - 1);
+              }
+              onMoveLayerTo(srcId, parentId, targetIndex);
             }
           }}
           onDragEnd={() => {

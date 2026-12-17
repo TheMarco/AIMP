@@ -328,16 +328,18 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
       .then(async (res) => {
         const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
         const bmp = await createImageBitmap(blob);
+        const fullW = bmp.width;
+        const fullH = bmp.height;
         const fc = document.createElement("canvas");
-        fc.width = bmp.width;
-        fc.height = bmp.height;
+        fc.width = fullW;
+        fc.height = fullH;
         const fctx = fc.getContext("2d")!;
         fctx.drawImage(bmp, 0, 0);
-        const full = fctx.getImageData(0, 0, bmp.width, bmp.height).data;
+        const full = fctx.getImageData(0, 0, fullW, fullH).data;
 
-        const sc = Math.min(1, 520 / Math.max(bmp.width, bmp.height, 1));
-        const pw = Math.max(64, Math.round(bmp.width * sc));
-        const ph = Math.max(64, Math.round(bmp.height * sc));
+        const sc = Math.min(1, 520 / Math.max(fullW, fullH, 1));
+        const pw = Math.max(64, Math.round(fullW * sc));
+        const ph = Math.max(64, Math.round(fullH * sc));
         const pc = document.createElement("canvas");
         pc.width = pw;
         pc.height = ph;
@@ -345,7 +347,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
         pctx.drawImage(bmp, 0, 0, pw, ph);
         const prev = pctx.getImageData(0, 0, pw, ph).data;
         bmp.close();
-        srcRef.current = { w: bmp.width, h: bmp.height, rgba: full, pw, ph, prgba: prev };
+        srcRef.current = { w: fullW, h: fullH, rgba: full, pw, ph, prgba: prev };
         setPreviewSize({ w: pw, h: ph });
       })
       .catch(() => {

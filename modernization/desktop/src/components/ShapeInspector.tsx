@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   ArrowUpRight,
   Circle,
@@ -26,6 +26,13 @@ export const ShapeInspector: React.FC<ShapeInspectorProps> = ({
   onAddDropShadow,
 }) => {
   const isOpen = shape.kind === "line" || shape.kind === "arrow";
+  const [strokeDraft, setStrokeDraft] = useState<number | null>(null);
+  const [radiusDraft, setRadiusDraft] = useState<number | null>(null);
+
+  useEffect(() => {
+    setStrokeDraft(null);
+    setRadiusDraft(null);
+  }, [shape.strokeWidth, shape.cornerRadius]);
 
   return (
     <section className="inspector-section shape-inspector" aria-label="Editable Shape Inspector">
@@ -126,10 +133,14 @@ export const ShapeInspector: React.FC<ShapeInspectorProps> = ({
             defaultValue={4}
             unit=" px"
             compact
-            value={shape.strokeWidth}
+            value={strokeDraft ?? shape.strokeWidth}
             disabled={busy}
-            onChange={() => {}}
-            onEnd={(v) => onUpdateShape({ strokeWidth: v })}
+            onChange={(v) => setStrokeDraft(v)}
+            onEnd={(v) => {
+              setStrokeDraft(null);
+              onUpdateShape({ strokeWidth: v });
+            }}
+            onCancel={() => setStrokeDraft(null)}
           />
         )}
         {shape.kind === "rounded-rect" && (
@@ -142,10 +153,14 @@ export const ShapeInspector: React.FC<ShapeInspectorProps> = ({
             defaultValue={18}
             unit=" px"
             compact
-            value={shape.cornerRadius}
+            value={radiusDraft ?? shape.cornerRadius}
             disabled={busy}
-            onChange={() => {}}
-            onEnd={(v) => onUpdateShape({ cornerRadius: v })}
+            onChange={(v) => setRadiusDraft(v)}
+            onEnd={(v) => {
+              setRadiusDraft(null);
+              onUpdateShape({ cornerRadius: v });
+            }}
+            onCancel={() => setRadiusDraft(null)}
           />
         )}
       </div>

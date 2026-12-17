@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -104,6 +105,34 @@ fn default_transport() -> String {
 }
 
 impl McpServerConfig {
+    /// Returns a copy with all sensitive secrets replaced by the Keychain sentinel so raw tokens
+    /// never leak across Tauri IPC into the Webview or DOM state.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut out = self.clone();
+        for (k, v) in out.headers.iter_mut() {
+            if is_sensitive_header_key(k) && !v.trim().is_empty() {
+                *v = KEYCHAIN_SENTINEL.to_string();
+            }
+        }
+        for (k, v) in out.env.iter_mut() {
+            if is_sensitive_env_key(k) && !v.trim().is_empty() {
+                *v = KEYCHAIN_SENTINEL.to_string();
+            }
+        }
+        if let Some(ref mut oa) = out.oauth {
+            if oa.access_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+                oa.access_token = Some(KEYCHAIN_SENTINEL.to_string());
+            }
+            if oa.refresh_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+                oa.refresh_token = Some(KEYCHAIN_SENTINEL.to_string());
+            }
+            if oa.client_secret.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+                oa.client_secret = Some(KEYCHAIN_SENTINEL.to_string());
+            }
+        }
+        out
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.id = self
             .id
@@ -218,12 +247,14 @@ pub struct McpDeferredUpload {
 
 pub struct McpManager {
     jobs: Arc<Mutex<Vec<McpRunJob>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl McpManager {
     pub fn new() -> Self {
         Self {
             jobs: Arc::new(Mutex::new(Vec::new())),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -239,6 +270,11 @@ impl McpManager {
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<Option<McpRunJob>, String> {
+        if let Ok(cmap) = self.cancels.lock() {
+            if let Some(flag) = cmap.get(job_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut guard) = self.jobs.lock() {
             if let Some(job) = guard.iter_mut().find(|j| j.job_id == job_id) {
                 if job.state == "running" {
@@ -253,6 +289,12 @@ impl McpManager {
     }
 
     pub fn discard_job(&self, config_dir: &Path, job_id: &str) -> Result<(), String> {
+        // Cancel first so any in-flight upload or generation stops immediately instead of continuing!
+        if let Ok(cmap) = self.cancels.lock() {
+            if let Some(flag) = cmap.get(job_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut guard) = self.jobs.lock() {
             guard.retain(|j| j.job_id != job_id);
         }
@@ -260,10 +302,15 @@ impl McpManager {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        if !clean.is_empty() {
-            let dir = Self::jobs_root(config_dir).join(&clean);
+        if !clean.is_empty() && clean == job_id {
+            let root = Self::jobs_root(config_dir);
+            let dir = root.join(&clean);
             if dir.exists() {
-                let _ = fs::remove_dir_all(dir);
+                if let (Ok(cr), Ok(cd)) = (fs::canonicalize(&root), fs::canonicalize(&dir)) {
+                    if cd.starts_with(&cr) && cd != cr {
+                        let _ = fs::remove_dir_all(cd);
+                    }
+                }
             }
         }
         Ok(())
@@ -322,7 +369,13 @@ impl McpManager {
             }
         }
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut cmap) = self.cancels.lock() {
+            cmap.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        }
+
         let jobs_arc = Arc::clone(&self.jobs);
+        let cancels_arc = Arc::clone(&self.cancels);
         let jid = job_id.clone();
         let cfg_dir_owned = config_dir.to_path_buf();
         thread::spawn(move || {
@@ -338,11 +391,14 @@ impl McpManager {
                 }
             };
             let is_canceled = || -> bool {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return true;
+                }
                 jobs_arc
                     .lock()
                     .ok()
                     .and_then(|g| g.iter().find(|j| j.job_id == jid).map(|j| j.state == "canceled"))
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             };
 
             let mut active_server = server;
@@ -367,6 +423,7 @@ impl McpManager {
 
                 for (idx, up) in deferred_uploads.iter().enumerate() {
                     if is_canceled() {
+                        let _ = cancels_arc.lock().map(|mut m| m.remove(&jid));
                         return;
                     }
                     let label = if up.format == "scenario-alpha-mask" {
@@ -393,6 +450,7 @@ impl McpManager {
                         &src_path,
                         team_id.as_deref(),
                         project_id.as_deref(),
+                        &cancel_flag,
                     ) {
                         Ok(asset_id) => {
                             let val = if up.format == "scenario-asset-array" {
@@ -422,6 +480,7 @@ impl McpManager {
             }
 
             if is_canceled() {
+                let _ = cancels_arc.lock().map(|mut m| m.remove(&jid));
                 return;
             }
 
@@ -436,10 +495,12 @@ impl McpManager {
                     &tool_name,
                     final_args,
                     &job_dir,
+                    &cancel_flag,
                     |msg| set_stage(dl_step, msg),
                 )
             };
 
+            let _ = cancels_arc.lock().map(|mut m| m.remove(&jid));
             if is_canceled() {
                 return;
             }
@@ -485,14 +546,18 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 #[allow(dead_code)]
-const KEYCHAIN_SERVICE: &str = "org.neuralchroma.mcp";
-const KEYCHAIN_SENTINEL: &str = "__KEYCHAIN__";
+pub(crate) const KEYCHAIN_SERVICE: &str = "org.neuralchroma.mcp";
+pub(crate) const KEYCHAIN_SENTINEL: &str = "__KEYCHAIN__";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct McpSecretBundle {
     #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
     #[serde(default)]
     access_token: Option<String>,
     #[serde(default)]
@@ -501,7 +566,14 @@ struct McpSecretBundle {
     client_secret: Option<String>,
 }
 
-fn is_sensitive_header_key(key: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeychainRead {
+    Found(String),
+    NotFound,
+    Unavailable(String),
+}
+
+pub(crate) fn is_sensitive_header_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.contains("auth")
         || k.contains("key")
@@ -511,14 +583,30 @@ fn is_sensitive_header_key(key: &str) -> bool {
         || k.contains("cookie")
 }
 
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("key")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("pass")
+        || k.contains("auth")
+        || k.contains("cred")
+}
+
 #[cfg(test)]
 fn test_keychain_store() -> &'static Mutex<HashMap<String, String>> {
     static STORE: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+fn test_keychain_fail_accounts() -> &'static Mutex<std::collections::HashSet<String>> {
+    static FAIL: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    FAIL.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
 fn keychain_account_name(config_dir: &Path, server_id: &str) -> String {
-    // Scope account key cleanly to server_id (and dir hash in tests so parallel tests never collide)
     #[cfg(test)]
     {
         return format!("nc-mcp:{}:{}", config_dir.display(), server_id);
@@ -530,12 +618,11 @@ fn keychain_account_name(config_dir: &Path, server_id: &str) -> String {
     }
 }
 
-fn keychain_write_secret(config_dir: &Path, server_id: &str, secret_json: &str) -> bool {
-    let account = keychain_account_name(config_dir, server_id);
+pub(crate) fn os_keychain_write(account: &str, secret: &str) -> bool {
     #[cfg(test)]
     {
         if let Ok(mut g) = test_keychain_store().lock() {
-            g.insert(account, secret_json.to_string());
+            g.insert(account.to_string(), secret.to_string());
             return true;
         }
         return false;
@@ -545,238 +632,147 @@ fn keychain_write_secret(config_dir: &Path, server_id: &str, secret_json: &str) 
         if std::env::var("NEURALCHROMA_NO_KEYCHAIN").ok().as_deref() == Some("1") {
             return false;
         }
-        #[cfg(target_os = "macos")]
-        {
-            let status = Command::new("/usr/bin/security")
-                .args([
-                    "add-generic-password",
-                    "-U",
-                    "-a",
-                    &account,
-                    "-s",
-                    KEYCHAIN_SERVICE,
-                    "-w",
-                    secret_json,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            return status.map(|s| s.success()).unwrap_or(false);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(mut child) = Command::new("secret-tool")
-                .args([
-                    "store",
-                    "--label=NeuralChroma MCP Credential",
-                    "service",
-                    KEYCHAIN_SERVICE,
-                    "account",
-                    &account,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(secret_json.as_bytes());
-                }
-                if let Ok(st) = child.wait() {
-                    return st.success();
-                }
-            }
-            return false;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let safe_id: String = server_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let dir = config_dir.join("keychain");
-            let _ = fs::create_dir_all(&dir);
-            let blob_path = dir.join(format!("{safe_id}.dpapi"));
-            let b64 = base64_encode(secret_json.as_bytes());
-            let script = format!(
-                "Add-Type -AssemblyName System.Security; \
-                 $raw=[Convert]::FromBase64String('{b64}'); \
-                 $enc=[System.Security.Cryptography.ProtectedData]::Protect($raw,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
-                 [IO.File]::WriteAllBytes('{}',$enc)",
-                blob_path.display().to_string().replace('\'', "''")
-            );
-            return Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = (account, secret_json);
-            false
+        match keyring::Entry::new(KEYCHAIN_SERVICE, account) {
+            Ok(entry) => entry.set_password(secret).is_ok(),
+            Err(_) => false,
         }
     }
 }
 
-fn keychain_read_secret(config_dir: &Path, server_id: &str) -> Option<String> {
-    let account = keychain_account_name(config_dir, server_id);
+pub(crate) fn os_keychain_read(account: &str) -> KeychainRead {
     #[cfg(test)]
     {
-        return test_keychain_store().lock().ok()?.get(&account).cloned();
+        if test_keychain_fail_accounts()
+            .lock()
+            .map(|g| g.contains(account))
+            .unwrap_or(false)
+        {
+            return KeychainRead::Unavailable("simulated keychain locked".to_string());
+        }
+        return match test_keychain_store().lock().ok().and_then(|g| g.get(account).cloned()) {
+            Some(v) => KeychainRead::Found(v),
+            None => KeychainRead::NotFound,
+        };
     }
     #[cfg(not(test))]
     {
         if std::env::var("NEURALCHROMA_NO_KEYCHAIN").ok().as_deref() == Some("1") {
-            return None;
+            return KeychainRead::Unavailable("keychain disabled".to_string());
         }
-        #[cfg(target_os = "macos")]
-        {
-            let out = Command::new("/usr/bin/security")
-                .args([
-                    "find-generic-password",
-                    "-a",
-                    &account,
-                    "-s",
-                    KEYCHAIN_SERVICE,
-                    "-w",
-                ])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-            return (!s.is_empty()).then_some(s);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let out = Command::new("secret-tool")
-                .args(["lookup", "service", KEYCHAIN_SERVICE, "account", &account])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-            return (!s.is_empty()).then_some(s);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let safe_id: String = server_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let blob_path = config_dir.join("keychain").join(format!("{safe_id}.dpapi"));
-            if !blob_path.is_file() {
-                return None;
-            }
-            let script = format!(
-                "Add-Type -AssemblyName System.Security; \
-                 $enc=[IO.File]::ReadAllBytes('{}'); \
-                 $raw=[System.Security.Cryptography.ProtectedData]::Unprotect($enc,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
-                 [Text.Encoding]::UTF8.GetString($raw)",
-                blob_path.display().to_string().replace('\'', "''")
-            );
-            let out = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-            return (!s.is_empty()).then_some(s);
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = account;
-            None
+        match keyring::Entry::new(KEYCHAIN_SERVICE, account) {
+            Ok(entry) => match entry.get_password() {
+                Ok(pw) if !pw.is_empty() => KeychainRead::Found(pw),
+                Ok(_) => KeychainRead::NotFound,
+                Err(keyring::Error::NoEntry) => KeychainRead::NotFound,
+                Err(e) => KeychainRead::Unavailable(e.to_string()),
+            },
+            Err(e) => KeychainRead::Unavailable(e.to_string()),
         }
     }
 }
 
-fn keychain_delete_secret(config_dir: &Path, server_id: &str) {
-    let account = keychain_account_name(config_dir, server_id);
+pub(crate) fn os_keychain_delete(account: &str) {
     #[cfg(test)]
     {
         if let Ok(mut g) = test_keychain_store().lock() {
-            g.remove(&account);
+            g.remove(account);
         }
     }
     #[cfg(not(test))]
     {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("/usr/bin/security")
-                .args([
-                    "delete-generic-password",
-                    "-a",
-                    &account,
-                    "-s",
-                    KEYCHAIN_SERVICE,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("secret-tool")
-                .args(["clear", "service", KEYCHAIN_SERVICE, "account", &account])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let safe_id: String = server_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let _ = fs::remove_file(config_dir.join("keychain").join(format!("{safe_id}.dpapi")));
+        if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, account) {
+            let _ = entry.delete_credential();
         }
     }
 }
 
+fn keychain_write_secret(config_dir: &Path, server_id: &str, secret_json: &str) -> bool {
+    let account = keychain_account_name(config_dir, server_id);
+    os_keychain_write(&account, secret_json)
+}
+
+fn keychain_read_secret(config_dir: &Path, server_id: &str) -> KeychainRead {
+    let account = keychain_account_name(config_dir, server_id);
+    os_keychain_read(&account)
+}
+
+pub(crate) fn keychain_delete_secret(config_dir: &Path, server_id: &str) {
+    let account = keychain_account_name(config_dir, server_id);
+    os_keychain_delete(&account);
+}
+
 fn strip_secrets_into_keychain(config_dir: &Path, srv: &McpServerConfig) -> McpServerConfig {
     let mut redacted = srv.clone();
-    let mut bundle = McpSecretBundle::default();
+    let mut bundle = McpSecretBundle {
+        origin: if srv.transport == "http" {
+            url_origin(&srv.url)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
     let mut has_any = false;
+    let mut has_preserved_sentinels = false;
 
     for (k, v) in &srv.headers {
-        if is_sensitive_header_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
-            bundle.headers.insert(k.clone(), v.clone());
-            has_any = true;
+        if is_sensitive_header_key(k) && !v.trim().is_empty() {
+            if v == KEYCHAIN_SENTINEL {
+                has_preserved_sentinels = true;
+            } else {
+                bundle.headers.insert(k.clone(), v.clone());
+                has_any = true;
+            }
+        }
+    }
+    for (k, v) in &srv.env {
+        if is_sensitive_env_key(k) && !v.trim().is_empty() {
+            if v == KEYCHAIN_SENTINEL {
+                has_preserved_sentinels = true;
+            } else {
+                bundle.env.insert(k.clone(), v.clone());
+                has_any = true;
+            }
         }
     }
     if let Some(ref oa) = srv.oauth {
         if let Some(ref t) = oa.access_token {
-            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
-                bundle.access_token = Some(t.clone());
-                has_any = true;
+            if !t.is_empty() {
+                if t == KEYCHAIN_SENTINEL {
+                    has_preserved_sentinels = true;
+                } else {
+                    bundle.access_token = Some(t.clone());
+                    has_any = true;
+                }
             }
         }
         if let Some(ref t) = oa.refresh_token {
-            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
-                bundle.refresh_token = Some(t.clone());
-                has_any = true;
+            if !t.is_empty() {
+                if t == KEYCHAIN_SENTINEL {
+                    has_preserved_sentinels = true;
+                } else {
+                    bundle.refresh_token = Some(t.clone());
+                    has_any = true;
+                }
             }
         }
         if let Some(ref t) = oa.client_secret {
-            if !t.is_empty() && t != KEYCHAIN_SENTINEL {
-                bundle.client_secret = Some(t.clone());
-                has_any = true;
+            if !t.is_empty() {
+                if t == KEYCHAIN_SENTINEL {
+                    has_preserved_sentinels = true;
+                } else {
+                    bundle.client_secret = Some(t.clone());
+                    has_any = true;
+                }
             }
         }
     }
 
+    // S3 fix: if user removed ALL secrets (and none are intentionally preserved sentinels from a locked keychain),
+    // delete the keychain entry so deleted keys/OAuth tokens can NEVER resurrect on next load!
     if !has_any {
+        if !has_preserved_sentinels {
+            keychain_delete_secret(config_dir, &srv.id);
+        }
         return redacted;
     }
 
@@ -784,6 +780,9 @@ fn strip_secrets_into_keychain(config_dir: &Path, srv: &McpServerConfig) -> McpS
         if keychain_write_secret(config_dir, &srv.id, &json_str) {
             for k in bundle.headers.keys() {
                 redacted.headers.insert(k.clone(), KEYCHAIN_SENTINEL.to_string());
+            }
+            for k in bundle.env.keys() {
+                redacted.env.insert(k.clone(), KEYCHAIN_SENTINEL.to_string());
             }
             if let Some(ref mut oa) = redacted.oauth {
                 if bundle.access_token.is_some() {
@@ -808,6 +807,11 @@ fn hydrate_secrets_from_keychain(config_dir: &Path, mut srv: McpServerConfig) ->
             had_plaintext = true;
         }
     }
+    for (k, v) in &srv.env {
+        if is_sensitive_env_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
+            had_plaintext = true;
+        }
+    }
     if let Some(ref oa) = srv.oauth {
         for field in [&oa.access_token, &oa.refresh_token, &oa.client_secret] {
             if let Some(v) = field {
@@ -818,39 +822,77 @@ fn hydrate_secrets_from_keychain(config_dir: &Path, mut srv: McpServerConfig) ->
         }
     }
 
-    if let Some(raw) = keychain_read_secret(config_dir, &srv.id) {
-        if let Ok(bundle) = serde_json::from_str::<McpSecretBundle>(&raw) {
-            for (k, v) in bundle.headers {
-                if srv.headers.get(&k).map(String::as_str) == Some(KEYCHAIN_SENTINEL)
-                    || !srv.headers.contains_key(&k)
-                {
-                    srv.headers.insert(k, v);
+    match keychain_read_secret(config_dir, &srv.id) {
+        KeychainRead::Found(raw) => {
+            if let Ok(bundle) = serde_json::from_str::<McpSecretBundle>(&raw) {
+                // S3 fix: verify origin matches when HTTP so a colliding ID can never receive another host's key!
+                let origin_ok = if srv.transport == "http" {
+                    match (&bundle.origin, url_origin(&srv.url)) {
+                        (Some(bo), Some(so)) => bo.eq_ignore_ascii_case(&so),
+                        (None, _) => true, // legacy bundle before origin binding
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                if origin_ok {
+                    // S3 fix: ONLY hydrate fields that explicitly hold KEYCHAIN_SENTINEL (never resurrect deleted headers!)
+                    for (k, v) in bundle.headers {
+                        if srv.headers.get(&k).map(String::as_str) == Some(KEYCHAIN_SENTINEL) {
+                            srv.headers.insert(k, v);
+                        }
+                    }
+                    for (k, v) in bundle.env {
+                        if srv.env.get(&k).map(String::as_str) == Some(KEYCHAIN_SENTINEL) {
+                            srv.env.insert(k, v);
+                        }
+                    }
+                    if let Some(ref mut oa) = srv.oauth {
+                        if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                            oa.access_token = bundle.access_token;
+                        }
+                        if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                            oa.refresh_token = bundle.refresh_token;
+                        }
+                        if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                            oa.client_secret = bundle.client_secret;
+                        }
+                    }
                 }
             }
+            // Any sentinel that wasn't in the bundle is stale — clear it.
+            srv.headers.retain(|_, v| v != KEYCHAIN_SENTINEL);
+            srv.env.retain(|_, v| v != KEYCHAIN_SENTINEL);
             if let Some(ref mut oa) = srv.oauth {
                 if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
-                    oa.access_token = bundle.access_token;
+                    oa.access_token = None;
                 }
                 if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
-                    oa.refresh_token = bundle.refresh_token;
+                    oa.refresh_token = None;
                 }
                 if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
-                    oa.client_secret = bundle.client_secret;
+                    oa.client_secret = None;
                 }
             }
         }
-    }
-    // Never leave raw sentinel strings active if keychain entry was manually deleted by user
-    srv.headers.retain(|_, v| v != KEYCHAIN_SENTINEL);
-    if let Some(ref mut oa) = srv.oauth {
-        if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
-            oa.access_token = None;
+        KeychainRead::NotFound => {
+            // Entry genuinely absent — drop orphaned sentinels
+            srv.headers.retain(|_, v| v != KEYCHAIN_SENTINEL);
+            srv.env.retain(|_, v| v != KEYCHAIN_SENTINEL);
+            if let Some(ref mut oa) = srv.oauth {
+                if oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.access_token = None;
+                }
+                if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.refresh_token = None;
+                }
+                if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    oa.client_secret = None;
+                }
+            }
         }
-        if oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
-            oa.refresh_token = None;
-        }
-        if oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
-            oa.client_secret = None;
+        KeychainRead::Unavailable(_) => {
+            // S6 fix: temporary keychain outage/lock — PRESERVE sentinels so the next save NEVER wipes user logins!
         }
     }
     (srv, had_plaintext)
@@ -860,14 +902,18 @@ fn store_path(config_dir: &Path) -> PathBuf {
     config_dir.join("mcp_servers.json")
 }
 
-pub fn load_mcp_servers(config_dir: &Path) -> Vec<McpServerConfig> {
+pub fn load_mcp_servers_checked(config_dir: &Path) -> Result<Vec<McpServerConfig>, String> {
     let path = store_path(config_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(file) = serde_json::from_str::<McpStoreFile>(&text) else {
-        return Vec::new();
-    };
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read mcp_servers.json: {e}"))?;
+    let file = serde_json::from_str::<McpStoreFile>(&text).map_err(|e| {
+        // S6 fix: never silently replace a corrupted config file with an empty list!
+        let backup = config_dir.join(format!("mcp_servers.corrupt.{}.json", now_ms()));
+        let _ = fs::copy(&path, &backup);
+        format!("Corrupted mcp_servers.json (backed up to {}): {e}", backup.display())
+    })?;
     let mut needs_migration = false;
     let servers: Vec<McpServerConfig> = file
         .servers
@@ -881,10 +927,13 @@ pub fn load_mcp_servers(config_dir: &Path) -> Vec<McpServerConfig> {
         })
         .collect();
     if needs_migration {
-        // Automatically migrate legacy plaintext secrets into OS Keychain & scrub mcp_servers.json
         let _ = save_mcp_servers(config_dir, &servers);
     }
-    servers
+    Ok(servers)
+}
+
+pub fn load_mcp_servers(config_dir: &Path) -> Vec<McpServerConfig> {
+    load_mcp_servers_checked(config_dir).unwrap_or_default()
 }
 
 pub fn save_mcp_servers(
@@ -919,8 +968,45 @@ pub fn upsert_mcp_server(
     config_dir: &Path,
     server: McpServerConfig,
 ) -> Result<Vec<McpServerConfig>, String> {
-    let incoming = server.sanitized();
-    let mut list = load_mcp_servers(config_dir);
+    let mut incoming = server.sanitized();
+    let mut list = load_mcp_servers_checked(config_dir)?;
+    if let Some(existing) = list.iter().find(|s| s.id == incoming.id).cloned() {
+        // S5: when UI sends back redacted KEYCHAIN_SENTINEL values on edit, preserve real stored secrets
+        // ONLY if the origin didn't change (prevents cross-host secret leakage!)
+        let same_origin = existing.transport == incoming.transport
+            && (incoming.transport != "http"
+                || url_origin(&existing.url)
+                    .zip(url_origin(&incoming.url))
+                    .map(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    .unwrap_or(false));
+        if same_origin {
+            for (k, v) in incoming.headers.iter_mut() {
+                if v == KEYCHAIN_SENTINEL {
+                    if let Some(real) = existing.headers.get(k) {
+                        *v = real.clone();
+                    }
+                }
+            }
+            for (k, v) in incoming.env.iter_mut() {
+                if v == KEYCHAIN_SENTINEL {
+                    if let Some(real) = existing.env.get(k) {
+                        *v = real.clone();
+                    }
+                }
+            }
+            if let (Some(ref mut in_oa), Some(ref ex_oa)) = (&mut incoming.oauth, &existing.oauth) {
+                if in_oa.access_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    in_oa.access_token = ex_oa.access_token.clone();
+                }
+                if in_oa.refresh_token.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    in_oa.refresh_token = ex_oa.refresh_token.clone();
+                }
+                if in_oa.client_secret.as_deref() == Some(KEYCHAIN_SENTINEL) {
+                    in_oa.client_secret = ex_oa.client_secret.clone();
+                }
+            }
+        }
+    }
     if let Some(slot) = list.iter_mut().find(|s| s.id == incoming.id) {
         *slot = incoming;
     } else {
@@ -931,7 +1017,7 @@ pub fn upsert_mcp_server(
 
 pub fn delete_mcp_server(config_dir: &Path, server_id: &str) -> Result<Vec<McpServerConfig>, String> {
     keychain_delete_secret(config_dir, server_id);
-    let mut list = load_mcp_servers(config_dir);
+    let mut list = load_mcp_servers_checked(config_dir)?;
     list.retain(|s| s.id != server_id);
     save_mcp_servers(config_dir, &list)
 }
@@ -1361,7 +1447,11 @@ pub fn upload_scenario_asset(
     file_path: &Path,
     team_id: Option<&str>,
     project_id: Option<&str>,
+    cancel_flag: &AtomicBool,
 ) -> Result<String, String> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("Upload canceled by user".to_string());
+    }
     let bytes = fs::read(file_path).map_err(|e| format!("Cannot read image to upload: {e}"))?;
     let file_name = file_path
         .file_name()
@@ -1454,39 +1544,43 @@ pub fn upload_scenario_asset(
             .and_then(Value::as_u64)
             .unwrap_or((idx + 1) as u64);
 
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("Upload canceled by user".to_string());
+        }
+        // S1 fix: strictly require https:// (or loopback http://) and zero control chars — never allow file://!
+        validate_http_url(put_url, false)?;
+
         let start = idx * part_size;
         let end = ((idx + 1) * part_size).min(bytes.len());
         if start >= bytes.len() {
             break;
         }
-        let chunk_file = std::env::temp_dir().join(format!(
-            "neuralchroma-s3-part-{}-{}-{idx}.bin",
-            now_ms(),
-            std::process::id()
-        ));
-        fs::write(&chunk_file, &bytes[start..end])
-            .map_err(|e| format!("Failed staging upload chunk: {e}"))?;
-
-        let out = Command::new(curl_bin())
-            .arg("--silent")
-            .arg("--show-error")
-            .arg("--fail")
-            .arg("--request")
-            .arg("PUT")
-            .arg("--upload-file")
-            .arg(&chunk_file)
-            .arg("--max-time")
-            .arg("120")
-            .arg(put_url)
-            .output()
-            .map_err(|e| format!("S3 upload failed: {e}"))?;
-        let _ = fs::remove_file(&chunk_file);
-
-        if !out.status.success() {
-            return Err(format!(
-                "Uploading canvas part {part_num} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(120))
+            .redirects(0)
+            .build();
+        let resp = agent
+            .put(put_url)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&bytes[start..end]);
+        match resp {
+            Ok(r) if (200..300).contains(&r.status()) => {}
+            Ok(r) => {
+                return Err(format!(
+                    "Uploading canvas part {part_num} failed with HTTP {}",
+                    r.status()
+                ));
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let preview = r.into_string().unwrap_or_default();
+                return Err(format!(
+                    "Uploading canvas part {part_num} failed (HTTP {code}): {}",
+                    preview.chars().take(200).collect::<String>()
+                ));
+            }
+            Err(ureq::Error::Transport(e)) => {
+                return Err(format!("Uploading canvas part {part_num} failed: {e}"));
+            }
         }
     }
 
@@ -1514,14 +1608,40 @@ pub fn upload_scenario_asset(
     })
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(windows) {
-        "curl.exe"
-    } else if Path::new("/usr/bin/curl").is_file() {
-        "/usr/bin/curl"
-    } else {
-        "curl"
+/// Validates an HTTP/HTTPS URL strictly (rejecting file://, ftp://, control chars, newlines, and
+/// optionally non-loopback plain http://).
+pub(crate) fn validate_http_url(url: &str, allow_plain_http: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".to_string());
     }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("URL contains illegal control characters".to_string());
+    }
+    let is_https = trimmed.starts_with("https://");
+    let is_http = trimmed.starts_with("http://");
+    if !is_https && !is_http {
+        return Err("Only http:// and https:// URLs are permitted".to_string());
+    }
+    let after = if is_https { &trimmed[8..] } else { &trimmed[7..] };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Malformed URL authority".to_string());
+    }
+    if is_http && !allow_plain_http && !is_loopback_authority(authority) {
+        return Err(format!("HTTPS is required for non-loopback URL: {trimmed}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    let host = if let Some(rest) = lower.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        lower.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 /// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
@@ -1633,7 +1753,8 @@ fn invoke_mcp_tool(
     arguments: Value,
     job_dir: &Path,
 ) -> Result<(Vec<McpOutputAsset>, String), String> {
-    invoke_mcp_tool_with_progress(server, tool_name, arguments, job_dir, |_| {})
+    let cancel = AtomicBool::new(false);
+    invoke_mcp_tool_with_progress(server, tool_name, arguments, job_dir, &cancel, |_| {})
 }
 
 fn invoke_mcp_tool_with_progress<F>(
@@ -1641,11 +1762,15 @@ fn invoke_mcp_tool_with_progress<F>(
     tool_name: &str,
     arguments: Value,
     job_dir: &Path,
+    cancel_flag: &AtomicBool,
     mut on_stage: F,
 ) -> Result<(Vec<McpOutputAsset>, String), String>
 where
     F: FnMut(String),
 {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("Canceled by user".to_string());
+    }
     let params = json!({
         "name": tool_name,
         "arguments": arguments
@@ -1669,8 +1794,6 @@ where
     let mut assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
     let mut text_output = extract_plain_text(&result);
 
-    // If a catalog MCP (like Scenario) returned an unfinished async job (`in_progress` / `queued`),
-    // automatically call `jobs_wait` to wait for the output asset IDs before resolving downloads!
     let mut asset_ids = Vec::new();
     if let Some(sc) = result.get("structuredContent") {
         collect_asset_ids_from_json(sc, &mut asset_ids);
@@ -1697,38 +1820,124 @@ where
             })
             .map(|s| s.to_string());
         if let Some(jid) = pending_job_id {
+            if cancel_flag.load(Ordering::SeqCst) {
+                if server.cached_tools.iter().any(|t| t.name == "job_cancel") {
+                    let mut c_args = serde_json::Map::new();
+                    c_args.insert("job_id".to_string(), json!(jid));
+                    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                        c_args.insert("team_id".to_string(), json!(tid));
+                    }
+                    let c_params = json!({ "name": "job_cancel", "arguments": Value::Object(c_args) });
+                    let _ = if server.transport == "stdio" {
+                        run_stdio_exchange(server, "tools/call", c_params)
+                    } else {
+                        run_http_exchange_detailed(server, "tools/call", c_params)
+                            .map_err(|e| e.into_message())
+                    };
+                }
+                return Err("Canceled by user".to_string());
+            }
             on_stage("Waiting for AI model to finish…".to_string());
-            let mut wait_args = serde_json::Map::new();
-            wait_args.insert("job_ids".to_string(), json!([jid]));
-            wait_args.insert("response_format".to_string(), json!("json"));
-            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                wait_args.insert("team_id".to_string(), json!(tid));
-            }
-            if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
-                wait_args.insert("project_id".to_string(), json!(pid));
-            }
-            let wait_params = json!({
-                "name": "jobs_wait",
-                "arguments": Value::Object(wait_args)
-            });
-            let wait_res = if server.transport == "stdio" {
-                run_stdio_exchange(server, "tools/call", wait_params).ok()
+            if server.cached_tools.iter().any(|t| t.name == "job_get") {
+                let poll_deadline = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(30, 600));
+                while Instant::now() < poll_deadline {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        if server.cached_tools.iter().any(|t| t.name == "job_cancel") {
+                            let mut c_args = serde_json::Map::new();
+                            c_args.insert("job_id".to_string(), json!(jid));
+                            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                                c_args.insert("team_id".to_string(), json!(tid));
+                            }
+                            let c_params = json!({ "name": "job_cancel", "arguments": Value::Object(c_args) });
+                            let _ = if server.transport == "stdio" {
+                                run_stdio_exchange(server, "tools/call", c_params)
+                            } else {
+                                run_http_exchange_detailed(server, "tools/call", c_params)
+                                    .map_err(|e| e.into_message())
+                            };
+                        }
+                        return Err("Canceled by user".to_string());
+                    }
+                    let mut g_args = serde_json::Map::new();
+                    g_args.insert("job_id".to_string(), json!(jid));
+                    g_args.insert("response_format".to_string(), json!("json"));
+                    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                        g_args.insert("team_id".to_string(), json!(tid));
+                    }
+                    let g_params = json!({ "name": "job_get", "arguments": Value::Object(g_args) });
+                    let poll_res = if server.transport == "stdio" {
+                        run_stdio_exchange(server, "tools/call", g_params).ok()
+                    } else {
+                        run_http_exchange_detailed(server, "tools/call", g_params).ok()
+                    };
+                    if let Some((_, pval)) = poll_res {
+                        if let Some(sc) = pval.get("structuredContent") {
+                            collect_asset_ids_from_json(sc, &mut asset_ids);
+                        }
+                        let pt = extract_plain_text(&pval);
+                        if let Ok(pp) = serde_json::from_str::<Value>(pt.trim()) {
+                            collect_asset_ids_from_json(&pp, &mut asset_ids);
+                            let st = pp
+                                .get("status")
+                                .or_else(|| pp.pointer("/job/status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !pt.is_empty() {
+                                text_output = pt;
+                            }
+                            if matches!(st.as_str(), "success" | "succeeded" | "completed" | "done") || !asset_ids.is_empty() {
+                                break;
+                            }
+                            if matches!(st.as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled") {
+                                return Err(format!("Remote AI job {jid} ended with status '{st}'"));
+                            }
+                        }
+                    }
+                    for _ in 0..20 {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
             } else {
-                run_http_exchange_detailed(server, "tools/call", wait_params).ok()
-            };
-            if let Some((_, wait_val)) = wait_res {
-                if let Some(sc) = wait_val.get("structuredContent") {
-                    collect_asset_ids_from_json(sc, &mut asset_ids);
+                let mut wait_args = serde_json::Map::new();
+                wait_args.insert("job_ids".to_string(), json!([jid]));
+                wait_args.insert("response_format".to_string(), json!("json"));
+                if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
+                    wait_args.insert("team_id".to_string(), json!(tid));
                 }
-                let wt = extract_plain_text(&wait_val);
-                if let Ok(wp) = serde_json::from_str::<Value>(wt.trim()) {
-                    collect_asset_ids_from_json(&wp, &mut asset_ids);
+                if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+                    wait_args.insert("project_id".to_string(), json!(pid));
                 }
-                if !wt.is_empty() {
-                    text_output = wt;
+                let wait_params = json!({
+                    "name": "jobs_wait",
+                    "arguments": Value::Object(wait_args)
+                });
+                let wait_res = if server.transport == "stdio" {
+                    run_stdio_exchange(server, "tools/call", wait_params).ok()
+                } else {
+                    run_http_exchange_detailed(server, "tools/call", wait_params).ok()
+                };
+                if let Some((_, wait_val)) = wait_res {
+                    if let Some(sc) = wait_val.get("structuredContent") {
+                        collect_asset_ids_from_json(sc, &mut asset_ids);
+                    }
+                    let wt = extract_plain_text(&wait_val);
+                    if let Ok(wp) = serde_json::from_str::<Value>(wt.trim()) {
+                        collect_asset_ids_from_json(&wp, &mut asset_ids);
+                    }
+                    if !wt.is_empty() {
+                        text_output = wt;
+                    }
                 }
             }
         }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("Canceled by user".to_string());
     }
 
     // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
@@ -2089,103 +2298,59 @@ fn run_legacy_sse_exchange(
     params: Value,
     timeout_secs: u64,
 ) -> Result<(String, Value), HttpExchangeError> {
-    let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(sse_url)));
-    cfg.push_str("request = \"GET\"\n");
-    cfg.push_str("header = \"Accept: text/event-stream\"\n");
+    validate_http_url(sse_url, true).map_err(HttpExchangeError::Other)?;
+    let has_auth = headers.keys().any(|k| is_sensitive_header_key(k));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
+        .redirects(if has_auth { 0 } else { 5 })
+        .build();
+    let mut req = agent.get(sse_url).set("Accept", "text/event-stream");
     for (k, v) in headers {
         let clean_k = k.trim();
         let clean_v = v.trim();
-        if !clean_k.is_empty() && !clean_k.contains(['\r', '\n']) && !clean_v.contains(['\r', '\n']) {
-            cfg.push_str(&format!(
-                "header = \"{}: {}\"\n",
-                escape_curl(clean_k),
-                escape_curl(clean_v)
-            ));
+        if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
+            req = req.set(clean_k, clean_v);
         }
     }
 
-    let mut child = Command::new(curl_bin())
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--no-buffer")
-        .arg("--location")
-        .arg("--include")
-        .arg("--max-time")
-        .arg(timeout_secs.clamp(15, 600).to_string())
-        .arg("--config")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| HttpExchangeError::Other(format!("Cannot open SSE stream: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HttpExchangeError::Other("Missing SSE stdout".to_string()))?;
+    let response = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(status, r)) if status == 401 || status == 403 => {
+            let www_auth = r.header("www-authenticate").map(|s| s.to_string());
+            let body = r.into_string().unwrap_or_default();
+            return Err(HttpExchangeError::Unauthorized {
+                status,
+                www_authenticate: www_auth,
+                preview: body.chars().take(240).collect(),
+            });
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            return Err(HttpExchangeError::Other(format!(
+                "HTTP {status} opening SSE stream: {}",
+                body.chars().take(240).collect::<String>()
+            )));
+        }
+        Err(ureq::Error::Transport(e)) => {
+            return Err(HttpExchangeError::Other(format!("Cannot open SSE stream: {e}")));
+        }
+    };
 
     enum SseEvent {
-        HttpAuthError { status: u16, www_auth: Option<String>, preview: String },
-        HttpError(String),
         Endpoint(String),
         Message(Value),
     }
 
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_reader);
     let (tx, rx) = std::sync::mpsc::channel::<SseEvent>();
     thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut raw_headers = String::new();
+        let mut reader = BufReader::new(response.into_reader());
         let mut line = String::new();
-        // Consume HTTP response header block(s) — curl --location may print redirect headers first
-        loop {
-            raw_headers.clear();
-            loop {
-                line.clear();
-                let Ok(n) = reader.read_line(&mut line) else {
-                    return;
-                };
-                if n == 0 {
-                    break;
-                }
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                raw_headers.push_str(&line);
-            }
-            let status = parse_http_status(&raw_headers).unwrap_or(200);
-            if (300..400).contains(&status) {
-                continue;
-            }
-            if status == 401 || status == 403 {
-                let mut rest = String::new();
-                let _ = reader.read_line(&mut rest);
-                let _ = tx.send(SseEvent::HttpAuthError {
-                    status,
-                    www_auth: extract_header(&raw_headers, "www-authenticate"),
-                    preview: rest.trim().chars().take(240).collect(),
-                });
-                return;
-            }
-            if !(200..300).contains(&status) {
-                let mut rest = String::new();
-                let _ = reader.read_line(&mut rest);
-                let _ = tx.send(SseEvent::HttpError(format!(
-                    "HTTP {status} opening SSE stream: {}",
-                    rest.trim()
-                )));
-                return;
-            }
-            break;
-        }
-
         let mut cur_event = String::new();
         let mut cur_data: Vec<String> = Vec::new();
-        loop {
+        while !stop_for_thread.load(Ordering::SeqCst) {
             line.clear();
             let Ok(n) = reader.read_line(&mut line) else {
                 break;
@@ -2218,38 +2383,21 @@ fn run_legacy_sse_exchange(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(15, 600));
     let endpoint_deadline = Instant::now() + Duration::from_secs(15);
 
-    // 1. Wait for `event: endpoint`
     let post_url = loop {
         let now = Instant::now();
         if now >= endpoint_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_reader.store(true, Ordering::SeqCst);
             return Err(HttpExchangeError::Other(
                 "Timed out waiting for SSE session endpoint".to_string(),
             ));
         }
         match rx.recv_timeout(endpoint_deadline - now) {
-            Ok(SseEvent::HttpAuthError { status, www_auth, preview }) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HttpExchangeError::Unauthorized {
-                    status,
-                    www_authenticate: www_auth,
-                    preview,
-                });
-            }
-            Ok(SseEvent::HttpError(msg)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HttpExchangeError::Other(msg));
-            }
             Ok(SseEvent::Endpoint(ep)) => {
                 break resolve_relative_url(sse_url, &ep);
             }
             Ok(SseEvent::Message(_)) => continue,
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_reader.store(true, Ordering::SeqCst);
                 return Err(HttpExchangeError::Other(
                     "SSE stream closed before providing session endpoint".to_string(),
                 ));
@@ -2278,14 +2426,6 @@ fn run_legacy_sse_exchange(
                         return Ok(val.get("result").cloned().unwrap_or(Value::Null));
                     }
                 }
-                Ok(SseEvent::HttpAuthError { status, www_auth, preview }) => {
-                    return Err(HttpExchangeError::Unauthorized {
-                        status,
-                        www_authenticate: www_auth,
-                        preview,
-                    });
-                }
-                Ok(SseEvent::HttpError(m)) => return Err(HttpExchangeError::Other(m)),
                 Ok(SseEvent::Endpoint(_)) => continue,
                 Err(_) => {
                     return Err(HttpExchangeError::Other(
@@ -2334,8 +2474,7 @@ fn run_legacy_sse_exchange(
     let init_val = match send_and_read(&init_req, 1) {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_reader.store(true, Ordering::SeqCst);
             return Err(e);
         }
     };
@@ -2355,8 +2494,7 @@ fn run_legacy_sse_exchange(
         "params": params
     });
     let call_val = send_and_read(&call_req, 2);
-    let _ = child.kill();
-    let _ = child.wait();
+    stop_reader.store(true, Ordering::SeqCst);
     Ok((server_info, call_val?))
 }
 
@@ -2454,6 +2592,8 @@ pub(crate) fn http_post_form_raw(
     )
 }
 
+/// Pure-Rust HTTP client via `ureq` (zero curl subprocess, zero config injection, zero temp files,
+/// and zero redirects on authenticated or non-GET requests!).
 fn http_request_raw(
     method: &str,
     url: &str,
@@ -2462,103 +2602,69 @@ fn http_request_raw(
     body: Option<(&str, &[u8])>,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
-    let stamp = format!("{}-{}-{:?}", now_ms(), std::process::id(), thread::current().id());
-    let clean_stamp: String = stamp
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    let hdr_file = std::env::temp_dir().join(format!("neuralchroma-mcp-hdr-{clean_stamp}.txt"));
-    let body_file = std::env::temp_dir().join(format!("neuralchroma-mcp-body-{clean_stamp}.bin"));
-
-    let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{}\"\n", escape_curl(url)));
-    cfg.push_str(&format!("request = \"{}\"\n", escape_curl(method)));
-    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
-    if let Some((content_type, bytes)) = body {
-        fs::write(&body_file, bytes)
-            .map_err(|e| format!("Failed to stage MCP request payload: {e}"))?;
-        cfg.push_str(&format!("header = \"Content-Type: {}\"\n", escape_curl(content_type)));
+    validate_http_url(url, true)?;
+    if let Some(sid) = session_id {
+        if sid.chars().any(|c| c.is_control()) {
+            return Err("Invalid control characters in Mcp-Session-Id".to_string());
+        }
+    }
+    let has_sensitive = headers.keys().any(|k| is_sensitive_header_key(k));
+    // S8 fix: NEVER follow redirects on authenticated or non-GET requests (prevents leaking x-api-key / POST bodies!)
+    let max_redirects = if has_sensitive || !method.eq_ignore_ascii_case("GET") {
+        0
+    } else {
+        5
+    };
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
+        .redirects(max_redirects)
+        .build();
+    let mut req = agent
+        .request(method, url)
+        .set("Accept", "application/json, text/event-stream");
+    if let Some((content_type, _)) = body {
+        req = req.set("Content-Type", content_type);
     }
     if let Some(sid) = session_id {
-        cfg.push_str(&format!("header = \"Mcp-Session-Id: {}\"\n", escape_curl(sid)));
+        req = req.set("Mcp-Session-Id", sid);
     }
     for (k, v) in headers {
         let clean_k = k.trim();
         let clean_v = v.trim();
-        if !clean_k.is_empty() && !clean_k.contains(['\r', '\n']) && !clean_v.contains(['\r', '\n']) {
-            cfg.push_str(&format!(
-                "header = \"{}: {}\"\n",
-                escape_curl(clean_k),
-                escape_curl(clean_v)
-            ));
+        if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
+            req = req.set(clean_k, clean_v);
         }
     }
 
-    let mut cmd = Command::new(curl_bin());
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--location")
-        .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("--dump-header")
-        .arg(&hdr_file);
-    if body.is_some() {
-        cmd.arg("--data-binary")
-            .arg(format!("@{}", body_file.display()));
-    }
-    let mut child = cmd
-        .arg("--config")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Cannot launch curl for MCP HTTP request: {e}"))?;
+    let result = match body {
+        Some((_, bytes)) => req.send_bytes(bytes),
+        None => req.call(),
+    };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
-
-    let raw_headers = fs::read_to_string(&hdr_file).unwrap_or_default();
-    let _ = fs::remove_file(&hdr_file);
-    if body.is_some() {
-        let _ = fs::remove_file(&body_file);
-    }
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "MCP HTTP connection failed".to_string()
-        } else {
-            err
-        });
-    }
-
-    let status = parse_http_status(&raw_headers).unwrap_or(200);
-    let body_text = String::from_utf8_lossy(&output.stdout).to_string();
-    Ok((status, raw_headers, body_text))
-}
-
-fn escape_curl(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn parse_http_status(raw_headers: &str) -> Option<u16> {
-    let mut last_code = None;
-    for line in raw_headers.lines() {
-        if line.starts_with("HTTP/") {
-            if let Some(code_str) = line.split_whitespace().nth(1) {
-                if let Ok(code) = code_str.parse::<u16>() {
-                    last_code = Some(code);
-                }
+    let format_headers = |resp: &ureq::Response| -> String {
+        let mut raw = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
+        for name in resp.headers_names() {
+            for val in resp.all(&name) {
+                raw.push_str(&format!("{name}: {val}\r\n"));
             }
         }
+        raw
+    };
+
+    match result {
+        Ok(resp) => {
+            let status = resp.status();
+            let raw_headers = format_headers(&resp);
+            let body_text = resp.into_string().unwrap_or_default();
+            Ok((status, raw_headers, body_text))
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            let raw_headers = format_headers(&resp);
+            let body_text = resp.into_string().unwrap_or_default();
+            Ok((status, raw_headers, body_text))
+        }
+        Err(ureq::Error::Transport(e)) => Err(format!("MCP HTTP connection failed: {e}")),
     }
-    last_code
 }
 
 pub(crate) fn extract_header(raw_headers: &str, name_lower: &str) -> Option<String> {
@@ -2877,23 +2983,27 @@ fn collect_uri_asset(
 }
 
 fn download_image_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let output = Command::new(curl_bin())
-        .arg("--silent")
-        .arg("--fail")
-        .arg("--location")
-        .arg("--max-filesize")
-        .arg(MAX_DOWNLOAD_BYTES.to_string())
-        .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("--proto")
-        .arg("=http,https")
-        .arg(url)
-        .output()
+    validate_http_url(url, true)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
+        .redirects(5)
+        .build();
+    let resp = agent
+        .get(url)
+        .call()
         .map_err(|e| format!("Download failed: {e}"))?;
-    if !output.status.success() {
+    if !(200..300).contains(&resp.status()) {
         return Err("Download returned non-2xx status".to_string());
     }
-    Ok(output.stdout)
+    let mut out = Vec::new();
+    resp.into_reader()
+        .take((MAX_DOWNLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Download read failed: {e}"))?;
+    if out.len() > MAX_DOWNLOAD_BYTES {
+        return Err("Downloaded image exceeded 64 MB limit".to_string());
+    }
+    Ok(out)
 }
 
 fn sniff_image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -3093,6 +3203,41 @@ for line in sys.stdin:
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn read_full_http_req(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
     #[test]
     fn end_to_end_streamable_http_sse_mcp_forwards_session_and_downloads_image() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3106,9 +3251,7 @@ for line in sys.stdin:
                     break;
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut raw = vec![0u8; 16384];
-                let n = stream.read(&mut raw).unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&raw[..n]).to_string();
+                let req_str = read_full_http_req(&mut stream);
                 let first_line = req_str.lines().next().unwrap_or("");
 
                 if first_line.starts_with("GET /rendered.png") {
@@ -3277,9 +3420,7 @@ for line in sys.stdin:
                 };
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = vec![0u8; 16384];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req = read_full_http_req(&mut stream);
                 let first = req.lines().next().unwrap_or("");
 
                 if first.starts_with("PUT /s3-part-1") {
@@ -3367,7 +3508,14 @@ for line in sys.stdin:
             last_error: None,
         };
 
-        let asset_id = upload_scenario_asset(&tmp, &srv, &big_png, Some("team_1"), Some("proj_1"))
+        let asset_id = upload_scenario_asset(
+            &tmp,
+            &srv,
+            &big_png,
+            Some("team_1"),
+            Some("proj_1"),
+            &AtomicBool::new(false),
+        )
             .expect("scenario multipart upload");
         assert_eq!(asset_id, "asset_uploaded_999");
         assert!(put_received.load(std::sync::atomic::Ordering::SeqCst));
@@ -3453,7 +3601,82 @@ for line in sys.stdin:
         assert_eq!(oa.client_secret.as_deref(), Some("client_secret_999"));
 
         delete_mcp_server(&tmp, "fal-kc").expect("delete server");
-        assert!(keychain_read_secret(&tmp, "fal-kc").is_none());
+        assert_eq!(keychain_read_secret(&tmp, "fal-kc"), KeychainRead::NotFound);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn security_s1_s3_s5_s6_url_injection_resurrection_and_outage_hardening() {
+        // S1: reject newline injection, control chars, file://, and non-loopback plain http when required
+        assert!(validate_http_url("https://mcp.example.com/a\noutput = /tmp/pwn", true).is_err());
+        assert!(validate_http_url("file:///etc/passwd", true).is_err());
+        assert!(validate_http_url("http://evil.example/mcp", false).is_err());
+        assert!(validate_http_url("http://127.0.0.1:47321/mcp", false).is_ok());
+        assert!(validate_http_url("https://mcp.fal.ai/v1", false).is_ok());
+
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-sec-s3s6-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer secret-key-A".to_string());
+        let mut env_map = HashMap::new();
+        env_map.insert("REPLICATE_API_TOKEN".to_string(), "r8_stdio_secret_777".to_string());
+        env_map.insert("PUBLIC_MODE".to_string(), "fast".to_string());
+
+        let srv = McpServerConfig {
+            id: "sec-test".to_string(),
+            name: "SecTest".to_string(),
+            provider_hint: "custom".to_string(),
+            transport: "http".to_string(),
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: env_map,
+            url: "https://host-a.example/mcp".to_string(),
+            headers: hdrs,
+            oauth: None,
+            timeout_seconds: 60,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+        save_mcp_servers(&tmp, &[srv.clone()]).expect("save");
+        let raw_json = fs::read_to_string(store_path(&tmp)).unwrap();
+        // S5: stdio env token also scrubbed from disk!
+        assert!(!raw_json.contains("r8_stdio_secret_777"));
+        assert!(!raw_json.contains("secret-key-A"));
+        assert!(raw_json.contains("PUBLIC_MODE"));
+
+        // S5: UI redaction never exposes raw secrets to webview
+        let redacted = srv.redacted_for_ui();
+        assert_eq!(redacted.headers.get("Authorization").map(String::as_str), Some(KEYCHAIN_SENTINEL));
+        assert_eq!(redacted.env.get("REPLICATE_API_TOKEN").map(String::as_str), Some(KEYCHAIN_SENTINEL));
+
+        // S6: temporary keychain failure preserves sentinels instead of permanently wiping logins!
+        let fail_acct = keychain_account_name(&tmp, "sec-test");
+        test_keychain_fail_accounts().lock().unwrap().insert(fail_acct.clone());
+        let during_outage = load_mcp_servers(&tmp);
+        assert_eq!(during_outage[0].headers.get("Authorization").map(String::as_str), Some(KEYCHAIN_SENTINEL));
+        save_mcp_servers(&tmp, &during_outage).expect("save during outage");
+        test_keychain_fail_accounts().lock().unwrap().remove(&fail_acct);
+        let after_outage = load_mcp_servers(&tmp);
+        assert_eq!(after_outage[0].headers.get("Authorization").map(String::as_str), Some("Bearer secret-key-A"));
+
+        // S3: removing Authorization header deletes it from keychain so it NEVER resurrects!
+        let mut cleared = after_outage[0].clone();
+        cleared.headers.remove("Authorization");
+        cleared.env.remove("REPLICATE_API_TOKEN");
+        save_mcp_servers(&tmp, &[cleared]).expect("save cleared");
+        assert_eq!(keychain_read_secret(&tmp, "sec-test"), KeychainRead::NotFound);
+        let reloaded = load_mcp_servers(&tmp);
+        assert!(!reloaded[0].headers.contains_key("Authorization"), "deleted key resurrected!");
+
+        // S6: corrupt mcp_servers.json backs up and returns Err instead of silently wiping!
+        fs::write(store_path(&tmp), "{ broken json").unwrap();
+        assert!(load_mcp_servers_checked(&tmp).is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

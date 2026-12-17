@@ -92,9 +92,11 @@ function renderWarpedToWebGL(
     gl.compileShader(sh);
     return sh;
   };
+  const vsh = mk(gl.VERTEX_SHADER, vs);
+  const fsh = mk(gl.FRAGMENT_SHADER, fs);
   const prog = gl.createProgram()!;
-  gl.attachShader(prog, mk(gl.VERTEX_SHADER, vs));
-  gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, fs));
+  gl.attachShader(prog, vsh);
+  gl.attachShader(prog, fsh);
   gl.linkProgram(prog);
 
   const N = 36;
@@ -150,6 +152,18 @@ function renderWarpedToWebGL(
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
   gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
+
+  // Release GPU resources immediately after draw so pointer-move warps never leak textures/VAOs
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  gl.bindVertexArray(null);
+  gl.useProgram(null);
+  gl.deleteTexture(tex);
+  gl.deleteBuffer(buf);
+  gl.deleteVertexArray(vao);
+  gl.deleteShader(vsh);
+  gl.deleteShader(fsh);
+  gl.deleteProgram(prog);
   return gl;
 }
 

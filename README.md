@@ -47,12 +47,12 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **Set-of-Mark Computer-Use Mode (`⇧⌘A`)**: High-contrast numbered bounding boxes over every canvas layer + `⌘K >` CLI Script Bar for deterministic agentic operation.
 - **Vision-LLM Art Director & Copilot (`⇧⌘P`)**: Supports OpenAI, Anthropic, Google Gemini, and local Ollama — sees your canvas, critiques lighting/composition, executes non-destructive GEGL plans, verifies pixel diffs, auto-names layers, and reverse-engineers color looks from reference photos.
 - **Local AI Superpowers (with Cross-Platform Graceful Degradation)**:
-  - **Offline Content-Aware Fill (`⇧⌫`)**: Pure-Rust multi-scale PatchMatch / harmonic diffusion inpainting — works offline on macOS, Linux, and Windows.
+  - **Offline Content-Aware Fill (`⇧⌫`)**: Pure-Rust multi-scale harmonic / border-diffusion infill — works offline on macOS, Linux, and Windows (connect any external MCP model or local ComfyUI for textured generative synthesis).
   - **OCR De-Rasterize Text → Live Editable Text Layers**: Apple Vision (`VNRecognizeTextRequest`) on macOS, automatically degrading to `tesseract` CLI or your configured Vision-LLM on Linux/Windows, with background inpainting!
   - **1-Click "Explode Flat Image into Layers"**: Separates Clean Inpainted BG + Sky + Subject + Editable OCR Text Layers.
   - **Smart Portrait & Face Landmarks Studio**: Edge-preserving skin smoothing, eye catchlight brightening, and natural lip vibrance on a non-destructive layer (`VNDetectFaceLandmarksRequest` on macOS, pure-Rust / Vision-LLM fallback on Linux/Windows).
   - **Local Neural Masking & Super-Resolution**: Lift Subject, Select Sky, ML Auto-Enhance, 2×/4× Super-Resolution, Depth Map Bokeh/Fog/Relighting, and Color Match — accelerated via native Apple Vision/Metal (`neuralchroma-macos-helper`) on Apple Silicon with automatic pure-Rust fallbacks everywhere else.
-- **Macro Skill Recorder, AI Batch Folder Studio, Push-to-Talk Voice Studio (`⇧⌘V`), A/B Variant Contact Sheet, and C2PA Edit Provenance Ledger**.
+- **Macro Skill Recorder, AI Batch Folder Studio, Push-to-Talk Voice Studio (`⇧⌘V`), A/B Variant Contact Sheet, and Local JSON Edit & AI Provenance Ledger**.
 
 ### 3. Pro Photo, Print Prepress, Wide-Gamut & 32-Bit HDR
 - **Color Modes**: RGB, live ICC **CMYK Print Soft-Proofing** (`gimp_color_transform_new_proofing`), Grayscale, and Indexed 256-Color.
@@ -66,7 +66,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 | Format | Read (Layered) | Write (Layered) |
 |---|---|---|
 | **`.xcf`** (GIMP 3.2.8 native) | Full native read (layers, groups, masks, channels, paths, vectors, text, 8/16/32-bit, live GEGL filters) | Full native write via `gimp-next-worker` (verified bi-directional round-trip with stock GNU GIMP 3.2.8) |
-| **`.psd`** (Photoshop) | 8 / 16 / 32-bit, RGB / Grayscale / CMYK, nested groups, layer masks, clipping masks, Unicode names, DPI, PackBits RLE & ZIP/ZIP-Predicted, `Lr16`/`Lr32` blocks | **8-bit & 16-bit (`8BIMLr16`)** with layers, nested groups (`lsct`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, Unicode names (`luni`), DPI (`1005`), and merged composite |
+| **`.psd`** (Photoshop) | 8 / 16 / 32-bit, RGB / Grayscale / CMYK (converted to 8-bit working layers on import), nested groups, layer masks, clipping masks, Unicode names, DPI, PackBits RLE & ZIP/ZIP-Predicted, `Lr16`/`Lr32` blocks | **8-bit & 16-bit (`8BIMLr16`)** with rasterized layers, nested groups (`lsct`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, Unicode names (`luni`), DPI (`1005`), and merged composite |
 | **`.psb`** (Photoshop Large Document) | Full layered reader with 64-bit section/layer/channel lengths & `u32` RLE scanline tables | **8-bit & 16-bit (`8BIMLr16`)** with 64-bit headers/lengths & `u32` RLE scanline tables (up to `300,000 × 300,000 px`) |
 
 ### 4. Creative, Painting & Procedural Tools
@@ -91,12 +91,12 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 
 ## Cross-Platform Graceful Degradation
 
-NeuralChroma runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Windows**:
+NeuralChroma provides prebuilt binaries for **macOS Apple Silicon (`arm64`, macOS 15+ Sequoia)**, **Linux `x86_64` (Ubuntu 24.04+ / glibc 2.39+)**, and **Windows `x86_64`** (other architectures such as Intel macOS can build from source):
 
-| Capability | macOS (Apple Silicon) | Linux & Windows |
+| Capability | macOS (Apple Silicon, macOS 15+) | Linux (`x86_64`) & Windows (`x86_64`) |
 |---|---|---|
 | Core GEGL / Babl / WebGL2 Editor | Native Zero-GTK Worker | Native Zero-GTK Worker |
-| Content-Aware Fill (`⇧⌫`) | Pure-Rust PatchMatch | Pure-Rust PatchMatch |
+| Content-Aware Fill (`⇧⌫`) | Pure-Rust Multi-Scale Diffusion | Pure-Rust Multi-Scale Diffusion |
 | OCR De-Rasterize Text | Apple Vision (`VNRecognizeTextRequest`) | `tesseract` CLI → Vision-LLM fallback |
 | Subject / Sky / Enhance / 2× Super-Res / Depth | Apple Vision & CoreImage (`neuralchroma-macos-helper`) | Pure-Rust image processing fallbacks |
 | 4-Channel CMYK TIFF Export | ColorSync ICC (`sips`) + Rust fallback | Pure-Rust 4-Channel CMYK TIFF encoder |
@@ -116,7 +116,7 @@ NeuralChroma runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and 
 ┌───────────────────────────▼──────────────────────────────────┐
 │  Thin Rust Host (src-tauri)                                  │
 │  Local MCP Server · External MCP + OAuth 2.1 · Vision-LLM    │
-│  PatchMatch Inpaint · PSD/PSB/CMYK/HDR I/O · AI Batch Engine │
+│  Border-Diffusion Fill · PSD/PSB/CMYK/HDR I/O · AI Batch     │
 ├───────────────────────────┬──────────────────────────────────┤
 │  Zero-GTK Persistent C    │  Optional macOS Native Helper    │
 │  Worker (gimp-next-worker)│  (neuralchroma-macos-helper, Swift)      │
@@ -142,7 +142,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.2.0-macos-arm64.dmg`, `NeuralChroma-1.2.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.2.1-macos-arm64.dmg`, `NeuralChroma-1.2.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 ---
 

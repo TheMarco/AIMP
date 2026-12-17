@@ -8,6 +8,7 @@ import {
   pluginsList,
   pluginsSave,
 } from "../protocol";
+import { compilePixelKernel } from "../utils/safeKernel";
 
 type FxId =
   | "anamorphic-flare"
@@ -335,15 +336,17 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       .then(async (res) => {
         const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
         const bmp = await createImageBitmap(blob);
+        const fullW = bmp.width;
+        const fullH = bmp.height;
         const fc = document.createElement("canvas");
-        fc.width = bmp.width;
-        fc.height = bmp.height;
+        fc.width = fullW;
+        fc.height = fullH;
         const fctx = fc.getContext("2d")!;
         fctx.drawImage(bmp, 0, 0);
-        const full = fctx.getImageData(0, 0, bmp.width, bmp.height).data;
-        const sc = Math.min(1, 500 / Math.max(bmp.width, bmp.height, 1));
-        const pw = Math.max(64, Math.round(bmp.width * sc));
-        const ph = Math.max(64, Math.round(bmp.height * sc));
+        const full = fctx.getImageData(0, 0, fullW, fullH).data;
+        const sc = Math.min(1, 500 / Math.max(fullW, fullH, 1));
+        const pw = Math.max(64, Math.round(fullW * sc));
+        const ph = Math.max(64, Math.round(fullH * sc));
         const pc = document.createElement("canvas");
         pc.width = pw;
         pc.height = ph;
@@ -351,7 +354,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
         pctx.drawImage(bmp, 0, 0, pw, ph);
         const prev = pctx.getImageData(0, 0, pw, ph).data;
         bmp.close();
-        srcRef.current = { w: bmp.width, h: bmp.height, rgba: full, pw, ph, prgba: prev };
+        srcRef.current = { w: fullW, h: fullH, rgba: full, pw, ph, prgba: prev };
       })
       .catch(() => {
         srcRef.current = null;
@@ -361,9 +364,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 
   const runCustomKernel = (rgba: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray | null => {
     try {
-      const fn = new Function("r", "g", "b", "a", "u", "v", "p", pluginKernel) as (
-        r: number, g: number, b: number, a: number, u: number, v: number, p: number
-      ) => number[];
+      const compiled = compilePixelKernel(pluginKernel);
       const out = new Uint8ClampedArray(rgba.length);
       const invW = 1 / Math.max(1, w - 1);
       const invH = 1 / Math.max(1, h - 1);
@@ -371,11 +372,19 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
         const v = y * invH;
         for (let x = 0; x < w; x++) {
           const i = (y * w + x) * 4;
-          const res = fn(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], x * invW, v, pluginParam);
-          out[i] = Math.max(0, Math.min(255, Math.round(res?.[0] ?? rgba[i])));
-          out[i + 1] = Math.max(0, Math.min(255, Math.round(res?.[1] ?? rgba[i + 1])));
-          out[i + 2] = Math.max(0, Math.min(255, Math.round(res?.[2] ?? rgba[i + 2])));
-          out[i + 3] = Math.max(0, Math.min(255, Math.round(res?.[3] ?? rgba[i + 3])));
+          const res = compiled.evalPixel({
+            r: rgba[i],
+            g: rgba[i + 1],
+            b: rgba[i + 2],
+            a: rgba[i + 3],
+            u: x * invW,
+            v,
+            p: pluginParam,
+          });
+          out[i] = Math.max(0, Math.min(255, Math.round(res[0])));
+          out[i + 1] = Math.max(0, Math.min(255, Math.round(res[1])));
+          out[i + 2] = Math.max(0, Math.min(255, Math.round(res[2])));
+          out[i + 3] = Math.max(0, Math.min(255, Math.round(res[3])));
         }
       }
       setPluginErr(null);

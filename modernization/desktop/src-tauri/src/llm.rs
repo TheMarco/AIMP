@@ -3,7 +3,10 @@
 // Supports OpenAI (and OpenAI-compatible), Anthropic Claude, Google Gemini, and local Ollama / LM Studio.
 // Zero extra Cargo dependencies — uses mcp::http_post_raw (curl --config - over stdin) so API keys never leak to ps.
 
-use crate::mcp::http_post_raw;
+use crate::mcp::{
+    http_post_raw, os_keychain_delete, os_keychain_read, os_keychain_write, url_origin,
+    KeychainRead, KEYCHAIN_SENTINEL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,6 +21,8 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: String,
     pub temperature: f32,
+    #[serde(default)]
+    pub stored_in_keychain: bool,
 }
 
 impl Default for LlmConfig {
@@ -28,6 +33,7 @@ impl Default for LlmConfig {
             base_url: String::new(),
             api_key: String::new(),
             temperature: 0.2,
+            stored_in_keychain: false,
         }
     }
 }
@@ -41,6 +47,7 @@ pub struct LlmConfigPublic {
     pub has_api_key: bool,
     pub api_key_hint: String,
     pub temperature: f32,
+    pub stored_in_keychain: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,7 +83,14 @@ impl LlmConfig {
             has_api_key: !self.api_key.trim().is_empty(),
             api_key_hint: redact_key_hint(&self.api_key),
             temperature: self.temperature,
+            stored_in_keychain: self.stored_in_keychain,
         }
+    }
+
+    pub fn key_scope(&self) -> String {
+        let ep = self.effective_endpoint();
+        let origin = url_origin(&ep).unwrap_or_else(|| self.provider.clone());
+        format!("{}:{}", self.provider.to_ascii_lowercase(), origin.to_ascii_lowercase())
     }
 
     pub fn effective_endpoint(&self) -> String {
@@ -113,12 +127,49 @@ fn config_path(config_dir: &Path) -> PathBuf {
     config_dir.join("llm_vision_config.json")
 }
 
+fn llm_keychain_account(config_dir: &Path, scope: &str) -> String {
+    #[cfg(test)]
+    {
+        return format!("nc-llm:{}:{scope}", config_dir.display());
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config_dir;
+        format!("nc-llm:{scope}")
+    }
+}
+
 pub fn load_llm_config(config_dir: &Path) -> LlmConfig {
     let path = config_path(config_dir);
     let Ok(text) = fs::read_to_string(&path) else {
         return LlmConfig::default();
     };
-    serde_json::from_str::<LlmConfig>(&text).unwrap_or_default()
+    let mut cfg = serde_json::from_str::<LlmConfig>(&text).unwrap_or_default();
+    let scope = cfg.key_scope();
+    let account = llm_keychain_account(config_dir, &scope);
+    if cfg.api_key == KEYCHAIN_SENTINEL {
+        match os_keychain_read(&account) {
+            KeychainRead::Found(secret) => {
+                cfg.api_key = secret;
+                cfg.stored_in_keychain = true;
+            }
+            KeychainRead::NotFound | KeychainRead::Unavailable(_) => {
+                cfg.api_key.clear();
+                cfg.stored_in_keychain = false;
+            }
+        }
+    } else if !cfg.api_key.trim().is_empty() {
+        // Migrate legacy plaintext key into per-provider/host OS Keychain automatically
+        if os_keychain_write(&account, &cfg.api_key) {
+            cfg.stored_in_keychain = true;
+            let mut on_disk = cfg.clone();
+            on_disk.api_key = KEYCHAIN_SENTINEL.to_string();
+            if let Ok(scrubbed) = serde_json::to_string_pretty(&on_disk) {
+                let _ = fs::write(&path, scrubbed);
+            }
+        }
+    }
+    cfg
 }
 
 pub fn save_llm_config(
@@ -135,20 +186,59 @@ pub fn save_llm_config(
     }
     .to_string();
 
+    let model = input.model.trim().to_string();
+    let base_url = input.base_url.trim().to_string();
+    let probe = LlmConfig {
+        provider: provider.clone(),
+        model: model.clone(),
+        base_url: base_url.clone(),
+        api_key: String::new(),
+        temperature: 0.2,
+        stored_in_keychain: false,
+    };
+    let new_scope = probe.key_scope();
+    let new_account = llm_keychain_account(config_dir, &new_scope);
+
+    // S7 fix: NEVER carry an API key from one provider/host over to a different provider/host!
+    // Only reuse a saved key if it belongs to THIS exact `(provider, host)` scope!
     let api_key = match input.api_key {
         Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-        _ if input.keep_existing_key.unwrap_or(true) => existing.api_key,
-        _ => String::new(),
+        _ if input.keep_existing_key.unwrap_or(true) => {
+            if existing.key_scope() == new_scope && !existing.api_key.trim().is_empty() {
+                existing.api_key
+            } else if let KeychainRead::Found(saved_for_scope) = os_keychain_read(&new_account) {
+                saved_for_scope
+            } else {
+                String::new()
+            }
+        }
+        _ => {
+            os_keychain_delete(&new_account);
+            String::new()
+        }
+    };
+
+    // S5 fix: store API key in native OS Keychain (never plaintext in llm_vision_config.json when available)
+    let stored_in_keychain = if api_key.is_empty() {
+        os_keychain_delete(&new_account);
+        false
+    } else {
+        os_keychain_write(&new_account, &api_key)
     };
 
     let cfg = LlmConfig {
         provider,
-        model: input.model.trim().to_string(),
-        base_url: input.base_url.trim().to_string(),
-        api_key,
+        model,
+        base_url,
+        api_key: api_key.clone(),
         temperature: input.temperature.unwrap_or(0.2).clamp(0.0, 1.0),
+        stored_in_keychain,
     };
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk_cfg = cfg.clone();
+    if stored_in_keychain {
+        disk_cfg.api_key = KEYCHAIN_SENTINEL.to_string();
+    }
+    let text = serde_json::to_string_pretty(&disk_cfg).map_err(|e| e.to_string())?;
     let dest = config_path(config_dir);
     fs::write(&dest, text).map_err(|e| format!("Failed saving Vision-LLM config: {e}"))?;
     #[cfg(unix)]
@@ -489,6 +579,7 @@ mod tests {
             base_url: String::new(),
             api_key: "sk-ant-test-9999".into(),
             temperature: 0.1,
+            stored_in_keychain: true,
         };
         let (ep, hdrs, body) = build_provider_request(&anthropic, "sys", "hello", &["AAAA"]);
         assert!(ep.contains("anthropic.com"));
@@ -501,10 +592,68 @@ mod tests {
             base_url: String::new(),
             api_key: "AIzaTestKey1234".into(),
             temperature: 0.2,
+            stored_in_keychain: true,
         };
         let (ep_g, hdrs_g, body_g) = build_provider_request(&gemini, "sys", "hi", &["BBBB"]);
         assert!(ep_g.contains("gemini-2.5-flash:generateContent"));
         assert_eq!(hdrs_g.get("x-goog-api-key").map(String::as_str), Some("AIzaTestKey1234"));
         assert_eq!(body_g["contents"][0]["parts"][1]["inline_data"]["data"], "BBBB");
+    }
+
+    #[test]
+    fn switching_llm_provider_never_leaks_previous_providers_api_key_and_uses_keychain() {
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-llm-s7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Save OpenAI key
+        let saved_oai = save_llm_config(
+            &tmp,
+            LlmConfigSaveInput {
+                provider: "openai".into(),
+                model: "gpt-4.1-mini".into(),
+                base_url: String::new(),
+                api_key: Some("sk-openai-secret-1111".into()),
+                keep_existing_key: Some(true),
+                temperature: Some(0.2),
+            },
+        )
+        .unwrap();
+        assert!(saved_oai.has_api_key);
+        assert!(saved_oai.stored_in_keychain);
+        let disk = fs::read_to_string(config_path(&tmp)).unwrap();
+        assert!(!disk.contains("sk-openai-secret-1111"), "LLM API key leaked to plaintext JSON!");
+
+        // Switch to Gemini with keepExistingKey: true -> MUST NOT inherit OpenAI's key!
+        let saved_gem = save_llm_config(
+            &tmp,
+            LlmConfigSaveInput {
+                provider: "gemini".into(),
+                model: "gemini-2.5-flash".into(),
+                base_url: String::new(),
+                api_key: None,
+                keep_existing_key: Some(true),
+                temperature: Some(0.2),
+            },
+        )
+        .unwrap();
+        assert!(!saved_gem.has_api_key, "OpenAI key leaked into Gemini config!");
+
+        // Switch back to OpenAI -> recovers OpenAI's own scoped key from keychain cleanly!
+        let back_oai = save_llm_config(
+            &tmp,
+            LlmConfigSaveInput {
+                provider: "openai".into(),
+                model: "gpt-4.1-mini".into(),
+                base_url: String::new(),
+                api_key: None,
+                keep_existing_key: Some(true),
+                temperature: Some(0.2),
+            },
+        )
+        .unwrap();
+        assert!(back_oai.has_api_key);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

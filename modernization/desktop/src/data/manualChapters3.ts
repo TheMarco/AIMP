@@ -235,7 +235,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         codeBlock: {
           title: "Trigger a Full Cross-Platform Release & Install via Homebrew",
           lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.2.0 && git push origin v1.2.0\n\n# Install on macOS via Homebrew Cask\nbrew install --cask ./modernization/packaging/homebrew/neuralchroma.rb"
+          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.2.1 && git push origin v1.2.1\n\n# Install on macOS via Homebrew Cask\nbrew install --cask ./modernization/packaging/homebrew/neuralchroma.rb"
         }
       }
     ]

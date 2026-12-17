@@ -581,7 +581,12 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
       });
       setLlmCfg(saved);
       setApiKeyInput("");
-      setStatusMsg(`Saved ${PROVIDER_DEFAULTS[saved.provider].label} (${saved.model}) config securely.`);
+      const storageLabel = saved.storedInKeychain
+        ? "in OS Keychain"
+        : saved.hasApiKey
+        ? "locally (0600 file — OS Keychain unavailable)"
+        : "saved";
+      setStatusMsg(`Saved ${PROVIDER_DEFAULTS[saved.provider].label} (${saved.model}) config (${storageLabel}).`);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {

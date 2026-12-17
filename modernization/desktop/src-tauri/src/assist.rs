@@ -516,16 +516,28 @@ impl AssistJobManager {
     }
 
     pub fn discard_job(&self, config_dir: &Path, job_id: &str) -> Result<(), String> {
-        let _ = self.cancel_job(job_id);
+        let clean: String = job_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if clean.is_empty() || clean != job_id {
+            return Err("Invalid assist job_id".to_string());
+        }
+        let _ = self.cancel_job(&clean);
         if let Ok(mut map) = self.jobs.lock() {
-            map.remove(job_id);
+            map.remove(&clean);
         }
         if let Ok(mut cmap) = self.cancels.lock() {
-            cmap.remove(job_id);
+            cmap.remove(&clean);
         }
-        let dir = Self::jobs_root(config_dir).join(job_id);
+        let root = Self::jobs_root(config_dir);
+        let dir = root.join(&clean);
         if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
+            if let (Ok(canon_root), Ok(canon_dir)) = (fs::canonicalize(&root), fs::canonicalize(&dir)) {
+                if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
+                    let _ = fs::remove_dir_all(&canon_dir);
+                }
+            }
         }
         Ok(())
     }

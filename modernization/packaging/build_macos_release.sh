@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 NeuralChroma 1.2.0 release bundle
+# Packages a self-contained, verified macOS arm64 NeuralChroma 1.2.1 release bundle
 # (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.2.0"
+VERSION="1.2.1"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
@@ -224,6 +224,37 @@ cp "${REPO_ROOT}/modernization/packaging/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Con
 cp "${REPO_ROOT}/modernization/packaging/RECOVERY_AND_COMPATIBILITY_GUIDE.md" "${APP_DIR}/Contents/Resources/RECOVERY_AND_COMPATIBILITY_GUIDE.md"
 cp "${REPO_ROOT}/modernization/packaging/PLATFORM_LIMITATIONS.md" "${APP_DIR}/Contents/Resources/PLATFORM_LIMITATIONS.md"
 
+# Compute actual minimum macOS version required across desktop, worker, helper, and bundled dylibs
+ACTUAL_MIN_MACOS="$(python3 - "${APP_DIR}" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+app_dir = Path(sys.argv[1])
+targets = [
+    app_dir / "Contents/MacOS/gimp-next-desktop",
+    app_dir / "Contents/MacOS/gimp-next-worker",
+]
+helper = app_dir / "Contents/MacOS/neuralchroma-macos-helper"
+if helper.is_file():
+    targets.append(helper)
+fw = app_dir / "Contents/Frameworks"
+if fw.is_dir():
+    targets.extend(sorted(fw.glob("*.dylib")))
+
+best = (13, 0)
+for t in targets:
+    if not t.is_file():
+        continue
+    out = subprocess.check_output(["otool", "-l", str(t)], text=True, stderr=subprocess.DEVNULL)
+    for m in re.finditer(r"minos\s+(\d+)\.(\d+)", out):
+        v = (int(m.group(1)), int(m.group(2)))
+        if v > best:
+            best = v
+print(f"{best[0]}.{best[1]}")
+PY
+)"
+echo "    Detected actual minimum macOS requirement across bundle: macOS ${ACTUAL_MIN_MACOS}"
+
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -250,7 +281,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>${ACTUAL_MIN_MACOS}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>CFBundleDocumentTypes</key>
@@ -401,11 +432,13 @@ RUST_VER="$(rustc --version)"
 CLANG_VER="$(cc --version | head -n 1)"
 NODE_VER="$(node --version)"
 
-python3 - "${OUT_DIR}/RELEASE_BOM.json" "${VERSION}" "${ARCH}" "${GIT_REV}" "${RUST_VER}" "${CLANG_VER}" "${NODE_VER}" "${APP_DIR}" <<'PY'
+python3 - "${OUT_DIR}/RELEASE_BOM.json" "${VERSION}" "${ARCH}" "${GIT_REV}" "${RUST_VER}" "${CLANG_VER}" "${NODE_VER}" "${APP_DIR}" "${REPO_ROOT}/modernization/protocol/schemas/protocol-v1.schema.json" "${ACTUAL_MIN_MACOS}" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
-out, ver, arch, rev, rust, clang, node, app_dir = sys.argv[1:9]
+out, ver, arch, rev, rust, clang, node, app_dir, proto_path, min_macos = sys.argv[1:11]
 dylibs = subprocess.check_output(["otool", "-L", f"{app_dir}/Contents/MacOS/gimp-next-worker"], text=True).splitlines()[1:]
+proto = json.loads(Path(proto_path).read_text(encoding="utf-8"))
+cmd_count = int(proto["properties"]["expectedCommandCount"]["const"])
 bom = {
     "product": "NeuralChroma",
     "fullName": "The AI-Age Image Studio",
@@ -413,11 +446,12 @@ bom = {
     "version": ver,
     "identifier": "org.neuralchroma.studio",
     "platform": f"macos-{arch}",
+    "minimumMacOS": min_macos,
     "upstreamBaseline": "upstream/gimp-3.2.8",
     "gitRevision": rev,
     "gtkLinkedInWorker": False,
     "protocolVersion": 1,
-    "commandCount": 84,
+    "commandCount": cmd_count,
     "toolchain": {"rustc": rust, "cc": clang, "node": node},
     "workerDylibDependencies": [line.strip().split(" (")[0] for line in dylibs],
     "bundledNotices": [
