@@ -7,15 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: "Optional release tag to publish/update (e.g. v1.0.0). Leave empty for test build only."
+        description: "Optional release tag to publish/update (e.g. v1.2.1). Leave empty for test build only."
         required: false
         default: ""
+      linux_only:
+        description: "Build only the Linux x86_64 .AppImage + .deb artifacts."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-macos:
+    if: ${{ !inputs.linux_only }}
     name: macOS (Apple Silicon .dmg + .tar.gz)
     runs-on: macos-15
     steps:
@@ -100,13 +106,15 @@ jobs:
       - name: Build babl 0.1.128 and gegl 0.4.72 into /opt/neuralchroma-deps
         run: |
           sudo mkdir -p /opt/neuralchroma-deps && sudo chown -R "$USER:$USER" /opt/neuralchroma-deps
-          git clone --depth 1 --branch BABL_0_1_128 https://gitlab.gnome.org/GNOME/babl.git /tmp/babl
+          curl -fSL --retry 4 --retry-delay 5 https://download.gimp.org/babl/0.1/babl-0.1.128.tar.xz -o /tmp/babl.tar.xz
+          mkdir -p /tmp/babl && tar -xJf /tmp/babl.tar.xz -C /tmp/babl --strip-components=1
           meson setup /tmp/babl/_build /tmp/babl --prefix=/opt/neuralchroma-deps -Dwith-docs=false -Denable-gir=false -Denable-vapi=false
           ninja -C /tmp/babl/_build install
 
           export PKG_CONFIG_PATH="/opt/neuralchroma-deps/lib/x86_64-linux-gnu/pkgconfig:/opt/neuralchroma-deps/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           export LD_LIBRARY_PATH="/opt/neuralchroma-deps/lib/x86_64-linux-gnu:/opt/neuralchroma-deps/lib:${LD_LIBRARY_PATH:-}"
-          git clone --depth 1 --branch GEGL_0_4_72 https://gitlab.gnome.org/GNOME/gegl.git /tmp/gegl
+          curl -fSL --retry 4 --retry-delay 5 https://download.gimp.org/gegl/0.4/gegl-0.4.72.tar.xz -o /tmp/gegl.tar.xz
+          mkdir -p /tmp/gegl && tar -xJf /tmp/gegl.tar.xz -C /tmp/gegl --strip-components=1
           meson setup /tmp/gegl/_build /tmp/gegl --prefix=/opt/neuralchroma-deps \
             -Ddocs=false -Dintrospection=false -Dvapigen=disabled -Dworkshop=false
           ninja -C /tmp/gegl/_build install
@@ -157,6 +165,7 @@ jobs:
           path: dist-linux/*
 
   build-windows:
+    if: ${{ !inputs.linux_only }}
     name: Windows (x86_64 .exe NSIS + .msi)
     runs-on: windows-2022
     steps:
