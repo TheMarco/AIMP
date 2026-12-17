@@ -7905,6 +7905,21 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   width: 100%;
 }
 
+/* Pillar 6: Live AI Sketch / ControlNet Floating HUD */
+.live-sketch-hud {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border-color: rgba(192, 132, 252, 0.45);
+}
+
 /* Native macOS Print Sheet (⌘P) */
 .aimp-print-sheet {
   display: none;

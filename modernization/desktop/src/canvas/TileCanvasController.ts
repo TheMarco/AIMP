@@ -2036,8 +2036,11 @@ export class TileCanvasController {
     }
 
     if (this.isCropping && ev.pointerId === this.cropPointerId && this.doc) {
-      const cx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
-      const cy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
+      // Pillar 6: Allow dragging Crop handles up to ±50% outside canvas bounds for Generative Expand!
+      const padX = Math.round(this.doc.width * 0.5);
+      const padY = Math.round(this.doc.height * 0.5);
+      const cx = Math.max(-padX, Math.min(this.doc.width + padX, Math.round(pt.x)));
+      const cy = Math.max(-padY, Math.min(this.doc.height + padY, Math.round(pt.y)));
       if (this.cropMode === "create" || !this.cropOriginRect) {
         let x = Math.min(this.cropStartDocX, cx);
         let y = Math.min(this.cropStartDocY, cy);
@@ -2045,8 +2048,7 @@ export class TileCanvasController {
         let height = Math.max(1, Math.abs(cy - this.cropStartDocY));
         if (this.cropAspect && width > 2 && height > 2) {
           height = Math.max(1, Math.round(width / this.cropAspect));
-          if (cy < this.cropStartDocY) y = Math.max(0, this.cropStartDocY - height);
-          if (y + height > this.doc.height) height = Math.max(1, this.doc.height - y);
+          if (cy < this.cropStartDocY) y = this.cropStartDocY - height;
         }
         this.cropRect = { x, y, width, height };
       } else {
@@ -2058,22 +2060,22 @@ export class TileCanvasController {
         let x2 = o.x + o.width;
         let y2 = o.y + o.height;
         if (this.cropMode === "move") {
-          const mx = Math.max(-o.x, Math.min(this.doc.width - (o.x + o.width), ddx));
-          const my = Math.max(-o.y, Math.min(this.doc.height - (o.y + o.height), ddy));
+          const mx = Math.max(-padX - o.x, Math.min(this.doc.width + padX - (o.x + o.width), ddx));
+          const my = Math.max(-padY - o.y, Math.min(this.doc.height + padY - (o.y + o.height), ddy));
           x1 = o.x + mx;
           y1 = o.y + my;
           x2 = x1 + o.width;
           y2 = y1 + o.height;
         } else {
-          if (this.cropMode.includes("w")) x1 = Math.max(0, Math.min(x2 - 4, o.x + ddx));
-          if (this.cropMode.includes("e")) x2 = Math.min(this.doc.width, Math.max(x1 + 4, o.x + o.width + ddx));
-          if (this.cropMode.includes("n")) y1 = Math.max(0, Math.min(y2 - 4, o.y + ddy));
-          if (this.cropMode.includes("s")) y2 = Math.min(this.doc.height, Math.max(y1 + 4, o.y + o.height + ddy));
+          if (this.cropMode.includes("w")) x1 = Math.max(-padX, Math.min(x2 - 4, o.x + ddx));
+          if (this.cropMode.includes("e")) x2 = Math.min(this.doc.width + padX, Math.max(x1 + 4, o.x + o.width + ddx));
+          if (this.cropMode.includes("n")) y1 = Math.max(-padY, Math.min(y2 - 4, o.y + ddy));
+          if (this.cropMode.includes("s")) y2 = Math.min(this.doc.height + padY, Math.max(y1 + 4, o.y + o.height + ddy));
           if (this.cropAspect && (this.cropMode.length === 2)) {
             const w = Math.max(4, x2 - x1);
             const h = Math.max(4, Math.round(w / this.cropAspect));
-            if (this.cropMode.includes("n")) y1 = Math.max(0, y2 - h);
-            else y2 = Math.min(this.doc.height, y1 + h);
+            if (this.cropMode.includes("n")) y1 = y2 - h;
+            else y2 = y1 + h;
           }
         }
         this.cropRect = { x: x1, y: y1, width: Math.max(4, x2 - x1), height: Math.max(4, y2 - y1) };

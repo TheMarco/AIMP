@@ -179,6 +179,8 @@ import {
   SymmetryMode,
 } from "./components/RadialPaletteHud";
 import { ArtboardsDialog } from "./components/ArtboardsDialog";
+import { DepthStudioDialog } from "./components/DepthStudioDialog";
+import { AiCopilotDialog, CopilotStep } from "./components/AiCopilotDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -510,6 +512,21 @@ export const App: React.FC = () => {
   const lastStrokeArgsRef = useRef<Record<string, unknown> | null>(null);
   const [artboardsOpen, setArtboardsOpen] = useState(false);
   const [artboardsByDoc, setArtboardsByDoc] = useState<Record<string, ArtboardFrame[]>>({});
+  const [depthStudioOpen, setDepthStudioOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [liveSketch, setLiveSketch] = useState<{
+    enabled: boolean;
+    layerId: string;
+    prompt: string;
+    autoRefresh: boolean;
+  } | null>(null);
+  const liveSketchRef = useRef<{
+    enabled: boolean;
+    layerId: string;
+    prompt: string;
+    autoRefresh: boolean;
+  } | null>(null);
+  liveSketchRef.current = liveSketch;
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -2200,6 +2217,13 @@ export const App: React.FC = () => {
           }
         }
         announce("Brush stroke committed");
+        // Pillar 6: Live AI Sketch / ControlNet auto-trigger when painting on the marked Sketch Guide layer
+        const sk = liveSketchRef.current;
+        if (sk?.enabled && sk.autoRefresh && st.activeTarget?.layerId === sk.layerId) {
+          setInlineAiScope("layer");
+          setInlineAiOpen(true);
+          announce("Sketch updated — ready for Live AI render");
+        }
       },
       onStrokeCancel: async () => {
         const st = stateRef.current;
@@ -3422,6 +3446,70 @@ export const App: React.FC = () => {
 
   const handleCommitCrop = useCallback(async () => {
     if (!doc || !cropRect) return;
+    const isExpand =
+      cropRect.x < 0 ||
+      cropRect.y < 0 ||
+      cropRect.x + cropRect.width > doc.width ||
+      cropRect.y + cropRect.height > doc.height;
+
+    if (isExpand) {
+      // Pillar 6: Generative Expand directly inside Crop Tool!
+      setBusyCmd(true);
+      try {
+        const resEnv = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("image.resizeCanvas", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          arguments: {
+            width: cropRect.width,
+            height: cropRect.height,
+            offsetX: -cropRect.x,
+            offsetY: -cropRect.y,
+            fill: "transparent",
+          },
+        });
+        recordCommandTiming("image.resizeCanvas", resEnv);
+        if (!resEnv.ok || !resEnv.data?.snapshot) {
+          handleProtocolFailure("image.resizeCanvas", resEnv);
+          return;
+        }
+        let snap = resEnv.data.snapshot;
+        applySnapshot(snap, resEnv.data.dirtyRegions);
+        // Select original core with slight overlap, then invert so ONLY the newly expanded outpaint zone is selected
+        const inset = Math.min(12, Math.floor(Math.min(doc.width, doc.height) * 0.04));
+        await docCommand("select.rect", {
+          document: snap.document,
+          incarnation: snap.incarnation,
+          arguments: {
+            x: -cropRect.x + inset,
+            y: -cropRect.y + inset,
+            width: Math.max(4, doc.width - inset * 2),
+            height: Math.max(4, doc.height - inset * 2),
+            operation: "replace",
+          },
+        });
+        const invEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+          "select.invert",
+          { document: snap.document, incarnation: snap.incarnation, arguments: {} }
+        );
+        if (invEnv.ok && invEnv.data?.snapshot) {
+          applySnapshot(invEnv.data.snapshot, invEnv.data.dirtyRegions);
+        }
+        setCropRect(null);
+        controllerRef.current?.setCropRect(null);
+        setInlineAiScope("selection");
+        setInlineAiOpen(true);
+        announce(
+          `Expanded canvas to ${cropRect.width}×${cropRect.height} — outpaint zone selected for Generative Expand`
+        );
+      } finally {
+        setBusyCmd(false);
+      }
+      return;
+    }
+
     const env = await docCommand<{
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
@@ -5245,6 +5333,175 @@ export const App: React.FC = () => {
       setBusyCmd(false);
     }
   }, [announce, handleProtocolFailure]);
+
+  // Pillar 6: Natural-Language Action Copilot Executor (runs real GIMP C worker + Apple Neural Engine steps)
+  const handleRunCopilotPlan = useCallback(
+    async (steps: CopilotStep[], onStepDone: (idx: number) => void) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        let curSnap = doc;
+        let curLayerId = activeLayer?.id ?? pickDefaultLayer(doc.layers)?.id ?? null;
+
+        for (let i = 0; i < steps.length; i++) {
+          const a = steps[i].action;
+          if (a.kind === "filter" && curLayerId) {
+            const pEnv = await docCommand<{ previewId: string }>("filter.previewBegin", {
+              document: curSnap.document,
+              incarnation: curSnap.incarnation,
+              arguments: {
+                layerId: curLayerId,
+                operation: a.op,
+                name: a.name,
+                properties: a.properties,
+              },
+            });
+            if (pEnv.ok && pEnv.data?.previewId) {
+              const cEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+                "filter.commitLive",
+                {
+                  document: curSnap.document,
+                  incarnation: curSnap.incarnation,
+                  arguments: { previewId: pEnv.data.previewId },
+                }
+              );
+              if (cEnv.ok && cEnv.data?.snapshot) {
+                curSnap = cEnv.data.snapshot;
+                applySnapshot(curSnap, cEnv.data.dirtyRegions);
+              }
+            }
+          } else if (a.kind === "lut" && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.applyLut",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { layerId: curLayerId, preset: a.preset, strength: a.strength, asNewLayer: true },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "vision" && curLayerId) {
+            const res = await localVisionAction({
+              document: curSnap.document,
+              incarnation: curSnap.incarnation,
+              layerId: curLayerId,
+              action: a.action,
+              scale: a.scale,
+            });
+            if (res.envelope?.ok && res.envelope.data?.snapshot) {
+              curSnap = res.envelope.data.snapshot;
+              applySnapshot(curSnap, res.envelope.data.dirtyRegions);
+            }
+          } else if (a.kind === "freq-sep") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.frequencySeparation",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { radius: a.radius, ...(curLayerId ? { layerId: curLayerId } : {}) },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "style" && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.applyStyle",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { layerId: curLayerId, styles: a.patch },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "crop-aspect") {
+            const targetRatio = a.ratioW / a.ratioH;
+            const curRatio = curSnap.width / Math.max(1, curSnap.height);
+            let cw = curSnap.width;
+            let ch = curSnap.height;
+            if (curRatio > targetRatio) cw = Math.max(16, Math.round(ch * targetRatio));
+            else ch = Math.max(16, Math.round(cw / targetRatio));
+            const cx = Math.floor((curSnap.width - cw) / 2);
+            const cy = Math.floor((curSnap.height - ch) / 2);
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.crop",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { x: cx, y: cy, width: cw, height: ch, deletePixels: false },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "precision") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.convertPrecision",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { precision: a.precision } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "profile") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.colorProfile",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { action: "convert", preset: a.preset, intent: "relative", bpc: true },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "align-center" && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.alignCenter",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "flip") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.flip",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { direction: a.direction } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          } else if (a.kind === "flatten") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.flatten",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              curLayerId = pickDefaultLayer(curSnap.layers)?.id ?? curLayerId;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+          }
+          onStepDone(i);
+        }
+        announce(`Copilot executed ${steps.length} non-destructive editing steps`);
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc]
+  );
 
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
@@ -7442,6 +7699,45 @@ export const App: React.FC = () => {
         run: () => void handleCaptureLayeredWindows(),
       },
       {
+        id: "ai.copilot",
+        label: "AIMP Action Copilot (Natural Language → Real GIMP Commands)…",
+        category: "AI",
+        synonyms: ["copilot", "natural language", "prompt edit", "agent", "workflow", "auto edit"],
+        shortcut: "⇧⌘P",
+        enabled: !!doc,
+        run: () => setCopilotOpen(true),
+      },
+      {
+        id: "ai.depthStudio",
+        label: "3D Depth Studio (Optical Bokeh, Atmospheric Fog & 3D Relighting)…",
+        category: "Effects",
+        synonyms: ["depth", "bokeh", "depth of field", "fog", "relight", "3d lighting", "portrait blur"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setDepthStudioOpen(true),
+      },
+      {
+        id: "ai.liveSketch",
+        label: liveSketch?.enabled ? "Disable Live AI Sketch / ControlNet Layer" : "Enable Live AI Sketch / ControlNet Layer",
+        category: "AI",
+        synonyms: ["sketch", "controlnet", "live ai", "scribble", "draw to image", "mcp"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => {
+          if (liveSketch?.enabled) {
+            setLiveSketch(null);
+            announce("Disabled Live AI Sketch Guide");
+          } else if (activeLayer) {
+            setLiveSketch({
+              enabled: true,
+              layerId: activeLayer.id,
+              prompt: "cinematic studio illustration, detailed lighting",
+              autoRefresh: true,
+            });
+            setTool("brush");
+            announce(`Marked "${activeLayer.name}" as Live AI Sketch Guide`);
+          }
+        },
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -8191,6 +8487,11 @@ export const App: React.FC = () => {
         if (doc) void handleMergeSelected();
         return;
       }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        if (doc) setCopilotOpen(true);
+        return;
+      }
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
         e.preventDefault();
         if (activeLayer && activeLayer.kind !== "group") setLiquifyOpen(true);
@@ -8725,6 +9026,20 @@ export const App: React.FC = () => {
       else if (id === "paint.symmetryRadial8") setSymmetryMode("radial-8");
       else if (id === "effect.liquify" && activeLayer) setLiquifyOpen(true);
       else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
+      else if (id === "effect.depthStudio" && activeLayer) setDepthStudioOpen(true);
+      else if (id === "effect.copilot" && doc) setCopilotOpen(true);
+      else if (id === "effect.liveSketch" && activeLayer) {
+        setLiveSketch((prev) =>
+          prev?.enabled
+            ? null
+            : {
+                enabled: true,
+                layerId: activeLayer.id,
+                prompt: "cinematic studio illustration, detailed lighting",
+                autoRefresh: true,
+              }
+        );
+      }
       else if (id === "layer.clippingMask" && activeLayer) void handleToggleClipping(activeLayer.id, !activeLayer.clipped);
       else if (id === "layer.styles" && activeLayer) setLayerStylesTargetId(activeLayer.id);
       else if (id === "layer.adjCurves") void handleAddAdjustmentLayer("curves", false);
@@ -11785,6 +12100,70 @@ export const App: React.FC = () => {
           onClose={() => setArtboardsOpen(false)}
           onChangeArtboards={handleChangeArtboards}
           onBatchExportArtboards={handleBatchExportArtboards}
+        />
+      )}
+
+      {doc && liveSketch?.enabled && (
+        <div className="live-sketch-hud glass-island" role="region" aria-label="Live AI Sketch ControlNet Bar">
+          <Sparkle size={14} weight="fill" color="#C084FC" aria-hidden="true" />
+          <span style={{ fontSize: 11.5, fontWeight: 600, whiteSpace: "nowrap" }}>Live AI Sketch</span>
+          <input
+            type="text"
+            className="text-input"
+            style={{ width: 220, height: 24, fontSize: 11.5 }}
+            aria-label="Live AI Sketch target prompt"
+            value={liveSketch.prompt}
+            onChange={(e) => setLiveSketch((p) => (p ? { ...p, prompt: e.target.value } : p))}
+          />
+          <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, whiteSpace: "nowrap" }}>
+            <input
+              type="checkbox"
+              checked={liveSketch.autoRefresh}
+              onChange={(e) => setLiveSketch((p) => (p ? { ...p, autoRefresh: e.target.checked } : p))}
+            />
+            Auto
+          </label>
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => {
+              setInlineAiScope("layer");
+              setInlineAiOpen(true);
+            }}
+          >
+            Render Now
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Exit Live AI Sketch mode"
+            onClick={() => setLiveSketch(null)}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {doc && (
+        <DepthStudioDialog
+          open={depthStudioOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setDepthStudioOpen(false)}
+          onCommit={(rgba, w, h, name) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "3D Depth FX", name)
+          }
+        />
+      )}
+
+      {doc && (
+        <AiCopilotDialog
+          open={copilotOpen}
+          busy={busyCmd}
+          onClose={() => setCopilotOpen(false)}
+          onRunPlan={handleRunCopilotPlan}
         />
       )}
 

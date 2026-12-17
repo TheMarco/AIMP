@@ -1,0 +1,429 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Aperture, CloudFog, Sun, X } from "@phosphor-icons/react";
+import { LayerNode, localVisionAction } from "../protocol";
+
+interface DepthStudioDialogProps {
+  open: boolean;
+  documentId: string | null;
+  incarnation: number;
+  layer: LayerNode | null;
+  busy: boolean;
+  onClose: () => void;
+  onCommit: (rgba: Uint8Array, width: number, height: number, layerName: string) => Promise<void>;
+}
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  v_uv.y = 1.0 - v_uv.y;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_img;
+uniform sampler2D u_depth;
+uniform vec2 u_texel;
+uniform float u_focusDepth;
+uniform float u_aperture;
+uniform float u_fogDensity;
+uniform vec3 u_fogColor;
+uniform float u_lightIntensity;
+uniform vec3 u_lightPos;
+uniform vec3 u_lightColor;
+uniform int u_showDepth;
+out vec4 outColor;
+
+void main() {
+  float d = texture(u_depth, v_uv).r;
+  if (u_showDepth == 1) {
+    outColor = vec4(vec3(d), 1.0);
+    return;
+  }
+
+  // 1. Optical Depth-of-Field Bokeh (17-tap spiral bokeh disc scaled by |depth - focusDepth|)
+  float coc = abs(d - u_focusDepth) * u_aperture;
+  vec4 acc = texture(u_img, v_uv);
+  float wsum = 1.0;
+  if (coc > 0.35) {
+    for (int i = 0; i < 16; i++) {
+      float ang = float(i) * 2.3999632; // golden angle
+      float rad = sqrt((float(i) + 0.5) / 16.0) * coc;
+      vec2 off = vec2(cos(ang), sin(ang)) * rad * u_texel;
+      vec2 suv = clamp(v_uv + off, 0.0, 1.0);
+      float sd = texture(u_depth, suv).r;
+      // Prevent near sharp foreground from bleeding onto far blur
+      float wt = (sd >= d - 0.12) ? 1.0 : 0.35;
+      acc += texture(u_img, suv) * wt;
+      wsum += wt;
+    }
+  }
+  vec4 col = acc / wsum;
+
+  // 2. Interactive 3D Depth-Normal Relighting
+  if (u_lightIntensity > 0.01) {
+    float dx = texture(u_depth, clamp(v_uv + vec2(u_texel.x * 3.0, 0.0), 0.0, 1.0)).r
+             - texture(u_depth, clamp(v_uv - vec2(u_texel.x * 3.0, 0.0), 0.0, 1.0)).r;
+    float dy = texture(u_depth, clamp(v_uv + vec2(0.0, u_texel.y * 3.0), 0.0, 1.0)).r
+             - texture(u_depth, clamp(v_uv - vec2(0.0, u_texel.y * 3.0), 0.0, 1.0)).r;
+    vec3 normal = normalize(vec3(-dx * 4.5, -dy * 4.5, 0.38));
+    vec3 fragPos = vec3(v_uv.x, v_uv.y, d * 0.6);
+    vec3 ldir = normalize(u_lightPos - fragPos);
+    float dist = length(u_lightPos - fragPos);
+    float atten = 1.0 / (1.0 + dist * dist * 1.35);
+    float diff = max(0.0, dot(normal, ldir));
+    float rim = pow(1.0 - max(0.0, normal.z), 2.0) * d;
+    col.rgb += col.rgb * u_lightColor * (diff * atten * 1.4 + rim * 0.45) * u_lightIntensity;
+  }
+
+  // 3. 3D Atmospheric Depth Fog (stronger in far background where d -> 0)
+  if (u_fogDensity > 0.005) {
+    float farFactor = pow(clamp(1.0 - d, 0.0, 1.0), 1.45);
+    float fogAmt = clamp(farFactor * u_fogDensity, 0.0, 0.92);
+    col.rgb = mix(col.rgb, u_fogColor, fogAmt);
+  }
+
+  outColor = vec4(clamp(col.rgb, 0.0, 1.0), col.a);
+}`;
+
+function hexToRgb01(hex: string): [number, number, number] {
+  const h = hex.replace("#", "");
+  return [
+    (parseInt(h.slice(0, 2), 16) || 0) / 255,
+    (parseInt(h.slice(2, 4), 16) || 0) / 255,
+    (parseInt(h.slice(4, 6), 16) || 0) / 255,
+  ];
+}
+
+export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
+  open,
+  documentId,
+  incarnation,
+  layer,
+  busy,
+  onClose,
+  onCommit,
+}) => {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const srcImgRef = useRef<HTMLImageElement | null>(null);
+  const depthImgRef = useRef<HTMLImageElement | null>(null);
+  const depthDataRef = useRef<{ w: number; h: number; data: Uint8ClampedArray } | null>(null);
+
+  const [loading, setLoading] = useState(false);
+  const [focusDepth, setFocusDepth] = useState(0.82);
+  const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
+  const [aperture, setAperture] = useState(14);
+  const [fogDensity, setFogDensity] = useState(0.22);
+  const [fogColor, setFogColor] = useState("#BBD4F2");
+  const [lightIntensity, setLightIntensity] = useState(0.45);
+  const [lightX, setLightX] = useState(0.25);
+  const [lightY, setLightY] = useState(0.22);
+  const [lightColor, setLightColor] = useState("#FFD6A5");
+  const [showDepth, setShowDepth] = useState(false);
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (open) {
+      if (!el.open) el.showModal();
+    } else if (el.open) {
+      el.close();
+    }
+  }, [open]);
+
+  const renderToCanvas = (cv: HTMLCanvasElement, srcImg: HTMLImageElement, depthImg: HTMLImageElement, forceFinal = false) => {
+    const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+    if (!gl) return null;
+    const mk = (type: number, src: string) => {
+      const sh = gl.createShader(type)!;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const prog = gl.createProgram()!;
+    gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT_SRC));
+    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG_SRC));
+    gl.linkProgram(prog);
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    const buf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const mkTex = (img: HTMLImageElement) => {
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      return t;
+    };
+    const tImg = mkTex(srcImg);
+    const tDepth = mkTex(depthImg);
+
+    gl.viewport(0, 0, cv.width, cv.height);
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tImg);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, tDepth);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_depth"), 1);
+
+    const scaleRatio = cv.width / Math.max(1, srcImg.width);
+    gl.uniform2f(gl.getUniformLocation(prog, "u_texel"), 1 / Math.max(1, cv.width), 1 / Math.max(1, cv.height));
+    gl.uniform1f(gl.getUniformLocation(prog, "u_focusDepth"), focusDepth);
+    gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture * (forceFinal ? 1 : Math.max(0.5, scaleRatio)));
+    gl.uniform1f(gl.getUniformLocation(prog, "u_fogDensity"), fogDensity);
+    const [fr, fg, fb] = hexToRgb01(fogColor);
+    gl.uniform3f(gl.getUniformLocation(prog, "u_fogColor"), fr, fg, fb);
+    gl.uniform1f(gl.getUniformLocation(prog, "u_lightIntensity"), lightIntensity);
+    gl.uniform3f(gl.getUniformLocation(prog, "u_lightPos"), lightX, lightY, 0.85);
+    const [lr, lg, lb] = hexToRgb01(lightColor);
+    gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), !forceFinal && showDepth ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return gl;
+  };
+
+  useEffect(() => {
+    if (!open || !documentId || !layer) return;
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
+    let alive = true;
+    const urls: string[] = [];
+    setLoading(true);
+    void localVisionAction({
+      document: documentId,
+      incarnation,
+      layerId: layer.id,
+      action: "depth-map",
+    })
+      .then((res) => {
+        if (!alive || !res.depthPng || !res.sourcePng) return;
+        const sArr = new Uint8Array(res.sourcePng);
+        const dArr = new Uint8Array(res.depthPng);
+        const sUrl = URL.createObjectURL(new Blob([sArr], { type: "image/png" }));
+        const dUrl = URL.createObjectURL(new Blob([dArr], { type: "image/png" }));
+        urls.push(sUrl, dUrl);
+        const sImg = new Image();
+        const dImg = new Image();
+        let loaded = 0;
+        const done = () => {
+          loaded += 1;
+          if (loaded < 2 || !alive) return;
+          srcImgRef.current = sImg;
+          depthImgRef.current = dImg;
+          // Sample depth map into small offscreen buffer for click-to-focus
+          const dc = document.createElement("canvas");
+          dc.width = Math.min(256, dImg.width);
+          dc.height = Math.min(256, dImg.height);
+          const dctx = dc.getContext("2d");
+          if (dctx) {
+            dctx.drawImage(dImg, 0, 0, dc.width, dc.height);
+            depthDataRef.current = {
+              w: dc.width,
+              h: dc.height,
+              data: dctx.getImageData(0, 0, dc.width, dc.height).data,
+            };
+          }
+          const cv = canvasRef.current;
+          if (cv) {
+            const s = Math.min(680 / Math.max(1, sImg.width), 440 / Math.max(1, sImg.height), 1);
+            cv.width = Math.max(120, Math.round(sImg.width * s));
+            cv.height = Math.max(120, Math.round(sImg.height * s));
+            renderToCanvas(cv, sImg, dImg, false);
+          }
+          setLoading(false);
+        };
+        sImg.onload = done;
+        dImg.onload = done;
+        sImg.src = sUrl;
+        dImg.src = dUrl;
+      })
+      .catch(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+      for (const u of urls) URL.revokeObjectURL(u);
+    };
+  }, [open, documentId, incarnation, layer?.id]);
+
+  useEffect(() => {
+    if (!open || !canvasRef.current || !srcImgRef.current || !depthImgRef.current) return;
+    renderToCanvas(canvasRef.current, srcImgRef.current, depthImgRef.current, false);
+  }, [open, focusDepth, aperture, fogDensity, fogColor, lightIntensity, lightX, lightY, lightColor, showDepth]);
+
+  if (!open || !layer) return null;
+
+  const handleClickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setFocusPt({ u, v });
+    const dd = depthDataRef.current;
+    if (dd) {
+      const ix = Math.min(dd.w - 1, Math.floor(u * dd.w));
+      const iy = Math.min(dd.h - 1, Math.floor(v * dd.h));
+      const val = dd.data[(iy * dd.w + ix) * 4] / 255;
+      setFocusDepth(val);
+    }
+  };
+
+  const handleCommit = async () => {
+    const sImg = srcImgRef.current;
+    const dImg = depthImgRef.current;
+    if (!sImg || !dImg) return;
+    const off = document.createElement("canvas");
+    off.width = sImg.width;
+    off.height = sImg.height;
+    const gl = renderToCanvas(off, sImg, dImg, true);
+    if (!gl) return;
+    const flipped = new Uint8Array(sImg.width * sImg.height * 4);
+    gl.readPixels(0, 0, sImg.width, sImg.height, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    const out = new Uint8Array(sImg.width * sImg.height * 4);
+    const stride = sImg.width * 4;
+    for (let y = 0; y < sImg.height; y++) {
+      out.set(flipped.subarray((sImg.height - 1 - y) * stride, (sImg.height - y) * stride), y * stride);
+    }
+    await onCommit(out, sImg.width, sImg.height, `${layer.name} · 3D Depth FX`);
+    onClose();
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="native-dialog"
+      style={{ width: 920, maxWidth: "calc(100vw - 32px)" }}
+      aria-labelledby="depth-studio-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="dialog-header">
+        <h2 id="depth-studio-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Aperture size={17} weight="duotone" aria-hidden="true" />
+          3D Depth Studio · Optical Bokeh, Atmospheric Fog &amp; Relighting
+        </h2>
+        <button type="button" className="icon-btn" aria-label="Close 3D Depth Studio" onClick={onClose}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="dialog-body" style={{ display: "grid", gridTemplateColumns: "1fr 240px", gap: 16 }}>
+        <div
+          style={{
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#0B0D12",
+            borderRadius: 12,
+            border: "1px solid var(--border-subtle)",
+            minHeight: 420,
+            overflow: "hidden",
+          }}
+        >
+          {loading && (
+            <div style={{ position: "absolute", fontSize: 12, color: "var(--ink-secondary)" }}>
+              Estimating local depth map on Apple Neural Engine…
+            </div>
+          )}
+          <canvas
+            ref={canvasRef}
+            onClick={handleClickFocus}
+            title="Click anywhere to pull optical focus plane"
+            style={{ maxWidth: "100%", maxHeight: 440, cursor: "crosshair" }}
+          />
+          {!loading && canvasRef.current && (
+            <div
+              style={{
+                position: "absolute",
+                pointerEvents: "none",
+                width: 24,
+                height: 24,
+                borderRadius: 999,
+                border: "1.5px solid #38BDF8",
+                left: `calc(50% + ${(focusPt.u - 0.5) * canvasRef.current.getBoundingClientRect().width}px)`,
+                top: `calc(50% + ${(focusPt.v - 0.5) * canvasRef.current.getBoundingClientRect().height}px)`,
+                transform: "translate(-50%, -50%)",
+              }}
+            />
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+          <strong style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 6, color: "var(--ink-secondary)" }}>
+            <Aperture size={14} aria-hidden="true" /> DEPTH OF FIELD BOKEH
+          </strong>
+          <div className="slider-field">
+            <label><span>Focus Plane</span><span className="tabular">{Math.round(focusDepth * 100)}%</span></label>
+            <input type="range" min={0} max={1} step={0.01} value={focusDepth} onChange={(e) => setFocusDepth(Number(e.target.value))} />
+          </div>
+          <div className="slider-field">
+            <label><span>Aperture Bokeh</span><span className="tabular">{aperture} px</span></label>
+            <input type="range" min={0} max={32} step={1} value={aperture} onChange={(e) => setAperture(Number(e.target.value))} />
+          </div>
+
+          <strong style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 6, color: "var(--ink-secondary)", marginTop: 4 }}>
+            <CloudFog size={14} aria-hidden="true" /> ATMOSPHERIC 3D FOG
+          </strong>
+          <div className="slider-field">
+            <label><span>Fog Density</span><span className="tabular">{Math.round(fogDensity * 100)}%</span></label>
+            <input type="range" min={0} max={0.9} step={0.02} value={fogDensity} onChange={(e) => setFogDensity(Number(e.target.value))} />
+          </div>
+          <div className="form-row-inline">
+            <span className="field-label">Fog Color</span>
+            <input type="color" value={fogColor} onChange={(e) => setFogColor(e.target.value)} />
+          </div>
+
+          <strong style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 6, color: "var(--ink-secondary)", marginTop: 4 }}>
+            <Sun size={14} aria-hidden="true" /> 3D KEY / RIM RELIGHTING
+          </strong>
+          <div className="slider-field">
+            <label><span>Light Intensity</span><span className="tabular">{Math.round(lightIntensity * 100)}%</span></label>
+            <input type="range" min={0} max={1.2} step={0.05} value={lightIntensity} onChange={(e) => setLightIntensity(Number(e.target.value))} />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <div className="slider-field">
+              <label><span>Light X</span><span className="tabular">{Math.round(lightX * 100)}%</span></label>
+              <input type="range" min={0} max={1} step={0.02} value={lightX} onChange={(e) => setLightX(Number(e.target.value))} />
+            </div>
+            <div className="slider-field">
+              <label><span>Light Y</span><span className="tabular">{Math.round(lightY * 100)}%</span></label>
+              <input type="range" min={0} max={1} step={0.02} value={lightY} onChange={(e) => setLightY(Number(e.target.value))} />
+            </div>
+          </div>
+          <div className="form-row-inline">
+            <span className="field-label">Light Color</span>
+            <input type="color" value={lightColor} onChange={(e) => setLightColor(e.target.value)} />
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5 }}>
+            <input type="checkbox" checked={showDepth} onChange={(e) => setShowDepth(e.target.checked)} />
+            Inspect Raw Depth Map
+          </label>
+        </div>
+      </div>
+
+      <div className="dialog-footer">
+        <button type="button" className="btn btn-secondary" onClick={onClose}>
+          Cancel
+        </button>
+        <button type="button" className="btn btn-primary" disabled={busy || loading} onClick={() => void handleCommit()}>
+          {busy ? "Rendering…" : "Commit 3D Depth FX as New Layer"}
+        </button>
+      </div>
+    </dialog>
+  );
+};
