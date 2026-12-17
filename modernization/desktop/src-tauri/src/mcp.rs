@@ -1009,7 +1009,7 @@ pub fn upload_scenario_asset(
         fs::write(&chunk_file, &bytes[start..end])
             .map_err(|e| format!("Failed staging upload chunk: {e}"))?;
 
-        let out = Command::new("/usr/bin/curl")
+        let out = Command::new(curl_bin())
             .arg("--silent")
             .arg("--show-error")
             .arg("--fail")
@@ -1056,95 +1056,35 @@ pub fn upload_scenario_asset(
     })
 }
 
+fn curl_bin() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe"
+    } else if Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    }
+}
+
 /// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
 /// into an RGBA transparency mask PNG (alpha = 0 where white / edited, alpha = 255 where black / preserved)
 /// required by OpenAI GPT Image 2 and similar alpha-mask inpainting models.
 pub fn convert_white_mask_to_alpha_png(src_mask: &Path, dst_alpha_mask: &Path) -> Result<(), String> {
-    const PY_SCRIPT: &str = r#"
-import struct, sys, zlib
-
-def read_png(path):
-    raw = open(path, 'rb').read()
-    assert raw[:8] == b'\x89PNG\r\n\x1a\n', 'Not a PNG'
-    i = 8
-    idat = bytearray()
-    w = h = bd = ct = 0
-    while i < len(raw):
-        ln = struct.unpack('>I', raw[i:i+4])[0]
-        kind = raw[i+4:i+8]
-        chunk = raw[i+8:i+8+ln]
-        i += 12 + ln
-        if kind == b'IHDR':
-            w, h, bd, ct = struct.unpack('>IIBB', chunk[:10])
-        elif kind == b'IDAT':
-            idat.extend(chunk)
-        elif kind == b'IEND':
-            break
-    assert bd == 8 and ct in (0, 2, 4, 6), f'Unsupported PNG bd={bd} ct={ct}'
-    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
-    stride = w * bpp
-    dec = zlib.decompress(bytes(idat))
-    rows = []
-    pos = 0
-    prev = bytearray(stride)
-    for _ in range(h):
-        ftype = dec[pos]; pos += 1
-        row = bytearray(dec[pos:pos+stride]); pos += stride
-        if ftype == 1:
-            for x in range(bpp, stride):
-                row[x] = (row[x] + row[x - bpp]) & 0xff
-        elif ftype == 2:
-            for x in range(stride):
-                row[x] = (row[x] + prev[x]) & 0xff
-        elif ftype == 3:
-            for x in range(stride):
-                a = row[x - bpp] if x >= bpp else 0
-                row[x] = (row[x] + ((a + prev[x]) >> 1)) & 0xff
-        elif ftype == 4:
-            for x in range(stride):
-                a = row[x - bpp] if x >= bpp else 0
-                b = prev[x]
-                c = prev[x - bpp] if x >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                row[x] = (row[x] + pr) & 0xff
-        rows.append(row)
-        prev = row
-    return w, h, bpp, rows
-
-def make_chunk(kind, data):
-    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
-
-w, h, bpp, rows = read_png(sys.argv[1])
-out_raw = bytearray()
-for row in rows:
-    out_raw.append(0)
-    for x in range(w):
-        o = x * bpp
-        lum = row[o] if bpp <= 2 else (row[o] + row[o+1] + row[o+2]) // 3
-        alpha = 255 - lum
-        out_raw.extend((0, 0, 0, alpha))
-
-ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
-png = b'\x89PNG\r\n\x1a\n' + make_chunk(b'IHDR', ihdr) + make_chunk(b'IDAT', zlib.compress(bytes(out_raw), 6)) + make_chunk(b'IEND', b'')
-open(sys.argv[2], 'wb').write(png)
-"#;
-
-    let out = Command::new("/usr/bin/python3")
-        .arg("-c")
-        .arg(PY_SCRIPT)
-        .arg(src_mask)
-        .arg(dst_alpha_mask)
-        .output()
-        .map_err(|e| format!("Failed converting selection mask to alpha PNG: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Alpha mask conversion failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let img = image::open(src_mask)
+        .map_err(|e| format!("Failed decoding selection mask PNG: {e}"))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut out_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for (idx, px) in img.pixels().enumerate() {
+        let lum = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+        let alpha = 255u8.saturating_sub(lum);
+        let o = idx * 4;
+        out_rgba[o] = 0;
+        out_rgba[o + 1] = 0;
+        out_rgba[o + 2] = 0;
+        out_rgba[o + 3] = alpha;
     }
-    Ok(())
+    crate::formats::write_rgba_png(dst_alpha_mask, w, h, &out_rgba)
 }
 
 fn find_asset_id_in_json(val: &Value) -> Option<String> {
@@ -1184,7 +1124,7 @@ fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Converts and resizes any image (PNG/JPEG/WebP) into a guaranteed valid PNG at exact
+/// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
 /// `(target_w, target_h)` dimensions so masked selection placement (`assist.insertCandidate`) always succeeds.
 pub fn fit_image_to_png_dimensions(
     src: &Path,
@@ -1194,6 +1134,12 @@ pub fn fit_image_to_png_dimensions(
 ) -> Result<(), String> {
     let w = target_w.clamp(1, 16384);
     let h = target_h.clamp(1, 16384);
+    if let Ok(img) = image::open(src) {
+        let resized = img
+            .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        return crate::formats::write_rgba_png(dst, w, h, resized.as_raw());
+    }
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/bin/sips")
@@ -1218,8 +1164,7 @@ pub fn fit_image_to_png_dimensions(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fs::copy(src, dst).map_err(|e| format!("Cannot stage candidate PNG: {e}"))?;
-        Ok(())
+        Err(format!("Failed decoding image for resize: {}", src.display()))
     }
 }
 
@@ -1702,7 +1647,7 @@ fn run_legacy_sse_exchange(
         }
     }
 
-    let mut child = Command::new("/usr/bin/curl")
+    let mut child = Command::new(curl_bin())
         .arg("--silent")
         .arg("--show-error")
         .arg("--no-buffer")
@@ -2091,7 +2036,7 @@ fn http_request_raw(
         }
     }
 
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new(curl_bin());
     cmd.arg("--silent")
         .arg("--show-error")
         .arg("--location")
@@ -2474,7 +2419,7 @@ fn collect_uri_asset(
 }
 
 fn download_image_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let output = Command::new("/usr/bin/curl")
+    let output = Command::new(curl_bin())
         .arg("--silent")
         .arg("--fail")
         .arg("--location")
@@ -2836,50 +2781,19 @@ for line in sys.stdin:
 
         let src = tmp.join("mask.png");
         let dst = tmp.join("alpha_mask.png");
-        // Write a 2x1 grayscale PNG (left pixel = white 255 -> edit/transparent; right pixel = black 0 -> keep/opaque)
-        let py_mk = r#"
-import struct, sys, zlib
-def ch(k, d): return struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d) & 0xffffffff)
-ihdr = struct.pack('>IIBBBBB', 2, 1, 8, 0, 0, 0, 0)
-idat = zlib.compress(bytes([0, 255, 0]))
-open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', ihdr) + ch(b'IDAT', idat) + ch(b'IEND', b''))
-"#;
-        let mk_out = Command::new("/usr/bin/python3")
-            .arg("-c")
-            .arg(py_mk)
-            .arg(&src)
-            .output()
-            .unwrap();
-        assert!(mk_out.status.success());
+        // Write a 2x1 RGBA PNG (left pixel = white 255 -> edit/transparent; right pixel = black 0 -> keep/opaque)
+        crate::formats::write_rgba_png(&src, 2, 1, &[255, 255, 255, 255, 0, 0, 0, 255])
+            .expect("write test mask");
 
         convert_white_mask_to_alpha_png(&src, &dst).expect("convert alpha mask");
         let bytes = fs::read(&dst).unwrap();
         assert_eq!(&bytes[..8], PNG_MAGIC);
 
         // Verify left pixel alpha == 0 (transparent = edit), right pixel alpha == 255 (opaque = preserve)
-        let py_chk = r#"
-import struct, sys, zlib
-raw = open(sys.argv[1], 'rb').read()
-i = 8; idat = bytearray(); ct = 0
-while i < len(raw):
-    ln = struct.unpack('>I', raw[i:i+4])[0]; k = raw[i+4:i+8]; d = raw[i+8:i+8+ln]; i += 12 + ln
-    if k == b'IHDR': ct = d[9]
-    elif k == b'IDAT': idat.extend(d)
-dec = zlib.decompress(bytes(idat))
-assert ct == 6, f'expected RGBA color type 6, got {ct}'
-assert dec[0] == 0 and dec[4] == 0 and dec[8] == 255, f'unexpected pixels: {list(dec)}'
-"#;
-        let chk_out = Command::new("/usr/bin/python3")
-            .arg("-c")
-            .arg(py_chk)
-            .arg(&dst)
-            .output()
-            .unwrap();
-        assert!(
-            chk_out.status.success(),
-            "alpha mask pixel check failed: {}",
-            String::from_utf8_lossy(&chk_out.stderr)
-        );
+        let decoded = image::open(&dst).expect("decode alpha mask").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0);
+        assert_eq!(decoded.get_pixel(1, 0)[3], 255);
         let _ = fs::remove_dir_all(&tmp);
     }
 

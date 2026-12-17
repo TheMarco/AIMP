@@ -65,6 +65,7 @@ struct AppState {
     startup_open_paths: Mutex<Vec<String>>,
 }
 
+#[allow(dead_code)]
 fn percent_decode_file_url(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix("file://")?;
     let path_part = if let Some(after_host) = rest.strip_prefix("localhost") {
@@ -5103,6 +5104,9 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            if let Ok(res_dir) = app.path().resource_dir() {
+                worker::set_resource_dir(res_dir);
+            }
             if let Ok(menu) = build_studio_menu(app.handle()) {
                 let _ = app.set_menu(menu);
             }

@@ -119,23 +119,36 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
-/// Decodes any macOS-supported image (PNG, JPEG, HEIC, WebP, TIFF, RAW) into straight RGBA8.
+/// Decodes standard images (PNG, JPEG, WebP, GIF, BMP) in pure Rust across all platforms,
+/// with automatic fallback to Apple ImageIO (`aimp-macos-helper`) on macOS for HEIC/RAW/TIFF.
 pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("aimp-dec-{ts}.rgba"));
-    let meta = crate::vision::run_macos_helper(&[
-        "decode-rgba",
-        &path.to_string_lossy(),
-        &tmp.to_string_lossy(),
-    ])?;
-    let w = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let h = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading decoded RGBA: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
-    Ok((w, h, bytes))
+    if let Ok(img) = image::open(path) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return Ok((w, h, rgba.into_raw()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("aimp-dec-{ts}.rgba"));
+        let meta = crate::vision::run_macos_helper(&[
+            "decode-rgba",
+            &path.to_string_lossy(),
+            &tmp.to_string_lossy(),
+        ])?;
+        let w = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let h = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading decoded RGBA: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        return Ok((w, h, bytes));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(format!("Failed decoding image at {}", path.display()))
+    }
 }
 
 /// Zero-dependency standard RGBA8 PNG writer using valid zlib stored blocks.

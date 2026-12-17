@@ -70,22 +70,148 @@ for rel in "${GIMP_LIBS[@]}"; do
   chmod 755 "${APP_DIR}/Contents/Frameworks/${base}"
 done
 
-# Rewrite worker and internal libgimp* rpaths so GIMP-next.app runs without _build-ref
-install_name_tool -add_rpath "@executable_path/../Frameworks" "${APP_DIR}/Contents/MacOS/gimp-next-worker" 2>/dev/null || true
-for dylib in "${APP_DIR}/Contents/Frameworks/"libgimp*-3.0.0.dylib; do
-  install_name_tool -add_rpath "@loader_path" "${dylib}" 2>/dev/null || true
-  # Strip build-tree rpaths if present so standalone resolution is forced through Frameworks/
-  while IFS= read -r rp; do
-    if [[ "${rp}" == *"${BUILD_DIR}"* ]]; then
-      install_name_tool -delete_rpath "${rp}" "${dylib}" 2>/dev/null || true
-    fi
-  done < <(otool -l "${dylib}" | awk '/cmd LC_RPATH/{getline; getline; print $2}')
-done
-while IFS= read -r rp; do
-  if [[ "${rp}" == *"${BUILD_DIR}"* ]]; then
-    install_name_tool -delete_rpath "${rp}" "${APP_DIR}/Contents/MacOS/gimp-next-worker" 2>/dev/null || true
-  fi
-done < <(otool -l "${APP_DIR}/Contents/MacOS/gimp-next-worker" | awk '/cmd LC_RPATH/{getline; getline; print $2}')
+# Copy GEGL and Babl plugin modules into Contents/Resources/{gegl,babl}-modules
+# (no dots in folder names so Apple codesign never mistakes them for nested bundles)
+GEGL_MOD_DIR="$(pkg-config --variable=pluginsdir gegl-0.4 2>/dev/null || true)"
+if [[ -z "${GEGL_MOD_DIR}" || ! -d "${GEGL_MOD_DIR}" ]]; then
+  GEGL_PREFIX="$(pkg-config --variable=libdir gegl-0.4 2>/dev/null || true)"
+  GEGL_MOD_DIR="${GEGL_PREFIX}/gegl-0.4"
+fi
+if [[ -d "${GEGL_MOD_DIR}" ]]; then
+  mkdir -p "${APP_DIR}/Contents/Resources/gegl-modules"
+  cp -R "${GEGL_MOD_DIR}/"*.dylib "${APP_DIR}/Contents/Resources/gegl-modules/" 2>/dev/null || true
+fi
+
+BABL_PREFIX="$(pkg-config --variable=libdir babl-0.1 2>/dev/null || true)"
+if [[ -d "${BABL_PREFIX}/babl-0.1" ]]; then
+  mkdir -p "${APP_DIR}/Contents/Resources/babl-modules"
+  cp -R "${BABL_PREFIX}/babl-0.1/"*.dylib "${APP_DIR}/Contents/Resources/babl-modules/" 2>/dev/null || true
+fi
+
+# Recursively bundle all non-system (Homebrew / build-tree) dylibs into Contents/Frameworks
+# so AIMP.app runs on clean macOS machines with zero Homebrew dependencies installed.
+python3 - "${APP_DIR}" "${BUILD_DIR}" <<'PY'
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+app_dir = Path(sys.argv[1])
+build_dir = Path(sys.argv[2])
+fw_dir = app_dir / "Contents/Frameworks"
+macos_dir = app_dir / "Contents/MacOS"
+
+def is_system_dep(dep: str) -> bool:
+    return (
+        dep.startswith("/System/")
+        or dep.startswith("/usr/lib/")
+        or dep.startswith("@executable_path/")
+        or dep.startswith("@loader_path/")
+        or dep.startswith("@rpath/")
+    )
+
+def list_deps(macho: Path):
+    out = subprocess.check_output(["otool", "-L", str(macho)], text=True)
+    deps = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        dep = line.split(" (")[0]
+        deps.append(dep)
+    return deps
+
+def resolve_dep(dep: str, parent: Path):
+    if os.path.isfile(dep):
+        return Path(os.path.realpath(dep))
+    if dep.startswith("@rpath/"):
+        base = dep[len("@rpath/"):]
+        for candidate in [fw_dir / base, Path("/opt/homebrew/lib") / base, Path("/usr/local/lib") / base]:
+            if candidate.is_file():
+                return Path(os.path.realpath(candidate))
+        for hit in build_dir.rglob(base):
+            if hit.is_file():
+                return Path(os.path.realpath(hit))
+    return None
+
+queue = [macos_dir / "gimp-next-worker"]
+for sub in [fw_dir, app_dir / "Contents/Resources/gegl-modules", app_dir / "Contents/Resources/babl-modules"]:
+    if sub.is_dir():
+        queue.extend(sorted(sub.glob("*.dylib")))
+
+seen = set()
+copied_map = {p.name: p for p in fw_dir.glob("*.dylib")}
+
+while queue:
+    macho = queue.pop(0)
+    key = str(macho.resolve())
+    if key in seen or not macho.is_file():
+        continue
+    seen.add(key)
+
+    os.chmod(macho, 0o755)
+    for dep in list_deps(macho):
+        if dep.startswith("/System/") or dep.startswith("/usr/lib/"):
+            continue
+        if dep.startswith("@rpath/"):
+            base = dep[len("@rpath/"):]
+            if base not in copied_map:
+                src = resolve_dep(dep, macho)
+                if src and not str(src).startswith(("/System/", "/usr/lib/")):
+                    dst = fw_dir / base
+                    shutil.copy2(src, dst)
+                    os.chmod(dst, 0o755)
+                    subprocess.run(["install_name_tool", "-id", f"@rpath/{base}", str(dst)], check=False, stderr=subprocess.DEVNULL)
+                    copied_map[base] = dst
+                    queue.append(dst)
+            continue
+        if is_system_dep(dep):
+            continue
+        base = os.path.basename(dep)
+        if base == macho.name and macho.parent == fw_dir:
+            subprocess.run(["install_name_tool", "-id", f"@rpath/{base}", str(macho)], check=False, stderr=subprocess.DEVNULL)
+            continue
+        if base not in copied_map:
+            src = resolve_dep(dep, macho)
+            if not src or not src.is_file():
+                continue
+            dst = fw_dir / base
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+            subprocess.run(["install_name_tool", "-id", f"@rpath/{base}", str(dst)], check=False, stderr=subprocess.DEVNULL)
+            copied_map[base] = dst
+            queue.append(dst)
+        subprocess.run(["install_name_tool", "-change", dep, f"@rpath/{base}", str(macho)], check=False, stderr=subprocess.DEVNULL)
+
+# Ensure clean rpaths on worker, Frameworks, and GEGL/Babl plugin dylibs
+def ensure_rpath(macho: Path, rpath: str):
+    out = subprocess.check_output(["otool", "-l", str(macho)], text=True)
+    lines = out.splitlines()
+    existing = []
+    for i, line in enumerate(lines):
+        if "cmd LC_RPATH" in line and i + 2 < len(lines):
+            parts = lines[i + 2].strip().split()
+            if len(parts) >= 2:
+                existing.append(parts[1])
+    for rp in existing:
+        if str(build_dir) in rp or "/opt/homebrew" in rp or "/usr/local" in rp:
+            subprocess.run(["install_name_tool", "-delete_rpath", rp, str(macho)], check=False, stderr=subprocess.DEVNULL)
+    if rpath not in existing:
+        subprocess.run(["install_name_tool", "-add_rpath", rpath, str(macho)], check=False, stderr=subprocess.DEVNULL)
+
+ensure_rpath(macos_dir / "gimp-next-worker", "@executable_path/../Frameworks")
+for d in fw_dir.glob("*.dylib"):
+    ensure_rpath(d, "@loader_path")
+for sub in [app_dir / "Contents/Resources/gegl-modules", app_dir / "Contents/Resources/babl-modules"]:
+    if sub.is_dir():
+        for d in sub.glob("*.dylib"):
+            ensure_rpath(d, "@loader_path/../../Frameworks")
+
+print(f"    Relocated {len(copied_map)} standalone Frameworks dylibs into {fw_dir}")
+PY
+
+if otool -L "${APP_DIR}/Contents/MacOS/gimp-next-worker" | grep -E '/opt/homebrew|/usr/local'; then
+  echo "ERROR: Bundled macOS worker still links external Homebrew dylibs!" >&2
+  exit 1
+fi
 
 # Copy resources, icon, licenses, and recovery guidance
 cp "${DESKTOP_DIR}/src-tauri/icons/icon.png" "${APP_DIR}/Contents/Resources/icon.png"
@@ -181,6 +307,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 EOF
 
 echo "==> [4/6] Ad-hoc signing relocated macOS arm64 bundle"
+find "${APP_DIR}/Contents/Frameworks" "${APP_DIR}/Contents/Resources/gegl-modules" "${APP_DIR}/Contents/Resources/babl-modules" -type f -name '*.dylib' 2>/dev/null \
+  -exec codesign --force --sign - {} +
 codesign --force --deep --sign - "${APP_DIR}"
 
 echo "==> [5/6] Verifying standalone bundle (DYLD_LIBRARY_PATH unset) via A15 offline W1+W3 smoke"
@@ -189,6 +317,8 @@ if otool -L "${APP_DIR}/Contents/MacOS/gimp-next-worker" | grep -iE 'lib(gtk|gdk
   exit 1
 fi
 env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
+  GEGL_PATH="${APP_DIR}/Contents/Resources/gegl-modules" \
+  BABL_PATH="${APP_DIR}/Contents/Resources/babl-modules" \
   python3 "${REPO_ROOT}/modernization/tests/test_m4_smoke_a15.py" \
   "${APP_DIR}/Contents/MacOS/gimp-next-worker" \
   "${APP_DIR}/Contents/MacOS/gimp-next-desktop"

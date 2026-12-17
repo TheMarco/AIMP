@@ -5,7 +5,7 @@ use std::env;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -321,6 +321,20 @@ pub fn locate_repo_root() -> Option<PathBuf> {
     None
 }
 
+static BUNDLED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = BUNDLED_RESOURCE_DIR.set(dir);
+}
+
+fn worker_bin_filename() -> &'static str {
+    if cfg!(windows) {
+        "gimp-next-worker.exe"
+    } else {
+        "gimp-next-worker"
+    }
+}
+
 pub fn locate_worker_binary() -> Result<PathBuf, String> {
     if let Ok(env_bin) = env::var("GIMP_NEXT_WORKER_BIN") {
         let path = PathBuf::from(env_bin);
@@ -333,37 +347,68 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
         ));
     }
 
-    // Packaged standalone bundle (.app/Contents/MacOS/gimp-next-worker) takes priority
-    // over developer build trees so installed releases remain completely self-contained.
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("gimp-next-worker");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
-    }
+    let bin_name = worker_bin_filename();
 
-    if let Some(root) = locate_repo_root() {
-        let candidate = root.join("_build-ref/modernization/adapter/gimp-next-worker");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-
-    if let Ok(exe) = env::current_exe() {
-        for ancestor in exe.ancestors() {
-            let candidate = ancestor.join("_build-ref/modernization/adapter/gimp-next-worker");
+    // 1. Packaged Tauri resource directory (Linux .deb/.AppImage, Windows .msi/.nsis)
+    if let Some(res_dir) = BUNDLED_RESOURCE_DIR.get() {
+        for rel in [
+            format!("worker/{bin_name}"),
+            format!("resources/worker/{bin_name}"),
+            bin_name.to_string(),
+        ] {
+            let candidate = res_dir.join(rel);
             if candidate.is_file() {
                 return Ok(candidate);
             }
         }
     }
 
-    Err(
-        "Could not locate gimp-next-worker binary. Install GIMP-next.app, build `_build-ref/modernization/adapter/gimp-next-worker`, or set GIMP_NEXT_WORKER_BIN."
-            .to_string(),
-    )
+    // 2. Packaged standalone bundle sibling (.app/Contents/MacOS/gimp-next-worker,
+    //    Windows install dir, or portable archive) takes priority over developer trees.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join(bin_name),
+                dir.join("worker").join(bin_name),
+                dir.join("resources").join("worker").join(bin_name),
+                dir.join("../lib/AIMP/worker").join(bin_name),
+                dir.join("../lib/gimp-next-desktop/worker").join(bin_name),
+                dir.join("../share/AIMP/worker").join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    // 3. Developer Meson build trees
+    for build_dir in ["_build-ref", "_build-linux", "_build-win", "_build-ci"] {
+        if let Some(root) = locate_repo_root() {
+            let candidate = root
+                .join(build_dir)
+                .join("modernization/adapter")
+                .join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if let Ok(exe) = env::current_exe() {
+            for ancestor in exe.ancestors() {
+                let candidate = ancestor
+                    .join(build_dir)
+                    .join("modernization/adapter")
+                    .join(bin_name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Could not locate {bin_name} binary. Reinstall AIMP, build `_build-ref/modernization/adapter/{bin_name}`, or set GIMP_NEXT_WORKER_BIN."
+    ))
 }
 
 pub fn default_fixtures() -> DefaultFixtures {
@@ -509,6 +554,61 @@ impl WorkerHost {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        if let Some(worker_dir) = bin_path.parent() {
+            if env::var_os("GEGL_PATH").is_none() {
+                for cand in [
+                    worker_dir.join("gegl-0.4"),
+                    worker_dir.join("../Resources/gegl-modules"),
+                ] {
+                    if cand.is_dir() {
+                        cmd.env("GEGL_PATH", &cand);
+                        break;
+                    }
+                }
+            }
+            if env::var_os("BABL_PATH").is_none() {
+                for cand in [
+                    worker_dir.join("babl-0.1"),
+                    worker_dir.join("../Resources/babl-modules"),
+                ] {
+                    if cand.is_dir() {
+                        cmd.env("BABL_PATH", &cand);
+                        break;
+                    }
+                }
+            }
+            let gdk_pixbuf_cache = worker_dir.join("gdk-pixbuf-loaders.cache");
+            if gdk_pixbuf_cache.is_file() && env::var_os("GDK_PIXBUF_MODULE_FILE").is_none() {
+                cmd.env("GDK_PIXBUF_MODULE_FILE", &gdk_pixbuf_cache);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let lib_dir = worker_dir.join("lib");
+                if lib_dir.is_dir() {
+                    let prev = env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                    let next = if prev.is_empty() {
+                        lib_dir.display().to_string()
+                    } else {
+                        format!("{}:{prev}", lib_dir.display())
+                    };
+                    cmd.env("LD_LIBRARY_PATH", next);
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                let prev = env::var("PATH").unwrap_or_default();
+                let next = if prev.is_empty() {
+                    worker_dir.display().to_string()
+                } else {
+                    format!("{};{prev}", worker_dir.display())
+                };
+                cmd.env("PATH", next);
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             HostError::new(
