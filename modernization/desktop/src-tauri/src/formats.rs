@@ -76,28 +76,16 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-/// Zero-dependency standard RGBA8 PNG writer using valid zlib stored blocks.
-pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    if width == 0 || height == 0 {
-        return Err("PNG dimensions must be positive".into());
-    }
-    let expected = (width as usize) * (height as usize) * 4;
-    if rgba.len() < expected {
-        return Err(format!(
-            "RGBA buffer too small: got {}, expected {}",
-            rgba.len(),
-            expected
-        ));
-    }
+/// Zero-dependency standard RGBA8 PNG encoder using valid zlib stored blocks.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
     let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
-        raw.push(0u8); // Filter type 0 (None)
+        raw.push(0u8);
         let row_start = y * row_bytes;
         raw.extend_from_slice(&rgba[row_start..row_start + row_bytes]);
     }
 
-    // Wrap raw scanlines in valid zlib stored blocks (no external deflate crate needed)
     let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
     zlib.push(0x78);
     zlib.push(0x01);
@@ -120,14 +108,50 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
+    ihdr.push(8);
+    ihdr.push(6);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     push_png_chunk(&mut png, b"IDAT", &zlib);
     push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Decodes any macOS-supported image (PNG, JPEG, HEIC, WebP, TIFF, RAW) into straight RGBA8.
+pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("aimp-dec-{ts}.rgba"));
+    let meta = crate::vision::run_macos_helper(&[
+        "decode-rgba",
+        &path.to_string_lossy(),
+        &tmp.to_string_lossy(),
+    ])?;
+    let w = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let h = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading decoded RGBA: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok((w, h, bytes))
+}
+
+/// Zero-dependency standard RGBA8 PNG writer using valid zlib stored blocks.
+pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("PNG dimensions must be positive".into());
+    }
+    let expected = (width as usize) * (height as usize) * 4;
+    if rgba.len() < expected {
+        return Err(format!(
+            "RGBA buffer too small: got {}, expected {}",
+            rgba.len(),
+            expected
+        ));
+    }
+    let png = encode_rgba_png(width, height, &rgba[..expected]);
 
     fs::write(path, &png).map_err(|e| format!("Failed to write PNG: {e}"))
 }

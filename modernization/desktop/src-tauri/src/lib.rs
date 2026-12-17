@@ -1,6 +1,7 @@
 mod assist;
 mod automation;
 mod formats;
+mod vision;
 mod mcp;
 mod mcp_auth;
 mod prefs;
@@ -1441,7 +1442,7 @@ fn prepare_print_png(
                 Some(incarnation),
                 None,
                 json!({
-                    "path": tmp_png.to_string_lossy(),
+                    "destPath": tmp_png.to_string_lossy(),
                     "format": "png",
                     "quality": 100,
                     "bitDepth": 8
@@ -1455,6 +1456,400 @@ fn prepare_print_png(
     let bytes = std::fs::read(&tmp_png).map_err(|e| format!("Failed reading print PNG: {e}"))?;
     let _ = std::fs::remove_file(&tmp_png);
     Ok(bytes)
+}
+
+// --- Pillars 2, 4, 5, 6 Native macOS Vision / Metal / LAB / Refine Edge / .abr / Capture Commands ---
+
+#[tauri::command]
+fn local_vision_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    action: String,
+    scale: Option<f32>,
+    denoise: Option<f32>,
+    invert_mask: Option<bool>,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let in_png = dir.join(format!("in-{ts}.png"));
+    let out_png = dir.join(format!("out-{ts}.png"));
+
+    // 1. Export active layer to PNG
+    {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for local Apple Vision processing".into());
+        }
+    }
+
+    let in_s = in_png.to_string_lossy().to_string();
+    let out_s = out_png.to_string_lossy().to_string();
+
+    // 2. Run Apple Neural Engine / Metal CoreImage helper
+    let meta = match action.as_str() {
+        "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
+        "select-sky" => vision::run_macos_helper(&["select-sky", &in_s, &out_s])?,
+        "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
+        "super-res" => {
+            let sc = format!("{:.2}", scale.unwrap_or(2.0));
+            let dn = format!("{:.2}", denoise.unwrap_or(0.35));
+            vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+        }
+        "depth-map" => {
+            let m = vision::run_macos_helper(&["depth-map", &in_s, &out_s])?;
+            let bytes = std::fs::read(&out_png).map_err(|e| format!("Failed reading depth PNG: {e}"))?;
+            let src_bytes = std::fs::read(&in_png).map_err(|e| format!("Failed reading src PNG: {e}"))?;
+            let _ = std::fs::remove_file(&in_png);
+            let _ = std::fs::remove_file(&out_png);
+            return Ok(json!({
+                "meta": m,
+                "depthPng": bytes,
+                "sourcePng": src_bytes,
+            }));
+        }
+        _ => return Err(format!("Unsupported local Vision action: {action}")),
+    };
+
+    // 3. Apply result cleanly back into GIMP worker (100% undoable!)
+    let worker_res = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (cmd, args) = match action.as_str() {
+            "lift-subject" | "select-sky" => (
+                "mask.fromPng",
+                json!({ "layerId": layer_id, "path": out_s, "invert": invert_mask.unwrap_or(false) }),
+            ),
+            "auto-enhance" | "super-res" => (
+                "layer.replacePixels",
+                json!({ "layerId": layer_id, "path": out_s }),
+            ),
+            _ => unreachable!(),
+        };
+        let (env, _, _) = host
+            .request(cmd, Some(&document), Some(incarnation), None, args)
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(format!("Failed applying {action} result to layer"));
+        }
+        env
+    };
+
+    let _ = std::fs::remove_file(&in_png);
+    let _ = std::fs::remove_file(&out_png);
+    Ok(json!({
+        "meta": meta,
+        "envelope": worker_res,
+    }))
+}
+
+#[tauri::command]
+fn local_match_color(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    reference_path: String,
+    strength: f32,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let src_raw = dir.join(format!("mc-src-{ts}.rgba"));
+    let out_raw = dir.join(format!("mc-out-{ts}.rgba"));
+
+    let (w, h) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": src_raw.to_string_lossy(), "raw": true }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer pixels for Match Color".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        )
+    };
+
+    let mut src_rgba = std::fs::read(&src_raw).map_err(|e| format!("Failed reading src raw: {e}"))?;
+    let ref_rgba = formats::decode_png_to_rgba(std::path::Path::new(&reference_path))?;
+    vision::reinhard_match_color_rgba(&mut src_rgba, &ref_rgba.2, strength);
+    std::fs::write(&out_raw, &src_rgba).map_err(|e| format!("Failed writing matched pixels: {e}"))?;
+
+    let worker_res = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.replacePixels",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "path": out_raw.to_string_lossy(),
+                    "raw": true,
+                    "width": w,
+                    "height": h
+                }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&src_raw);
+    let _ = std::fs::remove_file(&out_raw);
+    Ok(worker_res)
+}
+
+#[tauri::command]
+fn local_refine_mask(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    smooth: f32,
+    feather: f32,
+    contrast: f32,
+    shift_edge: f32,
+    decontaminate: f32,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let src_png = dir.join(format!("ref-src-{ts}.png"));
+    let raw_matte = dir.join(format!("ref-matte-{ts}.png"));
+    let final_matte = dir.join(format!("ref-final-matte-{ts}.png"));
+    let decon_raw = dir.join(format!("ref-decon-{ts}.rgba"));
+
+    let (w, h) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": src_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
+        )
+    };
+
+    // Start from Apple Vision Neural foreground matte
+    let _ = vision::run_macos_helper(&[
+        "lift-subject",
+        &src_png.to_string_lossy(),
+        &raw_matte.to_string_lossy(),
+    ])?;
+
+    let (_, _, mut src_rgba) = formats::decode_png_to_rgba(&src_png)?;
+    let (_, _, matte_rgba) = formats::decode_png_to_rgba(&raw_matte)?;
+    let matte_gray: Vec<u8> = matte_rgba.chunks_exact(4).map(|px| px[3]).collect();
+    let refined = vision::refine_matte_and_decontaminate(
+        &mut src_rgba,
+        &matte_gray,
+        w,
+        h,
+        smooth,
+        feather,
+        contrast,
+        shift_edge,
+        decontaminate,
+    );
+    let mut out_matte_rgba = vec![255u8; w * h * 4];
+    for (i, &v) in refined.iter().enumerate() {
+        out_matte_rgba[i * 4] = v;
+        out_matte_rgba[i * 4 + 1] = v;
+        out_matte_rgba[i * 4 + 2] = v;
+        out_matte_rgba[i * 4 + 3] = v;
+    }
+    let matte_png_bytes = formats::encode_rgba_png(w as u32, h as u32, &out_matte_rgba);
+    std::fs::write(&final_matte, &matte_png_bytes).map_err(|e| format!("write matte failed: {e}"))?;
+
+    let worker_res = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        if decontaminate > 0.01 {
+            std::fs::write(&decon_raw, &src_rgba).map_err(|e| format!("write decon failed: {e}"))?;
+            let _ = host.request(
+                "layer.replacePixels",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "path": decon_raw.to_string_lossy(),
+                    "raw": true,
+                    "width": w,
+                    "height": h
+                }),
+            );
+        }
+        let (env, _, _) = host
+            .request(
+                "mask.fromPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": final_matte.to_string_lossy(), "invert": false }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+
+    let _ = std::fs::remove_file(&src_png);
+    let _ = std::fs::remove_file(&raw_matte);
+    let _ = std::fs::remove_file(&final_matte);
+    let _ = std::fs::remove_file(&decon_raw);
+    Ok(worker_res)
+}
+
+#[tauri::command]
+fn layer_export_png_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("lbytes-{ts}.png"));
+    let (w, h, ox, oy) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": tmp.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer image".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0),
+            d.get("height").and_then(Value::as_u64).unwrap_or(0),
+            d.get("x").and_then(Value::as_i64).unwrap_or(0),
+            d.get("y").and_then(Value::as_i64).unwrap_or(0),
+        )
+    };
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(json!({ "width": w, "height": h, "offsetX": ox, "offsetY": oy, "png": bytes }))
+}
+
+#[tauri::command]
+fn layer_commit_rgba_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    as_new_layer_name: Option<String>,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+    if let Some(name) = as_new_layer_name {
+        let png_path = dir.join(format!("commit-{ts}.png"));
+        let png = formats::encode_rgba_png(width, height, &rgba);
+        std::fs::write(&png_path, &png).map_err(|e| format!("Failed writing PNG: {e}"))?;
+        let (env, _, _) = host
+            .request(
+                "layer.pastePng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "path": png_path.to_string_lossy(), "name": name, "x": 0, "y": 0 }),
+            )
+            .map_err(|e| e.message)?;
+        let _ = std::fs::remove_file(&png_path);
+        return Ok(env);
+    }
+    let raw_path = dir.join(format!("commit-{ts}.rgba"));
+    std::fs::write(&raw_path, &rgba).map_err(|e| format!("Failed writing raw RGBA: {e}"))?;
+    let (env, _, _) = host
+        .request(
+            "layer.replacePixels",
+            Some(&document),
+            Some(incarnation),
+            None,
+            json!({
+                "layerId": layer_id,
+                "path": raw_path.to_string_lossy(),
+                "raw": true,
+                "width": width,
+                "height": height
+            }),
+        )
+        .map_err(|e| e.message)?;
+    let _ = std::fs::remove_file(&raw_path);
+    Ok(env)
+}
+
+#[tauri::command]
+fn import_abr_brushes(path: String) -> Result<Vec<vision::AbrBrushTip>, String> {
+    vision::parse_abr_brushes(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn capture_macos_layered_windows(app: AppHandle) -> Result<vision::CapturedDesktopResult, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_dir = resolve_config_dir(&app).join(format!("capture-{ts}"));
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir capture dir: {e}"))?;
+    let val = vision::run_macos_helper(&["capture-windows", &out_dir.to_string_lossy()])?;
+    serde_json::from_value::<vision::CapturedDesktopResult>(val)
+        .map_err(|e| format!("Failed parsing captured windows manifest: {e}"))
 }
 
 #[tauri::command]
@@ -1694,6 +2089,9 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("select.liftToLayer", "Lift Selected Pixels to Layer", None)?)
         .item(&item("select.outline", "Outline Selection", None)?)
         .item(&item("select.maskBackground", "Mask Background", None)?)
+        .item(&item("select.subject", "Select Subject / Remove Background (Local Neural)", None)?)
+        .item(&item("select.sky", "Select Sky", None)?)
+        .item(&item("select.refineEdge", "Select & Mask / Refine Edge…", Some("CmdOrCtrl+Alt+R"))?)
         .item(&item("select.rangeMask", "Luminosity / Hue Range Mask…", None)?)
         .build()?;
 
@@ -1717,6 +2115,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.grain", "Film Grain / Noise…", None)?)
         .item(&item("effect.pixelate", "Pixelate / Mosaic…", None)?)
         .item(&item("effect.lut", "3D LUT Color Grade (.cube)…", None)?)
+        .item(&item("effect.visualPresets", "Visual Look Presets Strip…", None)?)
+        .item(&item("effect.colorWheels", "3-Way Color Grading Wheels…", None)?)
+        .item(&item("effect.autoEnhance", "ML Auto-Enhance (Local Apple Silicon)", None)?)
+        .item(&item("effect.superRes", "Super Resolution (2×/4×) & Match Color…", None)?)
         .item(&item("effect.freqSep", "Frequency Separation (Portrait Retouch)", None)?)
         .separator()
         .item(&item("effect.inlineAi", "Inline Generative Fill…", None)?)
@@ -1827,6 +2229,13 @@ pub fn run() {
             import_external_image,
             export_external_format,
             prepare_print_png,
+            local_vision_action,
+            local_match_color,
+            local_refine_mask,
+            layer_export_png_bytes,
+            layer_commit_rgba_bytes,
+            import_abr_brushes,
+            capture_macos_layered_windows,
             clipboard_temp_png_path,
             clipboard_write_png,
             clipboard_read_png,

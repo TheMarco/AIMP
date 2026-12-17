@@ -1287,3 +1287,132 @@ export async function preparePrintPng(
   const arr = await invoke<number[]>("prepare_print_png", { document, incarnation });
   return new Uint8Array(arr);
 }
+
+export interface AbrBrushTip {
+  name: string;
+  width: number;
+  height: number;
+  spacing: number;
+  dataUrl: string;
+}
+
+export interface CapturedWindowLayer {
+  name: string;
+  path: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CapturedDesktopResult {
+  width: number;
+  height: number;
+  layers: CapturedWindowLayer[];
+}
+
+export async function localVisionAction(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res" | "depth-map";
+  scale?: number;
+  denoise?: number;
+  invertMask?: boolean;
+}): Promise<{
+  meta: Record<string, unknown>;
+  envelope?: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+  depthPng?: number[];
+  sourcePng?: number[];
+}> {
+  return invoke("local_vision_action", {
+    document: params.document,
+    incarnation: params.incarnation,
+    layerId: params.layerId,
+    action: params.action,
+    scale: params.scale,
+    denoise: params.denoise,
+    invertMask: params.invertMask,
+  });
+}
+
+export async function localMatchColor(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  referencePath: string;
+  strength: number;
+}): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>> {
+  return invoke("local_match_color", {
+    document: params.document,
+    incarnation: params.incarnation,
+    layerId: params.layerId,
+    referencePath: params.referencePath,
+    strength: params.strength,
+  });
+}
+
+export async function localRefineMask(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  smooth: number;
+  feather: number;
+  contrast: number;
+  shiftEdge: number;
+  decontaminate: number;
+}): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>> {
+  return invoke("local_refine_mask", {
+    document: params.document,
+    incarnation: params.incarnation,
+    layerId: params.layerId,
+    smooth: params.smooth,
+    feather: params.feather,
+    contrast: params.contrast,
+    shiftEdge: params.shiftEdge,
+    decontaminate: params.decontaminate,
+  });
+}
+
+export async function layerExportPngBytes(
+  document: string,
+  incarnation: number,
+  layerId: string
+): Promise<{ width: number; height: number; offsetX: number; offsetY: number; png: Uint8Array }> {
+  const res = await invoke<{
+    width: number;
+    height: number;
+    offsetX: number;
+    offsetY: number;
+    png: number[];
+  }>("layer_export_png_bytes", { document, incarnation, layerId });
+  return { ...res, png: new Uint8Array(res.png) };
+}
+
+export async function layerCommitRgbaBytes(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  asNewLayerName?: string;
+}): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; layerId?: string }>> {
+  return invoke("layer_commit_rgba_bytes", {
+    document: params.document,
+    incarnation: params.incarnation,
+    layerId: params.layerId,
+    width: params.width,
+    height: params.height,
+    rgba: Array.from(params.rgba),
+    asNewLayerName: params.asNewLayerName,
+  });
+}
+
+export async function importAbrBrushes(path: string): Promise<AbrBrushTip[]> {
+  return invoke<AbrBrushTip[]>("import_abr_brushes", { path });
+}
+
+export async function captureMacosLayeredWindows(): Promise<CapturedDesktopResult> {
+  return invoke<CapturedDesktopResult>("capture_macos_layered_windows");
+}

@@ -7698,6 +7698,97 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   color: var(--ink-secondary);
 }
 
+/* Pillar 2: Color Grading Wheels, Visual Look Presets & Enhance Cards */
+.color-grade-wheel {
+  position: relative;
+  width: 128px;
+  height: 128px;
+  border-radius: 999px;
+  background: conic-gradient(
+    from 90deg,
+    #ff3b30,
+    #ffcc00,
+    #34c759,
+    #00c7be,
+    #007aff,
+    #af52de,
+    #ff2d55,
+    #ff3b30
+  );
+  box-shadow: inset 0 0 26px rgba(18, 21, 28, 0.72), 0 0 0 1px var(--border-strong);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.color-grade-wheel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(24, 27, 34, 0.92) 0%, rgba(24, 27, 34, 0.25) 55%, transparent 100%);
+  pointer-events: none;
+}
+
+.color-grade-puck {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 2px solid #0f172a;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.visual-preset-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-well);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.visual-preset-tile:hover {
+  border-color: var(--accent-focus);
+  transform: translateY(-1px);
+}
+
+.visual-preset-thumb {
+  width: 100%;
+  height: 82px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: #10131a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.visual-preset-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.enhance-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-well);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 /* Native macOS Print Sheet (⌘P) */
 .aimp-print-sheet {
   display: none;

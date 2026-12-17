@@ -168,6 +168,7 @@ export interface CanvasCallbacks {
   onCropRectChange: (rect: CropRect | null) => void;
   onSetCloneSource: (pt: { x: number; y: number }) => void;
   onAddPathPoint: (pt: { x: number; y: number }) => void;
+  onDirectHandleMove?: (kind: "shadow" | "focus", docX: number, docY: number) => void;
 }
 
 interface CachedTile {
@@ -366,6 +367,16 @@ export class TileCanvasController {
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
   private showClippingOverlay = false;
+  private directHandle: {
+    kind: "shadow" | "focus";
+    originX: number;
+    originY: number;
+    x: number;
+    y: number;
+    label: string;
+  } | null = null;
+  private draggingDirectHandle = false;
+  private directHandlePointerId: number | null = null;
   private guides: Array<{ id: string; axis: "h" | "v"; pos: number }> = [];
   private draggingGuideId: string | null = null;
   private draggingGuideAxis: "h" | "v" | null = null;
@@ -632,6 +643,20 @@ export class TileCanvasController {
 
   public setShowClippingOverlay(show: boolean): void {
     this.showClippingOverlay = show;
+    this.scheduleDraw();
+  }
+
+  public setDirectHandle(
+    handle: {
+      kind: "shadow" | "focus";
+      originX: number;
+      originY: number;
+      x: number;
+      y: number;
+      label: string;
+    } | null
+  ): void {
+    this.directHandle = handle;
     this.scheduleDraw();
   }
 
@@ -1235,6 +1260,27 @@ export class TileCanvasController {
       }
     }
 
+    // Pillar 2: Direct-manipulation handle hit-test (Drop Shadow / Focus Blur on-canvas drag)
+    if (ev.button === 0 && this.directHandle) {
+      const rect = this.glCanvas.getBoundingClientRect();
+      const lx = ev.clientX - rect.left;
+      const ly = ev.clientY - rect.top;
+      const hx = this.panX + this.directHandle.x * this.zoom;
+      const hy = this.panY + this.directHandle.y * this.zoom;
+      if (Math.hypot(lx - hx, ly - hy) <= 14) {
+        ev.preventDefault();
+        this.draggingDirectHandle = true;
+        this.directHandlePointerId = ev.pointerId;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.glCanvas.style.cursor = "grabbing";
+        return;
+      }
+    }
+
     if (ev.button === 0 && this.splitCompareActive && this.hitTestSplitDivider(ev.clientX)) {
       ev.preventDefault();
       this.isDraggingSplit = true;
@@ -1659,6 +1705,13 @@ export class TileCanvasController {
     this.cursorDocX = pt.x;
     this.cursorDocY = pt.y;
 
+    if (this.draggingDirectHandle && this.directHandle && ev.pointerId === this.directHandlePointerId) {
+      this.directHandle = { ...this.directHandle, x: pt.x, y: pt.y };
+      this.callbacks.onDirectHandleMove?.(this.directHandle.kind, pt.x, pt.y);
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.isDraggingSplit && ev.pointerId === this.splitPointerId) {
       const rect = this.glCanvas.getBoundingClientRect();
       this.splitRatio = Math.max(
@@ -1825,6 +1878,18 @@ export class TileCanvasController {
       this.moveDeltaY = dy;
       this.emitViewport();
       this.scheduleDraw();
+      return;
+    }
+
+    if (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) {
+      this.draggingDirectHandle = false;
+      this.directHandlePointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
       return;
     }
 
@@ -2071,6 +2136,18 @@ export class TileCanvasController {
       if (layerId && Math.abs(deg) >= 0.25) {
         void this.callbacks.onRotateLayerCommit?.(layerId, deg);
       }
+      return;
+    }
+
+    if (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) {
+      this.draggingDirectHandle = false;
+      this.directHandlePointerId = null;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
       return;
     }
 
@@ -3615,6 +3692,43 @@ export class TileCanvasController {
       // Center dot
       ctx.fillStyle = "#91BFFF";
       ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      ctx.restore();
+    }
+
+    // Pillar 2: On-Canvas Direct Manipulation Handle (Shadow Direction / Focus Blur Center)
+    if (this.directHandle && this.doc) {
+      const ox = this.panX + this.directHandle.originX * this.zoom;
+      const oy = this.panY + this.directHandle.originY * this.zoom;
+      const hx = this.panX + this.directHandle.x * this.zoom;
+      const hy = this.panY + this.directHandle.y * this.zoom;
+      ctx.save();
+      if (this.directHandle.kind === "shadow") {
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.8)";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(hx, hy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "rgba(56, 189, 248, 0.4)";
+        ctx.beginPath();
+        ctx.arc(ox, oy, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#38BDF8";
+      ctx.strokeStyle = "#0F172A";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(this.directHandle.label).width;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      ctx.fillRect(hx + 12, hy - 11, tw + 12, 20);
+      ctx.fillStyle = "#E0F2FE";
+      ctx.fillText(this.directHandle.label, hx + 18, hy + 3);
       ctx.restore();
     }
 

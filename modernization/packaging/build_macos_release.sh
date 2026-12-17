@@ -45,6 +45,15 @@ cp "${DESKTOP_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
 cp "${WORKER_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 chmod 755 "${APP_DIR}/Contents/MacOS/gimp-next-desktop" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 
+if [[ -f "${REPO_ROOT}/modernization/macos-helper/aimp_macos_helper.swift" ]]; then
+  echo "==> Compiling native Apple Vision / Metal helper (aimp-macos-helper)"
+  swiftc -O -framework Vision -framework CoreImage -framework CoreGraphics -framework ImageIO -framework AppKit \
+    "${REPO_ROOT}/modernization/macos-helper/aimp_macos_helper.swift" \
+    -o "${BUILD_DIR}/modernization/aimp-macos-helper"
+  cp "${BUILD_DIR}/modernization/aimp-macos-helper" "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
+  chmod 755 "${APP_DIR}/Contents/MacOS/aimp-macos-helper"
+fi
+
 GIMP_LIBS=(
   "libgimpbase/libgimpbase-3.0.0.dylib"
   "libgimpcolor/libgimpcolor-3.0.0.dylib"

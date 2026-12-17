@@ -120,10 +120,14 @@ import {
   getWorkerStatus,
   getWorkspacePrefs,
   importExternalImage,
+  layerCommitRgbaBytes,
   listAssistJobs,
   listExportRecipes,
   listMcpServers,
   listRecoverable,
+  localMatchColor,
+  localRefineMask,
+  localVisionAction,
   markStartupHealthy,
   pickDefaultLayer,
   preparePrintPng,
@@ -159,6 +163,8 @@ import {
   LutPresetId,
   RangeMaskMode,
 } from "./components/LutAndRangePopover";
+import { SelectAndMaskDialog } from "./components/SelectAndMaskDialog";
+import { ColorWheelsAndPresetsDialog } from "./components/ColorWheelsAndPresetsDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -473,6 +479,8 @@ export const App: React.FC = () => {
   const [layerStylesTargetId, setLayerStylesTargetId] = useState<string | null>(null);
   const [lutRangeOpen, setLutRangeOpen] = useState<false | "lut" | "range">(false);
   const [adjMenuOpen, setAdjMenuOpen] = useState(false);
+  const [selectMaskOpen, setSelectMaskOpen] = useState(false);
+  const [colorStudioOpen, setColorStudioOpen] = useState<false | "presets" | "wheels" | "enhance">(false);
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -555,6 +563,7 @@ export const App: React.FC = () => {
   const activeStrokeIdRef = useRef<string | null>(null);
   const opacityGestureRef = useRef<OpacityGestureState | null>(null);
   const blurPreviewRef = useRef<EffectPreviewState | null>(null);
+  const flushBlurUpdateRef = useRef<() => Promise<void>>(async () => {});
   const blendPreviewOrigRef = useRef<{ layerId: string; mode: string } | null>(null);
 
   const activeTab = useMemo(
@@ -1631,6 +1640,29 @@ export const App: React.FC = () => {
           controllerRef.current?.setDraftPathPoints(next);
           return next;
         });
+      },
+      onDirectHandleMove: (kind, docX, docY) => {
+        const bp = blurPreviewRef.current;
+        const curDoc = stateRef.current.doc;
+        if (!bp || !curDoc) return;
+        if (kind === "shadow" && bp.operation === "gegl:dropshadow") {
+          const layer = findLayerById(curDoc.layers, bp.layerId);
+          const cx = layer ? layer.offsetX + layer.width * 0.5 : curDoc.width * 0.5;
+          const cy = layer ? layer.offsetY + layer.height * 0.5 : curDoc.height * 0.5;
+          bp.pending = {
+            ...(bp.pending ?? { radius: 16, opacity: 0.55 }),
+            x: Math.max(-120, Math.min(120, Math.round(docX - cx))),
+            y: Math.max(-120, Math.min(120, Math.round(docY - cy))),
+          };
+          void flushBlurUpdateRef.current();
+        } else if (kind === "focus" && bp.operation === "gegl:focus-blur") {
+          bp.pending = {
+            ...(bp.pending ?? { blurRadius: 14, radius: 0.45, focus: 0.3 }),
+            x: Math.max(0, Math.min(1, docX / Math.max(1, curDoc.width))),
+            y: Math.max(0, Math.min(1, docY / Math.max(1, curDoc.height))),
+          };
+          void flushBlurUpdateRef.current();
+        }
       },
       onStrokeBegin: async (coord: PaintCoord) => {
         const st = stateRef.current;
@@ -4786,6 +4818,129 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
+  // Pillar 2: Apple Neural Engine Lift Subject, Select Sky, Refine Edge, Metal Super-Res, Auto-Enhance & Match Color
+  const handleLocalVision = useCallback(
+    async (
+      action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res",
+      opts?: { scale?: 2 | 4; denoise?: number; invertMask?: boolean }
+    ) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const res = await localVisionAction({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          action,
+          scale: opts?.scale,
+          denoise: opts?.denoise,
+          invertMask: opts?.invertMask,
+        });
+        if (res.envelope?.ok && res.envelope.data?.snapshot) {
+          applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
+        }
+        const msg =
+          action === "lift-subject"
+            ? opts?.invertMask
+              ? "Masked subject via Apple Neural Engine"
+              : "Isolated subject matte via Apple Neural Engine"
+            : action === "select-sky"
+            ? "Isolated sky matte locally"
+            : action === "auto-enhance"
+            ? "Applied Apple ML Auto-Enhance"
+            : `Upscaled layer ${opts?.scale ?? 2}× via Apple Metal GPU`;
+        announce(msg);
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
+  const handleLocalRefineMask = useCallback(
+    async (params: {
+      smooth: number;
+      feather: number;
+      contrast: number;
+      shiftEdge: number;
+      decontaminate: number;
+    }) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const env = await localRefineMask({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          ...params,
+        });
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        }
+        announce("Applied refined subject mask with edge color decontamination");
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
+  const handleLocalMatchColor = useCallback(
+    async (referencePath: string, strength: number) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const env = await localMatchColor({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          referencePath,
+          strength,
+        });
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        }
+        announce("Matched CIE L*a*b* color mood from reference photo");
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
+  const handleCommitColorWheels = useCallback(
+    async (rgba: Uint8Array, width: number, height: number, asNewLayer: boolean) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const env = await layerCommitRgbaBytes({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          width,
+          height,
+          rgba,
+          asNewLayerName: asNewLayer ? `${activeLayer.name} · Color Grade` : undefined,
+        });
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        }
+        announce("Applied 3-Way Color Wheels grade");
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
     const isTauri =
@@ -5505,6 +5660,28 @@ export const App: React.FC = () => {
         inFlight: false,
       };
       setBlurPreview({ previewId: env.data.previewId, layerId });
+      if (operation === "gegl:dropshadow") {
+        const l = findLayerById(doc.layers, layerId);
+        const cx = l ? l.offsetX + l.width * 0.5 : doc.width * 0.5;
+        const cy = l ? l.offsetY + l.height * 0.5 : doc.height * 0.5;
+        controllerRef.current?.setDirectHandle({
+          kind: "shadow",
+          originX: cx,
+          originY: cy,
+          x: cx + Number(properties.x ?? 8),
+          y: cy + Number(properties.y ?? 10),
+          label: "Drag Shadow Offset",
+        });
+      } else if (operation === "gegl:focus-blur") {
+        controllerRef.current?.setDirectHandle({
+          kind: "focus",
+          originX: doc.width * 0.5,
+          originY: doc.height * 0.5,
+          x: doc.width * Number(properties.x ?? 0.5),
+          y: doc.height * Number(properties.y ?? 0.5),
+          label: "Drag Focal Point",
+        });
+      }
       if (env.data.dirtyRegions) {
         controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
       }
@@ -5522,6 +5699,7 @@ export const App: React.FC = () => {
     },
     [flushBlurUpdate]
   );
+  flushBlurUpdateRef.current = flushBlurUpdate;
 
   const handleCommitBlurPreview = useCallback(async () => {
     const bp = blurPreviewRef.current;
@@ -6787,6 +6965,55 @@ export const App: React.FC = () => {
         run: () => void handleFrequencySeparation(),
       },
       {
+        id: "vision.liftSubject",
+        label: "Select Subject / Remove Background (Local Apple Neural Engine)",
+        category: "Selection",
+        synonyms: ["select subject", "remove background", "cutout", "matting", "apple vision", "neural", "pixelmator"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => void handleLocalVision("lift-subject", { invertMask: false }),
+      },
+      {
+        id: "vision.selectSky",
+        label: "Select Sky (Local Horizon Mask)",
+        category: "Selection",
+        synonyms: ["select sky", "sky replacement", "landscape", "mask sky"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => void handleLocalVision("select-sky"),
+      },
+      {
+        id: "vision.selectAndMask",
+        label: "Select & Mask / Refine Edge Workspace…",
+        category: "Selection",
+        synonyms: ["select and mask", "refine edge", "hair", "decontaminate", "feather", "cutout"],
+        shortcut: "⌥⌘R",
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setSelectMaskOpen(true),
+      },
+      {
+        id: "vision.autoEnhance",
+        label: "ML Auto-Enhance (Local Apple Silicon)",
+        category: "Effects",
+        synonyms: ["auto enhance", "magic enhance", "one click", "pixelmator", "lightroom"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => void handleLocalVision("auto-enhance"),
+      },
+      {
+        id: "vision.superRes",
+        label: "Local Super Resolution (2× / 4× Metal Upscale) & Match Color…",
+        category: "Effects",
+        synonyms: ["super resolution", "upscale", "2x", "4x", "match color", "denoise", "pixelmator"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setColorStudioOpen("enhance"),
+      },
+      {
+        id: "color.wheelsPresets",
+        label: "Color Studio: Live Visual Presets & 3-Way Color Grading Wheels…",
+        category: "Effects",
+        synonyms: ["color wheels", "shadows midtones highlights", "presets", "looks", "color grading", "lightroom"],
+        enabled: !!activeLayer && activeLayer.kind !== "group",
+        run: () => setColorStudioOpen("presets"),
+      },
+      {
         id: "view.clearGuides",
         label: "Clear All Canvas Guides",
         category: "View",
@@ -7536,6 +7763,11 @@ export const App: React.FC = () => {
         if (doc) void handleMergeSelected();
         return;
       }
+      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        if (activeLayer && activeLayer.kind !== "group") setSelectMaskOpen(true);
+        return;
+      }
       if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         if (doc) setImageSizeOpen(true);
@@ -7847,6 +8079,12 @@ export const App: React.FC = () => {
     controllerRef.current?.setShowClippingOverlay(clippingOverlay);
   }, [clippingOverlay]);
 
+  useEffect(() => {
+    if (!blurPreview) {
+      controllerRef.current?.setDirectHandle(null);
+    }
+  }, [blurPreview]);
+
   // Keep live Histogram HUD refreshed on document edits
   useEffect(() => {
     if (histogramOpen && doc) {
@@ -8003,6 +8241,13 @@ export const App: React.FC = () => {
       else if (id === "effect.lut") setLutRangeOpen("lut");
       else if (id === "effect.freqSep") void handleFrequencySeparation();
       else if (id === "select.rangeMask") setLutRangeOpen("range");
+      else if (id === "select.subject") void handleLocalVision("lift-subject", { invertMask: false });
+      else if (id === "select.sky") void handleLocalVision("select-sky");
+      else if (id === "select.refineEdge") setSelectMaskOpen(true);
+      else if (id === "effect.autoEnhance") void handleLocalVision("auto-enhance");
+      else if (id === "effect.superRes") setColorStudioOpen("enhance");
+      else if (id === "effect.colorWheels") setColorStudioOpen("wheels");
+      else if (id === "effect.visualPresets") setColorStudioOpen("presets");
       else if (id === "view.clearGuides") {
         controllerRef.current?.clearGuides();
         announce("Cleared all canvas guides");
@@ -10918,6 +11163,37 @@ export const App: React.FC = () => {
           onClose={() => setLutRangeOpen(false)}
           onApplyLut={handleApplyLut}
           onApplyRangeMask={handleApplyRangeMask}
+        />
+      )}
+
+      {doc && (
+        <SelectAndMaskDialog
+          open={selectMaskOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setSelectMaskOpen(false)}
+          onLiftSubject={(inv) => handleLocalVision("lift-subject", { invertMask: inv })}
+          onSelectSky={() => handleLocalVision("select-sky")}
+          onApplyRefinedMask={handleLocalRefineMask}
+        />
+      )}
+
+      {doc && (
+        <ColorWheelsAndPresetsDialog
+          open={colorStudioOpen !== false}
+          initialTab={colorStudioOpen || "presets"}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setColorStudioOpen(false)}
+          onApplyPresetLut={(preset) => handleApplyLut({ preset, strength: 0.9, asNewLayer: true })}
+          onAutoEnhance={() => handleLocalVision("auto-enhance")}
+          onSuperResolution={(scale, denoise) => handleLocalVision("super-res", { scale, denoise })}
+          onMatchColor={handleLocalMatchColor}
+          onApplyColorWheels={handleCommitColorWheels}
         />
       )}
 
