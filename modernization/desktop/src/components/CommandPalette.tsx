@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ClockCounterClockwise, Sparkle, Star } from "@phosphor-icons/react";
+import { ClockCounterClockwise, Sparkle, Star, TerminalWindow } from "@phosphor-icons/react";
 
 export interface PaletteCommand {
   id: string;
@@ -18,6 +18,7 @@ interface CommandPaletteProps {
   commands: PaletteCommand[];
   suggestedIds?: string[];
   onClose: () => void;
+  onRunScriptLine?: (script: string) => Promise<{ ok: boolean; summary: string }>;
 }
 
 const FAVS_KEY = "gimp-next:palette-favorites:v1";
@@ -80,6 +81,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   commands,
   suggestedIds = [],
   onClose,
+  onRunScriptLine,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -89,6 +91,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [favorites, setFavorites] = useState<string[]>(() => loadIdList(FAVS_KEY));
   const [recents, setRecents] = useState<string[]>(() => loadIdList(RECENTS_KEY));
+  const [scriptBusy, setScriptBusy] = useState(false);
+  const [scriptNote, setScriptNote] = useState<string | null>(null);
+
+  const isScriptMode = query.trimStart().startsWith(">");
+  const scriptBody = isScriptMode ? query.trimStart().slice(1).trim() : "";
+  const parsedScriptParts = useMemo(
+    () =>
+      scriptBody
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [scriptBody]
+  );
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -231,10 +246,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           id="palette-input"
           type="text"
           className="palette-input"
-          placeholder="Try “drop shadow”, “draw arrow”, “expand layer”, “magic wand”, “fuzzy select”…"
+          placeholder="Search commands, or prefix with `>` for CLI scripts (e.g. > move 0 -40; lut teal-orange 0.8; crop 4:5)…"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setScriptNote(null);
+          }}
           onKeyDown={(e) => {
+            if (isScriptMode) {
+              if (e.key === "Enter" && scriptBody && onRunScriptLine && !scriptBusy) {
+                e.preventDefault();
+                setScriptBusy(true);
+                void onRunScriptLine(scriptBody)
+                  .then((res) => {
+                    setScriptBusy(false);
+                    if (res.ok) {
+                      onClose();
+                    } else {
+                      setScriptNote(res.summary);
+                    }
+                  })
+                  .catch((err) => {
+                    setScriptBusy(false);
+                    setScriptNote(String(err));
+                  });
+              }
+              return;
+            }
             if (e.key === "ArrowDown") {
               e.preventDefault();
               setSelectedIdx((i) => Math.min(Math.max(0, flatItems.length - 1), i + 1));
@@ -251,7 +289,58 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       </div>
 
       <div className="palette-list scroller" role="listbox" aria-label="Matching commands">
-        {flatItems.length === 0 ? (
+        {isScriptMode ? (
+          <div className="palette-cli-panel">
+            <div className="palette-cli-head">
+              <span className="palette-cli-badge">
+                <TerminalWindow size={13} weight="bold" aria-hidden="true" />
+                AIMP CLI SCRIPT STRIP
+              </span>
+              <span className="palette-cli-hint">
+                Press <kbd className="kbd-chip">Enter</kbd> to run {parsedScriptParts.length || 0} command{parsedScriptParts.length === 1 ? "" : "s"}
+              </span>
+            </div>
+            {parsedScriptParts.length > 0 ? (
+              <ol className="palette-cli-steps">
+                {parsedScriptParts.map((part, idx) => (
+                  <li key={`${part}-${idx}`}>
+                    <code>{part}</code>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="palette-cli-empty">
+                Chain deterministic edits separated by <code>;</code> — zero mouse dragging required (great for humans &amp; agents).
+              </p>
+            )}
+            {scriptNote && <div className="palette-cli-error">{scriptNote}</div>}
+            <div className="palette-cli-examples">
+              <div className="palette-cli-ex-title">Quick Script Examples (click to insert)</div>
+              {[
+                `> move 0 -40; opacity 85; align center`,
+                `> lut teal-orange 0.85; filter vignette; crop 4:5`,
+                `> vision lift-subject; filter dropshadow`,
+                `> select layer "Subject"; rename "Hero"; duplicate`,
+                `> filter warm; filter sharpen; filter grain`,
+              ].map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  className="palette-cli-ex-btn"
+                  onClick={() => {
+                    setQuery(ex);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <code>{ex}</code>
+                </button>
+              ))}
+            </div>
+            <div className="palette-cli-syntax">
+              <strong>Syntax:</strong> <code>select layer &lt;name&gt;</code> · <code>move dx dy</code> · <code>opacity 0..100</code> · <code>mode normal|multiply|screen|overlay|soft-light</code> · <code>lut teal-orange|kodak-2383|fuji-velvia|noir-silver [0..1]</code> · <code>filter blur|sharpen|warm|cool|vignette|grain|dropshadow|contrast</code> · <code>vision lift-subject|select-sky|auto-enhance|super-res</code> · <code>crop 4:5|16:9|1:1|9:16</code> · <code>align center</code> · <code>rename &lt;name&gt;</code> · <code>duplicate</code> · <code>flatten</code> · <code>undo</code> · <code>redo</code>
+            </div>
+          </div>
+        ) : flatItems.length === 0 ? (
           <p className="empty-hint">
             No matching commands. Try plain words like “shadow”, “round rectangle”,
             “transparent”, “outline”, or “reset workspace”.

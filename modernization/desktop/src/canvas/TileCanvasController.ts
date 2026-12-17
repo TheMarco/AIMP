@@ -330,6 +330,7 @@ export class TileCanvasController {
   private layerBoxes: CanvasLayerBox[] = [];
   private hoveredLayer: CanvasLayerBox | null = null;
   private moveTargetMode: MoveTargetMode = "auto";
+  private agentMode = false;
 
   private shapeConfig: ShapeDraftConfig = {
     kind: "rounded-rect",
@@ -696,6 +697,11 @@ export class TileCanvasController {
 
   public setArtboards(frames: ArtboardFrame[]): void {
     this.artboards = frames;
+    this.scheduleDraw();
+  }
+
+  public setAgentMode(enabled: boolean): void {
+    this.agentMode = enabled;
     this.scheduleDraw();
   }
 
@@ -4105,6 +4111,62 @@ export class TileCanvasController {
       ctx.fillRect(0, 0, R, R);
       ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
       ctx.fillText("px", 4, 14);
+      ctx.restore();
+    }
+
+    // Computer-Use Agent Mode (⇧⌘A): Set-of-Mark Canvas Layer Tags & Fixed Telemetry HUD
+    if (this.agentMode && this.doc) {
+      const somPalette = ["#FACC15", "#38BDF8", "#F43F5E", "#4ADE80", "#C084FC", "#FB923C"];
+      ctx.save();
+      ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      let markIdx = 0;
+      for (const lb of this.layerBoxes) {
+        if (!lb.visible || lb.width <= 0 || lb.height <= 0) continue;
+        markIdx += 1;
+        const col = somPalette[(markIdx - 1) % somPalette.length];
+        const x0 = Math.round(this.panX + lb.x * this.zoom) + 0.5;
+        const y0 = Math.round(this.panY + lb.y * this.zoom) + 0.5;
+        const bw = Math.round(lb.width * this.zoom);
+        const bh = Math.round(lb.height * this.zoom);
+        const isActive = lb.id === this.activeLayerId;
+
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isActive ? 2.5 : 1.5;
+        ctx.setLineDash(isActive ? [] : [4, 3]);
+        ctx.strokeRect(x0, y0, bw, bh);
+        ctx.setLineDash([]);
+
+        const tag = `[#${markIdx} ${lb.name.slice(0, 18)}]`;
+        const tw = ctx.measureText(tag).width;
+        const ty = Math.max(this.showRulers ? 24 : 4, y0);
+        const tx = Math.max(this.showRulers ? 24 : 4, x0);
+        ctx.fillStyle = col;
+        ctx.fillRect(tx, ty, tw + 8, 16);
+        ctx.fillStyle = "#090B10";
+        ctx.fillText(tag, tx + 4, ty + 11.5);
+      }
+
+      // Fixed high-contrast Computer-Use Coordinate & Bounds Strip (top-center below rulers)
+      const cx = this.cursorDocX !== null ? Math.round(this.cursorDocX) : "—";
+      const cy = this.cursorDocY !== null ? Math.round(this.cursorDocY) : "—";
+      const ab = this.activeLayerBounds
+        ? `[${Math.round(this.activeLayerBounds.x)},${Math.round(this.activeLayerBounds.y)},${Math.round(this.activeLayerBounds.width)},${Math.round(this.activeLayerBounds.height)}]`
+        : "none";
+      const sel = this.doc.selection && !this.doc.selection.empty
+        ? `[${Math.round(this.doc.selection.x)},${Math.round(this.doc.selection.y)},${Math.round(this.doc.selection.width)},${Math.round(this.doc.selection.height)}]`
+        : "none";
+      const hudText = `AGENT SOM · DOC ${this.doc.width}x${this.doc.height} REV#${this.doc.revision} · CURSOR (${cx},${cy}) · LAYER ${ab} · SEL ${sel} · ZOOM ${Math.round(this.zoom * 100)}%`;
+      ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const hw = ctx.measureText(hudText).width + 18;
+      const hx = Math.max(this.showRulers ? 28 : 10, Math.round((this.cssWidth - hw) * 0.5));
+      const hy = this.showRulers ? 28 : 10;
+      ctx.fillStyle = "rgba(9, 11, 16, 0.94)";
+      ctx.fillRect(hx, hy, hw, 22);
+      ctx.strokeStyle = "#FACC15";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hx + 0.5, hy + 0.5, hw - 1, 21);
+      ctx.fillStyle = "#FEF08A";
+      ctx.fillText(hudText, hx + 9, hy + 14.5);
       ctx.restore();
     }
   }

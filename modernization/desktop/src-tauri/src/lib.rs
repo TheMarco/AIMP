@@ -1,6 +1,8 @@
+mod agent_server;
 mod assist;
 mod automation;
 mod formats;
+mod llm;
 mod vision;
 mod mcp;
 mod mcp_auth;
@@ -40,8 +42,8 @@ use recovery::{
     discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tauri::ipc::Response;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -52,12 +54,13 @@ use worker::{
 };
 
 struct AppState {
-    worker: Mutex<WorkerHost>,
+    worker: Arc<Mutex<WorkerHost>>,
     assist: AssistJobManager,
     mcp: McpManager,
     mcp_oauth: McpOAuthManager,
     batch: BatchCoordinator,
     safe_mode: Mutex<Option<SafeModeStatus>>,
+    agent: Arc<agent_server::AgentServerManager>,
 }
 
 fn resolve_config_and_channel(app: &AppHandle) -> (PathBuf, String) {
@@ -1117,23 +1120,78 @@ fn doc_command(
         return err.to_envelope_json("host");
     }
 
-    let mut host = match state.worker.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return HostError::new("FAILED", "Worker host lock poisoned").to_envelope_json("host");
+    let result = {
+        let mut host = match state.worker.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return HostError::new("FAILED", "Worker host lock poisoned")
+                    .to_envelope_json("host");
+            }
+        };
+
+        match host.request(
+            &command,
+            document.as_deref(),
+            incarnation,
+            base_revision,
+            args.clone(),
+        ) {
+            Ok((resp, _bin, _host_ms)) => resp,
+            Err(err) => err.to_envelope_json("host"),
         }
     };
 
-    match host.request(
-        &command,
-        document.as_deref(),
-        incarnation,
-        base_revision,
-        args,
-    ) {
-        Ok((resp, _bin, _host_ms)) => resp,
-        Err(err) => err.to_envelope_json("host"),
+    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        if command == "document.close" {
+            state.agent.set_active_doc(None, None);
+        } else if let Some(snap) = result.pointer("/data/snapshot") {
+            if let (Some(d), Some(inc)) = (
+                snap.get("document").and_then(Value::as_str),
+                snap.get("incarnation").and_then(Value::as_u64),
+            ) {
+                state.agent.set_active_doc(Some(d.to_string()), Some(inc));
+                let quiet = matches!(
+                    command.as_str(),
+                    "session.ping"
+                        | "session.inventory"
+                        | "session.commands"
+                        | "document.snapshot"
+                        | "image.histogram"
+                        | "color.sample"
+                        | "layer.pickAt"
+                        | "text.listFonts"
+                        | "export.estimateSize"
+                        | "history.list"
+                        | "paint.append"
+                        | "opacity.update"
+                        | "filter.previewUpdate"
+                );
+                if !quiet {
+                    let layer_id = args
+                        .get("layerId")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string());
+                    let detail = args
+                        .get("name")
+                        .or_else(|| args.get("operation"))
+                        .or_else(|| args.get("preset"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    state.agent.record_provenance(agent_server::ProvenanceEntry {
+                        timestamp_ms: now_millis(),
+                        document_id: d.to_string(),
+                        actor: "human".to_string(),
+                        action: command.clone(),
+                        detail,
+                        layer_id,
+                    });
+                }
+            }
+        }
     }
+
+    result
 }
 
 #[tauri::command]
@@ -2074,6 +2132,1138 @@ fn clipboard_read_png(app: AppHandle) -> Result<Option<String>, String> {
     }
 }
 
+// --- Agent-Native Local MCP Server, Macro Skills, C2PA Provenance & Multimodal Vision-LLM ---
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fetch_document_snapshot(
+    worker: &Arc<Mutex<WorkerHost>>,
+    document: &str,
+    incarnation: u64,
+) -> Result<Value, String> {
+    let mut host = worker
+        .lock()
+        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let (env, _, _) = host
+        .request(
+            "document.snapshot",
+            Some(document),
+            Some(incarnation),
+            None,
+            json!({}),
+        )
+        .map_err(|e| e.message)?;
+    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("Failed fetching document snapshot".into());
+    }
+    env.pointer("/data/snapshot")
+        .cloned()
+        .ok_or_else(|| "Snapshot missing from worker response".into())
+}
+
+fn capture_document_rgba(
+    worker: &Arc<Mutex<WorkerHost>>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let tmp_png = work_dir.join(format!("agent-cap-{ts}-{}.png", std::process::id()));
+    {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({
+                    "destPath": tmp_png.to_string_lossy(),
+                    "format": "png",
+                    "quality": 100,
+                    "bitDepth": 8
+                }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting canvas PNG for agent preview".into());
+        }
+    }
+    let decoded = formats::decode_png_to_rgba(&tmp_png);
+    let _ = std::fs::remove_file(&tmp_png);
+    decoded
+}
+
+fn run_vision_action_impl(
+    worker: &Arc<Mutex<WorkerHost>>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    layer_id: &str,
+    action: &str,
+    scale: Option<f32>,
+    denoise: Option<f32>,
+    invert_mask: Option<bool>,
+) -> Result<Value, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let in_png = work_dir.join(format!("av-in-{ts}.png"));
+    let out_png = work_dir.join(format!("av-out-{ts}.png"));
+    {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for Apple Vision".into());
+        }
+    }
+    let in_s = in_png.to_string_lossy().to_string();
+    let out_s = out_png.to_string_lossy().to_string();
+    let _meta = match action {
+        "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
+        "select-sky" => vision::run_macos_helper(&["select-sky", &in_s, &out_s])?,
+        "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
+        "super-res" => {
+            let sc = format!("{:.2}", scale.unwrap_or(2.0));
+            let dn = format!("{:.2}", denoise.unwrap_or(0.35));
+            vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+        }
+        _ => return Err(format!("Unsupported Vision action '{action}'")),
+    };
+    let worker_res = {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker lock poisoned".to_string())?;
+        let (cmd, args) = match action {
+            "lift-subject" | "select-sky" => (
+                "mask.fromPng",
+                json!({ "layerId": layer_id, "path": out_s, "invert": invert_mask.unwrap_or(false) }),
+            ),
+            _ => (
+                "layer.replacePixels",
+                json!({ "layerId": layer_id, "path": out_s }),
+            ),
+        };
+        let (env, _, _) = host
+            .request(cmd, Some(document), Some(incarnation), None, args)
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&in_png);
+    let _ = std::fs::remove_file(&out_png);
+    Ok(worker_res)
+}
+
+fn run_semantic_mask_impl(
+    worker: &Arc<Mutex<WorkerHost>>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    layer_id: &str,
+    box_norm: [f32; 4],
+    feather: f32,
+) -> Result<Value, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let in_png = work_dir.join(format!("sem-in-{ts}.png"));
+    let raw_matte = work_dir.join(format!("sem-matte-{ts}.png"));
+    let final_matte = work_dir.join(format!("sem-final-{ts}.png"));
+
+    let (w, h) = {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for semantic mask".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(1) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(1) as usize,
+        )
+    };
+
+    // Intersect Apple Vision Neural foreground matte with the Vision-LLM object box;
+    // if neural foreground matte is unavailable or empty inside box, fall back cleanly to feathered box mask.
+    let base_matte = match vision::run_macos_helper(&[
+        "lift-subject",
+        &in_png.to_string_lossy(),
+        &raw_matte.to_string_lossy(),
+    ]) {
+        Ok(_) => match formats::decode_png_to_rgba(&raw_matte) {
+            Ok((mw, mh, bytes)) if mw as usize == w && mh as usize == h => bytes,
+            _ => vec![255u8; w * h * 4],
+        },
+        Err(_) => vec![255u8; w * h * 4],
+    };
+
+    let mut masked = agent_server::apply_semantic_box_to_matte(&base_matte, w, h, box_norm, feather);
+    // If foreground matte happened to be empty inside the grounded box (e.g. background object), use pure feathered box
+    let non_zero = masked.iter().skip(3).step_by(4).filter(|&&a| a > 16).count();
+    if non_zero < 16 {
+        let solid = vec![255u8; w * h * 4];
+        masked = agent_server::apply_semantic_box_to_matte(&solid, w, h, box_norm, feather);
+    }
+
+    let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &masked);
+    std::fs::write(&final_matte, &png_bytes)
+        .map_err(|e| format!("Failed writing semantic matte: {e}"))?;
+
+    let env = {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "mask.fromPng",
+                Some(document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": final_matte.to_string_lossy(), "invert": false }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&in_png);
+    let _ = std::fs::remove_file(&raw_matte);
+    let _ = std::fs::remove_file(&final_matte);
+    Ok(env)
+}
+
+fn execute_agent_steps_impl(
+    app: &AppHandle,
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    steps: &[Value],
+    actor: &str,
+) -> Result<Value, String> {
+    let mut results = Vec::new();
+    let mut latest_snapshot: Option<Value> = None;
+    let mut all_dirty: Vec<Value> = Vec::new();
+
+    for (idx, step) in steps.iter().enumerate() {
+        let cmd = step
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Step {} missing 'command'", idx + 1))?;
+        let args = step
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let label = step
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(cmd)
+            .to_string();
+
+        let env = match cmd {
+            "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes" => {
+                let lid = args
+                    .get("layerId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Step '{}' requires layerId", cmd))?;
+                let action = match cmd {
+                    "vision.liftSubject" => "lift-subject",
+                    "vision.selectSky" => "select-sky",
+                    "vision.autoEnhance" => "auto-enhance",
+                    _ => "super-res",
+                };
+                let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
+                let inv = args.get("invertMask").and_then(Value::as_bool);
+                run_vision_action_impl(
+                    worker,
+                    work_dir,
+                    document,
+                    incarnation,
+                    lid,
+                    action,
+                    scale,
+                    None,
+                    inv,
+                )?
+            }
+            "filter.commitLive" if args.get("previewId").is_none() => {
+                // Allow MCP agents & Vision-LLM to call filter.commitLive directly with { layerId, operation, name, properties }
+                let mut host = worker
+                    .lock()
+                    .map_err(|_| "Worker lock poisoned".to_string())?;
+                let (p_env, _, _) = host
+                    .request("filter.previewBegin", Some(document), Some(incarnation), None, args.clone())
+                    .map_err(|e| e.message)?;
+                if p_env.get("ok").and_then(Value::as_bool) != Some(true) {
+                    p_env
+                } else if let Some(pid) = p_env.pointer("/data/previewId").and_then(Value::as_str) {
+                    let (c_env, _, _) = host
+                        .request("filter.commitLive", Some(document), Some(incarnation), None, json!({ "previewId": pid }))
+                        .map_err(|e| e.message)?;
+                    c_env
+                } else {
+                    p_env
+                }
+            }
+            "opacity.commit" if args.get("layerId").is_some() && args.get("opacity").is_some() => {
+                // Allow MCP agents & Vision-LLM to set layer opacity in a single atomic step
+                let lid = args.get("layerId").and_then(Value::as_str).unwrap_or("");
+                let op = args.get("opacity").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0);
+                let mut host = worker
+                    .lock()
+                    .map_err(|_| "Worker lock poisoned".to_string())?;
+                let (b_env, _, _) = host
+                    .request("opacity.begin", Some(document), Some(incarnation), None, json!({ "layerId": lid }))
+                    .map_err(|e| e.message)?;
+                if b_env.get("ok").and_then(Value::as_bool) != Some(true) {
+                    b_env
+                } else {
+                    let _ = host.request("opacity.update", Some(document), Some(incarnation), None, json!({ "opacity": op }));
+                    let (c_env, _, _) = host
+                        .request("opacity.commit", Some(document), Some(incarnation), None, json!({}))
+                        .map_err(|e| e.message)?;
+                    c_env
+                }
+            }
+            _ => {
+                if !is_allowed_json_command(cmd) {
+                    return Err(format!("Disallowed command '{cmd}' in step {}", idx + 1));
+                }
+                if let Err(err) = validate_command_arguments(cmd, &args) {
+                    return Err(format!("Step {} ({cmd}) invalid args: {}", idx + 1, err.message));
+                }
+                let mut host = worker
+                    .lock()
+                    .map_err(|_| "Worker lock poisoned".to_string())?;
+                let (env, _, _) = host
+                    .request(cmd, Some(document), Some(incarnation), None, args.clone())
+                    .map_err(|e| e.message)?;
+                env
+            }
+        };
+
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(snap) = env.pointer("/data/snapshot") {
+            latest_snapshot = Some(snap.clone());
+        }
+        if let Some(dirty) = env.pointer("/data/dirtyRegions").and_then(Value::as_array) {
+            all_dirty.extend(dirty.iter().cloned());
+        }
+        agent.record_provenance(agent_server::ProvenanceEntry {
+            timestamp_ms: now_millis(),
+            document_id: document.to_string(),
+            actor: actor.to_string(),
+            action: cmd.to_string(),
+            detail: label.clone(),
+            layer_id: args.get("layerId").and_then(Value::as_str).map(String::from),
+        });
+        results.push(json!({
+            "step": idx + 1,
+            "command": cmd,
+            "label": label,
+            "ok": ok,
+            "error": env.get("error").cloned().unwrap_or(Value::Null),
+        }));
+    }
+
+    if latest_snapshot.is_none() {
+        latest_snapshot = fetch_document_snapshot(worker, document, incarnation).ok();
+    }
+
+    if let Some(ref snap) = latest_snapshot {
+        let _ = app.emit(
+            "agent-doc-updated",
+            json!({
+                "document": document,
+                "incarnation": incarnation,
+                "snapshot": snap,
+                "dirtyRegions": all_dirty,
+                "actor": actor,
+                "stepCount": results.len(),
+            }),
+        );
+    }
+
+    Ok(json!({
+        "executed": results.len(),
+        "results": results,
+        "snapshot": latest_snapshot,
+        "sceneGraph": latest_snapshot.as_ref().map(agent_server::compact_scene_graph),
+    }))
+}
+
+fn handle_aimp_mcp_rpc(
+    app: &AppHandle,
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    config_dir: &Path,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String, String) {
+    if method == "GET" && path == "/health" {
+        let st = agent.status();
+        return (
+            200,
+            "application/json".into(),
+            json!({
+                "ok": true,
+                "server": "aimp-mcp",
+                "version": "1.0.0",
+                "activeDocument": st.active_document,
+                "skillCount": st.skill_count
+            })
+            .to_string(),
+        );
+    }
+    if method != "POST" {
+        return (
+            404,
+            "application/json".into(),
+            json!({ "error": "Use POST /mcp for Streamable HTTP MCP or GET /health" }).to_string(),
+        );
+    }
+
+    if let Ok(mut c) = agent.request_count.lock() {
+        *c += 1;
+    }
+
+    let req: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                "application/json".into(),
+                json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } }).to_string(),
+            );
+        }
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let rpc_method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let result_json = match rpc_method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": { "name": "aimp-local-mcp", "version": "1.0.0" },
+                "capabilities": { "tools": { "listChanged": true } }
+            }
+        }),
+        "notifications/initialized" | "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => {
+            let skills = agent.list_skills();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": agent_server::build_mcp_tools_list(&skills) }
+            })
+        }
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let work_dir = config_dir.join("agent-work");
+
+            let resolve_doc = || -> Result<(String, u64), String> {
+                let active = agent
+                    .active_doc
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                match active {
+                    Some(ptr) => Ok((ptr.document, ptr.incarnation)),
+                    None => Err("No open document in AIMP. Open or create a canvas first.".into()),
+                }
+            };
+
+            let tool_res: Result<Vec<Value>, String> = match tool_name {
+                "aimp_scene_graph" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let graph = agent_server::compact_scene_graph(&snap);
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&graph).unwrap_or_default() })])
+                }),
+                "aimp_render_annotated" => resolve_doc().and_then(|(doc, inc)| {
+                    let max_edge = args.get("maxEdge").and_then(Value::as_u64).unwrap_or(1024) as u32;
+                    let annotate = args.get("annotateLayers").and_then(Value::as_bool).unwrap_or(true);
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let (w, h, rgba) = capture_document_rgba(worker, &work_dir, &doc, inc)?;
+                    let (ow, oh, png, legend) = agent_server::render_annotated_som_png(w, h, &rgba, &layers, max_edge, annotate);
+                    let b64 = agent_server::encode_base64_str(&png);
+                    Ok(vec![
+                        json!({ "type": "image", "mimeType": "image/png", "data": b64 }),
+                        json!({ "type": "text", "text": json!({ "width": ow, "height": oh, "sourceWidth": w, "sourceHeight": h, "legend": legend }).to_string() }),
+                    ])
+                }),
+                "aimp_batch_execute" => resolve_doc().and_then(|(doc, inc)| {
+                    let steps = args
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "Missing 'steps' array".to_string())?;
+                    let out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, steps, "external-agent")?;
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                }),
+                "aimp_visual_diff" => resolve_doc().and_then(|(doc, inc)| {
+                    let steps = args
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "Missing 'steps' array".to_string())?;
+                    let (bw, bh, before_rgba) = capture_document_rgba(worker, &work_dir, &doc, inc)?;
+                    let exec_out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, steps, "external-agent")?;
+                    let (aw, ah, after_rgba) = capture_document_rgba(worker, &work_dir, &doc, inc)?;
+                    if (bw, bh) != (aw, ah) {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": json!({ "resized": true, "before": [bw, bh], "after": [aw, ah], "execution": exec_out }).to_string()
+                        })]);
+                    }
+                    let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(bw, bh, &before_rgba, &after_rgba);
+                    let b64 = agent_server::encode_base64_str(&diff_png);
+                    Ok(vec![
+                        json!({ "type": "image", "mimeType": "image/png", "data": b64 }),
+                        json!({ "type": "text", "text": json!({
+                            "changedPercent": (pct * 100.0).round() / 100.0,
+                            "meanPixelDelta": (delta * 100.0).round() / 100.0,
+                            "changedBounds": bbox,
+                            "executed": exec_out.get("executed")
+                        }).to_string() }),
+                    ])
+                }),
+                "aimp_list_commands" => {
+                    let res = worker
+                        .lock()
+                        .map_err(|_| "Worker lock poisoned".to_string())
+                        .and_then(|mut h| {
+                            h.request("session.commands", None, None, None, json!({}))
+                                .map_err(|e| e.message)
+                        });
+                    res.map(|(env, _, _)| {
+                        vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&env["data"]).unwrap_or_default() })]
+                    })
+                }
+                "aimp_vision_action" => resolve_doc().and_then(|(doc, inc)| {
+                    let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
+                    let action = args.get("action").and_then(Value::as_str).ok_or("Missing action")?;
+                    let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
+                    let inv = args.get("invertMask").and_then(Value::as_bool);
+                    let env = run_vision_action_impl(worker, &work_dir, &doc, inc, lid, action, scale, None, inv)?;
+                    agent.record_provenance(agent_server::ProvenanceEntry {
+                        timestamp_ms: now_millis(),
+                        document_id: doc.clone(),
+                        actor: "apple-vision".into(),
+                        action: format!("vision.{action}"),
+                        detail: format!("External agent triggered {action}"),
+                        layer_id: Some(lid.into()),
+                    });
+                    if let Some(snap) = env.pointer("/data/snapshot") {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }));
+                    }
+                    Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "action": action }).to_string() })])
+                }),
+                "aimp_semantic_mask" => resolve_doc().and_then(|(doc, inc)| {
+                    let lid = args.get("layerId").and_then(Value::as_str).ok_or("Missing layerId")?;
+                    let box_arr = args.get("box").and_then(Value::as_array).ok_or("Missing box [x,y,w,h]")?;
+                    if box_arr.len() != 4 {
+                        return Err("box must be [x, y, width, height] in 0..1 normalized coords".into());
+                    }
+                    let b = [
+                        box_arr[0].as_f64().unwrap_or(0.0) as f32,
+                        box_arr[1].as_f64().unwrap_or(0.0) as f32,
+                        box_arr[2].as_f64().unwrap_or(1.0) as f32,
+                        box_arr[3].as_f64().unwrap_or(1.0) as f32,
+                    ];
+                    let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(2.0) as f32;
+                    let env = run_semantic_mask_impl(worker, &work_dir, &doc, inc, lid, b, feather)?;
+                    agent.record_provenance(agent_server::ProvenanceEntry {
+                        timestamp_ms: now_millis(),
+                        document_id: doc.clone(),
+                        actor: "external-agent".into(),
+                        action: "aimp_semantic_mask".into(),
+                        detail: format!("Box [{:.2},{:.2},{:.2},{:.2}]", b[0], b[1], b[2], b[3]),
+                        layer_id: Some(lid.into()),
+                    });
+                    if let Some(snap) = env.pointer("/data/snapshot") {
+                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }));
+                    }
+                    Ok(vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "box": b }).to_string() })])
+                }),
+                "aimp_provenance_report" => {
+                    let doc_filter = agent
+                        .active_doc
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|p| p.document.clone()));
+                    let log = agent.list_provenance(doc_filter.as_deref());
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&log).unwrap_or_default() })])
+                }
+                other if other.starts_with("skill_") => {
+                    let sid = other.trim_start_matches("skill_");
+                    let skills = agent.list_skills();
+                    skills
+                        .into_iter()
+                        .find(|s| s.id == sid)
+                        .ok_or_else(|| format!("Skill '{sid}' not found"))
+                        .and_then(|found| {
+                            resolve_doc().and_then(|(doc, inc)| {
+                                let step_vals: Vec<Value> = found
+                                    .steps
+                                    .iter()
+                                    .map(|st| {
+                                        json!({
+                                            "command": st.command,
+                                            "arguments": st.arguments,
+                                            "label": st.label.clone().unwrap_or_else(|| st.command.clone())
+                                        })
+                                    })
+                                    .collect();
+                                let out = execute_agent_steps_impl(app, worker, agent, &work_dir, &doc, inc, &step_vals, "external-agent")?;
+                                Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                            })
+                        })
+                }
+                _ => Err(format!("Unknown AIMP MCP tool '{tool_name}'")),
+            };
+
+            match tool_res {
+                Ok(content) => json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content, "isError": false } }),
+                Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": msg }], "isError": true } }),
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method '{rpc_method}' not found") }
+        }),
+    };
+
+    (200, "application/json".into(), result_json.to_string())
+}
+
+#[tauri::command]
+fn agent_server_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<agent_server::AgentServerStatus, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    state.agent.set_config_dir(cfg_dir.clone());
+    if state.agent.running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(state.agent.status());
+    }
+    let listen_port = port.unwrap_or(47321).max(1024);
+    if let Ok(mut p) = state.agent.port.lock() {
+        *p = listen_port;
+    }
+    let app_clone = app.clone();
+    let worker_clone = Arc::clone(&state.worker);
+    let agent_clone = Arc::clone(&state.agent);
+    let running_flag = Arc::clone(&state.agent.running);
+    let handler = Arc::new(move |method: &str, path: &str, body: &str| {
+        handle_aimp_mcp_rpc(&app_clone, &worker_clone, &agent_clone, &cfg_dir, method, path, body)
+    });
+    agent_server::spawn_mcp_http_server(listen_port, running_flag, handler)?;
+    Ok(state.agent.status())
+}
+
+#[tauri::command]
+fn agent_server_stop(state: State<'_, AppState>) -> agent_server::AgentServerStatus {
+    state
+        .agent
+        .running
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    state.agent.status()
+}
+
+#[tauri::command]
+fn agent_server_status(app: AppHandle, state: State<'_, AppState>) -> agent_server::AgentServerStatus {
+    state.agent.set_config_dir(resolve_config_dir(&app));
+    state.agent.status()
+}
+
+#[tauri::command]
+fn agent_set_active_doc(
+    state: State<'_, AppState>,
+    document: Option<String>,
+    incarnation: Option<u64>,
+) {
+    state.agent.set_active_doc(document, incarnation);
+}
+
+#[tauri::command]
+fn agent_list_skills(app: AppHandle, state: State<'_, AppState>) -> Vec<agent_server::SavedAgentSkill> {
+    state.agent.set_config_dir(resolve_config_dir(&app));
+    state.agent.list_skills()
+}
+
+#[tauri::command]
+fn agent_save_skill(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    skill: agent_server::SavedAgentSkill,
+) -> Result<agent_server::SavedAgentSkill, String> {
+    state.agent.set_config_dir(resolve_config_dir(&app));
+    state.agent.save_skill(skill)
+}
+
+#[tauri::command]
+fn agent_delete_skill(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    state.agent.set_config_dir(resolve_config_dir(&app));
+    state.agent.delete_skill(&id)
+}
+
+#[tauri::command]
+fn agent_run_skill(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    id: String,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    state.agent.set_config_dir(cfg_dir.clone());
+    let skill = state
+        .agent
+        .list_skills()
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| format!("Skill '{id}' not found"))?;
+    let step_vals: Vec<Value> = skill
+        .steps
+        .iter()
+        .map(|st| {
+            json!({
+                "command": st.command,
+                "arguments": st.arguments,
+                "label": st.label.clone().unwrap_or_else(|| st.command.clone())
+            })
+        })
+        .collect();
+    execute_agent_steps_impl(
+        &app,
+        &state.worker,
+        &state.agent,
+        &cfg_dir.join("agent-work"),
+        &document,
+        incarnation,
+        &step_vals,
+        "skill-macro",
+    )
+}
+
+#[tauri::command]
+fn agent_list_provenance(
+    state: State<'_, AppState>,
+    document_id: Option<String>,
+) -> Vec<agent_server::ProvenanceEntry> {
+    state.agent.list_provenance(document_id.as_deref())
+}
+
+#[tauri::command]
+fn agent_record_provenance(state: State<'_, AppState>, entry: agent_server::ProvenanceEntry) {
+    state.agent.record_provenance(entry);
+}
+
+#[tauri::command]
+fn agent_export_provenance(
+    state: State<'_, AppState>,
+    document_id: Option<String>,
+    dest_path: String,
+) -> Result<String, String> {
+    let entries = state.agent.list_provenance(document_id.as_deref());
+    let manifest = json!({
+        "schema": "org.aimp.c2pa-provenance/v1",
+        "generator": "AIMP 1.0.0 (GNU GIMP 3.2.8 Engine)",
+        "exportedAtMs": now_millis(),
+        "documentId": document_id,
+        "summary": {
+            "totalActions": entries.len(),
+            "humanActions": entries.iter().filter(|e| e.actor == "human").count(),
+            "aiAndAgentActions": entries.iter().filter(|e| e.actor != "human").count(),
+        },
+        "entries": entries
+    });
+    agent_server::save_json_file(Path::new(&dest_path), &manifest)?;
+    Ok(dest_path)
+}
+
+#[tauri::command]
+fn agent_semantic_mask(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    box_norm: [f32; 4],
+    feather: Option<f32>,
+) -> Result<Value, String> {
+    let work_dir = resolve_config_dir(&app).join("agent-work");
+    let env = run_semantic_mask_impl(
+        &state.worker,
+        &work_dir,
+        &document,
+        incarnation,
+        &layer_id,
+        box_norm,
+        feather.unwrap_or(2.0),
+    )?;
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "apple-vision".into(),
+        action: "semantic-mask".into(),
+        detail: format!("Grounded box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
+        layer_id: Some(layer_id),
+    });
+    Ok(env)
+}
+
+#[tauri::command]
+fn agent_render_annotated_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    max_edge: Option<u32>,
+    annotate: Option<bool>,
+) -> Result<Value, String> {
+    let work_dir = resolve_config_dir(&app).join("agent-work");
+    let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+    let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let (ow, oh, png, legend) = agent_server::render_annotated_som_png(
+        w,
+        h,
+        &rgba,
+        &layers,
+        max_edge.unwrap_or(1024),
+        annotate.unwrap_or(true),
+    );
+    Ok(json!({
+        "width": ow,
+        "height": oh,
+        "pngBase64": agent_server::encode_base64_str(&png),
+        "legend": legend,
+        "sceneGraph": agent_server::compact_scene_graph(&snap),
+    }))
+}
+
+#[tauri::command]
+fn llm_get_config(app: AppHandle) -> llm::LlmConfigPublic {
+    llm::load_llm_config(&resolve_config_dir(&app)).to_public()
+}
+
+#[tauri::command]
+fn llm_save_config(
+    app: AppHandle,
+    input: llm::LlmConfigSaveInput,
+) -> Result<llm::LlmConfigPublic, String> {
+    llm::save_llm_config(&resolve_config_dir(&app), input)
+}
+
+#[tauri::command]
+fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
+    let cfg = llm::load_llm_config(&resolve_config_dir(&app));
+    let reply = llm::call_vision_llm(
+        &cfg,
+        "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
+        "Ping from AIMP Vision-LLM Studio",
+        &[],
+    )?;
+    Ok(json!({
+        "ok": true,
+        "provider": cfg.provider,
+        "model": cfg.effective_model(),
+        "reply": reply.chars().take(180).collect::<String>()
+    }))
+}
+
+#[tauri::command]
+fn llm_art_director_plan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    prompt: String,
+    include_image: Option<bool>,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    let cfg = llm::load_llm_config(&cfg_dir);
+    let work_dir = cfg_dir.join("agent-work");
+    let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+    let graph = agent_server::compact_scene_graph(&snap);
+
+    let mut img_holder: Vec<String> = Vec::new();
+    if include_image.unwrap_or(true) {
+        let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+        let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+        let (_ow, _oh, png, _legend) =
+            agent_server::render_annotated_som_png(w, h, &rgba, &layers, 1024, true);
+        img_holder.push(agent_server::encode_base64_str(&png));
+    }
+    let img_refs: Vec<&str> = img_holder.iter().map(String::as_str).collect();
+    let user_msg = format!(
+        "User request: {prompt}\n\nActive AIMP Scene Graph:\n{}",
+        serde_json::to_string_pretty(&graph).unwrap_or_default()
+    );
+    let raw = llm::call_vision_llm(&cfg, llm::ART_DIRECTOR_SYSTEM_PROMPT, &user_msg, &img_refs)?;
+    let parsed = llm::extract_json_value(&raw)?;
+    Ok(json!({
+        "provider": cfg.provider,
+        "model": cfg.effective_model(),
+        "plan": parsed,
+    }))
+}
+
+#[tauri::command]
+fn llm_execute_and_verify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    goal: String,
+    steps: Vec<Value>,
+    run_verify: bool,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    let work_dir = cfg_dir.join("agent-work");
+    let (bw, bh, before_rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let exec = execute_agent_steps_impl(
+        &app,
+        &state.worker,
+        &state.agent,
+        &work_dir,
+        &document,
+        incarnation,
+        &steps,
+        "vision-llm",
+    )?;
+
+    let mut verify_out = Value::Null;
+    let mut diff_preview_b64: Option<String> = None;
+    let mut changed_pct = 0.0f64;
+
+    if let Ok((aw, ah, after_rgba)) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation) {
+        if (bw, bh) == (aw, ah) {
+            let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(bw, bh, &before_rgba, &after_rgba);
+            changed_pct = (pct * 100.0).round() / 100.0;
+            let b64 = agent_server::encode_base64_str(&diff_png);
+            diff_preview_b64 = Some(b64.clone());
+            if run_verify {
+                let cfg = llm::load_llm_config(&cfg_dir);
+                let msg = format!(
+                    "Goal: {goal}\nChanged pixels: {changed_pct}% (mean delta {delta:.2}, bbox {bbox:?})\nExecuted steps: {}",
+                    serde_json::to_string(&steps).unwrap_or_default()
+                );
+                if let Ok(raw) = llm::call_vision_llm(&cfg, llm::VISUAL_VERIFY_SYSTEM_PROMPT, &msg, &[b64.as_str()]) {
+                    if let Ok(parsed) = llm::extract_json_value(&raw) {
+                        verify_out = parsed;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "execution": exec,
+        "changedPercent": changed_pct,
+        "diffPreviewBase64": diff_preview_b64,
+        "verification": verify_out,
+    }))
+}
+
+#[tauri::command]
+fn llm_semantic_select(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    description: String,
+    feather: Option<f32>,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    let cfg = llm::load_llm_config(&cfg_dir);
+    let work_dir = cfg_dir.join("agent-work");
+    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let (_ow, _oh, png, _) = agent_server::render_annotated_som_png(w, h, &rgba, &[], 1024, false);
+    let b64 = agent_server::encode_base64_str(&png);
+
+    let msg = format!("Find the exact object: \"{description}\"");
+    let raw = llm::call_vision_llm(&cfg, llm::SEMANTIC_GROUNDING_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
+    let grounded = llm::extract_json_value(&raw)?;
+    if grounded.get("found").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("Vision-LLM could not locate \"{description}\" in the image."));
+    }
+    let arr = grounded
+        .get("box")
+        .and_then(Value::as_array)
+        .ok_or("Vision-LLM response missing [x,y,w,h] box")?;
+    if arr.len() != 4 {
+        return Err("Vision-LLM returned invalid bounding box".into());
+    }
+    let box_norm = [
+        arr[0].as_f64().unwrap_or(0.0) as f32,
+        arr[1].as_f64().unwrap_or(0.0) as f32,
+        arr[2].as_f64().unwrap_or(1.0) as f32,
+        arr[3].as_f64().unwrap_or(1.0) as f32,
+    ];
+    let env = run_semantic_mask_impl(
+        &state.worker,
+        &work_dir,
+        &document,
+        incarnation,
+        &layer_id,
+        box_norm,
+        feather.unwrap_or(2.0),
+    )?;
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "vision-llm".into(),
+        action: "semantic-object-mask".into(),
+        detail: format!("\"{description}\" -> box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
+        layer_id: Some(layer_id),
+    });
+    Ok(json!({
+        "grounded": grounded,
+        "box": box_norm,
+        "envelope": env,
+    }))
+}
+
+#[tauri::command]
+fn llm_auto_name_layers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    rename_all: Option<bool>,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    let cfg = llm::load_llm_config(&cfg_dir);
+    let work_dir = cfg_dir.join("agent-work");
+    let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+    let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let (_ow, _oh, png, legend) = agent_server::render_annotated_som_png(w, h, &rgba, &layers, 1024, true);
+    let b64 = agent_server::encode_base64_str(&png);
+
+    let msg = format!(
+        "Rename all layers: {}\nLayer legend:\n{}",
+        rename_all.unwrap_or(false),
+        serde_json::to_string_pretty(&legend).unwrap_or_default()
+    );
+    let raw = llm::call_vision_llm(&cfg, llm::AUTO_NAME_LAYERS_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
+    let parsed = llm::extract_json_value(&raw)?;
+    let renames = parsed
+        .get("renames")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let steps: Vec<Value> = renames
+        .iter()
+        .filter_map(|r: &Value| {
+            let lid = r.get("layerId").and_then(Value::as_str)?;
+            let nm = r.get("name").and_then(Value::as_str)?;
+            Some(json!({
+                "command": "layer.rename",
+                "arguments": { "layerId": lid, "name": nm },
+                "label": format!("Rename layer -> {nm}")
+            }))
+        })
+        .collect();
+
+    let exec = if !steps.is_empty() {
+        execute_agent_steps_impl(
+            &app,
+            &state.worker,
+            &state.agent,
+            &work_dir,
+            &document,
+            incarnation,
+            &steps,
+            "vision-llm",
+        )?
+    } else {
+        json!({ "executed": 0, "snapshot": snap })
+    };
+
+    Ok(json!({
+        "renames": renames,
+        "execution": exec,
+    }))
+}
+
+#[tauri::command]
+fn llm_reverse_engineer_look(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    reference_path: String,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(&app);
+    let cfg = llm::load_llm_config(&cfg_dir);
+    let work_dir = cfg_dir.join("agent-work");
+
+    let (cw, ch, cur_rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let (_ow, _oh, cur_png, _) = agent_server::render_annotated_som_png(cw, ch, &cur_rgba, &[], 768, false);
+    let cur_b64 = agent_server::encode_base64_str(&cur_png);
+
+    let (rw, rh, ref_rgba) = formats::decode_png_to_rgba(Path::new(&reference_path))?;
+    let (_row, _roh, ref_png, _) = agent_server::render_annotated_som_png(rw, rh, &ref_rgba, &[], 768, false);
+    let ref_b64 = agent_server::encode_base64_str(&ref_png);
+
+    let msg = format!(
+        "Target active layerId: \"{layer_id}\". Analyze Image 1 (current) vs Image 2 (reference look) and output non-destructive AIMP steps to recreate the reference look on layer \"{layer_id}\"."
+    );
+    let raw = llm::call_vision_llm(
+        &cfg,
+        llm::REFERENCE_LOOK_SYSTEM_PROMPT,
+        &msg,
+        &[cur_b64.as_str(), ref_b64.as_str()],
+    )?;
+    let parsed = llm::extract_json_value(&raw)?;
+    Ok(json!({
+        "provider": cfg.provider,
+        "model": cfg.effective_model(),
+        "look": parsed,
+    }))
+}
+
 fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let item = |id: &str, title: &str, accel: Option<&str>| -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
         let mut b = MenuItemBuilder::with_id(id, title);
@@ -2235,7 +3425,12 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.meshWarp", "Perspective & Bézier Mesh Warp…", None)?)
         .item(&item("effect.depthStudio", "3D Depth Studio (Optical Bokeh, Fog & Relighting)…", None)?)
         .separator()
-        .item(&item("effect.copilot", "AIMP Action Copilot (Natural Language)…", Some("CmdOrCtrl+Shift+P"))?)
+        .item(&item("effect.copilot", "AIMP Vision-LLM Art Director & Copilot…", Some("CmdOrCtrl+Shift+P"))?)
+        .item(&item("effect.variants", "A/B Visual Variant Contact Sheet…", None)?)
+        .item(&item("effect.agentHub", "Agent Hub, Local MCP Server & Skills…", None)?)
+        .item(&item("effect.voiceStudio", "Push-to-Talk Voice Studio", Some("CmdOrCtrl+Shift+V"))?)
+        .item(&item("effect.provenance", "C2PA Edit & AI Provenance Ledger…", None)?)
+        .separator()
         .item(&item("effect.liveSketch", "Live AI Sketch / ControlNet Layer", None)?)
         .item(&item("effect.inlineAi", "Inline Generative Fill…", None)?)
         .item(&item("effect.mcp", "AI & MCP Studio…", None)?)
@@ -2264,6 +3459,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("view.resetRotation", "Reset View Rotation & Mirror (⌥0)", None)?)
         .separator()
         .item(&item("view.resetWorkspace", "Reset Workspace & Panels", None)?)
+        .item(&item("view.agentMode", "Agent Computer-Use & Set-of-Mark Mode", Some("CmdOrCtrl+Shift+A"))?)
         .item(&item("view.toggleDensity", "Toggle Compact Pro Mode", None)?)
         .item(&item("view.focus", "Toggle Focus Mode", None)?)
         .item(&item("view.backdrop", "Cycle Inspection Backdrop", None)?)
@@ -2301,18 +3497,21 @@ pub fn run() {
             if let Ok(menu) = build_studio_menu(app.handle()) {
                 let _ = app.set_menu(menu);
             }
+            let state: State<'_, AppState> = app.state();
+            state.agent.set_config_dir(resolve_config_dir(app.handle()));
             Ok(())
         })
         .on_menu_event(|app, event| {
             let _ = app.emit("menu-action", event.id().as_ref());
         })
         .manage(AppState {
-            worker: Mutex::new(WorkerHost::new()),
+            worker: Arc::new(Mutex::new(WorkerHost::new())),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
             mcp_oauth: McpOAuthManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
+            agent: Arc::new(agent_server::AgentServerManager::new()),
         })
         .invoke_handler(tauri::generate_handler![
             get_safe_mode_status,
@@ -2378,7 +3577,28 @@ pub fn run() {
             get_diagnostics_report,
             doc_command,
             projection_tile,
-            layer_thumbnail
+            layer_thumbnail,
+            agent_server_start,
+            agent_server_stop,
+            agent_server_status,
+            agent_set_active_doc,
+            agent_list_skills,
+            agent_save_skill,
+            agent_delete_skill,
+            agent_run_skill,
+            agent_list_provenance,
+            agent_record_provenance,
+            agent_export_provenance,
+            agent_semantic_mask,
+            agent_render_annotated_preview,
+            llm_get_config,
+            llm_save_config,
+            llm_test_connection,
+            llm_art_director_plan,
+            llm_execute_and_verify,
+            llm_semantic_select,
+            llm_auto_name_layers,
+            llm_reverse_engineer_look
         ])
         .run(tauri::generate_context!())
         .expect("error while running AIMP Tauri application");
@@ -3173,12 +4393,13 @@ mod m3_recovery_rehearsal {
         let fixtures = default_fixtures();
 
         let state = AppState {
-            worker: Mutex::new(WorkerHost::new()),
+            worker: Arc::new(Mutex::new(WorkerHost::new())),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
             mcp_oauth: McpOAuthManager::new(),
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
+            agent: Arc::new(agent_server::AgentServerManager::new()),
         };
         {
             let mut h = state.worker.lock().unwrap();

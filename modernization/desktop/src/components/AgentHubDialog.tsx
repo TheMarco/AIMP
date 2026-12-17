@@ -1,0 +1,621 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  DownloadSimple,
+  Eye,
+  Play,
+  PlugsConnected,
+  Record as RecordIcon,
+  ShieldCheck,
+  StopCircle,
+  Trash,
+  Wrench,
+  X,
+} from "@phosphor-icons/react";
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AgentServerStatus,
+  DocumentSnapshot,
+  ProvenanceEntry,
+  RecordedSkillStep,
+  SavedAgentSkill,
+  agentDeleteSkill,
+  agentExportProvenance,
+  agentListProvenance,
+  agentListSkills,
+  agentRenderAnnotatedPreview,
+  agentRunSkill,
+  agentSaveSkill,
+  agentServerStart,
+  agentServerStatus,
+  agentServerStop,
+} from "../protocol";
+
+export type AgentHubTab = "mcp" | "skills" | "provenance";
+
+interface AgentHubDialogProps {
+  open: boolean;
+  initialTab?: AgentHubTab;
+  documentId: string | null;
+  incarnation: number | null;
+  isRecordingSkill: boolean;
+  recordedSteps: RecordedSkillStep[];
+  onToggleRecording: () => void;
+  onClearRecordedSteps: () => void;
+  onClose: () => void;
+  onSnapshotUpdated?: (snapshot: DocumentSnapshot) => void;
+}
+
+const CORE_MCP_TOOLS = [
+  { name: "aimp_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
+  { name: "aimp_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
+  { name: "aimp_batch_execute", desc: "Execute multi-step native GIMP 3.2.8 commands live with GUI sync" },
+  { name: "aimp_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
+  { name: "aimp_vision_action", desc: "Run local Apple Neural Engine (lift-subject, select-sky, super-res)" },
+  { name: "aimp_semantic_mask", desc: "Ground a normalized [x,y,w,h] object box onto foreground matting" },
+  { name: "aimp_list_commands", desc: "List all 118 supported GIMP protocol v1 engine commands" },
+  { name: "aimp_provenance_report", desc: "Fetch C2PA-style edit & AI provenance ledger" },
+];
+
+export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
+  open,
+  initialTab = "mcp",
+  documentId,
+  incarnation,
+  isRecordingSkill,
+  recordedSteps,
+  onToggleRecording,
+  onClearRecordedSteps,
+  onClose,
+  onSnapshotUpdated,
+}) => {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [tab, setTab] = useState<AgentHubTab>(initialTab);
+  const [status, setStatus] = useState<AgentServerStatus | null>(null);
+  const [portInput, setPortInput] = useState("47321");
+  const [skills, setSkills] = useState<SavedAgentSkill[]>([]);
+  const [provenance, setProvenance] = useState<ProvenanceEntry[]>([]);
+  const [actorFilter, setActorFilter] = useState<"all" | "human" | "ai">("all");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Skill saving form
+  const [skillName, setSkillName] = useState("");
+  const [skillDesc, setSkillDesc] = useState("");
+
+  // Set-of-Mark test preview
+  const [somPreviewB64, setSomPreviewB64] = useState<string | null>(null);
+  const [somLegendCount, setSomLegendCount] = useState<number>(0);
+
+  const refreshAll = async () => {
+    try {
+      const [st, sk, prov] = await Promise.all([
+        agentServerStatus(),
+        agentListSkills(),
+        agentListProvenance(documentId ?? undefined),
+      ]);
+      setStatus(st);
+      setPortInput(String(st.port || 47321));
+      setSkills(sk);
+      setProvenance(prov);
+    } catch {
+      // Browser preview fallback
+    }
+  };
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (open) {
+      setTab(initialTab);
+      setBanner(null);
+      setSomPreviewB64(null);
+      if (!el.open) el.showModal();
+      void refreshAll();
+    } else if (el.open) {
+      el.close();
+    }
+  }, [open, initialTab]);
+
+  if (!open) return null;
+
+  const endpoint = status?.endpoint ?? `http://127.0.0.1:${portInput || "47321"}/mcp`;
+
+  const claudeConfig = JSON.stringify(
+    {
+      mcpServers: {
+        aimp: {
+          type: "http",
+          url: endpoint,
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const cursorCodexConfig = JSON.stringify(
+    {
+      mcpServers: {
+        "aimp-studio": {
+          url: endpoint,
+          transport: "streamable-http",
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const copyText = (id: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  const handleToggleServer = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      if (status?.running) {
+        const next = await agentServerStop();
+        setStatus(next);
+        setBanner({ kind: "ok", text: "AIMP Local MCP Server stopped." });
+      } else {
+        const port = Math.max(1024, Math.min(65535, Number(portInput) || 47321));
+        const next = await agentServerStart(port);
+        setStatus(next);
+        setBanner({ kind: "ok", text: `Live MCP Server listening on ${next.endpoint} (127.0.0.1 loopback only).` });
+      }
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestSomPreview = async () => {
+    if (!documentId || incarnation === null) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await agentRenderAnnotatedPreview({
+        document: documentId,
+        incarnation,
+        maxEdge: 768,
+        annotate: true,
+      });
+      setSomPreviewB64(res.pngBase64);
+      setSomLegendCount(res.legend.length);
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSkill = async () => {
+    if (!skillName.trim() || recordedSteps.length === 0) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const slug = skillName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 36) || `skill_${Date.now()}`;
+      await agentSaveSkill({
+        id: slug,
+        name: skillName.trim(),
+        description: skillDesc.trim() || `Recorded ${recordedSteps.length}-step AIMP workflow`,
+        createdAtMs: Date.now(),
+        steps: recordedSteps,
+      });
+      setSkillName("");
+      setSkillDesc("");
+      onClearRecordedSteps();
+      await refreshAll();
+      setBanner({
+        kind: "ok",
+        text: `Saved skill "${skillName.trim()}" and registered it as MCP tool skill_${slug}!`,
+      });
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunSkill = async (id: string, name: string) => {
+    if (!documentId || incarnation === null) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await agentRunSkill(documentId, incarnation, id);
+      if (res.snapshot && onSnapshotUpdated) {
+        onSnapshotUpdated(res.snapshot);
+      }
+      await refreshAll();
+      setBanner({ kind: "ok", text: `Executed skill "${name}" (${res.executed} steps).` });
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSkill = async (id: string) => {
+    setBusy(true);
+    try {
+      await agentDeleteSkill(id);
+      await refreshAll();
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportProvenance = async () => {
+    try {
+      const dest = await saveFileDialog({
+        defaultPath: `aimp-provenance-${Date.now()}.c2pa.json`,
+        filters: [{ name: "C2PA Provenance JSON", extensions: ["json"] }],
+      });
+      if (typeof dest === "string" && dest) {
+        await agentExportProvenance(documentId ?? undefined, dest);
+        setBanner({ kind: "ok", text: `Exported C2PA provenance ledger to ${dest.split("/").pop()}` });
+      }
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e) });
+    }
+  };
+
+  const filteredProv = provenance.filter((e) => {
+    if (actorFilter === "human") return e.actor === "human";
+    if (actorFilter === "ai") return e.actor !== "human";
+    return true;
+  });
+
+  const humanCount = provenance.filter((e) => e.actor === "human").length;
+  const aiCount = provenance.length - humanCount;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="native-dialog"
+      style={{ width: 760, maxWidth: "calc(100vw - 32px)" }}
+      aria-labelledby="agent-hub-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="dialog-header">
+        <h2 id="agent-hub-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <PlugsConnected size={18} weight="duotone" aria-hidden="true" />
+          AIMP Agent Hub · Local MCP Server, Macro Skills &amp; Provenance
+        </h2>
+        <button type="button" className="icon-btn" aria-label="Close Agent Hub" onClick={onClose}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="agent-tab-bar" role="tablist" aria-label="Agent Hub sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "mcp"}
+            className={`agent-tab-btn ${tab === "mcp" ? "is-active" : ""}`}
+            onClick={() => setTab("mcp")}
+          >
+            <PlugsConnected size={14} aria-hidden="true" />
+            <span>Local MCP Server</span>
+            <span className={`agent-dot ${status?.running ? "is-live" : ""}`} />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "skills"}
+            className={`agent-tab-btn ${tab === "skills" ? "is-active" : ""}`}
+            onClick={() => setTab("skills")}
+          >
+            <Wrench size={14} aria-hidden="true" />
+            <span>Macro Skills ({skills.length})</span>
+            {isRecordingSkill && <span className="agent-dot is-rec" />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "provenance"}
+            className={`agent-tab-btn ${tab === "provenance" ? "is-active" : ""}`}
+            onClick={() => {
+              setTab("provenance");
+              void refreshAll();
+            }}
+          >
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>C2PA Provenance ({provenance.length})</span>
+          </button>
+        </div>
+
+        {banner && (
+          <div className={`agent-alert ${banner.kind === "err" ? "is-error" : "is-ok"}`}>
+            {banner.text}
+          </div>
+        )}
+
+        {tab === "mcp" && (
+          <>
+            <div className="enhance-card" style={{ gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className={`agent-status-pill ${status?.running ? "is-live" : ""}`}>
+                      {status?.running ? "LISTENING (127.0.0.1)" : "STOPPED"}
+                    </span>
+                    <code style={{ fontSize: 12 }}>{endpoint}</code>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>
+                    External coding &amp; AI agents (Claude Code, Codex, Cursor, Antigravity) can inspect your open canvas, run batch GIMP commands, and watch live canvas updates in real time.
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <label style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 5 }}>
+                    Port
+                    <input
+                      className="text-input"
+                      style={{ width: 72 }}
+                      value={portInput}
+                      disabled={status?.running}
+                      onChange={(e) => setPortInput(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={`btn ${status?.running ? "btn-secondary" : "btn-primary"}`}
+                    disabled={busy}
+                    onClick={() => void handleToggleServer()}
+                  >
+                    {status?.running ? "Stop Server" : "Start Live MCP Server"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="agent-stats-row">
+                <div><strong>Requests Served:</strong> {status?.requestCount ?? 0}</div>
+                <div><strong>Exposed Tools:</strong> {CORE_MCP_TOOLS.length + skills.length} ({skills.length} custom skills)</div>
+                <div><strong>Active Canvas:</strong> {documentId ? "Synced Live" : "None Open"}</div>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="enhance-card" style={{ gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong style={{ fontSize: 12 }}>Claude Code / Desktop Config</strong>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => copyText("claude", claudeConfig)}
+                  >
+                    {copiedId === "claude" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                    {copiedId === "claude" ? "Copied" : "Copy JSON"}
+                  </button>
+                </div>
+                <pre className="agent-code-pre">{claudeConfig}</pre>
+              </div>
+              <div className="enhance-card" style={{ gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong style={{ fontSize: 12 }}>Codex / Cursor / Antigravity Config</strong>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => copyText("cursor", cursorCodexConfig)}
+                  >
+                    {copiedId === "cursor" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                    {copiedId === "cursor" ? "Copied" : "Copy JSON"}
+                  </button>
+                </div>
+                <pre className="agent-code-pre">{cursorCodexConfig}</pre>
+              </div>
+            </div>
+
+            <div className="enhance-card" style={{ gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong style={{ fontSize: 11.5, textTransform: "uppercase", color: "var(--ink-secondary)" }}>
+                  Built-In Agent MCP Tools
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={busy || !documentId}
+                  onClick={() => void handleTestSomPreview()}
+                >
+                  <Eye size={12} aria-hidden="true" /> Preview Set-of-Mark View
+                </button>
+              </div>
+              <div className="agent-tools-grid">
+                {CORE_MCP_TOOLS.map((t) => (
+                  <div key={t.name} className="agent-tool-chip">
+                    <code>{t.name}</code>
+                    <span>{t.desc}</span>
+                  </div>
+                ))}
+              </div>
+              {somPreviewB64 && (
+                <div className="agent-verify-card" style={{ marginTop: 6 }}>
+                  <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                    What external Vision-LLM agents see via <code>aimp_render_annotated</code> ({somLegendCount} marked layers):
+                  </div>
+                  <img
+                    src={`data:image/png;base64,${somPreviewB64}`}
+                    alt="Set-of-Mark annotated preview of the current canvas"
+                    style={{ width: "100%", maxHeight: 200, objectFit: "contain", borderRadius: 6, background: "#090b10" }}
+                  />
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === "skills" && (
+          <>
+            <div className="enhance-card" style={{ gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div>
+                  <strong style={{ fontSize: 13 }}>Macro Skill Recorder → Instant MCP Tool</strong>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    Record your edits on canvas, save as a named Skill, and AIMP automatically publishes it as <code>skill_&lt;name&gt;</code> on the Local MCP Server!
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`btn ${isRecordingSkill ? "btn-danger" : "btn-primary"}`}
+                  onClick={onToggleRecording}
+                >
+                  {isRecordingSkill ? (
+                    <>
+                      <StopCircle size={15} weight="fill" aria-hidden="true" /> Stop Recording ({recordedSteps.length})
+                    </>
+                  ) : (
+                    <>
+                      <RecordIcon size={15} weight="fill" aria-hidden="true" /> Start Recording
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {recordedSteps.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ fontSize: 11.5, color: "#93C5FD" }}>
+                    Captured {recordedSteps.length} step(s):{" "}
+                    {recordedSteps.map((s) => s.label || s.command).slice(0, 5).join(" → ")}
+                    {recordedSteps.length > 5 ? ` (+${recordedSteps.length - 5} more)` : ""}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr auto auto", gap: 8 }}>
+                    <input
+                      className="text-input"
+                      placeholder="Skill name (e.g. YouTube Thumbnail Pop)"
+                      value={skillName}
+                      onChange={(e) => setSkillName(e.target.value)}
+                    />
+                    <input
+                      className="text-input"
+                      placeholder="Short description for humans & AI agents…"
+                      value={skillDesc}
+                      onChange={(e) => setSkillDesc(e.target.value)}
+                    />
+                    <button type="button" className="btn btn-secondary" onClick={onClearRecordedSteps}>
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busy || !skillName.trim()}
+                      onClick={() => void handleSaveSkill()}
+                    >
+                      Save Skill
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="enhance-card" style={{ gap: 6 }}>
+              <strong style={{ fontSize: 11.5, textTransform: "uppercase", color: "var(--ink-secondary)" }}>
+                Saved Reusable Skills ({skills.length})
+              </strong>
+              {skills.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                  No skills saved yet. Click <strong>Start Recording</strong> above, perform a few filters/LUTs/crops on your canvas, then come back to save!
+                </div>
+              ) : (
+                skills.map((sk) => (
+                  <div key={sk.id} className="agent-step-row">
+                    <div>
+                      <strong>{sk.name}</strong>{" "}
+                      <code style={{ fontSize: 10.5, color: "#93C5FD" }}>MCP: skill_{sk.id}</code>
+                      <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                        {sk.description} · {sk.steps.length} step{sk.steps.length === 1 ? "" : "s"}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={busy || !documentId}
+                        onClick={() => void handleRunSkill(sk.id, sk.name)}
+                      >
+                        <Play size={12} weight="fill" aria-hidden="true" /> Run
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Delete skill ${sk.name}`}
+                        onClick={() => void handleDeleteSkill(sk.id)}
+                      >
+                        <Trash size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === "provenance" && (
+          <div className="enhance-card" style={{ gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", gap: 10, fontSize: 12 }}>
+                <span><strong>Human Edits:</strong> {humanCount}</span>
+                <span><strong>AI / Agent Actions:</strong> {aiCount}</span>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <div className="segmented-control" role="radiogroup" aria-label="Filter provenance actor">
+                  <button type="button" className={actorFilter === "all" ? "is-active" : ""} onClick={() => setActorFilter("all")}>All</button>
+                  <button type="button" className={actorFilter === "human" ? "is-active" : ""} onClick={() => setActorFilter("human")}>Human</button>
+                  <button type="button" className={actorFilter === "ai" ? "is-active" : ""} onClick={() => setActorFilter("ai")}>AI / Agent</button>
+                </div>
+                <button type="button" className="btn btn-primary btn-xs" onClick={() => void handleExportProvenance()}>
+                  <DownloadSimple size={13} aria-hidden="true" /> Export .c2pa.json
+                </button>
+              </div>
+            </div>
+
+            <div className="agent-prov-list scroller">
+              {filteredProv.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", padding: 12 }}>
+                  No recorded actions yet for this document. Every human tool stroke, Apple Vision neural mask, Vision-LLM edit, and MCP agent call is logged automatically.
+                </div>
+              ) : (
+                [...filteredProv].reverse().map((e, i) => (
+                  <div key={`${e.timestampMs}-${i}`} className="agent-prov-row">
+                    <span className={`agent-actor-badge actor-${e.actor}`}>{e.actor}</span>
+                    <code style={{ fontSize: 11 }}>{e.action}</code>
+                    <span style={{ fontSize: 11.5, color: "var(--ink-secondary)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {e.detail || e.layerId || "—"}
+                    </span>
+                    <span style={{ fontSize: 10.5, color: "var(--ink-muted)", fontVariantNumeric: "tabular-nums" }}>
+                      {new Date(e.timestampMs).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="dialog-footer">
+        <button type="button" className="btn btn-secondary" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </dialog>
+  );
+};

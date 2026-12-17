@@ -794,6 +794,40 @@ export async function cancelBatchExport(): Promise<void> {
   return invoke<void>("automation_cancel_batch");
 }
 
+let skillRecorderHook: ((step: RecordedSkillStep) => void) | null = null;
+let lastPreviewFilterArgs: Record<string, unknown> | null = null;
+
+export function setSkillRecorderHook(cb: ((step: RecordedSkillStep) => void) | null): void {
+  skillRecorderHook = cb;
+}
+
+const QUIET_RECORD_COMMANDS = new Set([
+  "session.ping",
+  "session.inventory",
+  "session.commands",
+  "document.snapshot",
+  "document.open",
+  "document.create",
+  "document.close",
+  "document.save",
+  "document.saveCopy",
+  "document.exportImage",
+  "image.histogram",
+  "color.sample",
+  "layer.pickAt",
+  "text.listFonts",
+  "export.estimateSize",
+  "history.list",
+  "paint.begin",
+  "paint.append",
+  "paint.cancel",
+  "opacity.begin",
+  "opacity.update",
+  "opacity.cancel",
+  "filter.previewUpdate",
+  "filter.previewAbort",
+]);
+
 export async function docCommand<T = Record<string, unknown>>(
   command: string,
   opts: {
@@ -803,13 +837,34 @@ export async function docCommand<T = Record<string, unknown>>(
     arguments?: Record<string, unknown>;
   } = {}
 ): Promise<Envelope<T>> {
-  return invoke<Envelope<T>>("doc_command", {
+  const args = opts.arguments ?? {};
+  if (command === "filter.previewBegin") {
+    lastPreviewFilterArgs = { ...args };
+  }
+  const env = await invoke<Envelope<T>>("doc_command", {
     command,
     document: opts.document ?? null,
     incarnation: opts.incarnation ?? null,
     baseRevision: opts.baseRevision ?? null,
-    arguments: opts.arguments ?? {},
+    arguments: args,
   });
+  if (env.ok && skillRecorderHook && !QUIET_RECORD_COMMANDS.has(command) && command !== "filter.previewBegin") {
+    if (command === "filter.commitLive" && lastPreviewFilterArgs) {
+      skillRecorderHook({
+        command: "filter.commitLive",
+        arguments: { ...lastPreviewFilterArgs },
+        label: String(lastPreviewFilterArgs.name ?? lastPreviewFilterArgs.operation ?? "Live Filter"),
+      });
+      lastPreviewFilterArgs = null;
+    } else {
+      skillRecorderHook({
+        command,
+        arguments: { ...args },
+        label: String(args.name ?? args.preset ?? args.operation ?? command),
+      });
+    }
+  }
+  return env;
 }
 
 const textDecoder = new TextDecoder("utf-8");
@@ -1431,4 +1486,230 @@ export async function exportArtboardsBatch(params: {
     format: params.format,
     artboards: params.artboards,
   });
+}
+
+// --- Agent-Native Local MCP Server, Macro Skills, C2PA Provenance & Vision-LLM ---
+
+export interface RecordedSkillStep {
+  command: string;
+  arguments: Record<string, unknown>;
+  label?: string;
+}
+
+export interface SavedAgentSkill {
+  id: string;
+  name: string;
+  description: string;
+  createdAtMs: number;
+  steps: RecordedSkillStep[];
+}
+
+export interface ProvenanceEntry {
+  timestampMs: number;
+  documentId: string;
+  actor: string;
+  action: string;
+  detail: string;
+  layerId?: string | null;
+}
+
+export interface AgentServerStatus {
+  running: boolean;
+  endpoint: string;
+  port: number;
+  authToken: string;
+  requestCount: number;
+  skillCount: number;
+  activeDocument?: string | null;
+}
+
+export async function agentServerStart(port?: number): Promise<AgentServerStatus> {
+  return invoke<AgentServerStatus>("agent_server_start", { port });
+}
+
+export async function agentServerStop(): Promise<AgentServerStatus> {
+  return invoke<AgentServerStatus>("agent_server_stop");
+}
+
+export async function agentServerStatus(): Promise<AgentServerStatus> {
+  return invoke<AgentServerStatus>("agent_server_status");
+}
+
+export async function agentSetActiveDoc(
+  document: string | null,
+  incarnation: number | null
+): Promise<void> {
+  return invoke("agent_set_active_doc", { document, incarnation });
+}
+
+export async function agentListSkills(): Promise<SavedAgentSkill[]> {
+  return invoke<SavedAgentSkill[]>("agent_list_skills");
+}
+
+export async function agentSaveSkill(skill: SavedAgentSkill): Promise<SavedAgentSkill> {
+  return invoke<SavedAgentSkill>("agent_save_skill", { skill });
+}
+
+export async function agentDeleteSkill(id: string): Promise<void> {
+  return invoke("agent_delete_skill", { id });
+}
+
+export async function agentRunSkill(
+  document: string,
+  incarnation: number,
+  id: string
+): Promise<{ executed: number; snapshot?: DocumentSnapshot }> {
+  return invoke("agent_run_skill", { document, incarnation, id });
+}
+
+export async function agentListProvenance(documentId?: string): Promise<ProvenanceEntry[]> {
+  return invoke<ProvenanceEntry[]>("agent_list_provenance", { documentId });
+}
+
+export async function agentRecordProvenance(entry: ProvenanceEntry): Promise<void> {
+  return invoke("agent_record_provenance", { entry });
+}
+
+export async function agentExportProvenance(
+  documentId: string | undefined,
+  destPath: string
+): Promise<string> {
+  return invoke<string>("agent_export_provenance", { documentId, destPath });
+}
+
+export async function agentSemanticMask(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  boxNorm: [number, number, number, number];
+  feather?: number;
+}): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>> {
+  return invoke("agent_semantic_mask", params);
+}
+
+export async function agentRenderAnnotatedPreview(params: {
+  document: string;
+  incarnation: number;
+  maxEdge?: number;
+  annotate?: boolean;
+}): Promise<{
+  width: number;
+  height: number;
+  pngBase64: string;
+  legend: Array<{ mark: number; id: string; name: string; visible: boolean; bounds: number[] }>;
+  sceneGraph: Record<string, unknown>;
+}> {
+  return invoke("agent_render_annotated_preview", params);
+}
+
+export interface LlmConfigPublic {
+  provider: "openai" | "anthropic" | "gemini" | "ollama";
+  model: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  temperature: number;
+}
+
+export interface LlmConfigSaveInput {
+  provider: "openai" | "anthropic" | "gemini" | "ollama";
+  model: string;
+  baseUrl: string;
+  apiKey?: string;
+  keepExistingKey?: boolean;
+  temperature?: number;
+}
+
+export interface LlmPlanStep {
+  label: string;
+  command: string;
+  arguments: Record<string, unknown>;
+}
+
+export async function llmGetConfig(): Promise<LlmConfigPublic> {
+  return invoke<LlmConfigPublic>("llm_get_config");
+}
+
+export async function llmSaveConfig(input: LlmConfigSaveInput): Promise<LlmConfigPublic> {
+  return invoke<LlmConfigPublic>("llm_save_config", { input });
+}
+
+export async function llmTestConnection(): Promise<{
+  ok: boolean;
+  provider: string;
+  model: string;
+  reply: string;
+}> {
+  return invoke("llm_test_connection");
+}
+
+export async function llmArtDirectorPlan(params: {
+  document: string;
+  incarnation: number;
+  prompt: string;
+  includeImage?: boolean;
+}): Promise<{
+  provider: string;
+  model: string;
+  plan: { critique?: string; summary?: string; steps?: LlmPlanStep[] };
+}> {
+  return invoke("llm_art_director_plan", params);
+}
+
+export async function llmExecuteAndVerify(params: {
+  document: string;
+  incarnation: number;
+  goal: string;
+  steps: LlmPlanStep[];
+  runVerify: boolean;
+}): Promise<{
+  execution: { executed: number; results: unknown[]; snapshot?: DocumentSnapshot };
+  changedPercent: number;
+  diffPreviewBase64?: string | null;
+  verification?: {
+    satisfied?: boolean;
+    score?: number;
+    feedback?: string;
+    refinementSteps?: LlmPlanStep[];
+  } | null;
+}> {
+  return invoke("llm_execute_and_verify", params);
+}
+
+export async function llmSemanticSelect(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  description: string;
+  feather?: number;
+}): Promise<{
+  grounded: { found?: boolean; label?: string; box?: number[]; confidence?: number };
+  box: [number, number, number, number];
+  envelope: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("llm_semantic_select", params);
+}
+
+export async function llmAutoNameLayers(params: {
+  document: string;
+  incarnation: number;
+  renameAll?: boolean;
+}): Promise<{
+  renames: Array<{ layerId: string; name: string; reason?: string }>;
+  execution: { executed: number; snapshot?: DocumentSnapshot };
+}> {
+  return invoke("llm_auto_name_layers", params);
+}
+
+export async function llmReverseEngineerLook(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  referencePath: string;
+}): Promise<{
+  provider: string;
+  model: string;
+  look: { analysis?: string; summary?: string; steps?: LlmPlanStep[] };
+}> {
+  return invoke("llm_reverse_engineer_look", params);
 }

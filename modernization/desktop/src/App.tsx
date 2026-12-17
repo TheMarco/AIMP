@@ -47,22 +47,27 @@ import {
   LockSimpleOpen,
   MagicWand,
   MagnifyingGlass,
+  Microphone,
   Minus,
   Moon,
   PaintBrush,
   PaintBucket,
   PenNib,
   PencilSimple,
+  PlugsConnected,
   Plus,
   Question,
   Rectangle,
+  Robot,
   Selection,
   Shapes,
   Sliders,
   Sparkle,
   SplitHorizontal,
   SquareHalf,
+  SquaresFour,
   Stamp,
+  StopCircle,
   Sun,
   TextT,
   Trash,
@@ -95,6 +100,7 @@ import {
   McpRunJob,
   McpServerConfig,
   PaintCoord,
+  RecordedSkillStep,
   RecoveryEntry,
   SafeModeStatus,
   ShapeKind,
@@ -104,6 +110,7 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
+  agentSetActiveDoc,
   captureMacosLayeredWindows,
   clipboardReadPng,
   clipboardTempPngPath,
@@ -128,6 +135,7 @@ import {
   listAssistJobs,
   listExportRecipes,
   listMcpServers,
+  setSkillRecorderHook,
   listRecoverable,
   localMatchColor,
   localRefineMask,
@@ -180,7 +188,16 @@ import {
 } from "./components/RadialPaletteHud";
 import { ArtboardsDialog } from "./components/ArtboardsDialog";
 import { DepthStudioDialog } from "./components/DepthStudioDialog";
-import { AiCopilotDialog, CopilotStep } from "./components/AiCopilotDialog";
+import {
+  AiCopilotDialog,
+  CopilotStep,
+  planNaturalLanguageEdits,
+} from "./components/AiCopilotDialog";
+import { AgentHubDialog, AgentHubTab } from "./components/AgentHubDialog";
+import {
+  VariantContactSheetDialog,
+  VisualVariantSpec,
+} from "./components/VariantContactSheetDialog";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { LinkLayerInspector } from "./components/LinkLayerInspector";
 import { TextInspector, TextUpdatePayload } from "./components/TextInspector";
@@ -514,6 +531,15 @@ export const App: React.FC = () => {
   const [artboardsByDoc, setArtboardsByDoc] = useState<Record<string, ArtboardFrame[]>>({});
   const [depthStudioOpen, setDepthStudioOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [agentMode, setAgentMode] = useState(false);
+  const [agentHubOpen, setAgentHubOpen] = useState(false);
+  const [agentHubTab, setAgentHubTab] = useState<AgentHubTab>("mcp");
+  const [variantSheetOpen, setVariantSheetOpen] = useState(false);
+  const [isRecordingSkill, setIsRecordingSkill] = useState(false);
+  const [recordedSteps, setRecordedSteps] = useState<RecordedSkillStep[]>([]);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
+  const voiceRecRef = useRef<{ stop?: () => void } | null>(null);
   const [liveSketch, setLiveSketch] = useState<{
     enabled: boolean;
     layerId: string;
@@ -5503,6 +5529,466 @@ export const App: React.FC = () => {
     [activeLayer?.id, announce, applySnapshot, doc]
   );
 
+  // Sync Computer-Use Agent Mode (⇧⌘A) into WebGL/Overlay Canvas Controller
+  useEffect(() => {
+    controllerRef.current?.setAgentMode(agentMode);
+  }, [agentMode]);
+
+  // Keep Rust Local MCP Server synced with the active document pointer
+  useEffect(() => {
+    void agentSetActiveDoc(doc?.document ?? null, doc?.incarnation ?? null).catch(() => {});
+  }, [doc?.document, doc?.incarnation]);
+
+  // Hook Macro Skill Recorder directly into protocol docCommand pipeline
+  useEffect(() => {
+    if (!isRecordingSkill) {
+      setSkillRecorderHook(null);
+      return;
+    }
+    setSkillRecorderHook((step) => {
+      setRecordedSteps((prev) => [...prev, step]);
+    });
+    return () => setSkillRecorderHook(null);
+  }, [isRecordingSkill]);
+
+  // Live co-editing sync: when an external MCP agent or Vision-LLM mutates the document, update canvas instantly!
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<{
+      document: string;
+      incarnation: number;
+      snapshot: DocumentSnapshot;
+      dirtyRegions?: DirtyRect[];
+      actor?: string;
+      stepCount?: number;
+    }>("agent-doc-updated", (event) => {
+      const p = event.payload;
+      if (p?.snapshot) {
+        applySnapshot(p.snapshot, p.dirtyRegions && p.dirtyRegions.length > 0 ? p.dirtyRegions : undefined);
+        if (!p.dirtyRegions || p.dirtyRegions.length === 0) {
+          controllerRef.current?.invalidateDirtyRegions([
+            { x: 0, y: 0, width: p.snapshot.width, height: p.snapshot.height },
+          ]);
+        }
+        announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [announce, applySnapshot]);
+
+  // ⌘K `>` Deterministic Command-Line Script Power Strip executor
+  const handleRunCliScript = useCallback(
+    async (script: string): Promise<{ ok: boolean; summary: string }> => {
+      if (!doc) {
+        return { ok: false, summary: "Open or create a document before running CLI scripts." };
+      }
+      const clauses = script
+        .split(";")
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (clauses.length === 0) {
+        return { ok: false, summary: "No commands found in script." };
+      }
+      setBusyCmd(true);
+      try {
+        let curSnap = doc;
+        let curLayerId = activeLayer?.id ?? pickDefaultLayer(doc.layers)?.id ?? null;
+        let ran = 0;
+
+        for (const clause of clauses) {
+          const lower = clause.toLowerCase();
+          const selectMatch = clause.match(/^select\s+layer\s+["']?(.+?)["']?$/i);
+          if (selectMatch) {
+            const needle = selectMatch[1].toLowerCase();
+            const flat = flattenLayers(curSnap.layers);
+            const found = flat.find((entry) => entry.layer.name.toLowerCase().includes(needle));
+            if (!found) {
+              return { ok: false, summary: `No layer matching "${selectMatch[1]}"` };
+            }
+            curLayerId = found.layer.id;
+            handleSelectTarget({ layerId: found.layer.id, component: "layer" });
+            ran += 1;
+            continue;
+          }
+
+          const moveMatch = clause.match(/^move\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$/i);
+          if (moveMatch && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.translate",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: { layerId: curLayerId, dx: Math.round(Number(moveMatch[1])), dy: Math.round(Number(moveMatch[2])) },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const opMatch = clause.match(/^opacity\s+(\d+(?:\.\d+)?)\s*%?$/i);
+          if (opMatch && curLayerId) {
+            const raw = Number(opMatch[1]);
+            const opVal = Math.max(0, Math.min(1, raw > 1 ? raw / 100 : raw));
+            await docCommand("opacity.begin", { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } });
+            await docCommand("opacity.update", { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { opacity: opVal } });
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "opacity.commit",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const modeMatch = clause.match(/^mode\s+([a-z0-9-]+)$/i);
+          if (modeMatch && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.setMode",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, mode: modeMatch[1].toLowerCase() } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const renameMatch = clause.match(/^rename\s+["']?(.+?)["']?$/i);
+          if (renameMatch && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.rename",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, name: renameMatch[1] } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const lutMatch = clause.match(/^lut\s+([a-z0-9-]+)(?:\s+([0-9.]+))?$/i);
+          if (lutMatch && curLayerId) {
+            const presetRaw = lutMatch[1].toLowerCase();
+            const presetMap: Record<string, string> = {
+              "teal-orange": "teal-orange",
+              "kodak-portra": "kodak-portra",
+              "kodak-2383": "kodak-portra",
+              "fuji-velvia": "fuji-velvia",
+              "matte-film": "matte-film",
+              "noir-bw": "noir-bw",
+              "noir-silver": "noir-bw",
+              "bleach-bypass": "bleach-bypass",
+            };
+            const preset = presetMap[presetRaw] ?? "teal-orange";
+            const strength = lutMatch[2] ? Math.max(0.05, Math.min(1, Number(lutMatch[2]))) : 0.85;
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.applyLut",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, preset, strength, asNewLayer: true } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const visionMatch = clause.match(/^vision\s+(lift-subject|select-sky|auto-enhance|super-res)$/i);
+          if (visionMatch && curLayerId) {
+            const res = await localVisionAction({
+              document: curSnap.document,
+              incarnation: curSnap.incarnation,
+              layerId: curLayerId,
+              action: visionMatch[1].toLowerCase() as "lift-subject" | "select-sky" | "auto-enhance" | "super-res",
+            });
+            if (res.envelope?.ok && res.envelope.data?.snapshot) {
+              curSnap = res.envelope.data.snapshot;
+              applySnapshot(curSnap, res.envelope.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          const filterMatch = clause.match(/^filter\s+([a-z0-9-]+)$/i);
+          if (filterMatch && curLayerId) {
+            const steps = planNaturalLanguageEdits(filterMatch[1].replace("dropshadow", "drop shadow"));
+            if (steps.length > 0) {
+              await handleRunCopilotPlan(steps, () => {});
+              ran += 1;
+              continue;
+            }
+          }
+
+          const cropMatch = clause.match(/^crop\s+(\d+):(\d+)$/i);
+          if (cropMatch) {
+            const rw = Math.max(1, Number(cropMatch[1]));
+            const rh = Math.max(1, Number(cropMatch[2]));
+            const tr = rw / rh;
+            const cr = curSnap.width / Math.max(1, curSnap.height);
+            let cw = curSnap.width;
+            let ch = curSnap.height;
+            if (cr > tr) cw = Math.max(16, Math.round(ch * tr));
+            else ch = Math.max(16, Math.round(cw / tr));
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.crop",
+              {
+                document: curSnap.document,
+                incarnation: curSnap.incarnation,
+                arguments: {
+                  x: Math.floor((curSnap.width - cw) / 2),
+                  y: Math.floor((curSnap.height - ch) / 2),
+                  width: cw,
+                  height: ch,
+                  deletePixels: false,
+                },
+              }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          if (lower === "align center" && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.alignCenter",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+          if (lower === "duplicate" && curLayerId) {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "layer.duplicate",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+          if (lower === "flatten") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "image.flatten",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+          if (lower === "undo") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "history.undo",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+          if (lower === "redo") {
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "history.redo",
+              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+            );
+            if (env.ok && env.data?.snapshot) {
+              curSnap = env.data.snapshot;
+              applySnapshot(curSnap, env.data.dirtyRegions);
+            }
+            ran += 1;
+            continue;
+          }
+
+          // Fallback: natural language copilot clause
+          const nlSteps = planNaturalLanguageEdits(clause);
+          if (nlSteps.length > 0) {
+            await handleRunCopilotPlan(nlSteps, () => {});
+            ran += 1;
+          } else {
+            return { ok: false, summary: `Unrecognized CLI clause: "${clause}"` };
+          }
+        }
+
+        announce(`CLI script executed ${ran} command${ran === 1 ? "" : "s"}`);
+        return { ok: true, summary: `Executed ${ran} command(s)` };
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer?.id, announce, applySnapshot, doc, handleRunCopilotPlan, handleSelectTarget]
+  );
+
+  // Push-to-Talk Voice Studio (⇧⌘V) using Web Speech API (macOS dictation / speech recognition)
+  const handleVoicePhrase = useCallback(
+    async (raw: string) => {
+      const p = raw.trim().toLowerCase();
+      if (!p) return;
+      setVoiceTranscript(raw.trim());
+      const sizeM = p.match(/(?:brush\s+)?size\s+(\d+)/);
+      if (sizeM) {
+        const sz = Math.max(1, Math.min(500, Number(sizeM[1])));
+        setBrushSize(sz);
+        announce(`Voice: brush size ${sz} px`);
+        return;
+      }
+      const hardM = p.match(/hardness\s+(\d+)/);
+      if (hardM) {
+        const hv = Math.max(0, Math.min(1, Number(hardM[1]) / 100));
+        setBrushHardness(hv);
+        announce(`Voice: hardness ${Math.round(hv * 100)}%`);
+        return;
+      }
+      if (/zoom\s+fit|fit\s+canvas/.test(p)) {
+        controllerRef.current?.fitToViewport();
+        announce("Voice: zoom to fit");
+        return;
+      }
+      if (/zoom\s+in/.test(p)) {
+        controllerRef.current?.zoomByFactor(1.35);
+        announce("Voice: zoom in");
+        return;
+      }
+      if (/zoom\s+out/.test(p)) {
+        controllerRef.current?.zoomByFactor(0.75);
+        announce("Voice: zoom out");
+        return;
+      }
+      if (/\bundo\b/.test(p) && doc) {
+        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+          "history.undo",
+          { document: doc.document, incarnation: doc.incarnation, arguments: {} }
+        );
+        if (env.ok && env.data?.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        return;
+      }
+      if (/\bredo\b/.test(p) && doc) {
+        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+          "history.redo",
+          { document: doc.document, incarnation: doc.incarnation, arguments: {} }
+        );
+        if (env.ok && env.data?.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        return;
+      }
+      if (/mirror\s+view|flip\s+view/.test(p)) {
+        setViewMirroredX((m) => !m);
+        announce("Voice: toggled canvas mirror");
+        return;
+      }
+      if (/agent\s+mode/.test(p)) {
+        setAgentMode((v) => !v);
+        announce("Voice: toggled Agent Set-of-Mark mode");
+        return;
+      }
+      const steps = planNaturalLanguageEdits(p);
+      if (steps.length > 0 && doc) {
+        await handleRunCopilotPlan(steps, () => {});
+      } else {
+        announce(`Voice heard: "${raw.trim()}"`);
+      }
+    },
+    [announce, applySnapshot, doc, handleRunCopilotPlan]
+  );
+
+  const handleToggleVoiceStudio = useCallback(() => {
+    if (voiceListening) {
+      voiceRecRef.current?.stop?.();
+      voiceRecRef.current = null;
+      setVoiceListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) {
+      // Even if WKWebView doesn't expose Web Speech API, still open the Voice Studio pill with direct quick-phrase bar!
+      setVoiceListening(true);
+      setVoiceTranscript("");
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = "en-US";
+      rec.onresult = (ev) => {
+        const last = ev.results[ev.results.length - 1];
+        if (!last) return;
+        const txt = last[0]?.transcript ?? "";
+        setVoiceTranscript(txt);
+        if (last.isFinal && txt.trim()) {
+          void handleVoicePhrase(txt);
+        }
+      };
+      rec.onerror = () => {
+        setVoiceTranscript("Mic unavailable — type or dictate a command below");
+      };
+      rec.onend = () => {
+        voiceRecRef.current = null;
+      };
+      rec.start();
+      voiceRecRef.current = rec;
+      setVoiceListening(true);
+      setVoiceTranscript("");
+    } catch {
+      setVoiceListening(true);
+      setVoiceTranscript("");
+    }
+  }, [handleVoicePhrase, voiceListening]);
+
+  const handlePromoteVariant = useCallback(
+    async (variant: VisualVariantSpec) => {
+      await handleRunCopilotPlan(variant.steps, () => {});
+      announce(`Promoted visual variant "${variant.name}" as non-destructive layers`);
+    },
+    [announce, handleRunCopilotPlan]
+  );
+
   const handlePrintDocument = useCallback(async () => {
     if (!doc) return;
     const isTauri =
@@ -7700,12 +8186,54 @@ export const App: React.FC = () => {
       },
       {
         id: "ai.copilot",
-        label: "AIMP Action Copilot (Natural Language → Real GIMP Commands)…",
+        label: "AIMP Vision-LLM Art Director & Copilot…",
         category: "AI",
-        synonyms: ["copilot", "natural language", "prompt edit", "agent", "workflow", "auto edit"],
+        synonyms: ["copilot", "vision llm", "art director", "semantic mask", "auto name", "reference look", "natural language"],
         shortcut: "⇧⌘P",
         enabled: !!doc,
         run: () => setCopilotOpen(true),
+      },
+      {
+        id: "ai.agentHub",
+        label: "Agent Hub · Local MCP Server, Macro Skills & C2PA Provenance…",
+        category: "AI",
+        synonyms: ["mcp server", "agent hub", "claude code", "codex", "cursor", "macro skill", "recorder", "provenance", "c2pa"],
+        enabled: true,
+        run: () => {
+          setAgentHubTab("mcp");
+          setAgentHubOpen(true);
+        },
+      },
+      {
+        id: "ai.variantSheet",
+        label: "A/B Visual Variant Contact Sheet (4-Way Look Branching)…",
+        category: "AI",
+        synonyms: ["variants", "contact sheet", "a/b", "branch", "compare looks", "grading"],
+        enabled: !!doc,
+        run: () => setVariantSheetOpen(true),
+      },
+      {
+        id: "ai.voiceStudio",
+        label: voiceListening ? "Stop Push-to-Talk Voice Studio" : "Start Push-to-Talk Voice Studio",
+        category: "AI",
+        synonyms: ["voice", "microphone", "dictate", "hands free", "speech"],
+        shortcut: "⇧⌘V",
+        enabled: true,
+        run: () => handleToggleVoiceStudio(),
+      },
+      {
+        id: "view.agentMode",
+        label: agentMode ? "Disable Computer-Use Agent Mode (Set-of-Mark)" : "Enable Computer-Use Agent Mode (Set-of-Mark)",
+        category: "View",
+        synonyms: ["agent mode", "set of mark", "som", "computer use", "zero animation", "hud", "bounding boxes"],
+        shortcut: "⇧⌘A",
+        enabled: true,
+        run: () => {
+          setAgentMode((v) => {
+            announce(!v ? "Enabled Computer-Use Agent Mode (Set-of-Mark & deterministic UI)" : "Disabled Computer-Use Agent Mode");
+            return !v;
+          });
+        },
       },
       {
         id: "ai.depthStudio",
@@ -8492,6 +9020,16 @@ export const App: React.FC = () => {
         if (doc) setCopilotOpen(true);
         return;
       }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setAgentMode((v) => !v);
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        handleToggleVoiceStudio();
+        return;
+      }
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
         e.preventDefault();
         if (activeLayer && activeLayer.kind !== "group") setLiquifyOpen(true);
@@ -9028,6 +9566,15 @@ export const App: React.FC = () => {
       else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
       else if (id === "effect.depthStudio" && activeLayer) setDepthStudioOpen(true);
       else if (id === "effect.copilot" && doc) setCopilotOpen(true);
+      else if (id === "effect.agentHub") {
+        setAgentHubTab("mcp");
+        setAgentHubOpen(true);
+      } else if (id === "effect.provenance") {
+        setAgentHubTab("provenance");
+        setAgentHubOpen(true);
+      } else if (id === "effect.variants" && doc) setVariantSheetOpen(true);
+      else if (id === "effect.voiceStudio") handleToggleVoiceStudio();
+      else if (id === "view.agentMode") setAgentMode((v) => !v);
       else if (id === "effect.liveSketch" && activeLayer) {
         setLiveSketch((prev) =>
           prev?.enabled
@@ -9234,7 +9781,7 @@ export const App: React.FC = () => {
       activeLayer.offsetY !== 0);
 
   return (
-    <div className="workbench studio-shell">
+    <div className={`workbench studio-shell ${agentMode ? "agent-mode" : ""}`}>
       <div className="visually-hidden" aria-live="polite" aria-atomic="true">
         {politeAnnouncement}
       </div>
@@ -9602,6 +10149,51 @@ export const App: React.FC = () => {
                   )}
                 </button>
 
+                <button
+                  type="button"
+                  className={`icon-btn header-icon-btn ${agentHubOpen || isRecordingSkill ? "is-active" : ""}`}
+                  aria-label="Open Agent Hub (Local MCP Server, Macro Skills & Provenance)"
+                  title="Agent Hub · Local MCP Server, Macro Skill Recorder & C2PA Provenance"
+                  onClick={() => {
+                    setAgentHubTab("mcp");
+                    setAgentHubOpen(true);
+                  }}
+                >
+                  <PlugsConnected size={16} weight={isRecordingSkill ? "fill" : "regular"} color={isRecordingSkill ? "#F87171" : undefined} aria-hidden="true" />
+                </button>
+
+                {doc && (
+                  <button
+                    type="button"
+                    className={`icon-btn header-icon-btn ${variantSheetOpen ? "is-active" : ""}`}
+                    aria-label="Open A/B Visual Variant Contact Sheet"
+                    title="A/B Visual Variant Contact Sheet (4-Way Look Branching)"
+                    onClick={() => setVariantSheetOpen(true)}
+                  >
+                    <SquaresFour size={16} weight={variantSheetOpen ? "fill" : "regular"} aria-hidden="true" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className={`icon-btn header-icon-btn ${agentMode ? "is-active" : ""}`}
+                  aria-label="Toggle Computer-Use Agent Mode (Set-of-Mark, ⇧⌘A)"
+                  title="Computer-Use Agent Mode · Set-of-Mark Tags & Deterministic UI (⇧⌘A)"
+                  onClick={() => setAgentMode((v) => !v)}
+                >
+                  <Robot size={16} weight={agentMode ? "fill" : "regular"} color={agentMode ? "#FACC15" : undefined} aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  className={`icon-btn header-icon-btn ${voiceListening ? "is-active" : ""}`}
+                  aria-label="Toggle Push-to-Talk Voice Studio (⇧⌘V)"
+                  title="Push-to-Talk Voice Studio (⇧⌘V)"
+                  onClick={handleToggleVoiceStudio}
+                >
+                  <Microphone size={16} weight={voiceListening ? "fill" : "regular"} color={voiceListening ? "#38BDF8" : undefined} aria-hidden="true" />
+                </button>
+
                 <div className="workspace-trigger-wrap">
                   <button
                     type="button"
@@ -9835,6 +10427,7 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-select" role="group" aria-label="Select, transform, and shapes">
                   <button
                     type="button"
+                    data-som="T1"
                     className={`tool-btn ${tool === "move" ? "is-active" : ""}`}
                     aria-label="Select and Transform tool (V)"
                     aria-pressed={tool === "move"}
@@ -9845,6 +10438,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T2"
                     className={`tool-btn ${tool === "shape" ? "is-active" : ""}`}
                     aria-label="Shapes and Arrows tool (U)"
                     aria-pressed={tool === "shape"}
@@ -9855,6 +10449,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T3"
                     className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
                     aria-label="Crop tool (C)"
                     aria-pressed={tool === "crop"}
@@ -9870,6 +10465,7 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-select" role="group" aria-label="Selections">
                   <button
                     type="button"
+                    data-som="T4"
                     className={`tool-btn ${tool === "rect-select" || tool === "ellipse-select" ? "is-active" : ""}`}
                     aria-label="Marquee Select — Rectangle / Ellipse (M)"
                     aria-pressed={tool === "rect-select" || tool === "ellipse-select"}
@@ -9886,6 +10482,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T5"
                     className={`tool-btn ${tool === "lasso" || tool === "poly-lasso" ? "is-active" : ""}`}
                     aria-label="Lasso Select — Freehand / Polygonal (L)"
                     aria-pressed={tool === "lasso" || tool === "poly-lasso"}
@@ -9898,6 +10495,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T6"
                     className={`tool-btn ${tool === "wand" ? "is-active" : ""}`}
                     aria-label="Magic Wand selection tool (W)"
                     aria-pressed={tool === "wand"}
@@ -9913,6 +10511,7 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-paint" role="group" aria-label="Paint and retouch">
                   <button
                     type="button"
+                    data-som="T7"
                     className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
                     aria-label="Paintbrush tool (B)"
                     aria-pressed={tool === "brush"}
@@ -9923,6 +10522,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T8"
                     className={`tool-btn ${tool === "eraser" ? "is-active" : ""}`}
                     aria-label="Eraser tool (E)"
                     aria-pressed={tool === "eraser"}
@@ -9933,6 +10533,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T9"
                     className={`tool-btn ${tool === "pencil" ? "is-active" : ""}`}
                     aria-label="Pencil tool (P)"
                     aria-pressed={tool === "pencil"}
@@ -9943,6 +10544,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T10"
                     className={`tool-btn ${tool === "clone" ? "is-active" : ""}`}
                     aria-label="Clone Stamp tool (S)"
                     aria-pressed={tool === "clone"}
@@ -9953,6 +10555,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T11"
                     className={`tool-btn ${tool === "heal" ? "is-active" : ""}`}
                     aria-label="Healing Brush tool (J)"
                     aria-pressed={tool === "heal"}
@@ -9963,6 +10566,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T12"
                     className={`tool-btn ${tool === "dodge" || tool === "burn" ? "is-active" : ""}`}
                     aria-label="Dodge & Burn tool (O)"
                     aria-pressed={tool === "dodge" || tool === "burn"}
@@ -9975,6 +10579,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T13"
                     className={`tool-btn ${tool === "smudge" ? "is-active" : ""}`}
                     aria-label="Smudge tool (R)"
                     aria-pressed={tool === "smudge"}
@@ -9985,6 +10590,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T14"
                     className={`tool-btn ${tool === "bucket" || tool === "gradient" ? "is-active" : ""}`}
                     aria-label="Paint Bucket & Gradient tool (G)"
                     aria-pressed={tool === "bucket" || tool === "gradient"}
@@ -10006,6 +10612,7 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-vector" role="group" aria-label="Vector, type, and color">
                   <button
                     type="button"
+                    data-som="T15"
                     className={`tool-btn ${tool === "pen" ? "is-active" : ""}`}
                     aria-label="Pen Vector Path tool (N)"
                     aria-pressed={tool === "pen"}
@@ -10016,6 +10623,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T16"
                     className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
                     aria-label="Live Type tool (T)"
                     aria-pressed={tool === "text"}
@@ -10026,6 +10634,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T17"
                     className={`tool-btn ${tool === "eyedropper" ? "is-active" : ""}`}
                     aria-label="Eyedropper tool (I)"
                     aria-pressed={tool === "eyedropper"}
@@ -10041,6 +10650,7 @@ export const App: React.FC = () => {
                 <div className="tool-cluster is-group-view" role="group" aria-label="Viewport navigation">
                   <button
                     type="button"
+                    data-som="T18"
                     className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
                     aria-label="Hand pan tool (H)"
                     aria-pressed={tool === "hand"}
@@ -10051,6 +10661,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-som="T19"
                     className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
                     aria-label="Zoom tool (Z)"
                     aria-pressed={tool === "zoom"}
@@ -11854,6 +12465,7 @@ export const App: React.FC = () => {
         commands={paletteCommands}
         suggestedIds={suggestedPaletteIds}
         onClose={() => setPaletteOpen(false)}
+        onRunScriptLine={handleRunCliScript}
       />
 
       <NewDocumentDialog
@@ -12158,12 +12770,99 @@ export const App: React.FC = () => {
         />
       )}
 
+      {isRecordingSkill && (
+        <div className="skill-rec-pill glass-island" role="status" aria-label="Recording Macro Skill">
+          <span className="agent-dot is-rec" />
+          <span>REC Skill · {recordedSteps.length} step{recordedSteps.length === 1 ? "" : "s"}</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => {
+              setIsRecordingSkill(false);
+              setAgentHubTab("skills");
+              setAgentHubOpen(true);
+            }}
+          >
+            <StopCircle size={12} weight="fill" aria-hidden="true" /> Save Skill
+          </button>
+        </div>
+      )}
+
+      {voiceListening && (
+        <div className="voice-studio-pill glass-island" role="region" aria-label="Push-to-Talk Voice Studio">
+          <Microphone size={15} weight="fill" color="#38BDF8" aria-hidden="true" />
+          <input
+            type="text"
+            className="voice-pill-input"
+            aria-label="Voice command transcript"
+            value={voiceTranscript ?? ""}
+            placeholder='Say or type "brush size 60", "remove background", "zoom fit"…'
+            onChange={(e) => setVoiceTranscript(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && voiceTranscript?.trim()) {
+                e.preventDefault();
+                void handleVoicePhrase(voiceTranscript);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => {
+              if (voiceTranscript?.trim()) void handleVoicePhrase(voiceTranscript);
+            }}
+          >
+            Run
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Stop Voice Studio"
+            onClick={handleToggleVoiceStudio}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {doc && (
         <AiCopilotDialog
           open={copilotOpen}
           busy={busyCmd}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          activeLayerId={activeLayer?.id ?? null}
           onClose={() => setCopilotOpen(false)}
           onRunPlan={handleRunCopilotPlan}
+          onSnapshotUpdated={(snap) => {
+            applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }]);
+          }}
+        />
+      )}
+
+      <AgentHubDialog
+        open={agentHubOpen}
+        initialTab={agentHubTab}
+        documentId={doc?.document ?? null}
+        incarnation={doc?.incarnation ?? null}
+        isRecordingSkill={isRecordingSkill}
+        recordedSteps={recordedSteps}
+        onToggleRecording={() => setIsRecordingSkill((v) => !v)}
+        onClearRecordedSteps={() => setRecordedSteps([])}
+        onClose={() => setAgentHubOpen(false)}
+        onSnapshotUpdated={(snap) => {
+          applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }]);
+        }}
+      />
+
+      {doc && (
+        <VariantContactSheetDialog
+          open={variantSheetOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          activeLayerId={activeLayer?.id ?? null}
+          onClose={() => setVariantSheetOpen(false)}
+          onPromoteVariant={handlePromoteVariant}
         />
       )}
 
