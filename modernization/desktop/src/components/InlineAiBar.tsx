@@ -33,6 +33,7 @@ import {
   isCatalogModelServer,
   loadScenarioInlineCatalog,
 } from "../utils/inlineMcp";
+import { estimateToolCost, recordSessionSpend } from "../utils/mcpIntelligence";
 
 export interface InlineAiLiveProgress {
   jobId: string | null;
@@ -60,7 +61,14 @@ interface InlineAiBarProps {
   onInsertAssetAsLayer: (
     job: McpRunJob,
     asset: McpOutputAsset,
-    masked: boolean
+    masked: boolean,
+    recipeHint?: {
+      prompt?: string;
+      modelId?: string | null;
+      seed?: number | null;
+      params?: Record<string, unknown>;
+      costLabel?: string;
+    }
   ) => Promise<string | null>;
   onDiscardLayer: (layerId: string) => Promise<void>;
   onTogglePreviewVisibility?: (layerId: string, visible: boolean) => Promise<void> | void;
@@ -174,6 +182,11 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const autoAppliedJobIdRef = useRef<string | null>(null);
   const onInsertRef = useRef(onInsertAssetAsLayer);
   onInsertRef.current = onInsertAssetAsLayer;
+  const lastRunRecipeRef = useRef<{
+    prompt: string;
+    modelId?: string | null;
+    costLabel?: string;
+  }>({ prompt: "" });
   const demoTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
@@ -282,7 +295,12 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       }
       try {
         const masked = Boolean(job.capturedRegion?.maskPath);
-        const createdLayerId = await onInsertRef.current(job, asset, masked);
+        const createdLayerId = await onInsertRef.current(
+          job,
+          asset,
+          masked,
+          lastRunRecipeRef.current
+        );
         if (mountedRef.current && runGenRef.current === genId) {
           setPreviewLayerId(createdLayerId);
         }
@@ -448,6 +466,16 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       const effectivePrompt = styleLock
         ? `${prompt.trim()}${prompt.trim() ? ". " : ""}Brand style guidelines: ${styleLock}`
         : prompt;
+      const targetSrv = servers.find((s) => s.id === selectedTarget.serverId);
+      const targetTool =
+        selectedTarget.tool ??
+        targetSrv?.cachedTools.find((t) => t.name === "model_run");
+      const costEst = estimateToolCost(targetSrv, targetTool);
+      lastRunRecipeRef.current = {
+        prompt: effectivePrompt.trim() || selectedTarget.label,
+        modelId: selectedTarget.modelId ?? null,
+        costLabel: costEst.label,
+      };
       const job = await executeInlineAiTarget({
         target: selectedTarget,
         prompt: effectivePrompt,
@@ -457,6 +485,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         activeLayerId: activeLayer?.id ?? null,
         hasSelection,
       });
+      recordSessionSpend(costEst);
       if (!mountedRef.current || runGenRef.current !== genId) return;
       autoAppliedJobIdRef.current = null;
       setActiveJob(job);
@@ -993,21 +1022,36 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
                 )}
               </select>
 
-              <button
-                type="button"
-                className="btn btn-primary btn-xs inline-ai-go"
-                disabled={!selectedTarget}
-                onClick={() => void handleRun()}
-              >
-                <Sparkle size={12} weight="fill" aria-hidden="true" />
-                <span>
-                  {scope === "generate"
-                    ? "Generate"
-                    : scope === "selection"
-                    ? "Fill"
-                    : "Apply"}
-                </span>
-              </button>
+              {(() => {
+                const targetSrv = selectedTarget
+                  ? servers.find((s) => s.id === selectedTarget.serverId)
+                  : null;
+                const targetTool =
+                  selectedTarget?.tool ??
+                  targetSrv?.cachedTools.find((t) => t.name === "model_run");
+                const costEst = selectedTarget ? estimateToolCost(targetSrv, targetTool) : null;
+                return (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs inline-ai-go"
+                    disabled={!selectedTarget}
+                    title={costEst ? `${costEst.label} — ${costEst.detail}` : undefined}
+                    onClick={() => void handleRun()}
+                  >
+                    <Sparkle size={12} weight="fill" aria-hidden="true" />
+                    <span>
+                      {scope === "generate"
+                        ? "Generate"
+                        : scope === "selection"
+                        ? "Fill"
+                        : "Apply"}
+                    </span>
+                    {costEst && costEst.source !== "unknown" && (
+                      <span className="inline-ai-cost-tag">{costEst.label}</span>
+                    )}
+                  </button>
+                );
+              })()}
 
               <button
                 type="button"

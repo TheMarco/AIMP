@@ -138,6 +138,8 @@ import {
   layerCommitRgbaBytes,
   listAssistJobs,
   listExportRecipes,
+  listMcpJobs,
+  runMcpTool,
   listMcpServers,
   setSkillRecorderHook,
   listRecoverable,
@@ -239,6 +241,20 @@ import { AboutDialog } from "./components/AboutDialog";
 import { AssistDialog } from "./components/AssistDialog";
 import { McpStudioDialog } from "./components/McpStudioDialog";
 import { InlineAiBar, InlineAiLiveProgress } from "./components/InlineAiBar";
+import { AiLayerInspectorCard } from "./components/AiLayerInspectorCard";
+import {
+  AiLayerRecipe,
+  AiLayerVariation,
+  appendAiLayerVariation,
+  estimateToolCost,
+  extractUnifiedParams,
+  getAiLayerIdsForDocument,
+  getAiLayerRecipe,
+  recordSessionSpend,
+  removeAiLayerRecipe,
+  saveAiLayerRecipe,
+  setActiveAiLayerVariation,
+} from "./utils/mcpIntelligence";
 import { InlineAiScope } from "./utils/inlineMcp";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
@@ -4052,14 +4068,70 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
+  const [aiRecipesRev, setAiRecipesRev] = useState(0);
+
   const handleInsertMcpAssetAsLayer = useCallback(
     async (
       job: McpRunJob,
       asset: McpOutputAsset,
-      masked: boolean
+      masked: boolean,
+      recipeHint?: {
+        prompt?: string;
+        modelId?: string | null;
+        seed?: number | null;
+        params?: Record<string, unknown>;
+        costLabel?: string;
+      }
     ): Promise<string | null> => {
       if (!doc) return null;
       setBusyCmd(true);
+      const persistRecipe = (layerId: string) => {
+        const now = Date.now();
+        const varId = `var-${now}`;
+        const srv = mcpServers.find((s) => s.id === job.serverId);
+        const tool = srv?.cachedTools.find((t) => t.name === job.toolName);
+        const costLabel =
+          recipeHint?.costLabel || estimateToolCost(srv, tool, recipeHint?.params).label;
+        const prompt = recipeHint?.prompt?.trim() || `${job.serverName}: ${job.toolName}`;
+        saveAiLayerRecipe({
+          documentId: doc.document,
+          layerId,
+          serverId: job.serverId,
+          serverName: job.serverName,
+          toolName: job.toolName,
+          modelId: recipeHint?.modelId ?? null,
+          prompt,
+          seed: recipeHint?.seed ?? null,
+          params: recipeHint?.params ?? {},
+          masked,
+          bounds: job.capturedRegion
+            ? {
+                x: job.capturedRegion.x,
+                y: job.capturedRegion.y,
+                width: job.capturedRegion.width,
+                height: job.capturedRegion.height,
+              }
+            : null,
+          maskPath: job.capturedRegion?.maskPath ?? null,
+          sourceLayerId: job.capturedRegion?.sourceLayerId ?? null,
+          costLabel,
+          createdAtMs: now,
+          updatedAtMs: now,
+          activeVariationId: varId,
+          variations: [
+            {
+              id: varId,
+              assetPath: asset.path,
+              mimeType: asset.mimeType || "image/png",
+              prompt,
+              seed: recipeHint?.seed ?? null,
+              createdAtMs: now,
+              costLabel,
+            },
+          ],
+        });
+        setAiRecipesRev((n) => n + 1);
+      };
       try {
         if (masked && job.capturedRegion?.maskPath) {
           const region = job.capturedRegion;
@@ -4092,11 +4164,12 @@ export const App: React.FC = () => {
           });
           recordCommandTiming("assist.insertCandidate", env);
           if (env.ok && env.data?.snapshot) {
+            persistRecipe(env.data.layerId);
             applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
               layerId: env.data.layerId,
               component: "layer",
             });
-            announce(`Inserted ${job.toolName} result as masked layer`);
+            announce(`Inserted ${job.toolName} result as non-destructive masked AI layer`);
             return env.data.layerId;
           } else {
             handleProtocolFailure("assist.insertCandidate", env);
@@ -4116,11 +4189,12 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("layer.placeLinked", env);
         if (env.ok && env.data?.snapshot) {
+          persistRecipe(env.data.layerId);
           applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
             layerId: env.data.layerId,
             component: "layer",
           });
-          announce(`Inserted ${job.toolName} output as new layer`);
+          announce(`Inserted ${job.toolName} output as non-destructive AI layer`);
           return env.data.layerId;
         } else {
           handleProtocolFailure("layer.placeLinked", env);
@@ -4130,8 +4204,194 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, doc, handleProtocolFailure, mcpServers, recordCommandTiming]
   );
+
+  const swapAiLayerAssetInPlace = useCallback(
+    async (
+      recipe: AiLayerRecipe,
+      assetPath: string,
+      nextRecipe: AiLayerRecipe
+    ): Promise<void> => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        let newLayerId: string | null = null;
+        if (recipe.masked && recipe.maskPath && recipe.bounds) {
+          const fitted = await fitMcpCandidate({
+            assetPath,
+            width: Math.max(1, recipe.bounds.width),
+            height: Math.max(1, recipe.bounds.height),
+          });
+          const env = await docCommand<{
+            layerId: string;
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("assist.insertCandidate", {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: {
+              candidatePath: fitted,
+              maskPath: recipe.maskPath,
+              x: recipe.bounds.x,
+              y: recipe.bounds.y,
+              width: recipe.bounds.width,
+              height: recipe.bounds.height,
+              name: `${recipe.serverName}: ${recipe.toolName}`.slice(0, 48),
+              ...(recipe.sourceLayerId ? { sourceLayerId: recipe.sourceLayerId } : {}),
+              expectedRevision: doc.revision,
+              allowStalePlacement: true,
+            },
+          });
+          if (env.ok && env.data?.snapshot) {
+            newLayerId = env.data.layerId;
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+              layerId: env.data.layerId,
+              component: "layer",
+            });
+          }
+        } else {
+          const env = await docCommand<{
+            layerId: string;
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("layer.placeLinked", {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            baseRevision: doc.revision,
+            arguments: { path: assetPath, x: 0, y: 0 },
+          });
+          if (env.ok && env.data?.snapshot) {
+            newLayerId = env.data.layerId;
+            applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+              layerId: env.data.layerId,
+              component: "layer",
+            });
+          }
+        }
+        if (newLayerId) {
+          // Move recipe ownership to the updated layer and remove the superseded pixel layer
+          const oldLayerId = recipe.layerId;
+          removeAiLayerRecipe(doc.document, oldLayerId);
+          saveAiLayerRecipe({ ...nextRecipe, layerId: newLayerId });
+          setAiRecipesRev((n) => n + 1);
+          const delEnv = await docCommand<{
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("layer.delete", {
+            document: doc.document,
+            incarnation: doc.incarnation,
+            arguments: { layerId: oldLayerId },
+          });
+          if (delEnv.ok && delEnv.data?.snapshot) {
+            applySnapshot(delEnv.data.snapshot, delEnv.data.dirtyRegions, {
+              layerId: newLayerId,
+              component: "layer",
+            });
+          }
+        }
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [applySnapshot, doc]
+  );
+
+  const handleRegenerateAiLayer = useCallback(
+    async (opts: {
+      recipe: AiLayerRecipe;
+      prompt: string;
+      seed: number | null;
+      asNewVariation: boolean;
+    }) => {
+      if (!doc) return;
+      const srv = mcpServers.find((s) => s.id === opts.recipe.serverId);
+      const tool = srv?.cachedTools.find((t) => t.name === opts.recipe.toolName);
+      if (!srv || !tool) {
+        announce(`Reconnect ${opts.recipe.serverName} in MCP Studio to regenerate.`);
+        return;
+      }
+      const uMap = extractUnifiedParams(tool.inputSchema);
+      const args: Record<string, unknown> = { ...opts.recipe.params };
+      if (uMap.promptKey) {
+        args[uMap.promptKey] = opts.prompt;
+      } else {
+        args.prompt = opts.prompt;
+      }
+      if (opts.seed !== null) {
+        args[uMap.seedKey || "seed"] = opts.seed;
+      }
+      const costEst = estimateToolCost(srv, tool, args);
+      announce(`Regenerating AI layer via ${srv.name} (${costEst.label})…`);
+      const started = await runMcpTool({
+        serverId: srv.id,
+        toolName: tool.name,
+        arguments: args,
+        document: doc.document,
+        incarnation: doc.incarnation,
+        activeLayerId: opts.recipe.sourceLayerId ?? opts.recipe.layerId,
+      });
+      recordSessionSpend(costEst);
+      let latest: McpRunJob = started;
+      while (latest.state === "running") {
+        await new Promise((r) => setTimeout(r, 650));
+        const jobs = await listMcpJobs().catch(() => [] as McpRunJob[]);
+        const hit = jobs.find((j) => j.jobId === latest.jobId);
+        if (hit) latest = hit;
+      }
+      if (latest.state !== "completed" || latest.assets.length === 0) {
+        announce(`AI regeneration failed: ${latest.error || "no image returned"}`);
+        return;
+      }
+      const asset = latest.assets[0];
+      const varId = `var-${Date.now()}`;
+      const newVar: AiLayerVariation = {
+        id: varId,
+        assetPath: asset.path,
+        mimeType: asset.mimeType || "image/png",
+        prompt: opts.prompt,
+        seed: opts.seed,
+        createdAtMs: Date.now(),
+        costLabel: costEst.label,
+      };
+      const updated = appendAiLayerVariation(
+        doc.document,
+        opts.recipe.layerId,
+        newVar,
+        opts.prompt,
+        opts.seed
+      );
+      if (updated) {
+        await swapAiLayerAssetInPlace(opts.recipe, asset.path, updated);
+        announce(`Updated AI layer (${opts.asNewVariation ? "new variation" : "regenerated"})`);
+      }
+    },
+    [announce, doc, mcpServers, swapAiLayerAssetInPlace]
+  );
+
+  const handleSelectAiVariation = useCallback(
+    async (recipe: AiLayerRecipe, variation: AiLayerVariation) => {
+      if (!doc || variation.id === recipe.activeVariationId) return;
+      const updated = setActiveAiLayerVariation(doc.document, recipe.layerId, variation.id);
+      if (updated) {
+        await swapAiLayerAssetInPlace(recipe, variation.assetPath, updated);
+        announce(`Switched AI layer to take (seed ${variation.seed ?? "auto"})`);
+      }
+    },
+    [announce, doc, swapAiLayerAssetInPlace]
+  );
+
+  const activeAiLayerRecipe = useMemo(() => {
+    void aiRecipesRev;
+    if (!doc || !activeLayer) return null;
+    return getAiLayerRecipe(doc.document, activeLayer.id);
+  }, [activeLayer, aiRecipesRev, doc]);
+
+  const docAiLayerIds = useMemo(() => {
+    void aiRecipesRev;
+    if (!doc) return new Set<string>();
+    return getAiLayerIdsForDocument(doc.document);
+  }, [aiRecipesRev, doc]);
 
   const handleOpenMcpAssetAsDocument = useCallback(
     async (asset: McpOutputAsset) => {
@@ -12670,6 +12930,21 @@ export const App: React.FC = () => {
                       )}
                     </section>
 
+                    {activeLayer && activeAiLayerRecipe && (
+                      <AiLayerInspectorCard
+                        layer={activeLayer}
+                        recipe={activeAiLayerRecipe}
+                        servers={mcpServers}
+                        busy={busyCmd}
+                        onRegenerate={handleRegenerateAiLayer}
+                        onSelectVariation={handleSelectAiVariation}
+                        onOpenInStudio={(srvId, toolName) => {
+                          setMcpInitialTarget({ serverId: srvId, toolName });
+                          setMcpOpen(true);
+                        }}
+                      />
+                    )}
+
                     {activeLayer?.kind === "text" && (
                       <TextInspector
                         layer={activeLayer}
@@ -12871,6 +13146,7 @@ export const App: React.FC = () => {
                           }
                           onOpenLayerStyles={(layerId) => setLayerStylesTargetId(layerId)}
                           renameRequest={layerRenameReq}
+                          aiLayerIds={docAiLayerIds}
                         />
                       ) : bottomTab === "history" ? (
                         <HistoryTimeline
@@ -14053,8 +14329,8 @@ export const App: React.FC = () => {
         initialToolName={mcpInitialTarget?.toolName}
         onClose={() => setMcpOpen(false)}
         onServersChanged={setMcpServers}
-        onInsertAssetAsLayer={(job, asset, masked) =>
-          void handleInsertMcpAssetAsLayer(job, asset, masked)
+        onInsertAssetAsLayer={(job, asset, masked, recipeHint) =>
+          void handleInsertMcpAssetAsLayer(job, asset, masked, recipeHint)
         }
         onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
         onOpenLocalComfy={() => setAssistOpen(true)}

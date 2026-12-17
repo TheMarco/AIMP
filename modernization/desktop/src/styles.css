@@ -9506,3 +9506,752 @@ textarea.text-input {
     z-index: 99999 !important;
   }
 }
+
+
+/* ============================================================================
+   MCP Studio 2.0 — Marketplace, Context-Aware AI, Chains, Cost & AI Recipes
+   ============================================================================ */
+
+.mcp-spend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.mcp-cost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #e2e8f0;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.3);
+  white-space: nowrap;
+}
+
+.mcp-cost-pill.is-free {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.mcp-market-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.mcp-market-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.mcp-market-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 19, 28, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #94a3b8;
+  min-width: 210px;
+}
+
+.mcp-market-search input {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f1f5f9;
+  font-size: 11.5px;
+  width: 100%;
+}
+
+.mcp-market-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.mcp-cap-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mcp-cap-chip {
+  font-size: 10px;
+  font-weight: 550;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mcp-price-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+/* Context-Aware Recommendations Ribbon */
+.mcp-ctx-ribbon {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.1), rgba(139, 92, 246, 0.08));
+  border: 1px solid rgba(129, 140, 248, 0.24);
+}
+
+.mcp-ctx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.mcp-ctx-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #bfdbfe;
+}
+
+.mcp-ctx-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 8px;
+}
+
+.mcp-ctx-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(15, 19, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+}
+
+.mcp-ctx-card:hover {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(24, 31, 46, 0.88);
+  transform: translateY(-1px);
+}
+
+.mcp-ctx-card-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mcp-ctx-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.18);
+}
+
+.mcp-ctx-card strong {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.25;
+}
+
+.mcp-ctx-reason {
+  font-size: 10.5px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.mcp-ctx-target {
+  font-size: 10px;
+  font-weight: 600;
+  color: #7dd3fc;
+  margin-top: 2px;
+}
+
+/* Unified Progress Bar */
+.mcp-unified-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin: 6px 0;
+}
+
+.mcp-unified-progress-bar {
+  width: 42%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8, #c084fc);
+  animation: neuralchroma-bar-sweep 1.3s ease-in-out infinite;
+}
+
+.mcp-run-footer-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-ai-cost-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  margin-left: 4px;
+}
+
+/* Multi-Provider Workflow Chains Tab */
+.mcp-chains-layout {
+  display: grid;
+  grid-template-columns: 248px 1fr;
+  gap: 14px;
+  min-height: 460px;
+  padding: 14px 18px 18px;
+  overflow: hidden;
+}
+
+.mcp-chains-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  padding-right: 12px;
+  overflow-y: auto;
+}
+
+.mcp-chains-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mcp-side-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+}
+
+.mcp-chains-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-chain-list-item {
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(15, 19, 28, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: #e2e8f0;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mcp-chain-list-item.is-active {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.mcp-chain-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mcp-chain-item-top strong {
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.mcp-chain-item-meta {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.mcp-chain-empty-hint {
+  margin-top: auto;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+  color: #94a3b8;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-chains-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.mcp-chain-header-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcp-chain-title-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 700;
+  outline: none;
+  padding: 0;
+}
+
+.mcp-chain-desc-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 11.5px;
+  outline: none;
+  padding: 2px 0 0;
+}
+
+.mcp-chain-io-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(15, 19, 28, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mcp-chain-io-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.mcp-chain-io-field select,
+.mcp-chain-field select,
+.mcp-chain-field input {
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(10, 13, 20, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f1f5f9;
+  font-size: 11.5px;
+}
+
+.mcp-chain-cost-box {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-end;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mcp-chain-cost-box span {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.mcp-chain-cost-box strong {
+  font-size: 13px;
+  color: #7dd3fc;
+}
+
+.mcp-chain-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-chain-step-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(18, 23, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-chain-step-card.is-running {
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.mcp-chain-step-card.is-completed {
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.mcp-chain-step-card.is-failed {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.mcp-chain-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcp-chain-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(147, 197, 253, 0.4);
+  color: #dbeafe;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mcp-chain-step-label {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 650;
+  outline: none;
+}
+
+.mcp-chain-step-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mcp-chain-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.mcp-chain-field-wide {
+  grid-column: 1 / -1;
+}
+
+.mcp-chain-handoff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
+  padding: 3px 8px;
+  border-radius: 6px;
+  align-self: flex-start;
+}
+
+.mcp-chain-step-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.mcp-chain-step-status.is-completed { color: #86efac; }
+.mcp-chain-step-status.is-failed { color: #fca5a5; }
+
+.mcp-chain-step-thumb-wrap {
+  margin-left: auto;
+}
+
+.mcp-chain-thumb-img,
+.mcp-chain-thumb-ph {
+  width: 44px;
+  height: 44px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.8);
+}
+
+.mcp-chain-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-chain-banner {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: #dbeafe;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+
+.mcp-chain-result-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.mcp-chain-result-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.mcp-chain-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Non-Destructive AI Layer Badge & Inspector Card */
+.layer-state-tag.is-ai {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.25), rgba(168, 85, 247, 0.28));
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  color: #e9d5ff;
+  font-weight: 700;
+}
+
+.ai-recipe-card {
+  border-radius: 11px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
+  background: linear-gradient(160deg, rgba(56, 189, 248, 0.08), rgba(139, 92, 246, 0.1));
+  border: 1px solid rgba(139, 92, 246, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-recipe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ai-recipe-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #ddd6fe;
+}
+
+.ai-recipe-cost {
+  font-size: 10px;
+  font-weight: 600;
+  color: #7dd3fc;
+}
+
+.ai-recipe-provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #f8fafc;
+}
+
+.ai-recipe-tool-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #cbd5e1;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-recipe-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.ai-recipe-prompt {
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(10, 13, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 1.38;
+}
+
+.ai-recipe-seed-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.ai-recipe-seed-field {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.ai-recipe-seed-input {
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(10, 13, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  font-size: 11px;
+}
+
+.ai-recipe-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ai-recipe-variations {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ai-recipe-var-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.ai-recipe-var-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.ai-recipe-var-btn {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 23, 42, 0.8);
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+}
+
+.ai-recipe-var-btn.is-active {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.25);
+}
+
+.ai-recipe-var-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ai-recipe-var-tag {
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(7, 10, 18, 0.85);
+  color: #f8fafc;
+}

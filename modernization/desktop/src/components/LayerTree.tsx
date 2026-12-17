@@ -60,6 +60,7 @@ interface LayerTreeProps {
   onToggleClipping?: (layerId: string, clipped: boolean) => void;
   onOpenLayerStyles?: (layerId: string) => void;
   renameRequest?: { layerId: string; seq: number } | null;
+  aiLayerIds?: Set<string>;
 }
 
 export const LayerTree: React.FC<LayerTreeProps> = ({
@@ -90,6 +91,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onToggleClipping,
   onOpenLayerStyles,
   renameRequest,
+  aiLayerIds,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -559,6 +561,14 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                   {node.adjustment && (
                     <span className="layer-state-tag is-adj" title={`Live Adjustment Layer (${node.adjustment.kind})`}>
                       ADJ
+                    </span>
+                  )}
+                  {aiLayerIds?.has(node.id) && (
+                    <span
+                      className="layer-state-tag is-ai"
+                      title="Non-Destructive AI Layer — click to edit prompt, seed, or swap takes in Inspector"
+                    >
+                      ✦ AI
                     </span>
                   )}
                   {node.styles && Object.values(node.styles).some((v) => typeof v === "object" && v !== null && "enabled" in v && v.enabled) && (

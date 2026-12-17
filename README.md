@@ -37,7 +37,12 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 - **Curated Pro Workspaces**: Essentials, Photography, Graphic Design, Illustration, Retouching, Compact Pro Mode, and Focus Mode.
 
 ### 2. AI-First & Agent-Native Architecture
-- **Universal External MCP Studio**: Connect any remote or local MCP server (Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, local ComfyUI, or one-click import from Claude Desktop / Cursor / Windsurf / Antigravity) with OAuth 2.1 + PKCE and **Inline Generative Fill (`⇧⌘G`)** directly inside selections.
+- **Universal External MCP Studio 2.0**:
+  - **Curated Provider Marketplace**: Filter by capability & pricing tier across fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face Spaces, Black Forest Labs, and free local ComfyUI (plus 1-click import from Claude Desktop / Cursor / Windsurf / Antigravity) with OAuth 2.1 + PKCE.
+  - **Context-Aware AI Suggestions**: Automatically recommends relevant AI actions based on your active selection, layer dimensions, text layer, or mask state.
+  - **Unified Studio Controls, Cost Transparency & Cancellation**: Consistent prompt/seed controls, upfront estimated/provider-stated cost badges + session spend readout, live progress bars, and 1-click cancellation across every provider.
+  - **Multi-Provider Workflow Chaining**: Combine multiple cloud MCP providers and free local AI steps into reusable `.neuralchroma-chain.json` pipelines with automatic step-to-step image handoff.
+  - **Non-Destructive Editable AI Layers (`✦ AI`)**: Every generated or inline-filled layer stores its reproducible recipe (provider, tool, prompt, seed, parameters, cost) so you can edit prompts, re-roll seeds, flip between reversible takes (`v1`/`v2`/`v3`), or copy the JSON recipe right from the Layer Inspector.
 - **Built-In Local MCP Server (`http://127.0.0.1:47321/mcp`)**: Let external AI agents (Claude, Codex, Cursor, custom scripts) inspect live scene graphs, take Set-of-Mark annotated screenshots, run GEGL filters, and compose layers programmatically with bearer token auth.
 - **Set-of-Mark Computer-Use Mode (`⇧⌘A`)**: High-contrast numbered bounding boxes over every canvas layer + `⌘K >` CLI Script Bar for deterministic agentic operation.
 - **Vision-LLM Art Director & Copilot (`⇧⌘P`)**: Supports OpenAI, Anthropic, Google Gemini, and local Ollama — sees your canvas, critiques lighting/composition, executes non-destructive GEGL plans, verifies pixel diffs, auto-names layers, and reverse-engineers color looks from reference photos.

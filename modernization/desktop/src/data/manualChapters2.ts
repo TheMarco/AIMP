@@ -190,14 +190,15 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
     sections: [
       {
         id: "connecting-any-mcp-server",
-        title: "AI & MCP Studio: One-Click OAuth, Local App Import & Universal Connectors",
-        summary: "Plug in any remote HTTP/SSE or local stdio MCP image server in seconds with OAuth 2.1 + PKCE and automatic tool discovery.",
+        title: "AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI",
+        summary: "Discover compatible MCP studios, get canvas-aware tool suggestions, chain multiple providers, inspect estimated costs, and edit/re-roll AI layers non-destructively.",
         menuPath: "Filter → AI & MCP Studio… (Top Bar: AI / MCP button)",
-        keywords: ["mcp", "scenario", "hedra", "magnific", "higgsfield", "replicate", "fal", "oauth", "pkce", "stdio", "http", "sse", "import", "claude desktop", "cursor"],
+        keywords: ["mcp", "marketplace", "workflow chains", "cost", "non-destructive ai", "seed", "variations", "scenario", "hedra", "magnific", "higgsfield", "replicate", "fal", "bfl", "huggingface", "oauth", "pkce", "stdio", "http", "sse", "import", "claude desktop", "cursor"],
         paragraphs: [
-          "NeuralChroma is the first image editor built natively around the Model Context Protocol (MCP). Click AI / MCP in the top bar (or Filter → AI & MCP Studio…) to connect any AI image/video/upscaling studio without writing glue scripts.",
-          "Three effortless ways to connect: (1) One-Click Studio Presets (Scenario, Magnific, Hedra, Higgsfield, Replicate, fal.ai) with built-in OAuth 2.1 + PKCE browser sign-in, (2) One-Click Local App Importer that auto-discovers MCP configs already set up in Claude Desktop, Cursor, Windsurf, or Antigravity, or (3) Paste any MCP server URL, `npx` command, or `mcpServers` JSON snippet.",
-          "Once connected, NeuralChroma inspects each tool's JSON Schema automatically and presents a clean studio form with the Canvas Source Binder — letting you bind Full Canvas, Active Layer, Selection Crop, Selection Mask, or any disk file directly into the tool's image parameter as Data URI, Base64, File Path, or provider-native uploaded asset."
+          "NeuralChroma is built natively around the Model Context Protocol (MCP) with a curated Provider Marketplace featuring category filters, capability badges, and transparent pricing tiers across fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face Spaces, Black Forest Labs, and free local ComfyUI — plus one-click import from Claude Desktop, Cursor, Windsurf, or Antigravity.",
+          "Context-Aware AI Recommendations automatically inspect your active document, layer size, text layers, mask state, and marching-ants selection to surface the most relevant AI operation (Generative Fill inside a selection, 4× Creative Upscale on low-res layers, 3D typography stylization, or subject cutout) with one-click parameter binding.",
+          "Every provider shares a unified studio experience with normalized prompt/seed controls, upfront cost transparency badges (provider-stated or clearly labeled estimates + session spend meter), live progress bars, and 1-click job cancellation. Switch to the Workflows tab to chain multiple providers together (for example, fal.ai Flux Generate → Free Local Subject Cutout → Magnific 4× Upscale) and save reusable `.neuralchroma-chain.json` pipelines.",
+          "Non-Destructive AI Layers: every generated or edited AI layer receives a glowing ✦ AI badge in the Layers panel and opens a dedicated Non-Destructive AI Layer Inspector where you can edit the prompt, tweak or lock the seed, regenerate in-place while preserving masks/blend modes, flip between reversible take variations (v1/v2/v3), or copy the reproducible JSON recipe."
         ],
         figure: {
           image: "11-mcp-studio",

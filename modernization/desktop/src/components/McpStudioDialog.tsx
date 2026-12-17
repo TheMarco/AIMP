@@ -7,10 +7,13 @@ import {
   CaretRight,
   CheckCircle,
   Code,
+  CurrencyDollar,
+  DiceFive,
   DownloadSimple,
   Eye,
   EyeSlash,
   FileImage,
+  FlowArrow,
   FolderOpen,
   GearSix,
   Globe,
@@ -26,6 +29,7 @@ import {
   SignOut,
   Sparkle,
   Stack,
+  Stop,
   TerminalWindow,
   Trash,
   WarningCircle,
@@ -44,6 +48,7 @@ import {
   McpRunJob,
   McpServerConfig,
   McpToolSpec,
+  cancelMcpJob,
   cancelMcpOAuth,
   connectMcpServer,
   deleteMcpServer,
@@ -64,6 +69,19 @@ import {
 } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
 import { ScenarioGuidedStudio } from "./ScenarioGuidedStudio";
+import { McpWorkflowChainsTab } from "./McpWorkflowChainsTab";
+import {
+  MARKETPLACE_CATEGORIES,
+  MARKETPLACE_PROVIDERS,
+  MarketplaceCategory,
+  MarketplaceProvider,
+  estimateToolCost,
+  extractUnifiedParams,
+  formatUsd,
+  getContextAwareAiRecommendations,
+  getSessionSpend,
+  recordSessionSpend,
+} from "../utils/mcpIntelligence";
 
 const GUIDED_TOOL_ID = "__guided__";
 
@@ -160,119 +178,22 @@ interface McpStudioDialogProps {
   initialToolName?: string | null;
   onClose: () => void;
   onServersChanged: (servers: McpServerConfig[]) => void;
-  onInsertAssetAsLayer: (job: McpRunJob, asset: McpOutputAsset, masked: boolean) => void;
+  onInsertAssetAsLayer: (
+    job: McpRunJob,
+    asset: McpOutputAsset,
+    masked: boolean,
+    recipeHint?: {
+      prompt?: string;
+      seed?: number | null;
+      params?: Record<string, unknown>;
+      costLabel?: string;
+    }
+  ) => void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onOpenLocalComfy?: () => void;
 }
 
-interface ProviderPreset {
-  id: string;
-  name: string;
-  providerHint: McpServerConfig["providerHint"];
-  tagline: string;
-  transport: "http" | "stdio";
-  url: string;
-  authMode: "oauth" | "apikey";
-  keysUrl: string;
-  headerKey: string;
-  headerPrefix: string;
-  placeholderKey: string;
-  accent: string;
-  monogram: string;
-}
-
-const PROVIDER_PRESETS: ProviderPreset[] = [
-  {
-    id: "magnific",
-    name: "Magnific",
-    providerHint: "magnific",
-    tagline: "4× Creative Upscaler, Relight & Mystic Gen",
-    transport: "http",
-    url: "https://mcp.magnific.com",
-    authMode: "oauth",
-    keysUrl: "https://www.magnific.com",
-    headerKey: "x-magnific-api-key",
-    headerPrefix: "",
-    placeholderKey: "FPSX...",
-    accent: "#f59e0b",
-    monogram: "M",
-  },
-  {
-    id: "hedra",
-    name: "Hedra",
-    providerHint: "hedra",
-    tagline: "Character Portraits, Relighting & Motion",
-    transport: "http",
-    url: "https://mcp.hedra.com",
-    authMode: "oauth",
-    keysUrl: "https://www.hedra.com/app/settings",
-    headerKey: "X-API-Key",
-    headerPrefix: "",
-    placeholderKey: "sk-hedra-...",
-    accent: "#ec4899",
-    monogram: "H",
-  },
-  {
-    id: "higgsfield",
-    name: "Higgsfield",
-    providerHint: "higgsfield",
-    tagline: "Editorial Photo & Cinematic Motion Studio",
-    transport: "http",
-    url: "https://mcp.higgsfield.ai/mcp",
-    authMode: "oauth",
-    keysUrl: "https://higgsfield.ai",
-    headerKey: "Authorization",
-    headerPrefix: "Bearer ",
-    placeholderKey: "hf_live_...",
-    accent: "#a855f7",
-    monogram: "Hf",
-  },
-  {
-    id: "scenario",
-    name: "Scenario",
-    providerHint: "scenario",
-    tagline: "Custom Trained Models, Flux & Game Art",
-    transport: "http",
-    url: "https://mcp.scenario.com/mcp",
-    authMode: "oauth",
-    keysUrl: "https://app.scenario.com/settings/api-keys",
-    headerKey: "Authorization",
-    headerPrefix: "Bearer ",
-    placeholderKey: "api_...",
-    accent: "#3b82f6",
-    monogram: "S",
-  },
-  {
-    id: "fal",
-    name: "fal.ai",
-    providerHint: "fal",
-    tagline: "Flux Pro, Kontext Edit, Recraft & Upscalers",
-    transport: "http",
-    url: "https://mcp.fal.ai/mcp-relay",
-    authMode: "oauth",
-    keysUrl: "https://fal.ai/dashboard/keys",
-    headerKey: "Authorization",
-    headerPrefix: "Key ",
-    placeholderKey: "fal_...",
-    accent: "#06b6d4",
-    monogram: "f",
-  },
-  {
-    id: "replicate",
-    name: "Replicate",
-    providerHint: "replicate",
-    tagline: "Thousands of Open-Source Vision & Image Models",
-    transport: "http",
-    url: "https://mcp.replicate.com/sse",
-    authMode: "oauth",
-    keysUrl: "https://replicate.com/account/api-tokens",
-    headerKey: "Authorization",
-    headerPrefix: "Bearer ",
-    placeholderKey: "r8_...",
-    accent: "#10b981",
-    monogram: "R",
-  },
-];
+const PROVIDER_PRESETS: MarketplaceProvider[] = MARKETPLACE_PROVIDERS;
 
 const DEMO_DISCOVERED_LOCAL: DiscoveredLocalMcp[] = [
   {
@@ -483,7 +404,7 @@ function linesToMap(text: string): Record<string, string> {
   return out;
 }
 
-function findPresetForServer(srv: McpServerConfig): ProviderPreset | undefined {
+function findPresetForServer(srv: McpServerConfig): MarketplaceProvider | undefined {
   return PROVIDER_PRESETS.find(
     (p) =>
       p.id === srv.id ||
@@ -510,9 +431,15 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
   const hasReadyServer = servers.some((s) => s.cachedTools.length > 0);
-  const [tab, setTab] = useState<"connect" | "run" | "jobs">(
+  const [tab, setTab] = useState<"connect" | "run" | "chains" | "jobs">(
     hasReadyServer ? "run" : "connect"
   );
+  const [marketCategory, setMarketCategory] = useState<MarketplaceCategory>("all");
+  const [marketSearch, setMarketSearch] = useState("");
+  const [sessionSpend, setSessionSpend] = useState(() => getSessionSpend());
+  const [lastRunParamsByJob, setLastRunParamsByJob] = useState<
+    Record<string, { prompt?: string; seed?: number | null; params?: Record<string, unknown>; costLabel?: string }>
+  >({});
   const [selectedServerId, setSelectedServerId] = useState<string>("");
   const [selectedToolName, setSelectedToolName] = useState<string>("");
   const [toolSearch, setToolSearch] = useState("");
@@ -857,7 +784,12 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
   // 1-Click Provider Card Click → Auto-save + Authenticate in Browser (or jump straight to Tools if already connected!)
   const handleOneClickProvider = useCallback(
-    async (preset: ProviderPreset) => {
+    async (preset: MarketplaceProvider) => {
+      if (preset.isLocalComfy && onOpenLocalComfy) {
+        onClose();
+        onOpenLocalComfy();
+        return;
+      }
       const existing = servers.find(
         (s) =>
           s.id === preset.id ||
@@ -1353,6 +1285,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       text: `Running ${activeTool.title || activeTool.name} on ${activeServer.name}…`,
     });
     try {
+      const estCost = estimateToolCost(activeServer, activeTool, payloadArgs);
       const job = await runMcpTool({
         serverId: activeServer.id,
         toolName: activeTool.name,
@@ -1362,10 +1295,25 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         incarnation: doc?.incarnation ?? null,
         activeLayerId: activeLayer?.id ?? null,
       });
+      setSessionSpend(recordSessionSpend(estCost));
+      const uMap = extractUnifiedParams(activeTool.inputSchema);
+      const promptVal = uMap.promptKey ? String(payloadArgs[uMap.promptKey] ?? "") : "";
+      const rawSeed = uMap.seedKey ? payloadArgs[uMap.seedKey] : null;
+      const seedVal =
+        typeof rawSeed === "number" && Number.isFinite(rawSeed) ? Math.floor(rawSeed) : null;
+      setLastRunParamsByJob((prev) => ({
+        ...prev,
+        [job.jobId]: {
+          prompt: promptVal || `${activeTool.title || activeTool.name}`,
+          seed: seedVal,
+          params: payloadArgs,
+          costLabel: estCost.label,
+        },
+      }));
       setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
       setStatusMsg({
         tone: "ok",
-        text: `Started ${activeTool.title || activeTool.name} — watch progress below or in Results.`,
+        text: `Started ${activeTool.title || activeTool.name} (${estCost.label}) — watch progress below or in Results.`,
       });
     } catch (err) {
       setStatusMsg({ tone: "err", text: String(err) });
@@ -1388,6 +1336,51 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
   const runningCount = jobs.filter((j) => j.state === "running").length;
   const connectedCount = servers.filter((s) => s.cachedTools.length > 0).length;
+
+  const filteredMarketplace = useMemo(() => {
+    const q = marketSearch.trim().toLowerCase();
+    return PROVIDER_PRESETS.filter((p) => {
+      if (marketCategory !== "all" && p.category !== marketCategory) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.tagline.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.capabilities.some((c) => c.toLowerCase().includes(q))
+      );
+    });
+  }, [marketCategory, marketSearch]);
+
+  const contextRecs = useMemo(
+    () => getContextAwareAiRecommendations(doc, activeLayer, servers),
+    [activeLayer, doc, servers]
+  );
+
+  const activeCostEst = useMemo(
+    () => estimateToolCost(activeServer, activeTool, formValues),
+    [activeServer, activeTool, formValues]
+  );
+
+  const unifiedSchema = useMemo(
+    () => extractUnifiedParams(activeTool?.inputSchema),
+    [activeTool?.inputSchema]
+  );
+
+  const handleCancelRunningJob = useCallback(
+    async (jobId: string) => {
+      if (!isTauri) return;
+      try {
+        const updated = await cancelMcpJob(jobId);
+        if (updated) {
+          setJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+        }
+        setStatusMsg({ tone: "info", text: "Generation job canceled." });
+      } catch (e) {
+        setStatusMsg({ tone: "err", text: `Cancel failed: ${String(e)}` });
+      }
+    },
+    [isTauri]
+  );
 
   return (
     <dialog
@@ -1415,6 +1408,17 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           </div>
         </div>
         <div className="mcp-header-right">
+          {sessionSpend.runCount > 0 && (
+            <span
+              className="mcp-spend-pill tabular"
+              title={`Estimated session total across ${sessionSpend.runCount} run(s) (${sessionSpend.freeRuns} free/local)`}
+            >
+              <CurrencyDollar size={11} weight="bold" aria-hidden="true" />
+              {sessionSpend.totalUsd > 0
+                ? `Est. ${formatUsd(sessionSpend.totalUsd)}`
+                : "Free · Local"}
+            </span>
+          )}
           <div className="segmented-mini" role="tablist" aria-label="AI Studio views">
             <button
               type="button"
@@ -1423,7 +1427,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               className={tab === "connect" ? "is-active" : ""}
               onClick={() => setTab("connect")}
             >
-              Connect
+              Marketplace
               {connectedCount > 0 ? ` (${connectedCount})` : ""}
             </button>
             <button
@@ -1434,6 +1438,16 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
               onClick={() => setTab("run")}
             >
               Use Tools
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "chains"}
+              className={tab === "chains" ? "is-active" : ""}
+              onClick={() => setTab("chains")}
+            >
+              <FlowArrow size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} aria-hidden="true" />
+              Workflows
             </button>
             <button
               type="button"
@@ -1666,14 +1680,40 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             </div>
           )}
 
-          {/* Hero 1-Click Creative Provider Grid */}
+          {/* Curated MCP Provider Marketplace */}
           <div className="mcp-section-block">
             <div className="mcp-rail-head">
-              <span>One-Click Creative AI Studios</span>
-              <span className="meta-dim">Sign in with your account in browser — zero API keys to copy</span>
+              <span>Curated MCP Provider Marketplace ({filteredMarketplace.length})</span>
+              <span className="meta-dim">Verified creative AI studios — 1-click OAuth, API key, or Free Local GPU</span>
+            </div>
+            <div className="mcp-market-toolbar">
+              <div className="mcp-market-pills" role="tablist" aria-label="Filter marketplace by capability">
+                {MARKETPLACE_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={marketCategory === cat.id}
+                    className={`pill-toggle ${marketCategory === cat.id ? "is-active" : ""}`}
+                    onClick={() => setMarketCategory(cat.id)}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+              <div className="mcp-market-search">
+                <MagnifyingGlass size={12} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={marketSearch}
+                  placeholder="Filter providers or capabilities…"
+                  aria-label="Filter MCP marketplace providers"
+                  onChange={(e) => setMarketSearch(e.target.value)}
+                />
+              </div>
             </div>
             <div className="mcp-hero-grid">
-              {PROVIDER_PRESETS.map((preset) => {
+              {filteredMarketplace.map((preset) => {
                 const existing = servers.find(
                   (s) =>
                     s.id === preset.id ||
@@ -1707,13 +1747,31 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               {existing!.cachedTools.length} tool
                               {existing!.cachedTools.length === 1 ? "" : "s"}
                             </span>
+                          ) : preset.pricingTier === "free-local" ? (
+                            <span className="mcp-cost-pill is-free">Free · Local</span>
+                          ) : preset.authMode === "oauth" ? (
+                            <span className="mcp-oauth-tag">
+                              <Globe size={10} aria-hidden="true" /> OAuth 2.1
+                            </span>
                           ) : (
                             <span className="mcp-oauth-tag">
-                              <Globe size={10} aria-hidden="true" /> Browser Sign-In
+                              <Key size={10} aria-hidden="true" /> API Key
                             </span>
                           )}
                         </div>
                         <p className="mcp-preset-desc">{preset.tagline}</p>
+                      </div>
+                    </div>
+
+                    <div className="mcp-market-meta">
+                      <div className="mcp-cap-chips">
+                        {preset.capabilities.slice(0, 4).map((cap) => (
+                          <span key={cap} className="mcp-cap-chip">{cap}</span>
+                        ))}
+                      </div>
+                      <div className="mcp-price-line">
+                        <CurrencyDollar size={10} aria-hidden="true" />
+                        <span>{preset.pricingSummary}</span>
                       </div>
                     </div>
 
@@ -2361,8 +2419,80 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             )}
           </aside>
 
-          {/* Right Stage: Guided Studio OR Auto-Generated Dynamic Form + Canvas Source Binders */}
+          {/* Right Stage: Context-Aware Suggestions + Guided Studio OR Unified Dynamic Form */}
           <div className="mcp-stage scroller">
+            {/* Context-Aware Recommendations Ribbon based on live layer, selection & document */}
+            {contextRecs.length > 0 && (
+              <div className="mcp-ctx-ribbon" aria-label="Context-aware AI suggestions for your canvas">
+                <div className="mcp-ctx-head">
+                  <span className="mcp-ctx-kicker">
+                    <Sparkle size={11} weight="fill" aria-hidden="true" />
+                    Recommended for Your Canvas
+                  </span>
+                  <span className="meta-dim">
+                    {hasSelection
+                      ? `Selection active (${Math.round(doc?.selection?.width ?? 0)}×${Math.round(doc?.selection?.height ?? 0)}px)`
+                      : activeLayer
+                      ? `Layer: ${activeLayer.name} (${activeLayer.width}×${activeLayer.height})`
+                      : "Start from prompt"}
+                  </span>
+                </div>
+                <div className="mcp-ctx-cards">
+                  {contextRecs.map((rec) => (
+                    <button
+                      key={rec.id}
+                      type="button"
+                      className="mcp-ctx-card"
+                      onClick={() => {
+                        if (rec.matchedServerId && rec.matchedToolName) {
+                          setSelectedServerId(rec.matchedServerId);
+                          setSelectedToolName(rec.matchedToolName);
+                          const srv = servers.find((s) => s.id === rec.matchedServerId);
+                          const t = srv?.cachedTools.find((x) => x.name === rec.matchedToolName);
+                          const u = extractUnifiedParams(t?.inputSchema);
+                          if (u.promptKey) {
+                            setFormValues((prev) => ({
+                              ...prev,
+                              [u.promptKey!]: prev[u.promptKey!] || rec.promptHint,
+                            }));
+                          }
+                          if (u.imageKey && doc) {
+                            setBindings((prev) => ({
+                              ...prev,
+                              [u.imageKey!]: {
+                                source: rec.bindingSource,
+                                format: prev[u.imageKey!]?.format ?? "data-uri",
+                              },
+                            }));
+                          }
+                          setStatusMsg({
+                            tone: "info",
+                            text: `Configured ${rec.matchedServerName} → ${rec.matchedToolName} for ${rec.badge.toLowerCase()}.`,
+                          });
+                        } else {
+                          setMarketSearch(rec.suggestedMarketplaceId);
+                          setMarketCategory("all");
+                          setTab("connect");
+                        }
+                      }}
+                    >
+                      <div className="mcp-ctx-card-top">
+                        <span className="mcp-ctx-badge">{rec.badge}</span>
+                        <span className="mcp-cost-pill">{rec.estimatedLabel}</span>
+                      </div>
+                      <strong>{rec.title}</strong>
+                      <span className="mcp-ctx-reason">{rec.reason}</span>
+                      <span className="mcp-ctx-target">
+                        {rec.matchedServerName
+                          ? `Ready via ${rec.matchedServerName}`
+                          : "Connect provider in Marketplace →"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {!activeServer || (!isGuidedSelected && !activeTool) ? (
               <div className="mcp-empty-stage">
                 <PlugsConnected size={28} weight="duotone" aria-hidden="true" />
@@ -2411,16 +2541,32 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         <div key={job.jobId} className="mcp-job-card">
                           <div className="mcp-job-head">
                             <strong>{job.toolName}</strong>
-                            <span className={`mcp-job-badge is-${job.state}`}>
-                              {job.state === "running"
-                                ? "Running…"
-                                : job.state === "completed"
-                                ? `${job.assets.length} image${
-                                    job.assets.length === 1 ? "" : "s"
-                                  }`
-                                : job.state}
-                            </span>
+                            <div className="btn-group">
+                              <span className={`mcp-job-badge is-${job.state}`}>
+                                {job.state === "running"
+                                  ? job.stage || "Running…"
+                                  : job.state === "completed"
+                                  ? `${job.assets.length} image${
+                                      job.assets.length === 1 ? "" : "s"
+                                    }`
+                                  : job.state}
+                              </span>
+                              {job.state === "running" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-xs"
+                                  onClick={() => void handleCancelRunningJob(job.jobId)}
+                                >
+                                  <Stop size={10} weight="fill" aria-hidden="true" /> Cancel
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          {job.state === "running" && (
+                            <div className="mcp-unified-progress">
+                              <div className="mcp-unified-progress-bar" />
+                            </div>
+                          )}
                           {job.error && <p className="mcp-job-error">{job.error}</p>}
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
@@ -2436,7 +2582,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                           onInsertAssetAsLayer(
                                             job,
                                             asset,
-                                            Boolean(job.capturedRegion?.maskPath)
+                                            Boolean(job.capturedRegion?.maskPath),
+                                            lastRunParamsByJob[job.jobId]
                                           );
                                           onClose();
                                         }}
@@ -2956,16 +3103,32 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         <div key={job.jobId} className="mcp-job-card">
                           <div className="mcp-job-head">
                             <strong>{job.toolName}</strong>
-                            <span className={`mcp-job-badge is-${job.state}`}>
-                              {job.state === "running"
-                                ? "Running…"
-                                : job.state === "completed"
-                                ? `${job.assets.length} image${
-                                    job.assets.length === 1 ? "" : "s"
-                                  }`
-                                : job.state}
-                            </span>
+                            <div className="btn-group">
+                              <span className={`mcp-job-badge is-${job.state}`}>
+                                {job.state === "running"
+                                  ? job.stage || "Running…"
+                                  : job.state === "completed"
+                                  ? `${job.assets.length} image${
+                                      job.assets.length === 1 ? "" : "s"
+                                    }`
+                                  : job.state}
+                              </span>
+                              {job.state === "running" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-xs"
+                                  onClick={() => void handleCancelRunningJob(job.jobId)}
+                                >
+                                  <Stop size={10} weight="fill" aria-hidden="true" /> Cancel
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          {job.state === "running" && (
+                            <div className="mcp-unified-progress">
+                              <div className="mcp-unified-progress-bar" />
+                            </div>
+                          )}
                           {job.error && <p className="mcp-job-error">{job.error}</p>}
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
@@ -2981,7 +3144,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                           onInsertAssetAsLayer(
                                             job,
                                             asset,
-                                            Boolean(job.capturedRegion?.maskPath)
+                                            Boolean(job.capturedRegion?.maskPath),
+                                            lastRunParamsByJob[job.jobId]
                                           );
                                           onClose();
                                         }}
@@ -3016,24 +3180,56 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   </div>
                 )}
 
-                {/* Sticky Frosted Run Footer */}
+                {/* Sticky Frosted Run Footer with Cost Transparency & Unified Seed Control */}
                 <div className="mcp-run-footer">
-                  <div className="meta-dim">
-                    {doc
-                      ? `Target: ${doc.name} (${doc.width}×${doc.height})`
-                      : "No open canvas — results open as a new document"}
+                  <div className="mcp-run-footer-meta">
+                    <span
+                      className={`mcp-cost-pill ${activeCostEst.source === "free" ? "is-free" : ""}`}
+                      title={activeCostEst.detail}
+                    >
+                      <CurrencyDollar size={10} aria-hidden="true" />
+                      {activeCostEst.label}
+                    </span>
+                    {unifiedSchema.seedKey && (
+                      <button
+                        type="button"
+                        className="pill-toggle"
+                        title="Roll a reproducible random seed for this run"
+                        onClick={() =>
+                          setFormValues((prev) => ({
+                            ...prev,
+                            [unifiedSchema.seedKey!]: Math.floor(Math.random() * 2147483647),
+                          }))
+                        }
+                      >
+                        <DiceFive size={12} aria-hidden="true" />
+                        <span>
+                          Seed:{" "}
+                          {formValues[unifiedSchema.seedKey] !== undefined &&
+                          formValues[unifiedSchema.seedKey] !== ""
+                            ? String(formValues[unifiedSchema.seedKey])
+                            : "Auto"}
+                        </span>
+                      </button>
+                    )}
+                    <span className="meta-dim">
+                      {doc
+                        ? `Target: ${doc.name} (${doc.width}×${doc.height})`
+                        : "Opens as new document"}
+                    </span>
                   </div>
                   <button
                     type="button"
                     className="btn btn-primary mcp-run-btn"
                     disabled={submitting}
+                    title={activeCostEst.detail}
                     onClick={() => void handleRunTool()}
                   >
                     <Play size={13} weight="fill" aria-hidden="true" />
                     <span>
                       {submitting
                         ? "Launching…"
-                        : `Run ${activeTool.title || activeTool.name}`}
+                        : `Run ${activeTool.title || activeTool.name} · ${activeCostEst.label}`}
                     </span>
                   </button>
                 </div>
@@ -3041,6 +3237,33 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             ) : null}
           </div>
         </div>
+      )}
+
+      {/* TAB 3: MULTI-PROVIDER WORKFLOW CHAINING */}
+      {tab === "chains" && (
+        <McpWorkflowChainsTab
+          doc={doc}
+          activeLayer={activeLayer}
+          servers={servers}
+          onInsertAssetAsLayer={(job, asset, masked) => {
+            onInsertAssetAsLayer(job, asset, masked, {
+              prompt: `${job.serverName}: ${job.toolName}`,
+              costLabel: estimateToolCost(
+                servers.find((s) => s.id === job.serverId),
+                servers
+                  .find((s) => s.id === job.serverId)
+                  ?.cachedTools.find((t) => t.name === job.toolName)
+              ).label,
+            });
+            onClose();
+          }}
+          onOpenAssetAsDocument={(asset) => {
+            onOpenAssetAsDocument(asset);
+            onClose();
+          }}
+          onSpendUpdated={() => setSessionSpend(getSessionSpend())}
+          onSwitchToConnect={() => setTab("connect")}
+        />
       )}
 
       {/* TAB 3: BACKGROUND JOBS & NON-DESTRUCTIVE CANDIDATE GALLERY */}
@@ -3070,6 +3293,15 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                     </div>
                     <div className="btn-group">
                       <span className={`mcp-job-badge is-${job.state}`}>{job.state}</span>
+                      {job.state === "running" && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => void handleCancelRunningJob(job.jobId)}
+                        >
+                          <Stop size={10} weight="fill" aria-hidden="true" /> Cancel
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="icon-btn mini-btn"
