@@ -52,6 +52,7 @@ pub struct PsdExportMask {
     pub height: u32,
     pub disabled: bool,
     pub gray: Vec<u8>,
+    pub gray16: Option<Vec<u16>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +68,16 @@ pub struct PsdExportLayer {
     pub mode: String,
     pub clipped: bool,
     pub rgba: Vec<u8>,
+    pub rgba16: Option<Vec<u16>>,
     pub mask: Option<PsdExportMask>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PsdWriteOptions {
+    pub is_psb: bool,
+    pub bit_depth: u16, // 8 or 16
+    pub dpi_x: f64,
+    pub dpi_y: f64,
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -317,22 +327,46 @@ fn psd_key_to_gimp_mode(key: &[u8]) -> &'static str {
     }
 }
 
-fn encode_plane_rle(plane: &[u8], width: usize, height: usize) -> Vec<u8> {
-    if width == 0 || height == 0 {
+fn push_len_ver(dst: &mut Vec<u8>, val: usize, is_psb: bool) {
+    if is_psb {
+        dst.extend_from_slice(&(val as u64).to_be_bytes());
+    } else {
+        dst.extend_from_slice(&(val as u32).to_be_bytes());
+    }
+}
+
+fn encode_plane_bytes(plane: &[u8], row_bytes: usize, height: usize, is_psb: bool) -> Vec<u8> {
+    if row_bytes == 0 || height == 0 {
         return vec![0u8, 0u8]; // Raw compression, 0 bytes
     }
-    let mut row_lens = Vec::with_capacity(height);
+    let mut row_lens: Vec<usize> = Vec::with_capacity(height);
     let mut encoded_rows = Vec::with_capacity(plane.len() / 2 + 64);
+    let mut fits_rle = true;
     for y in 0..height {
-        let row = &plane[y * width..(y + 1) * width];
+        let row = &plane[y * row_bytes..(y + 1) * row_bytes];
         let enc = packbits_encode(row);
-        row_lens.push(enc.len() as u16);
+        if !is_psb && enc.len() > u16::MAX as usize {
+            fits_rle = false;
+            break;
+        }
+        row_lens.push(enc.len());
         encoded_rows.extend_from_slice(&enc);
     }
-    let mut out = Vec::with_capacity(2 + height * 2 + encoded_rows.len());
+    if !fits_rle {
+        let mut raw = Vec::with_capacity(2 + plane.len());
+        raw.extend_from_slice(&0u16.to_be_bytes()); // Compression = 0 (Raw)
+        raw.extend_from_slice(plane);
+        return raw;
+    }
+    let table_entry = if is_psb { 4 } else { 2 };
+    let mut out = Vec::with_capacity(2 + height * table_entry + encoded_rows.len());
     out.extend_from_slice(&1u16.to_be_bytes()); // Compression = 1 (PackBits RLE)
     for l in row_lens {
-        out.extend_from_slice(&l.to_be_bytes());
+        if is_psb {
+            out.extend_from_slice(&(l as u32).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(l as u16).to_be_bytes());
+        }
     }
     out.extend_from_slice(&encoded_rows);
     out
@@ -376,10 +410,9 @@ fn build_resolution_resource(dpi_x: f64, dpi_y: f64) -> Vec<u8> {
     res
 }
 
-/// Write a spec-compliant Adobe Photoshop `.psd` file with individual layers,
+/// Write a spec-compliant Adobe Photoshop `.psd` file (8-bit RGB) with individual layers,
 /// nested layer groups (`8BIMlsct`), layer masks (channel `-2`), clipping masks,
 /// UTF-16BE Unicode names (`8BIMluni`), DPI resource (`1005`), and merged composite preview.
-/// Layers must be passed in Photoshop bottom-to-top order (index 0 = bottommost layer).
 #[allow(dead_code)]
 pub fn write_psd_multilayer(
     dest: &Path,
@@ -388,9 +421,23 @@ pub fn write_psd_multilayer(
     layers: &[PsdExportLayer],
     composite_rgba: &[u8],
 ) -> Result<(), String> {
-    write_psd_multilayer_with_dpi(dest, width, height, 72.0, 72.0, layers, composite_rgba)
+    write_psd_or_psb_multilayer(
+        dest,
+        width,
+        height,
+        PsdWriteOptions {
+            is_psb: false,
+            bit_depth: 8,
+            dpi_x: 72.0,
+            dpi_y: 72.0,
+        },
+        layers,
+        composite_rgba,
+        None,
+    )
 }
 
+#[allow(dead_code)]
 pub fn write_psd_multilayer_with_dpi(
     dest: &Path,
     width: u32,
@@ -400,30 +447,72 @@ pub fn write_psd_multilayer_with_dpi(
     layers: &[PsdExportLayer],
     composite_rgba: &[u8],
 ) -> Result<(), String> {
-    if width == 0 || height == 0 || width > 30000 || height > 30000 {
-        return Err("PSD dimensions must be between 1 and 30,000 px".into());
+    write_psd_or_psb_multilayer(
+        dest,
+        width,
+        height,
+        PsdWriteOptions {
+            is_psb: false,
+            bit_depth: 8,
+            dpi_x,
+            dpi_y,
+        },
+        layers,
+        composite_rgba,
+        None,
+    )
+}
+
+/// Write a spec-compliant Adobe Photoshop `.psd` (v1) or Large Document `.psb` (v2)
+/// at **8-bit or 16-bit per channel** with full layers, nested groups (`8BIMlsct`),
+/// layer masks (channel `-2`), clipping masks, UTF-16BE Unicode names (`8BIMluni`),
+/// `8BIMLr16` for 16-bit layers, DPI (`1005`), and merged composite preview.
+/// Layers must be passed in Photoshop bottom-to-top order (index 0 = bottommost layer).
+pub fn write_psd_or_psb_multilayer(
+    dest: &Path,
+    width: u32,
+    height: u32,
+    opts: PsdWriteOptions,
+    layers: &[PsdExportLayer],
+    composite_rgba8: &[u8],
+    composite_rgba16: Option<&[u16]>,
+) -> Result<(), String> {
+    let max_dim = if opts.is_psb { 300_000 } else { 30_000 };
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(format!(
+            "{} dimensions must be between 1 and {max_dim} px",
+            if opts.is_psb { "PSB" } else { "PSD" }
+        ));
     }
-    let comp_expected = (width as usize) * (height as usize) * 4;
-    if composite_rgba.len() < comp_expected {
-        return Err("Composite RGBA buffer is too small for PSD export".into());
+    let bit_depth: u16 = if opts.bit_depth == 16 { 16 } else { 8 };
+    let is_psb = opts.is_psb;
+    let total = (width as usize) * (height as usize);
+    if bit_depth == 8 && composite_rgba8.len() < total * 4 {
+        return Err("Composite RGBA8 buffer is too small for PSD/PSB export".into());
+    }
+    if bit_depth == 16 {
+        let ok16 = composite_rgba16.map(|b| b.len() >= total * 4).unwrap_or(false);
+        if !ok16 && composite_rgba8.len() < total * 4 {
+            return Err("Composite RGBA16/RGBA8 buffer is too small for 16-bit PSD/PSB export".into());
+        }
     }
 
     let mut psd = Vec::new();
     // 1. File Header (26 bytes)
     psd.extend_from_slice(b"8BPS");
-    psd.extend_from_slice(&1u16.to_be_bytes()); // Version 1 (PSD)
+    psd.extend_from_slice(&(if is_psb { 2u16 } else { 1u16 }).to_be_bytes());
     psd.extend_from_slice(&[0u8; 6]); // Reserved
     psd.extend_from_slice(&4u16.to_be_bytes()); // Channels: RGBA
     psd.extend_from_slice(&height.to_be_bytes());
     psd.extend_from_slice(&width.to_be_bytes());
-    psd.extend_from_slice(&8u16.to_be_bytes()); // 8 bits per channel
+    psd.extend_from_slice(&bit_depth.to_be_bytes()); // 8 or 16 bits per channel
     psd.extend_from_slice(&3u16.to_be_bytes()); // Color mode: RGB (3)
 
     // 2. Color Mode Data Section (empty for RGB)
     psd.extend_from_slice(&0u32.to_be_bytes());
 
     // 3. Image Resources Section (ResolutionInfo ID 1005)
-    let res_block = build_resolution_resource(dpi_x, dpi_y);
+    let res_block = build_resolution_resource(opts.dpi_x, opts.dpi_y);
     psd.extend_from_slice(&(res_block.len() as u32).to_be_bytes());
     psd.extend_from_slice(&res_block);
 
@@ -451,6 +540,44 @@ pub fn write_psd_multilayer_with_dpi(
 
         let (a_blob, r_blob, g_blob, b_blob) = if is_divider || lw == 0 || lh == 0 {
             (vec![0u8, 0u8], vec![0u8, 0u8], vec![0u8, 0u8], vec![0u8, 0u8])
+        } else if bit_depth == 16 {
+            let npix = lw * lh;
+            let row_bytes = lw * 2;
+            let mut r_plane = vec![0u8; npix * 2];
+            let mut g_plane = vec![0u8; npix * 2];
+            let mut b_plane = vec![0u8; npix * 2];
+            let mut a_plane = vec![0xFFu8; npix * 2];
+            if let Some(ref src16) = layer.rgba16 {
+                for i in 0..npix {
+                    let base = i * 4;
+                    if base + 3 < src16.len() {
+                        r_plane[i * 2..i * 2 + 2].copy_from_slice(&src16[base].to_be_bytes());
+                        g_plane[i * 2..i * 2 + 2].copy_from_slice(&src16[base + 1].to_be_bytes());
+                        b_plane[i * 2..i * 2 + 2].copy_from_slice(&src16[base + 2].to_be_bytes());
+                        a_plane[i * 2..i * 2 + 2].copy_from_slice(&src16[base + 3].to_be_bytes());
+                    }
+                }
+            } else {
+                for i in 0..npix {
+                    let base = i * 4;
+                    if base + 3 < layer.rgba.len() {
+                        let r16 = (layer.rgba[base] as u16) * 257;
+                        let g16 = (layer.rgba[base + 1] as u16) * 257;
+                        let b16 = (layer.rgba[base + 2] as u16) * 257;
+                        let a16 = (layer.rgba[base + 3] as u16) * 257;
+                        r_plane[i * 2..i * 2 + 2].copy_from_slice(&r16.to_be_bytes());
+                        g_plane[i * 2..i * 2 + 2].copy_from_slice(&g16.to_be_bytes());
+                        b_plane[i * 2..i * 2 + 2].copy_from_slice(&b16.to_be_bytes());
+                        a_plane[i * 2..i * 2 + 2].copy_from_slice(&a16.to_be_bytes());
+                    }
+                }
+            }
+            (
+                encode_plane_bytes(&a_plane, row_bytes, lh, is_psb),
+                encode_plane_bytes(&r_plane, row_bytes, lh, is_psb),
+                encode_plane_bytes(&g_plane, row_bytes, lh, is_psb),
+                encode_plane_bytes(&b_plane, row_bytes, lh, is_psb),
+            )
         } else {
             let npix = lw * lh;
             let mut r_plane = vec![0u8; npix];
@@ -467,18 +594,40 @@ pub fn write_psd_multilayer_with_dpi(
                 }
             }
             (
-                encode_plane_rle(&a_plane, lw, lh),
-                encode_plane_rle(&r_plane, lw, lh),
-                encode_plane_rle(&g_plane, lw, lh),
-                encode_plane_rle(&b_plane, lw, lh),
+                encode_plane_bytes(&a_plane, lw, lh, is_psb),
+                encode_plane_bytes(&r_plane, lw, lh, is_psb),
+                encode_plane_bytes(&g_plane, lw, lh, is_psb),
+                encode_plane_bytes(&b_plane, lw, lh, is_psb),
             )
         };
 
         let mask_blob = layer.mask.as_ref().and_then(|m| {
             let mw = m.width as usize;
             let mh = m.height as usize;
-            if mw > 0 && mh > 0 && m.gray.len() >= mw * mh {
-                Some((m, encode_plane_rle(&m.gray[..mw * mh], mw, mh)))
+            if mw == 0 || mh == 0 {
+                return None;
+            }
+            if bit_depth == 16 {
+                let mut m16_bytes = vec![0u8; mw * mh * 2];
+                if let Some(ref g16) = m.gray16 {
+                    if g16.len() < mw * mh {
+                        return None;
+                    }
+                    for i in 0..(mw * mh) {
+                        m16_bytes[i * 2..i * 2 + 2].copy_from_slice(&g16[i].to_be_bytes());
+                    }
+                } else {
+                    if m.gray.len() < mw * mh {
+                        return None;
+                    }
+                    for i in 0..(mw * mh) {
+                        let v16 = (m.gray[i] as u16) * 257;
+                        m16_bytes[i * 2..i * 2 + 2].copy_from_slice(&v16.to_be_bytes());
+                    }
+                }
+                Some((m, encode_plane_bytes(&m16_bytes, mw * 2, mh, is_psb)))
+            } else if m.gray.len() >= mw * mh {
+                Some((m, encode_plane_bytes(&m.gray[..mw * mh], mw, mh, is_psb)))
             } else {
                 None
             }
@@ -493,15 +642,14 @@ pub fn write_psd_multilayer_with_dpi(
         layer_info.extend_from_slice(&ch_count.to_be_bytes());
         if let Some((_, ref mb)) = mask_blob {
             layer_info.extend_from_slice(&(-2i16).to_be_bytes());
-            layer_info.extend_from_slice(&(mb.len() as u32).to_be_bytes());
+            push_len_ver(&mut layer_info, mb.len(), is_psb);
         }
         for (cid, blob) in [(-1i16, &a_blob), (0i16, &r_blob), (1i16, &g_blob), (2i16, &b_blob)] {
             layer_info.extend_from_slice(&cid.to_be_bytes());
-            layer_info.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+            push_len_ver(&mut layer_info, blob.len(), is_psb);
         }
 
         layer_info.extend_from_slice(b"8BIM");
-        // For pass-through group headers, Photoshop stores "norm" in the base header and "pass" inside lsct
         let base_mode_key = if layer.kind == PsdLayerKind::GroupStart && layer.mode == "pass-through" {
             *b"norm"
         } else {
@@ -510,31 +658,29 @@ pub fn write_psd_multilayer_with_dpi(
         layer_info.extend_from_slice(&base_mode_key);
         let op_byte = (layer.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         layer_info.push(op_byte);
-        layer_info.push(if layer.clipped { 1 } else { 0 }); // Clipping: 0=base, 1=non-base (clipped)
-        let mut flags: u8 = if layer.visible { 0 } else { 2 }; // bit 1 = invisible
+        layer_info.push(if layer.clipped { 1 } else { 0 });
+        let mut flags: u8 = if layer.visible { 0 } else { 2 };
         if is_divider {
-            flags |= 0x18; // bits 3 & 4 indicate Photoshop pixel data irrelevant (standard for folders)
+            flags |= 0x18;
         }
         layer_info.push(flags);
         layer_info.push(0); // Filler
 
-        // Build Extra Data Field: mask data + blending ranges + Pascal name + Additional Layer Info (luni, lsct)
         let mut extra = Vec::new();
         if let Some((m, _)) = mask_blob {
-            extra.extend_from_slice(&20u32.to_be_bytes()); // Layer mask data len (20 bytes)
+            extra.extend_from_slice(&20u32.to_be_bytes());
             extra.extend_from_slice(&m.y.to_be_bytes());
             extra.extend_from_slice(&m.x.to_be_bytes());
             extra.extend_from_slice(&(m.y + m.height as i32).to_be_bytes());
             extra.extend_from_slice(&(m.x + m.width as i32).to_be_bytes());
-            extra.push(0u8); // Default color outside mask rect: black (0)
-            extra.push(if m.disabled { 2u8 } else { 0u8 }); // bit 1 = mask disabled
-            extra.extend_from_slice(&0u16.to_be_bytes()); // Padding
+            extra.push(0u8); // Default color outside mask rect
+            extra.push(if m.disabled { 2u8 } else { 0u8 });
+            extra.extend_from_slice(&0u16.to_be_bytes());
         } else {
-            extra.extend_from_slice(&0u32.to_be_bytes()); // Layer mask data len
+            extra.extend_from_slice(&0u32.to_be_bytes());
         }
         extra.extend_from_slice(&0u32.to_be_bytes()); // Layer blending ranges len
 
-        // Legacy ASCII Pascal layer name padded to multiple of 4
         let ascii_name: Vec<u8> = layer
             .name
             .chars()
@@ -549,21 +695,19 @@ pub fn write_psd_multilayer_with_dpi(
         }
         extra.extend_from_slice(&pascal);
 
-        // Additional Layer Info: Unicode layer name (`luni`)
         let luni = build_luni_payload(&layer.name);
         append_tagged_block(&mut extra, b"luni", &luni);
 
-        // Additional Layer Info: Section Divider (`lsct`) for groups
         match layer.kind {
             PsdLayerKind::GroupStart => {
                 let mut lsct = Vec::with_capacity(12);
-                lsct.extend_from_slice(&1u32.to_be_bytes()); // 1 = open folder
+                lsct.extend_from_slice(&1u32.to_be_bytes());
                 lsct.extend_from_slice(b"8BIM");
                 lsct.extend_from_slice(&gimp_mode_to_psd_key(&layer.mode));
                 append_tagged_block(&mut extra, b"lsct", &lsct);
             }
             PsdLayerKind::GroupEnd => {
-                let lsct = 3u32.to_be_bytes(); // 3 = bounding section divider (</Layer group>)
+                let lsct = 3u32.to_be_bytes();
                 append_tagged_block(&mut extra, b"lsct", &lsct);
             }
             PsdLayerKind::Pixel => {}
@@ -584,55 +728,103 @@ pub fn write_psd_multilayer_with_dpi(
     for blob in all_channel_blobs {
         layer_info.extend_from_slice(&blob);
     }
-    if layer_info.len() % 2 != 0 {
+    // Pad layer_info to 4-byte multiple (satisfies both PSD 2-byte and PSB/Lr16 4-byte alignment)
+    while layer_info.len() % 4 != 0 {
         layer_info.push(0);
     }
 
-    let mut lm_section = Vec::with_capacity(layer_info.len() + 12);
-    lm_section.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
-    lm_section.extend_from_slice(&layer_info);
-    lm_section.extend_from_slice(&0u32.to_be_bytes()); // Global layer mask info len
-
-    psd.extend_from_slice(&(lm_section.len() as u32).to_be_bytes());
-    psd.extend_from_slice(&lm_section);
-
-    // 5. Merged Composite Image Data (PackBits RLE, planar R, G, B, A)
-    let w = width as usize;
-    let h = height as usize;
-    let total = w * h;
-    let mut comp_planes = [
-        vec![0u8; total],
-        vec![0u8; total],
-        vec![0u8; total],
-        vec![255u8; total],
-    ];
-    for i in 0..total {
-        let base = i * 4;
-        comp_planes[0][i] = composite_rgba[base];
-        comp_planes[1][i] = composite_rgba[base + 1];
-        comp_planes[2][i] = composite_rgba[base + 2];
-        comp_planes[3][i] = composite_rgba[base + 3];
+    let mut lm_section = Vec::with_capacity(layer_info.len() + 32);
+    if bit_depth == 16 {
+        // Adobe Photoshop official 16-bit spec: Layer Info len = 0, Global Mask len = 0,
+        // followed by Global Additional Layer Info block `8BIMLr16` (u32 len in PSD, u64 len in PSB)
+        push_len_ver(&mut lm_section, 0, is_psb);
+        lm_section.extend_from_slice(&0u32.to_be_bytes());
+        lm_section.extend_from_slice(b"8BIM");
+        lm_section.extend_from_slice(b"Lr16");
+        push_len_ver(&mut lm_section, layer_info.len(), is_psb);
+        lm_section.extend_from_slice(&layer_info);
+    } else {
+        push_len_ver(&mut lm_section, layer_info.len(), is_psb);
+        lm_section.extend_from_slice(&layer_info);
+        lm_section.extend_from_slice(&0u32.to_be_bytes());
     }
 
-    let mut comp_row_lens: Vec<u16> = Vec::with_capacity(h * 4);
-    let mut comp_data: Vec<u8> = Vec::with_capacity(total * 2);
-    for plane in &comp_planes {
+    push_len_ver(&mut psd, lm_section.len(), is_psb);
+    psd.extend_from_slice(&lm_section);
+
+    // 5. Merged Composite Image Data (planar R, G, B, A at 8-bit or 16-bit)
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = if bit_depth == 16 { w * 2 } else { w };
+    let mut comp_planes = [
+        vec![0u8; row_bytes * h],
+        vec![0u8; row_bytes * h],
+        vec![0u8; row_bytes * h],
+        vec![0xFFu8; row_bytes * h],
+    ];
+    if bit_depth == 16 {
+        if let Some(src16) = composite_rgba16 {
+            for i in 0..total {
+                let base = i * 4;
+                comp_planes[0][i * 2..i * 2 + 2].copy_from_slice(&src16[base].to_be_bytes());
+                comp_planes[1][i * 2..i * 2 + 2].copy_from_slice(&src16[base + 1].to_be_bytes());
+                comp_planes[2][i * 2..i * 2 + 2].copy_from_slice(&src16[base + 2].to_be_bytes());
+                comp_planes[3][i * 2..i * 2 + 2].copy_from_slice(&src16[base + 3].to_be_bytes());
+            }
+        } else {
+            for i in 0..total {
+                let base = i * 4;
+                comp_planes[0][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base] as u16) * 257).to_be_bytes());
+                comp_planes[1][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base + 1] as u16) * 257).to_be_bytes());
+                comp_planes[2][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base + 2] as u16) * 257).to_be_bytes());
+                comp_planes[3][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base + 3] as u16) * 257).to_be_bytes());
+            }
+        }
+    } else {
+        for i in 0..total {
+            let base = i * 4;
+            comp_planes[0][i] = composite_rgba8[base];
+            comp_planes[1][i] = composite_rgba8[base + 1];
+            comp_planes[2][i] = composite_rgba8[base + 2];
+            comp_planes[3][i] = composite_rgba8[base + 3];
+        }
+    }
+
+    let mut comp_row_lens: Vec<usize> = Vec::with_capacity(h * 4);
+    let mut comp_data: Vec<u8> = Vec::with_capacity(row_bytes * h * 2);
+    let mut comp_fits_rle = true;
+    'outer: for plane in &comp_planes {
         for y in 0..h {
-            let enc = packbits_encode(&plane[y * w..(y + 1) * w]);
-            comp_row_lens.push(enc.len() as u16);
+            let enc = packbits_encode(&plane[y * row_bytes..(y + 1) * row_bytes]);
+            if !is_psb && enc.len() > u16::MAX as usize {
+                comp_fits_rle = false;
+                break 'outer;
+            }
+            comp_row_lens.push(enc.len());
             comp_data.extend_from_slice(&enc);
         }
     }
-    psd.extend_from_slice(&1u16.to_be_bytes()); // RLE compression
-    for l in comp_row_lens {
-        psd.extend_from_slice(&l.to_be_bytes());
+    if comp_fits_rle {
+        psd.extend_from_slice(&1u16.to_be_bytes()); // RLE compression
+        for l in comp_row_lens {
+            if is_psb {
+                psd.extend_from_slice(&(l as u32).to_be_bytes());
+            } else {
+                psd.extend_from_slice(&(l as u16).to_be_bytes());
+            }
+        }
+        psd.extend_from_slice(&comp_data);
+    } else {
+        psd.extend_from_slice(&0u16.to_be_bytes()); // Raw fallback
+        for plane in &comp_planes {
+            psd.extend_from_slice(plane);
+        }
     }
-    psd.extend_from_slice(&comp_data);
 
     // Atomic write via sibling temp file
-    let tmp = dest.with_extension("psd.tmp");
-    fs::write(&tmp, &psd).map_err(|e| format!("Failed writing PSD: {e}"))?;
-    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing PSD: {e}"))?;
+    let tmp = dest.with_extension(if is_psb { "psb.tmp" } else { "psd.tmp" });
+    fs::write(&tmp, &psd).map_err(|e| format!("Failed writing PSD/PSB: {e}"))?;
+    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing PSD/PSB: {e}"))?;
     Ok(())
 }
 
@@ -934,7 +1126,50 @@ pub fn read_psd_multilayer(
     }
     let lm_end = pos + lm_len;
     let layer_info_len = read_len_ver(&data, &mut pos, is_psb)?;
-    if layer_info_len == 0 || pos + layer_info_len > lm_end {
+    let mut effective_depth = depth;
+    if layer_info_len == 0 {
+        // Adobe Photoshop 16-bit & 32-bit PSD/PSB files leave Layer Info len = 0
+        // and store layers inside Section 4 Global Additional Layer Info (`Lr16` / `Lr32` / `Layr`).
+        if pos + 4 > lm_end {
+            return Ok((doc_width, doc_height, Vec::new()));
+        }
+        let global_mask_len = read_u32_be(&data, &mut pos)? as usize;
+        pos = pos.saturating_add(global_mask_len).min(lm_end);
+        let mut found_layers_pos: Option<usize> = None;
+        while pos + 12 <= lm_end {
+            let sig = &data[pos..pos + 4];
+            if sig != b"8BIM" && sig != b"8B64" {
+                break;
+            }
+            let key = &data[pos + 4..pos + 8];
+            pos += 8;
+            let block_len = if is_psb && is_psb_long_block(key) {
+                if pos + 8 > lm_end {
+                    break;
+                }
+                read_u64_be(&data, &mut pos)? as usize
+            } else {
+                read_u32_be(&data, &mut pos)? as usize
+            };
+            if matches!(key, b"Lr16" | b"Lr32" | b"Layr") && block_len > 2 && pos + block_len <= lm_end {
+                if key == b"Lr16" {
+                    effective_depth = 16;
+                } else if key == b"Lr32" {
+                    effective_depth = 32;
+                } else {
+                    effective_depth = 8;
+                }
+                found_layers_pos = Some(pos);
+                break;
+            }
+            let padded = (block_len + 3) & !3;
+            pos = pos.saturating_add(padded).min(lm_end);
+        }
+        match found_layers_pos {
+            Some(lp) => pos = lp,
+            None => return Ok((doc_width, doc_height, Vec::new())),
+        }
+    } else if pos + layer_info_len > lm_end {
         return Ok((doc_width, doc_height, Vec::new()));
     }
     let raw_count = read_i16_be(&data, &mut pos)?;
@@ -1155,7 +1390,7 @@ pub fn read_psd_multilayer(
                     let mw = (mi.right - mi.left).max(0) as usize;
                     let mh = (mi.bottom - mi.top).max(0) as usize;
                     if mw > 0 && mh > 0 && clen >= 2 {
-                        if let Ok(mbytes) = decode_psd_channel_to_u8(ch_slice, mw, mh, depth, is_psb) {
+                        if let Ok(mbytes) = decode_psd_channel_to_u8(ch_slice, mw, mh, effective_depth, is_psb) {
                             mask_raw = Some(mbytes);
                         }
                     }
@@ -1165,7 +1400,7 @@ pub fn read_psd_multilayer(
             if npix == 0 || clen < 2 {
                 continue;
             }
-            let plane = decode_psd_channel_to_u8(ch_slice, lw, lh, depth, is_psb)?;
+            let plane = decode_psd_channel_to_u8(ch_slice, lw, lh, effective_depth, is_psb)?;
             match cid {
                 0 => ch0 = Some(plane),
                 1 => ch1 = Some(plane),
@@ -2032,6 +2267,7 @@ mod tests {
                 mode: "normal".into(),
                 clipped: false,
                 rgba: bg.clone(),
+                rgba16: None,
                 mask: None,
             },
             PsdExportLayer {
@@ -2046,6 +2282,7 @@ mod tests {
                 mode: "normal".into(),
                 clipped: false,
                 rgba: Vec::new(),
+                rgba16: None,
                 mask: None,
             },
             PsdExportLayer {
@@ -2060,6 +2297,7 @@ mod tests {
                 mode: "multiply".into(),
                 clipped: true,
                 rgba: fg,
+                rgba16: None,
                 mask: Some(PsdExportMask {
                     x: 16,
                     y: 12,
@@ -2067,6 +2305,7 @@ mod tests {
                     height: 24,
                     disabled: true,
                     gray: mask_gray,
+                    gray16: None,
                 }),
             },
             PsdExportLayer {
@@ -2081,6 +2320,7 @@ mod tests {
                 mode: "pass-through".into(),
                 clipped: false,
                 rgba: Vec::new(),
+                rgba16: None,
                 mask: None,
             },
         ];
@@ -2199,5 +2439,160 @@ mod tests {
         // 3. Test CMYK inverted channel conversion (pure cyan C=100% -> ch0=0, ch1=255, ch2=255, ch3=255 -> RGB(0,255,255))
         let rgba = channels_to_rgba(1, 4, Some(&[0]), Some(&[255]), Some(&[255]), Some(&[255]), Some(&[255]));
         assert_eq!(rgba, vec![0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn roundtrips_16bit_psd_and_psb_with_groups_masks_and_lr16() {
+        let dir = std::env::temp_dir().join("aimp-psd16-psb-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let w = 48u32;
+        let h = 32u32;
+        let npix = (w * h) as usize;
+        let mut comp16 = Vec::with_capacity(npix * 4);
+        for _ in 0..npix {
+            comp16.extend_from_slice(&[12000u16, 32000u16, 58000u16, 65535u16]);
+        }
+        let mut fg16 = Vec::with_capacity(24 * 16 * 4);
+        for _ in 0..(24 * 16) {
+            fg16.extend_from_slice(&[61000u16, 20000u16, 10000u16, 65535u16]);
+        }
+        let mut mask16 = vec![65535u16; 24 * 16];
+        for i in 0..(24 * 8) {
+            mask16[i] = 8000u16;
+        }
+
+        let layers = vec![
+            PsdExportLayer {
+                kind: PsdLayerKind::Pixel,
+                name: "16-Bit Base".into(),
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                opacity: 1.0,
+                visible: true,
+                mode: "normal".into(),
+                clipped: false,
+                rgba: Vec::new(),
+                rgba16: Some(comp16.clone()),
+                mask: None,
+            },
+            PsdExportLayer {
+                kind: PsdLayerKind::GroupEnd,
+                name: "</Layer group>".into(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                opacity: 1.0,
+                visible: true,
+                mode: "normal".into(),
+                clipped: false,
+                rgba: Vec::new(),
+                rgba16: None,
+                mask: None,
+            },
+            PsdExportLayer {
+                kind: PsdLayerKind::Pixel,
+                name: "HDR Grade 16b".into(),
+                x: 8,
+                y: 6,
+                width: 24,
+                height: 16,
+                opacity: 0.85,
+                visible: true,
+                mode: "screen".into(),
+                clipped: true,
+                rgba: Vec::new(),
+                rgba16: Some(fg16),
+                mask: Some(PsdExportMask {
+                    x: 8,
+                    y: 6,
+                    width: 24,
+                    height: 16,
+                    disabled: false,
+                    gray: Vec::new(),
+                    gray16: Some(mask16),
+                }),
+            },
+            PsdExportLayer {
+                kind: PsdLayerKind::GroupStart,
+                name: "Color Folder".into(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                opacity: 1.0,
+                visible: true,
+                mode: "pass-through".into(),
+                clipped: false,
+                rgba: Vec::new(),
+                rgba16: None,
+                mask: None,
+            },
+        ];
+
+        for (is_psb, ext) in [(false, "psd"), (true, "psb")] {
+            let out_path = dir.join(format!("layered-16bit.{ext}"));
+            write_psd_or_psb_multilayer(
+                &out_path,
+                w,
+                h,
+                PsdWriteOptions {
+                    is_psb,
+                    bit_depth: 16,
+                    dpi_x: 300.0,
+                    dpi_y: 300.0,
+                },
+                &layers,
+                &[],
+                Some(&comp16),
+            )
+            .expect("write 16-bit PSD/PSB");
+
+            let raw_bytes = fs::read(&out_path).unwrap();
+            assert_eq!(&raw_bytes[0..4], b"8BPS");
+            assert_eq!(u16::from_be_bytes([raw_bytes[4], raw_bytes[5]]), if is_psb { 2 } else { 1 });
+            assert_eq!(u16::from_be_bytes([raw_bytes[22], raw_bytes[23]]), 16);
+            // Verify Lr16 block is present
+            assert!(raw_bytes.windows(8).any(|win| win == b"8BIMLr16"));
+
+            // Round-trip read back via read_psd_multilayer (reads Lr16!)
+            let dec_dir = dir.join(format!("dec-{ext}"));
+            let (rw, rh, decoded) = read_psd_multilayer(&out_path, &dec_dir).expect("read 16-bit PSD/PSB");
+            assert_eq!((rw, rh), (48, 32));
+            assert_eq!(decoded.len(), 3);
+            assert_eq!(decoded[0].name, "16-Bit Base");
+            assert_eq!(decoded[1].kind, "group");
+            assert_eq!(decoded[1].name, "Color Folder");
+            assert_eq!(decoded[2].name, "HDR Grade 16b");
+            assert_eq!(decoded[2].parent_id.as_deref(), Some(decoded[1].id.as_str()));
+            assert!(decoded[2].clipped);
+            let mpath = decoded[2].mask_png_path.as_ref().expect("16-bit mask extracted");
+            let mimg = image::open(mpath).expect("decode 16-bit mask").to_rgba8();
+            assert!(mimg.get_pixel(2, 2)[0] < 45, "top half dark");
+            assert!(mimg.get_pixel(2, 14)[0] > 245, "bottom half white");
+
+            // Pure-Rust 16-bit composite fallback check
+            let comp_png = dir.join(format!("comp16-{ext}.png"));
+            let (cw, ch) = decode_psd_composite_to_png(&out_path, &comp_png).expect("decode 16-bit composite");
+            assert_eq!((cw, ch), (48, 32));
+
+            // Validate 16-bit PSD (v1) parses with bitsPerSample: 16 in Apple ImageIO (sips)
+            #[cfg(target_os = "macos")]
+            if !is_psb {
+                let probe = Command::new("/usr/bin/sips")
+                    .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "bitsPerSample", out_path.to_string_lossy().as_ref()])
+                    .output()
+                    .expect("sips probe 16-bit psd");
+                let out = String::from_utf8_lossy(&probe.stdout);
+                assert!(probe.status.success(), "sips 16-bit PSD failed: {out}");
+                assert!(out.contains("bitsPerSample: 16"), "expected 16-bit PSD: {out}");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

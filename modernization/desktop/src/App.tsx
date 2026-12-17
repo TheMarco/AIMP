@@ -3122,7 +3122,7 @@ export const App: React.FC = () => {
   const handleExportImage = useCallback(
     async (req: ExportRequest) => {
       if (!doc) return;
-      const stem = doc.name.replace(/\.(xcf|psd|png|jpe?g|webp|tiff?|heic|pdf|hdr)$/i, "");
+      const stem = doc.name.replace(/\.(xcf|ps[db]|png|jpe?g|webp|tiff?|heic|pdf|hdr)$/i, "");
       const ext =
         req.format === "jpeg" || req.format === "cmyk-jpeg"
           ? "jpg"
@@ -3144,6 +3144,7 @@ export const App: React.FC = () => {
       try {
         if (
           req.format === "psd" ||
+          req.format === "psb" ||
           req.format === "heic" ||
           req.format === "pdf" ||
           req.format === "cmyk-tiff" ||
@@ -3155,6 +3156,7 @@ export const App: React.FC = () => {
             destPath: dest,
             format: req.format,
             quality: req.quality,
+            bitDepth: req.format === "psd" || req.format === "psb" ? (req.bitDepth === 8 ? 8 : 16) : undefined,
           });
           setExportRecords((prev) => ({
             ...prev,
@@ -3165,8 +3167,8 @@ export const App: React.FC = () => {
             },
           }));
           const layerSuffix =
-            req.format === "psd" && typeof out.layerCount === "number"
-              ? ` · ${out.layerCount} layers${out.groupCount ? `, ${out.groupCount} groups` : ""}${out.maskCount ? `, ${out.maskCount} masks` : ""}`
+            (req.format === "psd" || req.format === "psb") && typeof out.layerCount === "number"
+              ? ` · ${out.bitDepth ?? 8}-bit · ${out.layerCount} layers${out.groupCount ? `, ${out.groupCount} groups` : ""}${out.maskCount ? `, ${out.maskCount} masks` : ""}`
               : "";
           setBanner({
             severity: "info",

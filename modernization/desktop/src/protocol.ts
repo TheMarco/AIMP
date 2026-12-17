@@ -1332,15 +1332,17 @@ export async function exportExternalFormat(params: {
   document: string;
   incarnation: number;
   destPath: string;
-  format: "psd" | "heic" | "pdf" | "cmyk-tiff" | "cmyk-jpeg";
+  format: "psd" | "psb" | "heic" | "pdf" | "cmyk-tiff" | "cmyk-jpeg";
   quality?: number;
-}): Promise<{ path: string; format: string; bytes: number; layerCount?: number; groupCount?: number; maskCount?: number }> {
+  bitDepth?: 8 | 16;
+}): Promise<{ path: string; format: string; bitDepth?: number; bytes: number; layerCount?: number; groupCount?: number; maskCount?: number }> {
   return invoke("export_external_format", {
     document: params.document,
     incarnation: params.incarnation,
     destPath: params.destPath,
     format: params.format,
     quality: params.quality ?? 92,
+    bitDepth: params.bitDepth,
   });
 }
 

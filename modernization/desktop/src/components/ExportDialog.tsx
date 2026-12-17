@@ -3,7 +3,7 @@ import { DocumentSnapshot } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
-  format: "png" | "jpeg" | "webp" | "tiff" | "cmyk-tiff" | "cmyk-jpeg" | "hdr" | "psd" | "heic" | "pdf";
+  format: "png" | "jpeg" | "webp" | "tiff" | "cmyk-tiff" | "cmyk-jpeg" | "hdr" | "psd" | "psb" | "heic" | "pdf";
   quality: number;
   matteHex: string;
   bitDepth: 8 | 16 | 32;
@@ -65,6 +65,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       !open ||
       !onEstimateSize ||
       format === "psd" ||
+      format === "psb" ||
       format === "heic" ||
       format === "pdf" ||
       format === "cmyk-tiff" ||
@@ -149,7 +150,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               }
             >
               <option value="png">PNG (Lossless · 8/16-bit Alpha)</option>
-              <option value="psd">PSD (Adobe Photoshop Layered — Groups, Masks &amp; Clipping)</option>
+              <option value="psd">PSD (Adobe Photoshop Layered · 8/16-bit · Groups &amp; Masks)</option>
+              <option value="psb">PSB (Photoshop Large Document · 8/16-bit · &gt;30,000px / 64-bit)</option>
               <option value="cmyk-tiff">CMYK TIFF (4-Channel Print Press · ColorSync ICC)</option>
               <option value="cmyk-jpeg">CMYK JPEG (4-Channel Print Proof · Matte)</option>
               <option value="tiff">TIFF (8 / 16 / 32-bit Float HDR · Lossless)</option>
@@ -160,7 +162,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               <option value="pdf">PDF (Print-Ready Document)</option>
             </select>
 
-            {(format === "png" || format === "tiff") && (
+            {(format === "png" || format === "tiff" || format === "psd" || format === "psb") && (
               <>
                 <label htmlFor="exp-bitdepth" className="field-label">
                   Bit depth
@@ -168,7 +170,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 <select
                   id="exp-bitdepth"
                   className="select-input"
-                  value={format === "png" && bitDepth === 32 ? 16 : bitDepth}
+                  value={format !== "tiff" && bitDepth === 32 ? 16 : bitDepth}
                   onChange={(e) =>
                     setBitDepth(parseInt(e.target.value, 10) as 8 | 16 | 32)
                   }

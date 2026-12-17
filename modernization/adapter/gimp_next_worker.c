@@ -1283,10 +1283,12 @@ read_rect (Request *r)
 {
   GimpImage     *image = r->doc->image;
   gint64         x, y, width, height;
+  gint64         bit_depth = 8;
   gdouble        scale = 1.0;
   gint           right, bottom;
   GeglRectangle  rect;
   guint64        length;
+  gsize          bpp;
 
   if (! get_int (r->args, "x", &x) || ! get_int (r->args, "y", &y) ||
       ! get_int (r->args, "width", &width) || ! get_int (r->args, "height", &height) ||
@@ -1296,6 +1298,9 @@ read_rect (Request *r)
   if (json_object_has_member (r->args, "scale") &&
       (! get_number (r->args, "scale", &scale) || scale <= 0.05 || scale > 1.0))
     return invalid (r, "scale");
+  if (json_object_has_member (r->args, "bitDepth") &&
+      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16)))
+    return invalid (r, "bitDepth");
 
   /* Clip both endpoints in output space, using 64-bit sums before narrowing.
    * A completely clipped request has an empty payload.
@@ -1306,22 +1311,36 @@ read_rect (Request *r)
   rect.y = CLAMP (y, 0, bottom);
   rect.width = CLAMP (x + width, 0, right) - rect.x;
   rect.height = CLAMP (y + height, 0, bottom) - rect.y;
-  length = (guint64) rect.width * rect.height * 4;
+  bpp = (bit_depth == 16) ? 8u : 4u;
+  length = (guint64) rect.width * rect.height * bpp;
   if (length > MAX_BINARY)
-    return fail (r, "FRAME_TOO_LARGE", "RGBA8 data exceeds 32 MiB", "rect");
+    return fail (r, "FRAME_TOO_LARGE", "RGBA projection data exceeds 32 MiB", "rect");
 
   if (length)
     {
       r->pixels = g_malloc (length);
       r->length = length;
-      gimp_next_projection_read_rgba8_scaled (image, &rect, scale,
-                                              r->pixels, rect.width * 4);
+      if (bit_depth == 16)
+        {
+          GimpPickable *proj = GIMP_PICKABLE (gimp_image_get_projection (image));
+          GeglBuffer   *buf;
+
+          gimp_pickable_flush (proj);
+          buf = gimp_pickable_get_buffer (proj);
+          gegl_buffer_get (buf, &rect, scale, babl_format ("R'G'B'A u16"),
+                           r->pixels, rect.width * (gint) bpp, GEGL_ABYSS_NONE);
+        }
+      else
+        {
+          gimp_next_projection_read_rgba8_scaled (image, &rect, scale,
+                                                  r->pixels, rect.width * 4);
+        }
     }
 
   set_rect (r->data, rect.x, rect.y, rect.width, rect.height);
-  json_object_set_int_member (r->data, "stride", rect.width * 4);
+  json_object_set_int_member (r->data, "stride", rect.width * (gint) bpp);
   json_object_set_double_member (r->data, "scale", scale);
-  json_object_set_string_member (r->data, "format", "RGBA8");
+  json_object_set_string_member (r->data, "format", (bit_depth == 16) ? "RGBA16" : "RGBA8");
   json_object_set_int_member (r->data, "revision", r->doc->revision);
   return TRUE;
 }
@@ -4972,6 +4991,7 @@ export_layer_png_cmd (Request   *r,
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
   gboolean     want_mask = FALSE;
+  gint64       bit_depth = 8;
   gint         ox = 0, oy = 0, w, h;
   guchar      *rgba;
   GError      *error = NULL;
@@ -4982,6 +5002,9 @@ export_layer_png_cmd (Request   *r,
     return invalid (r, "raw");
   if (json_object_has_member (r->args, "mask") && ! get_bool (r->args, "mask", &want_mask))
     return invalid (r, "mask");
+  if (json_object_has_member (r->args, "bitDepth") &&
+      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16)))
+    return invalid (r, "bitDepth");
 
   if (want_mask)
     {
@@ -4996,46 +5019,65 @@ export_layer_png_cmd (Request   *r,
       if (w < 1 || h < 1)
         return fail (r, "FAILED", "Layer mask has zero size", "layerId");
 
-      gray = g_malloc0 ((gsize) w * (gsize) h);
-      {
-        GeglRectangle rect = { 0, 0, w, h };
-        GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
-        gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u8"),
-                         gray, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
-      }
-      if (raw)
+      if (raw && bit_depth == 16)
         {
-          gboolean ok = g_file_set_contents (path, (const gchar *) gray, (gssize) ((gsize) w * (gsize) h), &error);
-          g_free (gray);
+          gsize   nbytes = (gsize) w * (gsize) h * 2u;
+          guchar *gray16 = g_malloc0 (nbytes);
+          GeglRectangle rect = { 0, 0, w, h };
+          GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
+          gboolean      ok;
+
+          gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u16"),
+                           gray16, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+          ok = g_file_set_contents (path, (const gchar *) gray16, (gssize) nbytes, &error);
+          g_free (gray16);
           if (! ok)
             return native_error (r, error, "path");
         }
       else
         {
-          gsize   npix = (gsize) w * (gsize) h;
-          guchar *rgb = g_malloc (npix * 3u);
-          gsize   i;
-          GdkPixbuf *pixbuf;
-          gboolean   saved;
-
-          for (i = 0; i < npix; i++)
+          gray = g_malloc0 ((gsize) w * (gsize) h);
+          {
+            GeglRectangle rect = { 0, 0, w, h };
+            GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
+            gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u8"),
+                             gray, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+          }
+          if (raw)
             {
-              rgb[i * 3] = gray[i];
-              rgb[i * 3 + 1] = gray[i];
-              rgb[i * 3 + 2] = gray[i];
+              gboolean ok = g_file_set_contents (path, (const gchar *) gray, (gssize) ((gsize) w * (gsize) h), &error);
+              g_free (gray);
+              if (! ok)
+                return native_error (r, error, "path");
             }
-          g_free (gray);
-          pixbuf = gdk_pixbuf_new_from_data (rgb, GDK_COLORSPACE_RGB, FALSE, 8,
-                                             w, h, w * 3,
-                                             (GdkPixbufDestroyNotify) g_free, NULL);
-          saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
-          g_object_unref (pixbuf);
-          if (! saved)
-            return native_error (r, error, "path");
+          else
+            {
+              gsize   npix = (gsize) w * (gsize) h;
+              guchar *rgb = g_malloc (npix * 3u);
+              gsize   i;
+              GdkPixbuf *pixbuf;
+              gboolean   saved;
+
+              for (i = 0; i < npix; i++)
+                {
+                  rgb[i * 3] = gray[i];
+                  rgb[i * 3 + 1] = gray[i];
+                  rgb[i * 3 + 2] = gray[i];
+                }
+              g_free (gray);
+              pixbuf = gdk_pixbuf_new_from_data (rgb, GDK_COLORSPACE_RGB, FALSE, 8,
+                                                 w, h, w * 3,
+                                                 (GdkPixbufDestroyNotify) g_free, NULL);
+              saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+              g_object_unref (pixbuf);
+              if (! saved)
+                return native_error (r, error, "path");
+            }
         }
 
       set_rect (r->data, ox, oy, w, h);
       json_object_set_boolean_member (r->data, "disabled", ! gimp_layer_get_apply_mask (layer));
+      json_object_set_int_member (r->data, "bitDepth", bit_depth);
       json_object_set_string_member (r->data, "path", path);
       return TRUE;
     }
@@ -5045,6 +5087,26 @@ export_layer_png_cmd (Request   *r,
   h = gimp_item_get_height (GIMP_ITEM (layer));
   if (w < 1 || h < 1)
     return fail (r, "FAILED", "Layer has zero size", "layerId");
+
+  if (raw && bit_depth == 16)
+    {
+      gsize   nbytes = (gsize) w * (gsize) h * 8u;
+      guchar *rgba16 = g_malloc0 (nbytes);
+      GeglRectangle rect = { 0, 0, w, h };
+      GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+      gboolean      ok;
+
+      gegl_buffer_get (buf, &rect, 1.0, babl_format ("R'G'B'A u16"),
+                       rgba16, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      ok = g_file_set_contents (path, (const gchar *) rgba16, (gssize) nbytes, &error);
+      g_free (rgba16);
+      if (! ok)
+        return native_error (r, error, "path");
+      set_rect (r->data, ox, oy, w, h);
+      json_object_set_int_member (r->data, "bitDepth", 16);
+      json_object_set_string_member (r->data, "path", path);
+      return TRUE;
+    }
 
   rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
   {
