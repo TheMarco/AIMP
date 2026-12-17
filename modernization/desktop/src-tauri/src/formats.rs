@@ -888,6 +888,46 @@ pub fn convert_png_to_external_format(
     Ok(bytes)
 }
 
+/// Convert an opaque RGB image into a genuine 4-channel CMYK TIFF or JPEG via Apple ColorSync (`sips --matchTo`).
+pub fn convert_rgb_to_cmyk_format(
+    src_rgb: &Path,
+    dest: &Path,
+    target_format: &str,
+    quality: u32,
+    icc_path: Option<&str>,
+) -> Result<u64, String> {
+    let profile = icc_path
+        .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        .unwrap_or("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
+    let ext = if target_format == "jpeg" { "jpg" } else { "tif" };
+    let tmp = PathBuf::from(format!("{}.tmp.{ext}", dest.display()));
+    let mut cmd = Command::new("/usr/bin/sips");
+    cmd.args(["-s", "format", target_format]);
+    if target_format == "jpeg" {
+        cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
+    }
+    cmd.args([
+        "--matchTo",
+        profile,
+        src_rgb.to_string_lossy().as_ref(),
+        "--out",
+        tmp.to_string_lossy().as_ref(),
+    ]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed invoking Apple ColorSync CMYK conversion: {e}"))?;
+    if !out.status.success() || !tmp.is_file() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Apple ColorSync CMYK export failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing CMYK {target_format}: {e}"))?;
+    let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +1005,25 @@ mod tests {
             assert!(out.status.success(), "sips failed: {stdout}");
             assert!(stdout.contains("pixelWidth: 64"), "unexpected sips width: {stdout}");
             assert!(stdout.contains("pixelHeight: 48"), "unexpected sips height: {stdout}");
+
+            // Also verify genuine 4-channel CMYK TIFF export via Apple ColorSync
+            let rgb_jpg = dir.join("rgb-src.jpg");
+            let cmyk_tif = dir.join("press-cmyk.tif");
+            let s1 = Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", psd_path.to_string_lossy().as_ref(), "--out", rgb_jpg.to_string_lossy().as_ref()])
+                .output()
+                .expect("rgb jpg");
+            assert!(s1.status.success());
+            let bytes = convert_rgb_to_cmyk_format(&rgb_jpg, &cmyk_tif, "tiff", 95, None)
+                .expect("CMYK TIFF export");
+            assert!(bytes > 100);
+            let probe = Command::new("/usr/bin/sips")
+                .args(["-g", "space", "-g", "samplesPerPixel", cmyk_tif.to_string_lossy().as_ref()])
+                .output()
+                .expect("probe cmyk");
+            let p_out = String::from_utf8_lossy(&probe.stdout);
+            assert!(p_out.contains("space: CMYK"), "expected CMYK: {p_out}");
+            assert!(p_out.contains("samplesPerPixel: 4"), "expected 4 channels: {p_out}");
         }
 
         let _ = fs::remove_dir_all(&dir);

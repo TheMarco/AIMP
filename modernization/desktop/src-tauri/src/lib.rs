@@ -19,8 +19,8 @@ use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
 use formats::{
-    convert_png_to_external_format, prepare_external_import, write_psd_multilayer,
-    ExternalImportResult, PsdExportLayer,
+    convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import,
+    write_psd_multilayer, ExternalImportResult, PsdExportLayer,
 };
 use mcp::{
     base64_encode, connect_and_list_tools, delete_mcp_server, fit_image_to_png_dimensions,
@@ -1439,6 +1439,42 @@ fn export_external_format(
             "layerCount": psd_layers.len(),
             "width": doc_w,
             "height": doc_h,
+        }));
+    }
+
+    if fmt == "cmyk-tiff" || fmt == "cmyk-jpeg" {
+        // Export opaque matte-flattened RGB first (lossless BMP/high-Q JPEG), then match to CMYK ICC via Apple ColorSync
+        let tmp_rgb = work_dir.join(format!("export-cmyk-src-{ts}.jpg"));
+        {
+            let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+            let (env, _, _) = host
+                .request(
+                    "document.exportImage",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({
+                        "destPath": tmp_rgb.to_string_lossy(),
+                        "format": "jpeg",
+                        "quality": 100,
+                        "matteHex": "#ffffff",
+                        "bitDepth": 8
+                    }),
+                )
+                .map_err(|e| e.message)?;
+            if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err("GIMP worker failed exporting intermediate RGB for CMYK conversion".into());
+            }
+        }
+        let target_fmt = if fmt == "cmyk-jpeg" { "jpeg" } else { "tiff" };
+        let dest = std::path::Path::new(&dest_path);
+        let bytes = convert_rgb_to_cmyk_format(&tmp_rgb, dest, target_fmt, quality.unwrap_or(95), None)?;
+        let _ = std::fs::remove_file(&tmp_rgb);
+        return Ok(json!({
+            "path": dest_path,
+            "format": fmt,
+            "colorSpace": "CMYK",
+            "bytes": bytes,
         }));
     }
 
@@ -3324,13 +3360,16 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
     let image_menu = SubmenuBuilder::new(app, "Image")
         .item(&item("image.modeRgb", "Mode: RGB Color", None)?)
+        .item(&item("image.modeCmyk", "Mode: CMYK Print (Live ICC Proof)", None)?)
         .item(&item("image.modeGray", "Mode: Grayscale", None)?)
+        .item(&item("image.modeIndexed", "Mode: Indexed Color (256-Color)", None)?)
         .separator()
         .item(&item("image.prec8", "Bit Depth: 8-bit/Channel", None)?)
         .item(&item("image.prec16", "Bit Depth: 16-bit/Channel", None)?)
-        .item(&item("image.prec32", "Bit Depth: 32-bit Float (Linear)", None)?)
+        .item(&item("image.precF16", "Bit Depth: 16-bit Half-Float (HDR / EXR)", None)?)
+        .item(&item("image.prec32", "Bit Depth: 32-bit Float Linear (HDR / VFX)", None)?)
         .separator()
-        .item(&item("image.colorProfile", "Color Profile & Soft Proofing…", None)?)
+        .item(&item("image.colorProfile", "Color Mode, HDR & CMYK Profiles…", None)?)
         .separator()
         .item(&item("image.imageSize", "Image Size…", Some("CmdOrCtrl+Alt+I"))?)
         .item(&item("image.canvasSize", "Canvas Size…", Some("CmdOrCtrl+Alt+C"))?)

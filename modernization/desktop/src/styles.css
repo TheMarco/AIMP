@@ -5663,9 +5663,11 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
 
 /* --- About AIMP Dialog (Apple Pro Hero Artwork + GPLv3 Attribution) --- */
 .about-dialog {
-  width: min(640px, calc(100vw - 32px));
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
   border-radius: 18px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   border: 1px solid var(--bezel-side);
   background: var(--surface-island-grad);
   box-shadow:
@@ -5676,7 +5678,7 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
 
 .about-hero {
   position: relative;
-  height: 224px;
+  height: 192px;
   background: #0b0e14;
   overflow: hidden;
   display: flex;
@@ -5863,8 +5865,157 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   color: var(--ink-secondary);
 }
 
+.about-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.about-creator-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.14), rgba(139, 92, 246, 0.14));
+  border: 1px solid rgba(147, 197, 253, 0.28);
+}
+
+.about-creator-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.about-creator-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #93c5fd;
+}
+
+.about-creator-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  letter-spacing: -0.01em;
+}
+
+.about-creator-links {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.about-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(147, 197, 253, 0.34);
+  color: #e0f2fe;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+.about-link-pill:hover {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(147, 197, 253, 0.65);
+  color: #ffffff;
+}
+
+.about-origin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--surface-well);
+  border: 1px solid light-dark(rgba(15, 22, 34, 0.1), rgba(255, 255, 255, 0.085));
+}
+
+.about-origin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.about-origin-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #fbbf24;
+}
+
+.about-commit-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  color: #fde68a;
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.about-commit-link:hover {
+  background: rgba(251, 191, 36, 0.22);
+  border-color: rgba(251, 191, 36, 0.56);
+  color: #fef9c3;
+}
+
+.about-origin-quote {
+  margin: 0;
+  padding: 8px 11px;
+  border-left: 3px solid #f59e0b;
+  border-radius: 0 7px 7px 0;
+  background: rgba(0, 0, 0, 0.26);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.2px;
+  line-height: 1.48;
+  color: #f1f5f9;
+}
+
+.about-origin-story {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.about-origin-story strong {
+  color: var(--ink-primary);
+}
+
+.about-inline-link {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.about-inline-link:hover {
+  color: #dbeafe;
+}
+
+.about-spec-grid {
+  margin-bottom: 0;
+}
+
 .about-license-box {
-  max-height: 196px;
+  max-height: 240px;
   overflow-y: auto;
   padding: 12px;
   border-radius: 10px;

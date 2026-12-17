@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  ArrowSquareOut,
   Cpu,
+  GitCommit,
+  Globe,
   Info,
   Keyboard,
   Scales,
@@ -10,6 +13,7 @@ import {
 } from "@phosphor-icons/react";
 import appIconUrl from "../assets/app-icon.png";
 import aboutHeroUrl from "../assets/about-hero.jpg";
+import { openExternalUrl } from "../protocol";
 
 interface AboutDialogProps {
   open: boolean;
@@ -17,6 +21,17 @@ interface AboutDialogProps {
   onClose: () => void;
   onOpenDiagnostics: () => void;
   onOpenShortcuts: () => void;
+}
+
+const CREATOR_X_URL = "https://x.com/aianddesign";
+const CREATOR_WEB_URL = "https://ai-created.com";
+const GIMP_COMMIT_URL =
+  "https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7";
+
+function launchExternal(url: string): void {
+  void openExternalUrl(url).catch(() => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  });
 }
 
 export const AboutDialog: React.FC<AboutDialogProps> = ({
@@ -39,6 +54,11 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
       dialog.close();
     }
   }, [open]);
+
+  const handleLinkClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    launchExternal(url);
+  };
 
   return (
     <dialog
@@ -87,14 +107,13 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
             </div>
             <p className="about-fullname">AI Image Manipulation Program</p>
             <p className="about-tagline">
-              Non-destructive photo, raster &amp; vector studio forged on GNU GIMP{" "}
-              {gimpVersion}.
+              Built to beat every image editing program in the world — unapologetically AI-first.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Tab Switcher */}
+      {/* Body & Tabs */}
       <div className="about-body">
         <div className="about-tabs-bar">
           <div className="segmented-mini" role="tablist" aria-label="About AIMP sections">
@@ -105,7 +124,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               className={tab === "overview" ? "is-active" : ""}
               onClick={() => setTab("overview")}
             >
-              Overview
+              Origin &amp; Credits
             </button>
             <button
               type="button"
@@ -114,7 +133,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               className={tab === "license" ? "is-active" : ""}
               onClick={() => setTab("license")}
             >
-              GNU GPLv3 License &amp; Credits
+              GNU GPLv3 License
             </button>
           </div>
           <span className="about-fork-note">Forked from GNU GIMP {gimpVersion}</span>
@@ -122,6 +141,70 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
 
         {tab === "overview" ? (
           <div className="about-overview">
+            {/* Creator Credit Card */}
+            <div className="about-creator-card">
+              <div className="about-creator-main">
+                <span className="about-creator-kicker">Created by</span>
+                <strong className="about-creator-name">
+                  Marco van Hylckama Vlieg
+                </strong>
+              </div>
+              <div className="about-creator-links">
+                <a
+                  href={CREATOR_X_URL}
+                  className="about-link-pill"
+                  onClick={handleLinkClick(CREATOR_X_URL)}
+                  title="Follow @AIandDesign on X"
+                >
+                  <span>@AIandDesign</span>
+                  <ArrowSquareOut size={12} weight="bold" aria-hidden="true" />
+                </a>
+                <a
+                  href={CREATOR_WEB_URL}
+                  className="about-link-pill"
+                  onClick={handleLinkClick(CREATOR_WEB_URL)}
+                  title="Visit ai-created.com"
+                >
+                  <Globe size={12} weight="bold" aria-hidden="true" />
+                  <span>ai-created.com</span>
+                  <ArrowSquareOut size={12} weight="bold" aria-hidden="true" />
+                </a>
+              </div>
+            </div>
+
+            {/* Origin Story & Commit Quote */}
+            <div className="about-origin-card">
+              <div className="about-origin-head">
+                <span className="about-origin-badge">Why AIMP Exists</span>
+                <a
+                  href={GIMP_COMMIT_URL}
+                  className="about-commit-link"
+                  onClick={handleLinkClick(GIMP_COMMIT_URL)}
+                  title="View the original GIMP GitLab commit"
+                >
+                  <GitCommit size={13} weight="bold" aria-hidden="true" />
+                  <code>GNOME/gimp@75be47e8</code>
+                  <ArrowSquareOut size={11} weight="bold" aria-hidden="true" />
+                </a>
+              </div>
+
+              <blockquote className="about-origin-quote">
+                &ldquo;For anyone reading this though: there is zero tolerance for actual
+                code/text/image/other contributed to GIMP codebase. We don&apos;t want your
+                crap in our work, so don&apos;t even try.&rdquo;
+              </blockquote>
+
+              <p className="about-origin-story">
+                This entire project was created by{" "}
+                <strong>Marco van Hylckama Vlieg</strong> in reaction to that
+                particularly arrogant commit message from a GIMP team member — a big{" "}
+                <strong>&ldquo;Whatever, chuds!&rdquo;</strong> turned into an image
+                editor designed to beat every single image editing program in the world
+                and be as <strong>AI-first</strong> as possible.
+              </p>
+            </div>
+
+            {/* Technical Spec Grid */}
             <div className="about-spec-grid">
               <div className="about-spec-card">
                 <div className="about-spec-head">
@@ -129,35 +212,25 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                   <span>Native Core</span>
                 </div>
                 <strong>GNU GIMP {gimpVersion}</strong>
-                <span>Zero-GTK persistent C worker · GEGL · babl · lcms2</span>
+                <span>Zero-GTK C worker · 118 commands · GEGL · babl · lcms2</span>
               </div>
               <div className="about-spec-card">
                 <div className="about-spec-head">
                   <Sparkle size={14} weight="fill" aria-hidden="true" />
-                  <span>Studio Engine</span>
+                  <span>AI-First Studio</span>
                 </div>
-                <strong>WebGL2 + 10 Live FX</strong>
-                <span>84 protocol commands · OKLCH/CMYK Color Studio · Split Wipe</span>
+                <strong>MCP + Vision-LLM</strong>
+                <span>Local MCP Server · Art Director · Apple Neural · Agent Mode</span>
               </div>
               <div className="about-spec-card">
                 <div className="about-spec-head">
                   <Stack size={14} weight="fill" aria-hidden="true" />
-                  <span>XCF Fidelity</span>
+                  <span>Pro Engine</span>
                 </div>
-                <strong>100% Roundtrip</strong>
-                <span>8 / 16 / 32-bit float · ICC profiles · Parametric shapes</span>
+                <strong>WebGL2 + XCF / PSD</strong>
+                <span>22+ Live FX · Liquify &amp; 3D Depth · 8/16/32-bit · ICC Proof</span>
               </div>
             </div>
-
-            <p className="about-attribution">
-              <strong>AIMP (AI Image Manipulation Program)</strong> is an independent
-              open-source fork and studio modernization built atop the untouched
-              upstream <strong>GNU GIMP {gimpVersion}</strong> C engine (originally
-              created by Spencer Kimball &amp; Peter Mattis and maintained by the GIMP
-              Development Team). AIMP is free software licensed under the{" "}
-              <strong>GNU General Public License v3.0 or later</strong> and does not
-              imply official endorsement by the GIMP project or the GNOME Foundation.
-            </p>
           </div>
         ) : (
           <div className="about-license-box scroller">
@@ -172,18 +245,38 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
             </div>
 
             <p>
+              Copyright © 2026{" "}
+              <strong>Marco van Hylckama Vlieg</strong> (
+              <a
+                href={CREATOR_X_URL}
+                className="about-inline-link"
+                onClick={handleLinkClick(CREATOR_X_URL)}
+              >
+                @AIandDesign
+              </a>{" "}
+              /{" "}
+              <a
+                href={CREATOR_WEB_URL}
+                className="about-inline-link"
+                onClick={handleLinkClick(CREATOR_WEB_URL)}
+              >
+                ai-created.com
+              </a>
+              ) and AIMP Contributors (AI-first studio shell, zero-GTK worker adapter,
+              WebGL2 engine, Universal MCP Studio, Local MCP Server, and Vision-LLM Art
+              Director).
+              <br />
               Copyright © 1995–2026 Spencer Kimball, Peter Mattis, and the GIMP
               Development Team (upstream GIMP {gimpVersion} core &amp; libraries).
-              <br />
-              Copyright © 2026 AIMP Contributors (modernization shell, zero-GTK worker
-              adapter, WebGL2 studio interface, and Pro Color Studio).
             </p>
 
             <p>
               This program is free software: you can redistribute it and/or modify it
               under the terms of the <strong>GNU General Public License</strong> as
               published by the Free Software Foundation, either version 3 of the
-              License, or (at your option) any later version.
+              License, or (at your option) any later version. AIMP is an independent
+              open-source fork and does not imply official endorsement by the GIMP
+              project or the GNOME Foundation.
             </p>
 
             <p>

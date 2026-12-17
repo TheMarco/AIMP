@@ -1,6 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { NewDocumentDefaults } from "../protocol";
 
+export type NewDocColorSpace =
+  | "srgb"
+  | "display-p3"
+  | "cmyk-proof"
+  | "adobe-rgb"
+  | "rec2020"
+  | "acescg"
+  | "grayscale";
+
 export interface CreateDocumentRequest {
   name: string;
   width: number;
@@ -10,6 +19,7 @@ export interface CreateDocumentRequest {
   precision: string;
   background: "transparent" | "white" | "black";
   unit: "px" | "in" | "mm" | "cm";
+  colorSpace?: NewDocColorSpace;
 }
 
 interface NewDocumentDialogProps {
@@ -26,6 +36,7 @@ const PRESETS: Array<{
   resolution: number;
   precision: string;
   background: "transparent" | "white" | "black";
+  colorSpace: NewDocColorSpace;
 }> = [
   {
     label: "HD sRGB (1920 × 1080)",
@@ -34,30 +45,34 @@ const PRESETS: Array<{
     resolution: 300,
     precision: "u8-non-linear",
     background: "white",
+    colorSpace: "srgb",
   },
   {
-    label: "Print A4 300 ppi (2480 × 3508)",
+    label: "CMYK Print A4 · 16-bit (300 ppi)",
     width: 2480,
     height: 3508,
     resolution: 300,
     precision: "u16-non-linear",
     background: "white",
+    colorSpace: "cmyk-proof",
   },
   {
-    label: "Pixel Icon (32 × 32)",
-    width: 32,
-    height: 32,
-    resolution: 72,
-    precision: "u8-non-linear",
-    background: "transparent",
-  },
-  {
-    label: "Square 16-bit (1024 × 1024)",
-    width: 1024,
-    height: 1024,
+    label: "4K HDR 32-bit Float (ACEScg)",
+    width: 3840,
+    height: 2160,
     resolution: 300,
-    precision: "u16-non-linear",
+    precision: "float-linear",
+    background: "black",
+    colorSpace: "acescg",
+  },
+  {
+    label: "16-bit HDR Half-Float (2048 × 2048)",
+    width: 2048,
+    height: 2048,
+    resolution: 300,
+    precision: "half-linear",
     background: "transparent",
+    colorSpace: "rec2020",
   },
 ];
 
@@ -94,6 +109,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   );
   const [linkAspect, setLinkAspect] = useState(false);
   const [precision, setPrecision] = useState(defaults.precision);
+  const [colorSpace, setColorSpace] = useState<NewDocColorSpace>("srgb");
   const [background, setBackground] = useState<"transparent" | "white" | "black">(
     defaults.background
   );
@@ -156,6 +172,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     setWidthVal(pxToUnit(p.width, unit, p.resolution));
     setHeightVal(pxToUnit(p.height, unit, p.resolution));
     setPrecision(p.precision);
+    setColorSpace(p.colorSpace);
     setBackground(p.background);
   };
 
@@ -171,6 +188,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
       precision,
       background,
       unit,
+      colorSpace,
     });
     onClose();
   };
@@ -288,7 +306,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
             </div>
 
             <label htmlFor="nd-prec" className="field-label">
-              Precision
+              Precision / HDR
             </label>
             <select
               id="nd-prec"
@@ -296,11 +314,29 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
               value={precision}
               onChange={(e) => setPrecision(e.target.value)}
             >
-              <option value="u8-non-linear">8-bit sRGB (u8-non-linear)</option>
-              <option value="u16-non-linear">16-bit sRGB (u16-non-linear)</option>
-              <option value="u16-linear">16-bit Linear (u16-linear)</option>
-              <option value="half-linear">16-bit Float Linear (half-linear)</option>
-              <option value="float-linear">32-bit Float Linear (float-linear)</option>
+              <option value="u8-non-linear">8-bit Integer (Standard sRGB)</option>
+              <option value="u16-non-linear">16-bit Integer (Pro Photo)</option>
+              <option value="u16-linear">16-bit Integer Linear</option>
+              <option value="half-linear">16-bit Half-Float Linear (HDR / EXR)</option>
+              <option value="float-linear">32-bit Float Linear (Full Scene HDR / VFX)</option>
+            </select>
+
+            <label htmlFor="nd-colorspace" className="field-label">
+              Color Space
+            </label>
+            <select
+              id="nd-colorspace"
+              className="select-input"
+              value={colorSpace}
+              onChange={(e) => setColorSpace(e.target.value as NewDocColorSpace)}
+            >
+              <option value="srgb">RGB · sRGB (Web / Standard)</option>
+              <option value="display-p3">RGB · Apple Display P3 (Wide Gamut)</option>
+              <option value="cmyk-proof">CMYK Print Mode (Live ICC Press Proof)</option>
+              <option value="adobe-rgb">RGB · Adobe RGB (1998 Print)</option>
+              <option value="rec2020">HDR · ITU-R BT.2020 (Ultra-Wide)</option>
+              <option value="acescg">HDR · ACEScg Linear (Cinema / VFX)</option>
+              <option value="grayscale">Grayscale (Monochrome)</option>
             </select>
 
             <label htmlFor="nd-bg" className="field-label">

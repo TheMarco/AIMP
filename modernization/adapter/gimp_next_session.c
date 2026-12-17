@@ -724,6 +724,8 @@ check_raster (GFile               *file,
   else if (g_str_equal (format, "jpeg"))
     valid = size >= 4 && data[0] == 0xff && data[1] == 0xd8 &&
             data[size - 2] == 0xff && data[size - 1] == 0xd9;
+  else if (g_str_equal (format, "hdr"))
+    valid = size >= 16 && (! memcmp (data, "#?RADIANCE", 10) || ! memcmp (data, "#?RGBE", 6));
   else
     {
       guint32 length;
@@ -1739,9 +1741,12 @@ gimp_next_projection_read_rgba8 (GimpImage           *image,
 
 typedef struct
 {
-  GimpColorProfile   *src_profile;
-  const Babl         *dst_format;
-  GimpColorTransform *transform;
+  GimpColorProfile         *src_profile;
+  GimpColorProfile         *sim_profile;
+  GimpColorRenderingIntent  sim_intent;
+  gboolean                  sim_bpc;
+  const Babl               *dst_format;
+  GimpColorTransform       *transform;
 } GimpNextDisplayColor;
 
 static void
@@ -1750,6 +1755,7 @@ display_color_free (gpointer data)
   GimpNextDisplayColor *dc = data;
 
   g_clear_object (&dc->src_profile);
+  g_clear_object (&dc->sim_profile);
   g_clear_object (&dc->transform);
   g_free (dc);
 }
@@ -1757,42 +1763,69 @@ display_color_free (gpointer data)
 static GimpColorTransform *
 get_display_srgb_transform (GimpImage   *image,
                             const Babl  *src_format,
-                            const Babl  *dst_format)
+                            const Babl  *dst_format,
+                            gboolean     allow_proof)
 {
-  GimpColorProfile     *src = gimp_image_get_color_profile (image);
-  GimpNextDisplayColor *cached;
-  GimpColorProfile     *dst;
-  GimpColorTransform   *transform;
+  GimpColorProfile         *src = gimp_image_get_color_profile (image);
+  GimpColorProfile         *sim = allow_proof ? gimp_image_get_simulation_profile (image) : NULL;
+  GimpColorRenderingIntent  sim_intent = sim ? gimp_image_get_simulation_intent (image) :
+                                         GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC;
+  gboolean                  sim_bpc = sim ? gimp_image_get_simulation_bpc (image) : TRUE;
+  const gchar              *cache_key = allow_proof ? "gimp-next-display-srgb" : "gimp-next-export-srgb";
+  GimpNextDisplayColor     *cached;
+  GimpColorProfile         *dst;
+  GimpColorTransform       *transform;
 
+  if (! src && sim)
+    src = gimp_image_get_builtin_color_profile (image);
   if (! src)
     return NULL;
 
-  cached = g_object_get_data (G_OBJECT (image), "gimp-next-display-srgb");
-  if (cached && cached->src_profile == src && cached->dst_format == dst_format)
+  cached = g_object_get_data (G_OBJECT (image), cache_key);
+  if (cached &&
+      cached->src_profile == src &&
+      cached->sim_profile == sim &&
+      cached->sim_intent == sim_intent &&
+      cached->sim_bpc == sim_bpc &&
+      cached->dst_format == dst_format)
     return cached->transform;
 
   dst = gimp_color_profile_new_rgb_srgb ();
-  if (gimp_color_profile_is_equal (src, dst))
+  if (! sim && gimp_color_profile_is_equal (src, dst))
     {
       g_object_unref (dst);
       return NULL;
     }
 
-  transform = gimp_color_transform_new (src, src_format, dst, dst_format,
-                                        GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC,
-                                        GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION |
-                                        (dst_format == babl_format ("R'G'B'A float") ?
-                                         GIMP_COLOR_TRANSFORM_FLAGS_NOOPTIMIZE : 0));
+  if (sim)
+    {
+      GimpColorTransformFlags flags =
+        (sim_bpc ? GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION : 0) |
+        (dst_format == babl_format ("R'G'B'A float") ? GIMP_COLOR_TRANSFORM_FLAGS_NOOPTIMIZE : 0);
+      transform = gimp_color_transform_new_proofing (
+        src, src_format, dst, dst_format, sim, sim_intent,
+        GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC, flags);
+    }
+  else
+    {
+      transform = gimp_color_transform_new (src, src_format, dst, dst_format,
+                                            GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC,
+                                            GIMP_COLOR_TRANSFORM_FLAGS_BLACK_POINT_COMPENSATION |
+                                            (dst_format == babl_format ("R'G'B'A float") ?
+                                             GIMP_COLOR_TRANSFORM_FLAGS_NOOPTIMIZE : 0));
+    }
   g_object_unref (dst);
   if (! transform)
     return NULL;
 
   cached = g_new0 (GimpNextDisplayColor, 1);
   cached->src_profile = g_object_ref (src);
+  cached->sim_profile = sim ? g_object_ref (sim) : NULL;
+  cached->sim_intent = sim_intent;
+  cached->sim_bpc = sim_bpc;
   cached->dst_format = dst_format;
   cached->transform = transform;
-  g_object_set_data_full (G_OBJECT (image), "gimp-next-display-srgb",
-                          cached, display_color_free);
+  g_object_set_data_full (G_OBJECT (image), cache_key, cached, display_color_free);
   return transform;
 }
 
@@ -1834,10 +1867,11 @@ export_projection (GimpImage           *image,
   GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
   GeglRectangle       canvas = { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
   GeglRectangle       src, dest;
-  const Babl         *format = babl_format (bit_depth == 32 ? "R'G'B'A float" :
+  const Babl         *format = babl_format (bit_depth == 32 ? "RGBA float" :
                                             bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8");
-  GimpColorTransform *transform = get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
-                                                             format);
+  GimpColorTransform *transform = bit_depth == 32 ? NULL :
+                                  get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
+                                                              format, FALSE);
   GeglBuffer         *pixels;
   GeglBuffer         *source;
   GList              *shown;
@@ -1981,7 +2015,7 @@ gimp_next_sample_color (GimpImage *image,
   for (k = 0; k < 4; k++)
     document[k] = sum[k] / (rect.width * rect.height);
 
-  transform = get_display_srgb_transform (image, format, format);
+  transform = get_display_srgb_transform (image, format, format, FALSE);
   if (transform)
     gimp_color_transform_process_pixels (transform, format, document, format, srgb, 1);
   else
@@ -2021,7 +2055,9 @@ encoder (GimpNextOutput *output,
 {
   gboolean     jpeg = g_str_equal (output->format, "jpeg");
   gboolean     webp = g_str_equal (output->format, "webp");
+  gboolean     hdr = g_str_equal (output->format, "hdr");
   const gchar *op = jpeg ? "gegl:jpg-save" : webp ? "gegl:webp-save" :
+                    hdr ? "gegl:rgbe-save" :
                     g_str_equal (output->format, "tiff") ? "gegl:tiff-save" : "gegl:png-save";
   gint         limit = webp ? 16383 : jpeg ? 65500 : GIMP_MAX_IMAGE_SIZE;
 
@@ -2049,6 +2085,7 @@ write_raster_copy (GimpImage       *image,
   gboolean                  png = g_str_equal (options->format, "png");
   gboolean                  jpeg = g_str_equal (options->format, "jpeg");
   gboolean                  tiff = g_str_equal (options->format, "tiff");
+  gboolean                  hdr = g_str_equal (options->format, "hdr");
   const gchar              *op = encoder (options, error);
   g_autoptr (GeglNode)      graph = gegl_node_new ();
   g_autoptr (GeglBuffer)    pixels = NULL;
@@ -2057,7 +2094,8 @@ write_raster_copy (GimpImage       *image,
 
   if (! op)
     return FALSE;
-  pixels = render ? g_object_ref (render) : export_projection (image, options->bit_depth, NULL);
+  pixels = render ? g_object_ref (render) :
+           export_projection (image, hdr ? 32 : options->bit_depth, NULL);
   if (jpeg)
     apply_jpeg_matte (pixels, options->matte_hex);
   source = gegl_node_new_child (graph, "operation", "gegl:buffer-source", "buffer", pixels, NULL);
@@ -2071,7 +2109,7 @@ write_raster_copy (GimpImage       *image,
       if (tiff)
         {
           gegl_metadata_set_resolution (GEGL_METADATA (metadata), GEGL_RESOLUTION_UNIT_DPI, x, y);
-          gegl_node_set (sink, "fp", 0, NULL);
+          gegl_node_set (sink, "fp", options->bit_depth == 32 ? 1 : 0, NULL);
         }
       else
         {
@@ -2082,7 +2120,7 @@ write_raster_copy (GimpImage       *image,
       gegl_node_set (sink, "bitdepth", options->bit_depth, "metadata", metadata, NULL);
       g_object_unref (metadata);
     }
-  else
+  else if (! hdr)
     gegl_node_set (sink, "quality", options->quality, NULL);
   gegl_node_link (source, sink);
   gegl_node_process (sink);
@@ -2576,7 +2614,7 @@ gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
   GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
   const Babl         *dst_format = babl_format ("R'G'B'A u8");
   const Babl         *work_format = babl_format ("R'G'B'A float");
-  GimpColorTransform *transform = get_display_srgb_transform (image, work_format, dst_format);
+  GimpColorTransform *transform = get_display_srgb_transform (image, work_format, dst_format, TRUE);
 
   if (transform && rect && rect->width > 0 && rect->height > 0)
     {

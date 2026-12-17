@@ -2943,7 +2943,32 @@ export const App: React.FC = () => {
             background: req.background,
           },
         }));
-        const snap = env.data.snapshot;
+        let snap = env.data.snapshot;
+        // Apply requested color space / CMYK proof / grayscale immediately on creation
+        if (req.colorSpace && req.colorSpace !== "srgb") {
+          if (req.colorSpace === "cmyk-proof" || req.colorSpace === "grayscale") {
+            const mEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.convertMode", {
+              document: snap.document,
+              incarnation: snap.incarnation,
+              arguments: { mode: req.colorSpace },
+            });
+            if (mEnv.ok && mEnv.data?.snapshot) {
+              snap = mEnv.data.snapshot;
+              if (req.colorSpace === "cmyk-proof") {
+                setSimulationLabel(snap.colorProfile?.simulationName || "Generic CMYK Profile");
+              }
+            }
+          } else {
+            const pEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
+              document: snap.document,
+              incarnation: snap.incarnation,
+              arguments: { action: "assign", preset: req.colorSpace },
+            });
+            if (pEnv.ok && pEnv.data?.snapshot) {
+              snap = pEnv.data.snapshot;
+            }
+          }
+        }
         const def = pickDefaultLayer(snap.layers);
         const target = def ? { layerId: def.id, component: "layer" as const } : null;
         setTabs((prev) => [
@@ -2997,11 +3022,16 @@ export const App: React.FC = () => {
   const handleExportImage = useCallback(
     async (req: ExportRequest) => {
       if (!doc) return;
-      const stem = doc.name.replace(/\.(xcf|psd|png|jpe?g|webp|tiff?|heic|pdf)$/i, "");
-      const ext = req.format === "jpeg" ? "jpg" : req.format;
+      const stem = doc.name.replace(/\.(xcf|psd|png|jpe?g|webp|tiff?|heic|pdf|hdr)$/i, "");
+      const ext =
+        req.format === "jpeg" || req.format === "cmyk-jpeg"
+          ? "jpg"
+          : req.format === "cmyk-tiff"
+          ? "tif"
+          : req.format;
       const suggested = fixtures
-        ? `${fixtures.defaultSaveDir}/${stem}.${ext}`
-        : `${stem}.${ext}`;
+        ? `${fixtures.defaultSaveDir}/${stem}${req.format.startsWith("cmyk-") ? "-CMYK" : ""}.${ext}`
+        : `${stem}${req.format.startsWith("cmyk-") ? "-CMYK" : ""}.${ext}`;
 
       const dest = await saveDialog({
         title: `Export ${req.format.toUpperCase()} — ${doc.name}`,
@@ -3012,7 +3042,13 @@ export const App: React.FC = () => {
 
       setBusyCmd(true);
       try {
-        if (req.format === "psd" || req.format === "heic" || req.format === "pdf") {
+        if (
+          req.format === "psd" ||
+          req.format === "heic" ||
+          req.format === "pdf" ||
+          req.format === "cmyk-tiff" ||
+          req.format === "cmyk-jpeg"
+        ) {
           const out = await exportExternalFormat({
             document: doc.document,
             incarnation: doc.incarnation,
@@ -3046,8 +3082,12 @@ export const App: React.FC = () => {
           quality: req.quality,
           matteHex: req.matteHex,
         };
-        if (req.format === "png" || req.format === "tiff") {
+        if (req.format === "png") {
+          exportArgs.bitDepth = req.bitDepth === 32 ? 16 : req.bitDepth;
+        } else if (req.format === "tiff") {
           exportArgs.bitDepth = req.bitDepth;
+        } else if (req.format === "hdr") {
+          exportArgs.bitDepth = 32;
         }
         const env = await docCommand<{
           destPath: string;
@@ -4787,8 +4827,21 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("image.convertMode", env);
         if (env.ok && env.data?.snapshot) {
-          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          announce(`Converted image to ${mode === "rgb" ? "RGB Color" : "Grayscale"}`);
+          applySnapshot(env.data.snapshot, [
+            { x: 0, y: 0, width: env.data.snapshot.width, height: env.data.snapshot.height },
+          ]);
+          if (mode === "cmyk-proof") {
+            setSimulationLabel(env.data.snapshot.colorProfile?.simulationName || "Generic CMYK Profile");
+          }
+          const modeName =
+            mode === "cmyk-proof"
+              ? "CMYK Print (Live ICC Proof)"
+              : mode === "indexed"
+              ? "Indexed Color (256-Color)"
+              : mode === "grayscale"
+              ? "Grayscale"
+              : "RGB Color";
+          announce(`Converted image to ${modeName}`);
         } else {
           handleProtocolFailure("image.convertMode", env);
         }
@@ -4815,12 +4868,18 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("image.convertPrecision", env);
         if (env.ok && env.data?.snapshot) {
-          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          announce(
-            `Converted bit depth to ${
-              precision === "u8" ? "8-bit" : precision === "u16" ? "16-bit" : "32-bit Float"
-            }`
-          );
+          applySnapshot(env.data.snapshot, [
+            { x: 0, y: 0, width: env.data.snapshot.width, height: env.data.snapshot.height },
+          ]);
+          const precLabel: Record<PrecisionOption, string> = {
+            u8: "8-bit Integer",
+            u16: "16-bit Integer",
+            "u16-linear": "16-bit Linear",
+            f16: "16-bit Half-Float HDR",
+            f32: "32-bit Float Linear HDR",
+            "f32-non-linear": "32-bit Float Perceptual",
+          };
+          announce(`Converted bit depth to ${precLabel[precision]}`);
         } else {
           handleProtocolFailure("image.convertPrecision", env);
         }
@@ -4855,7 +4914,9 @@ export const App: React.FC = () => {
         recordCommandTiming("image.colorProfile", env);
         if (env.ok && env.data) {
           if (env.data.snapshot) {
-            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+            applySnapshot(env.data.snapshot, [
+              { x: 0, y: 0, width: env.data.snapshot.width, height: env.data.snapshot.height },
+            ]);
           }
           setSimulationLabel(env.data.simulationLabel ?? "");
           announce(
@@ -7655,6 +7716,46 @@ export const App: React.FC = () => {
         run: () => void handlePlaceLinked(),
       },
       {
+        id: "image.modeCmyk",
+        label: "Mode: CMYK Print (Live ICC Press Proofing)",
+        category: "Image",
+        synonyms: ["cmyk", "print", "press", "soft proof", "color mode", "swop", "fogra"],
+        enabled: !!doc,
+        run: () => void handleConvertMode("cmyk-proof"),
+      },
+      {
+        id: "image.modeIndexed",
+        label: "Mode: Indexed Color (256-Color Adaptive Palette)",
+        category: "Image",
+        synonyms: ["indexed", "256 color", "palette", "pixel art", "dither", "retro"],
+        enabled: !!doc,
+        run: () => void handleConvertMode("indexed"),
+      },
+      {
+        id: "image.precF16",
+        label: "Bit Depth: 16-bit Half-Float Linear (HDR / EXR)",
+        category: "Image",
+        synonyms: ["hdr", "16 bit", "half float", "exr", "linear", "precision"],
+        enabled: !!doc,
+        run: () => void handleConvertPrecision("f16"),
+      },
+      {
+        id: "image.prec32",
+        label: "Bit Depth: 32-bit Float Linear (Full Scene HDR / ACEScg)",
+        category: "Image",
+        synonyms: ["hdr", "32 bit", "float", "acescg", "rec2020", "vfx", "precision"],
+        enabled: !!doc,
+        run: () => void handleConvertPrecision("f32"),
+      },
+      {
+        id: "image.colorStudio",
+        label: "Color Mode, HDR Bit Depth & CMYK / ICC Profiles…",
+        category: "Image",
+        synonyms: ["color profile", "icc", "cmyk", "hdr", "acescg", "rec2020", "display p3", "prophoto", "adobe rgb", "soft proof"],
+        enabled: !!doc,
+        run: () => setColorProfileOpen(true),
+      },
+      {
         id: "file.recipes",
         label: "Export Recipes & Batch Variants (W3 / A06)…",
         category: "File",
@@ -9459,9 +9560,12 @@ export const App: React.FC = () => {
       else if (id === "edit.freeTransform") setTool("move");
       else if (id === "edit.palette") setPaletteOpen(true);
       else if (id === "image.modeRgb") void handleConvertMode("rgb");
+      else if (id === "image.modeCmyk") void handleConvertMode("cmyk-proof");
       else if (id === "image.modeGray") void handleConvertMode("grayscale");
+      else if (id === "image.modeIndexed") void handleConvertMode("indexed");
       else if (id === "image.prec8") void handleConvertPrecision("u8");
       else if (id === "image.prec16") void handleConvertPrecision("u16");
+      else if (id === "image.precF16") void handleConvertPrecision("f16");
       else if (id === "image.prec32") void handleConvertPrecision("f32");
       else if (id === "image.colorProfile") {
         if (doc) setColorProfileOpen(true);

@@ -42,6 +42,7 @@
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
+#include "core/gimpimage-convert-indexed.h"
 #include "core/gimpimage-convert-precision.h"
 #include "core/gimpimage-convert-type.h"
 #include "core/gimpimage-crop.h"
@@ -902,18 +903,29 @@ snapshot_stack (JsonObject    *history,
 static JsonObject *
 snapshot_color_profile (GimpImage *image)
 {
-  GimpColorProfile *profile = gimp_image_get_color_profile (image);
-  GimpColorProfile *builtin = gimp_image_get_builtin_color_profile (image);
-  JsonObject       *result = json_object_new ();
+  GimpColorProfile  *profile = gimp_image_get_color_profile (image);
+  GimpColorProfile  *builtin = gimp_image_get_builtin_color_profile (image);
+  GimpColorProfile  *sim = gimp_image_get_simulation_profile (image);
+  GimpImageBaseType  bt = gimp_image_get_base_type (image);
+  const gchar       *base_s = bt == GIMP_GRAY ? "grayscale" :
+                              bt == GIMP_INDEXED ? "indexed" : "rgb";
+  JsonObject        *result = json_object_new ();
 
   /* Both profiles are borrowed. An untagged image uses its format's profile. */
   if (! profile)
     profile = builtin;
 
   json_object_set_string_member (result, "name", gimp_color_profile_get_label (profile));
-  json_object_set_boolean_member (result, "isRgb", gimp_color_profile_is_rgb (profile));
+  json_object_set_string_member (result, "baseType", base_s);
+  json_object_set_boolean_member (result, "isRgb", bt == GIMP_RGB);
   json_object_set_boolean_member (result, "isLinear", gimp_color_profile_is_linear (profile));
   json_object_set_boolean_member (result, "isBuiltin", gimp_color_profile_is_equal (profile, builtin));
+  json_object_set_string_member (result, "simulationName",
+                                 sim && gimp_color_profile_get_label (sim)
+                                   ? gimp_color_profile_get_label (sim)
+                                   : "");
+  json_object_set_boolean_member (result, "isCmykProof",
+                                  sim != NULL && gimp_color_profile_is_cmyk (sim));
   return result;
 }
 
@@ -1562,7 +1574,8 @@ parse_output (Request        *r,
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "destPath");
   if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
-                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff")))
+                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff") &&
+                   ! g_str_equal (format, "hdr")))
     return invalid (r, "format");
   if (json_object_has_member (args, "quality") &&
       (! get_int (args, "quality", &quality) || quality < 1 || quality > 100))
@@ -1571,8 +1584,9 @@ parse_output (Request        *r,
     return invalid (r, "matteHex");
   if (json_object_has_member (args, "bitDepth") &&
       (! get_int (args, "bitDepth", &depth) ||
-       (depth != 8 && depth != 16) ||
-       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff"))))
+       (depth != 8 && depth != 16 && depth != 32) ||
+       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff")) ||
+       (depth == 32 && ! g_str_equal (format, "tiff") && ! g_str_equal (format, "hdr"))))
     return invalid (r, "bitDepth");
   out->dest_path = path;
   out->format = format;
@@ -1606,7 +1620,8 @@ export_estimate_size (Request *r)
   gboolean        ok;
 
   if (! format || (! g_str_equal (format, "png") && ! g_str_equal (format, "jpeg") &&
-                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff")))
+                   ! g_str_equal (format, "webp") && ! g_str_equal (format, "tiff") &&
+                   ! g_str_equal (format, "hdr")))
     return invalid (r, "format");
   if (json_object_has_member (r->args, "quality") &&
       (! get_int (r->args, "quality", &quality) || quality < 1 || quality > 100))
@@ -1615,8 +1630,9 @@ export_estimate_size (Request *r)
     return invalid (r, "matteHex");
   if (json_object_has_member (r->args, "bitDepth") &&
       (! get_int (r->args, "bitDepth", &depth) ||
-       (depth != 8 && depth != 16) ||
-       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff"))))
+       (depth != 8 && depth != 16 && depth != 32) ||
+       (depth == 16 && ! g_str_equal (format, "png") && ! g_str_equal (format, "tiff")) ||
+       (depth == 32 && ! g_str_equal (format, "tiff") && ! g_str_equal (format, "hdr"))))
     return invalid (r, "bitDepth");
 
   tmp_path = g_strdup_printf ("%s%cgimp-next-est-%" G_GINT64_FORMAT ".%s",
@@ -4662,6 +4678,104 @@ resize_canvas (Request *r)
   return TRUE;
 }
 
+static GimpColorProfile *
+load_icc_from_candidates (const gchar * const *paths,
+                          GError             **error)
+{
+  guint i;
+  for (i = 0; paths[i]; i++)
+    if (g_file_test (paths[i], G_FILE_TEST_IS_REGULAR))
+      {
+        g_autoptr (GFile) f = g_file_new_for_path (paths[i]);
+        return gimp_color_profile_new_from_file (f, error);
+      }
+  return NULL;
+}
+
+static GimpColorProfile *
+load_preset_color_profile (const gchar  *preset,
+                           const gchar  *icc_path,
+                           GError      **error)
+{
+  if (icc_path && *icc_path)
+    {
+      g_autoptr (GFile) f = g_file_new_for_path (icc_path);
+      return gimp_color_profile_new_from_file (f, error);
+    }
+  if (! preset || g_str_equal (preset, "srgb"))
+    return gimp_color_profile_new_rgb_srgb ();
+  if (g_str_equal (preset, "linear-srgb"))
+    return gimp_color_profile_new_rgb_srgb_linear ();
+  if (g_str_equal (preset, "adobe-rgb"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/AdobeRGB1998.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_adobe ();
+    }
+  if (g_str_equal (preset, "gray-srgb"))
+    return gimp_color_profile_new_d65_gray_srgb_trc ();
+  if (g_str_equal (preset, "display-p3"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/Display P3.icc",
+        "/Library/ColorSync/Profiles/Display P3.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_adobe ();
+    }
+  if (g_str_equal (preset, "dci-p3"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/DCI(P3) RGB.icc",
+        "/System/Library/ColorSync/Profiles/Display P3.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_adobe ();
+    }
+  if (g_str_equal (preset, "prophoto-rgb"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/ROMM RGB.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_adobe ();
+    }
+  if (g_str_equal (preset, "rec2020"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/ITU-2020.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_srgb_linear ();
+    }
+  if (g_str_equal (preset, "acescg"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/ACESCG Linear.icc",
+        NULL
+      };
+      GimpColorProfile *p = load_icc_from_candidates (paths, error);
+      return p ? p : gimp_color_profile_new_rgb_srgb_linear ();
+    }
+  if (g_str_equal (preset, "cmyk"))
+    {
+      const gchar *paths[] = {
+        "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc",
+        "/Library/ColorSync/Profiles/Generic CMYK Profile.icc",
+        NULL
+      };
+      return load_icc_from_candidates (paths, error);
+    }
+  return NULL;
+}
+
 static gboolean
 convert_mode_cmd (Request *r)
 {
@@ -4672,6 +4786,49 @@ convert_mode_cmd (Request *r)
 
   if (! mode)
     return invalid (r, "mode");
+  if (g_str_equal (mode, "cmyk-proof"))
+    {
+      g_autoptr (GimpColorProfile) cmyk = load_preset_color_profile ("cmyk", NULL, &error);
+      if (! cmyk)
+        return error ? native_error (r, error, "mode") : invalid (r, "mode");
+      if (gimp_image_get_base_type (image) != GIMP_RGB)
+        {
+          if (! gimp_image_convert_type (image, GIMP_RGB, NULL, NULL, &error))
+            return native_error (r, error, "mode");
+        }
+      gimp_image_set_simulation_profile (image, cmyk);
+      gimp_image_set_simulation_intent (image, GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC);
+      gimp_image_set_simulation_bpc (image, TRUE);
+      r->doc->revision++;
+      return TRUE;
+    }
+  if (g_str_equal (mode, "indexed"))
+    {
+      gint64 max_colors = 256;
+      if (json_object_has_member (r->args, "maxColors"))
+        {
+          if (! get_int (r->args, "maxColors", &max_colors) || max_colors < 2 || max_colors > 256)
+            return invalid (r, "maxColors");
+        }
+      if (gimp_image_get_base_type (image) != GIMP_RGB)
+        {
+          if (! gimp_image_convert_type (image, GIMP_RGB, NULL, NULL, &error))
+            return native_error (r, error, "mode");
+        }
+      if (! gimp_image_convert_indexed (image,
+                                        GIMP_CONVERT_PALETTE_GENERATE,
+                                        (gint) max_colors,
+                                        TRUE,
+                                        GIMP_CONVERT_DITHER_FS,
+                                        FALSE,
+                                        TRUE,
+                                        NULL,
+                                        NULL,
+                                        &error))
+        return native_error (r, error, "mode");
+      r->doc->revision++;
+      return TRUE;
+    }
   if (g_str_equal (mode, "rgb"))
     target_type = GIMP_RGB;
   else if (g_str_equal (mode, "grayscale"))
@@ -4701,6 +4858,12 @@ convert_precision_cmd (Request *r)
     target = GIMP_PRECISION_U8_NON_LINEAR;
   else if (g_str_equal (prec, "u16"))
     target = GIMP_PRECISION_U16_NON_LINEAR;
+  else if (g_str_equal (prec, "u16-linear"))
+    target = GIMP_PRECISION_U16_LINEAR;
+  else if (g_str_equal (prec, "f16"))
+    target = GIMP_PRECISION_HALF_LINEAR;
+  else if (g_str_equal (prec, "u32"))
+    target = GIMP_PRECISION_U32_LINEAR;
   else if (g_str_equal (prec, "f32"))
     target = GIMP_PRECISION_FLOAT_LINEAR;
   else if (g_str_equal (prec, "f32-non-linear"))
@@ -4716,43 +4879,6 @@ convert_precision_cmd (Request *r)
       r->doc->revision++;
     }
   return TRUE;
-}
-
-static GimpColorProfile *
-load_preset_color_profile (const gchar  *preset,
-                           const gchar  *icc_path,
-                           GError      **error)
-{
-  if (icc_path && *icc_path)
-    {
-      g_autoptr (GFile) f = g_file_new_for_path (icc_path);
-      return gimp_color_profile_new_from_file (f, error);
-    }
-  if (! preset || g_str_equal (preset, "srgb"))
-    return gimp_color_profile_new_rgb_srgb ();
-  if (g_str_equal (preset, "linear-srgb"))
-    return gimp_color_profile_new_rgb_srgb_linear ();
-  if (g_str_equal (preset, "adobe-rgb"))
-    return gimp_color_profile_new_rgb_adobe ();
-  if (g_str_equal (preset, "gray-srgb"))
-    return gimp_color_profile_new_d65_gray_srgb_trc ();
-  if (g_str_equal (preset, "display-p3"))
-    {
-      const gchar *p3_paths[] = {
-        "/System/Library/ColorSync/Profiles/Display P3.icc",
-        "/Library/ColorSync/Profiles/Display P3.icc",
-        NULL
-      };
-      guint i;
-      for (i = 0; p3_paths[i]; i++)
-        if (g_file_test (p3_paths[i], G_FILE_TEST_IS_REGULAR))
-          {
-            g_autoptr (GFile) f = g_file_new_for_path (p3_paths[i]);
-            return gimp_color_profile_new_from_file (f, error);
-          }
-      return gimp_color_profile_new_rgb_adobe ();
-    }
-  return NULL;
 }
 
 static gboolean
@@ -4813,6 +4939,7 @@ color_profile_cmd (Request *r)
           gimp_image_set_simulation_intent (image, intent);
           gimp_image_set_simulation_bpc (image, bpc);
         }
+      r->doc->revision++;
     }
   else if (! g_str_equal (action, "info"))
     return invalid (r, "action");

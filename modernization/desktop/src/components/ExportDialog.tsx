@@ -3,10 +3,10 @@ import { DocumentSnapshot } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
-  format: "png" | "jpeg" | "webp" | "tiff" | "psd" | "heic" | "pdf";
+  format: "png" | "jpeg" | "webp" | "tiff" | "cmyk-tiff" | "cmyk-jpeg" | "hdr" | "psd" | "heic" | "pdf";
   quality: number;
   matteHex: string;
-  bitDepth: 8 | 16;
+  bitDepth: 8 | 16 | 32;
 }
 
 interface ExportDialogProps {
@@ -36,7 +36,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const [format, setFormat] = useState<ExportRequest["format"]>("png");
   const [quality, setQuality] = useState(90);
   const [matteHex, setMatteHex] = useState("#ffffff");
-  const [bitDepth, setBitDepth] = useState<8 | 16>(8);
+  const [bitDepth, setBitDepth] = useState<8 | 16 | 32>(8);
   const [estimatedBytes, setEstimatedBytes] = useState<number | null>(null);
   const [estimating, setEstimating] = useState(false);
 
@@ -44,12 +44,21 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
-      setBitDepth(doc.precision.startsWith("u16") ? 16 : 8);
+      setBitDepth(
+        doc.precision.startsWith("float") || doc.precision.startsWith("half")
+          ? 32
+          : doc.precision.startsWith("u16")
+          ? 16
+          : 8
+      );
+      if (doc.colorProfile?.isCmykProof) {
+        setFormat("cmyk-tiff");
+      }
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [doc.precision, open]);
+  }, [doc.precision, doc.colorProfile?.isCmykProof, open]);
 
   useEffect(() => {
     if (
@@ -57,7 +66,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       !onEstimateSize ||
       format === "psd" ||
       format === "heic" ||
-      format === "pdf"
+      format === "pdf" ||
+      format === "cmyk-tiff" ||
+      format === "cmyk-jpeg"
     ) {
       setEstimatedBytes(null);
       setEstimating(false);
@@ -137,9 +148,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 setFormat(e.target.value as ExportRequest["format"])
               }
             >
-              <option value="png">PNG (Lossless · Transparent Alpha)</option>
+              <option value="png">PNG (Lossless · 8/16-bit Alpha)</option>
               <option value="psd">PSD (Adobe Photoshop Multi-Layer)</option>
-              <option value="tiff">TIFF (8/16-bit Lossless · Print / Photo)</option>
+              <option value="cmyk-tiff">CMYK TIFF (4-Channel Print Press · ColorSync ICC)</option>
+              <option value="cmyk-jpeg">CMYK JPEG (4-Channel Print Proof · Matte)</option>
+              <option value="tiff">TIFF (8 / 16 / 32-bit Float HDR · Lossless)</option>
+              <option value="hdr">Radiance HDR (.hdr · 32-bit Linear Float)</option>
               <option value="heic">HEIC (Apple High-Efficiency Photo)</option>
               <option value="jpeg">JPEG (Lossy · Matte Flattened)</option>
               <option value="webp">WebP (Alpha Supported)</option>
@@ -154,18 +168,21 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 <select
                   id="exp-bitdepth"
                   className="select-input"
-                  value={bitDepth}
+                  value={format === "png" && bitDepth === 32 ? 16 : bitDepth}
                   onChange={(e) =>
-                    setBitDepth(parseInt(e.target.value, 10) as 8 | 16)
+                    setBitDepth(parseInt(e.target.value, 10) as 8 | 16 | 32)
                   }
                 >
                   <option value={8}>8-bit RGBA</option>
                   <option value={16}>16-bit RGBA (High Precision)</option>
+                  {format === "tiff" && (
+                    <option value={32}>32-bit Float Linear (HDR / VFX)</option>
+                  )}
                 </select>
               </>
             )}
 
-            {(format === "jpeg" || format === "webp" || format === "heic") && (
+            {(format === "jpeg" || format === "cmyk-jpeg" || format === "webp" || format === "heic") && (
               <>
                 <span className="field-label">Quality</span>
                 <StudioSlider
@@ -213,10 +230,15 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             </div>
             <div>
               <strong>Color &amp; Alpha:</strong>{" "}
-              {doc.colorProfile?.name ?? "sRGB"} → sRGB ·{" "}
-              {format === "jpeg"
-                ? "Opaque (matted)"
-                : "Transparent alpha preserved (inspection backdrops excluded)"}
+              {format === "cmyk-tiff" || format === "cmyk-jpeg"
+                ? `${doc.colorProfile?.name ?? "sRGB"} → 4-Channel CMYK (Generic CMYK ICC · Opaque)`
+                : format === "hdr" || (format === "tiff" && bitDepth === 32)
+                ? `${doc.colorProfile?.name ?? "Linear"} → 32-bit Scene-Referred Linear Float HDR`
+                : `${doc.colorProfile?.name ?? "sRGB"} → sRGB · ${
+                    format === "jpeg"
+                      ? "Opaque (matted)"
+                      : "Transparent alpha preserved (inspection backdrops excluded)"
+                  }`}
             </div>
             <div className="meta-dim" style={{ marginTop: 4 }}>
               Export creates a shareable {format.toUpperCase()} file. When closing

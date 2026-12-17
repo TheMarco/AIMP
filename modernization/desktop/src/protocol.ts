@@ -412,9 +412,12 @@ export interface HistorySummary {
 
 export interface ColorProfileSummary {
   name: string;
+  baseType?: "rgb" | "grayscale" | "indexed";
   isRgb: boolean;
   isLinear: boolean;
   isBuiltin: boolean;
+  simulationName?: string;
+  isCmykProof?: boolean;
 }
 
 export interface DocumentSnapshot {
@@ -1323,7 +1326,7 @@ export async function exportExternalFormat(params: {
   document: string;
   incarnation: number;
   destPath: string;
-  format: "psd" | "heic" | "pdf";
+  format: "psd" | "heic" | "pdf" | "cmyk-tiff" | "cmyk-jpeg";
   quality?: number;
 }): Promise<{ path: string; format: string; bytes: number; layerCount?: number }> {
   return invoke("export_external_format", {
