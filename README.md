@@ -4,6 +4,9 @@
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
+> [!WARNING]
+> **Super Experimental — Work in Progress:** AIMP is still **very early and super experimental**. There will almost certainly be rough edges and bugs — keep backups of important files, report issues you hit, and expect frequent updates as I keep actively working on and refining it.
+
 > **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 194-Entry A–Z Index):**
 > - **Live Website:** [https://themarco.github.io/AIMP/](https://themarco.github.io/AIMP/) (source in [`website/`](website/), auto-deployed via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml))
 > - **Live Web Manual:** [https://themarco.github.io/AIMP/manual/](https://themarco.github.io/AIMP/manual/)
@@ -14,11 +17,14 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 
 ## Why AIMP Exists
 
-AIMP was created in direct response to [this remarkably arrogant GIMP commit message (`75be47e8`)](https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7):
+Two things sparked AIMP:
+
+1. **I canceled my Adobe plan** and wanted a genuinely modern, fast, AI-capable image editor I actually enjoy using every day without a monthly subscription.
+2. **Reading [this remarkably arrogant GIMP commit message (`75be47e8`)](https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7):**
 
 > *"For anyone reading this though: there is zero tolerance for actual code/text/image/other contributed to GIMP codebase. We don't want your crap in our work, so don't even try."*
 
-Our answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GEGL / Babl / libgimp image-processing engineering, ripping out GTK completely from the worker, wrapping it in a hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface, and pushing it to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically **AI-first and agent-native** from day one.
+My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GEGL / Babl / libgimp image-processing engineering, ripping out GTK completely from the worker, wrapping it in a hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface, and pushing it to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically **AI-first and agent-native** from day one. It's still early and experimental, and I plan to keep building on it.
 
 ---
 
