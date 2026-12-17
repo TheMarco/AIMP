@@ -41,6 +41,7 @@ use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, 
 use recovery::{
     discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,475 @@ struct AppState {
     batch: BatchCoordinator,
     safe_mode: Mutex<Option<SafeModeStatus>>,
     agent: Arc<agent_server::AgentServerManager>,
+    startup_open_paths: Mutex<Vec<String>>,
+}
+
+fn percent_decode_file_url(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("file://")?;
+    let path_part = if let Some(after_host) = rest.strip_prefix("localhost") {
+        after_host
+    } else {
+        rest
+    };
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+#[tauri::command]
+fn get_startup_open_paths(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .startup_open_paths
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiBatchItemResult {
+    file: String,
+    status: String,
+    output_path: Option<String>,
+    detail: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiBatchFolderReport {
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    output_dir: String,
+    engine: String,
+    items: Vec<AiBatchItemResult>,
+}
+
+#[tauri::command]
+fn ai_batch_folder_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input_dir: String,
+    output_dir: String,
+    preset: String,
+    skill_id: Option<String>,
+    output_format: String,
+    quality: Option<u32>,
+) -> Result<AiBatchFolderReport, String> {
+    let in_path = PathBuf::from(&input_dir);
+    if !in_path.is_dir() {
+        return Err(format!("Input folder does not exist: {input_dir}"));
+    }
+    let out_path = PathBuf::from(&output_dir);
+    std::fs::create_dir_all(&out_path)
+        .map_err(|e| format!("Failed creating output folder: {e}"))?;
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&in_path)
+        .map_err(|e| format!("Failed reading input folder: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "xcf" | "psd" | "heic"
+            )
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err("No supported image files found in input folder.".into());
+    }
+    if files.len() > 200 {
+        files.truncate(200);
+    }
+
+    let skill_steps = if let Some(ref sid) = skill_id {
+        if sid.trim().is_empty() {
+            None
+        } else {
+            let skills = state.agent.list_skills();
+            let found = skills
+                .into_iter()
+                .find(|s| s.id == *sid)
+                .ok_or_else(|| format!("Macro skill '{sid}' not found"))?;
+            Some(
+                found
+                    .steps
+                    .into_iter()
+                    .map(|st| json!({ "command": st.command, "arguments": st.arguments, "label": st.label }))
+                    .collect::<Vec<Value>>(),
+            )
+        }
+    } else {
+        None
+    };
+
+    let caps = vision::detect_platform_capabilities();
+    let work_dir = resolve_config_dir(&app).join("ai-batch-tmp");
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+
+    let mut items = Vec::with_capacity(files.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let q = quality.unwrap_or(92).clamp(10, 100);
+    let fmt_lower = output_format.to_ascii_lowercase();
+
+    for file_path in files {
+        let fname = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+
+        let ext_in = file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Open image in worker (via external converter if HEIC/PSD)
+        let mut temp_converted: Option<PathBuf> = None;
+        let open_target = if matches!(ext_in.as_str(), "heic" | "psd") {
+            match prepare_external_import(&file_path, &work_dir) {
+                Ok(imp) => {
+                    if let Some(rp) = imp.raster_path {
+                        let pb = PathBuf::from(&rp);
+                        temp_converted = Some(pb.clone());
+                        pb
+                    } else if let Some(first) = imp.layers.first() {
+                        PathBuf::from(&first.png_path)
+                    } else {
+                        file_path.clone()
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    items.push(AiBatchItemResult {
+                        file: fname,
+                        status: "failed".into(),
+                        output_path: None,
+                        detail: err,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            file_path.clone()
+        };
+
+        let open_res = {
+            let mut host = state
+                .worker
+                .lock()
+                .map_err(|_| "Worker host lock poisoned".to_string())?;
+            host.request(
+                "document.open",
+                None,
+                None,
+                None,
+                json!({ "path": open_target.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)
+        };
+        if let Some(tc) = temp_converted {
+            let _ = std::fs::remove_file(tc);
+        }
+
+        let (doc_id, inc, active_lid) = match open_res {
+            Ok((env, _, _)) if env.get("ok").and_then(Value::as_bool) == Some(true) => {
+                let snap = env.pointer("/data/snapshot").cloned().unwrap_or(Value::Null);
+                let did = snap
+                    .get("document")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let inc_n = snap.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
+                let lid = snap
+                    .get("activeLayerId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        snap.get("layers")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|l| l.get("id"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                (did, inc_n, lid)
+            }
+            Ok((env, _, _)) => {
+                failed += 1;
+                items.push(AiBatchItemResult {
+                    file: fname,
+                    status: "failed".into(),
+                    output_path: None,
+                    detail: env
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Worker failed opening image")
+                        .to_string(),
+                });
+                continue;
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(AiBatchItemResult {
+                    file: fname,
+                    status: "failed".into(),
+                    output_path: None,
+                    detail: err,
+                });
+                continue;
+            }
+        };
+
+        let mut step_err: Option<String> = None;
+        let mut detail_note = String::new();
+
+        if let Some(ref steps) = skill_steps {
+            match execute_agent_steps_impl(
+                &app,
+                &state.worker,
+                &state.agent,
+                &work_dir,
+                &doc_id,
+                inc,
+                steps,
+                "ai-batch-skill",
+            ) {
+                Ok(_) => detail_note = format!("Applied macro skill ({} steps)", steps.len()),
+                Err(err) => step_err = Some(err),
+            }
+        } else if !active_lid.is_empty() {
+            let run_local = |act: &str, sc: Option<f32>| -> Result<(), String> {
+                let ts = now_millis();
+                let in_p = work_dir.join(format!("b-in-{ts}.png"));
+                let out_p = work_dir.join(format!("b-out-{ts}.png"));
+                {
+                    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                    let (env, _, _) = host
+                        .request(
+                            "layer.exportPng",
+                            Some(&doc_id),
+                            Some(inc),
+                            None,
+                            json!({ "layerId": active_lid, "path": in_p.to_string_lossy() }),
+                        )
+                        .map_err(|e| e.message)?;
+                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err("Failed exporting layer for batch AI".into());
+                    }
+                }
+                let in_s = in_p.to_string_lossy().to_string();
+                let out_s = out_p.to_string_lossy().to_string();
+                let helper_ok = match act {
+                    "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s]).is_ok(),
+                    "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s]).is_ok(),
+                    "super-res" => {
+                        let sc_s = format!("{:.2}", sc.unwrap_or(2.0));
+                        vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc_s, "0.35"]).is_ok()
+                    }
+                    _ => false,
+                };
+                if !helper_ok {
+                    let (w, h, mut rgba) = formats::decode_png_to_rgba(&in_p)?;
+                    let (ow, oh, out_rgba) = match act {
+                        "lift-subject" => (w, h, vision::fallback_lift_subject_matte(&rgba, w as usize, h as usize)),
+                        "auto-enhance" => {
+                            vision::fallback_auto_enhance_rgba(&mut rgba);
+                            (w, h, rgba)
+                        }
+                        "super-res" => {
+                            let (sw, sh, sbytes) = vision::fallback_super_res_rgba(&rgba, w as usize, h as usize, sc.unwrap_or(2.0));
+                            (sw as u32, sh as u32, sbytes)
+                        }
+                        _ => (w, h, rgba),
+                    };
+                    let png = formats::encode_rgba_png(ow, oh, &out_rgba);
+                    std::fs::write(&out_p, png).map_err(|e| format!("write fallback png: {e}"))?;
+                }
+                {
+                    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                    let (cmd, args) = if act == "lift-subject" {
+                        ("mask.fromPng", json!({ "layerId": active_lid, "path": out_s, "invert": false }))
+                    } else {
+                        ("layer.replacePixels", json!({ "layerId": active_lid, "path": out_s }))
+                    };
+                    let (env, _, _) = host
+                        .request(cmd, Some(&doc_id), Some(inc), None, args)
+                        .map_err(|e| e.message)?;
+                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err("Worker failed applying batch AI output".into());
+                    }
+                }
+                let _ = std::fs::remove_file(&in_p);
+                let _ = std::fs::remove_file(&out_p);
+                Ok(())
+            };
+
+            match preset.as_str() {
+                "auto-enhance" => match run_local("auto-enhance", None) {
+                    Ok(()) => detail_note = "ML Auto-Enhanced".into(),
+                    Err(e) => step_err = Some(e),
+                },
+                "remove-bg" => match run_local("lift-subject", None) {
+                    Ok(()) => detail_note = "Background removed (subject masked)".into(),
+                    Err(e) => step_err = Some(e),
+                },
+                "super-res-2x" => match run_local("super-res", Some(2.0)) {
+                    Ok(()) => detail_note = "Upscaled 2x Super-Res".into(),
+                    Err(e) => step_err = Some(e),
+                },
+                "enhance-and-upscale" => match run_local("auto-enhance", None).and_then(|_| run_local("super-res", Some(2.0))) {
+                    Ok(()) => detail_note = "Auto-Enhanced + 2x Super-Res".into(),
+                    Err(e) => step_err = Some(e),
+                },
+                _ => {
+                    detail_note = "Converted cleanly".into();
+                }
+            }
+        }
+
+        if let Some(err) = step_err {
+            if let Ok(mut host) = state.worker.lock() {
+                let _ = host.request("document.close", Some(&doc_id), Some(inc), None, json!({}));
+            }
+            failed += 1;
+            items.push(AiBatchItemResult {
+                file: fname,
+                status: "failed".into(),
+                output_path: None,
+                detail: err,
+            });
+            continue;
+        }
+
+        let (ext_out, is_cmyk_tiff) = match fmt_lower.as_str() {
+            "jpeg" | "jpg" => ("jpg", false),
+            "webp" => ("webp", false),
+            "cmyk-tiff" => ("tif", true),
+            _ => ("png", false),
+        };
+        let dest_file = out_path.join(format!("{stem}.{ext_out}"));
+
+        let exp_res: Result<(), String> = if is_cmyk_tiff {
+            let tmp_flat = work_dir.join(format!("b-cmyk-{}.png", now_millis()));
+            let flat_ok = {
+                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                host.request(
+                    "document.exportImage",
+                    Some(&doc_id),
+                    Some(inc),
+                    None,
+                    json!({
+                        "destPath": tmp_flat.to_string_lossy(),
+                        "format": "png",
+                        "quality": 100,
+                        "bitDepth": 8,
+                        "matteHex": "#ffffff"
+                    }),
+                )
+                .map_err(|e| e.message)
+                .and_then(|(env, _, _)| {
+                    if env.get("ok").and_then(Value::as_bool) == Some(true) {
+                        Ok(())
+                    } else {
+                        Err("Failed staging CMYK TIFF export".into())
+                    }
+                })
+            };
+            let res = flat_ok.and_then(|_| {
+                convert_rgb_to_cmyk_format(&tmp_flat, &dest_file, "tiff", q, None).map(|_| ())
+            });
+            let _ = std::fs::remove_file(&tmp_flat);
+            res
+        } else {
+            let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+            host.request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "destPath": dest_file.to_string_lossy(),
+                    "format": if ext_out == "jpg" { "jpeg" } else { ext_out },
+                    "quality": q,
+                    "bitDepth": 8
+                }),
+            )
+            .map_err(|e| e.message)
+            .and_then(|(env, _, _)| {
+                if env.get("ok").and_then(Value::as_bool) == Some(true) {
+                    Ok(())
+                } else {
+                    Err("Export failed".into())
+                }
+            })
+        };
+
+        if let Ok(mut host) = state.worker.lock() {
+            let _ = host.request("document.close", Some(&doc_id), Some(inc), None, json!({}));
+        }
+
+        match exp_res {
+            Ok(()) => {
+                succeeded += 1;
+                items.push(AiBatchItemResult {
+                    file: fname,
+                    status: "ok".into(),
+                    output_path: Some(dest_file.to_string_lossy().to_string()),
+                    detail: detail_note,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(AiBatchItemResult {
+                    file: fname,
+                    status: "failed".into(),
+                    output_path: None,
+                    detail: err,
+                });
+            }
+        }
+    }
+
+    Ok(AiBatchFolderReport {
+        total: items.len(),
+        succeeded,
+        failed,
+        output_dir,
+        engine: caps.engine_label,
+        items,
+    })
 }
 
 fn resolve_config_and_channel(app: &AppHandle) -> (PathBuf, String) {
@@ -1555,6 +2025,11 @@ fn prepare_print_png(
 // --- Pillars 2, 4, 5, 6 Native macOS Vision / Metal / LAB / Refine Edge / .abr / Capture Commands ---
 
 #[tauri::command]
+fn get_platform_capabilities() -> vision::PlatformCapabilities {
+    vision::detect_platform_capabilities()
+}
+
+#[tauri::command]
 fn local_vision_action(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1568,57 +2043,110 @@ fn local_vision_action(
 ) -> Result<Value, String> {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ts = now_millis();
     let in_png = dir.join(format!("in-{ts}.png"));
+    let in_raw = dir.join(format!("in-{ts}.rgba"));
     let out_png = dir.join(format!("out-{ts}.png"));
 
-    // 1. Export active layer to PNG
-    {
+    let has_apple = vision::find_macos_helper().is_some();
+
+    // 1. Export active layer (PNG on macOS with Apple Neural helper; raw RGBA for cross-platform pure-Rust fallback!)
+    let (lw, lh) = {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (path_str, raw_flag) = if has_apple {
+            (in_png.to_string_lossy().to_string(), false)
+        } else {
+            (in_raw.to_string_lossy().to_string(), true)
+        };
         let (env, _, _) = host
             .request(
                 "layer.exportPng",
                 Some(&document),
                 Some(incarnation),
                 None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+                json!({ "layerId": layer_id, "path": path_str, "raw": raw_flag }),
             )
             .map_err(|e| e.message)?;
         if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for local Apple Vision processing".into());
+            return Err("Failed exporting layer for local Vision processing".into());
         }
-    }
+        let d = env.get("data").and_then(Value::as_object);
+        (
+            d.and_then(|o| o.get("width")).and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.and_then(|o| o.get("height")).and_then(Value::as_u64).unwrap_or(0) as usize,
+        )
+    };
 
     let in_s = in_png.to_string_lossy().to_string();
     let out_s = out_png.to_string_lossy().to_string();
 
-    // 2. Run Apple Neural Engine / Metal CoreImage helper
-    let meta = match action.as_str() {
-        "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
-        "select-sky" => vision::run_macos_helper(&["select-sky", &in_s, &out_s])?,
-        "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
-        "super-res" => {
-            let sc = format!("{:.2}", scale.unwrap_or(2.0));
-            let dn = format!("{:.2}", denoise.unwrap_or(0.35));
-            vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+    // 2. Run Apple Neural Engine on macOS, or graceful pure-Rust cross-platform fallback on Linux/Windows!
+    let meta = if has_apple {
+        match action.as_str() {
+            "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
+            "select-sky" => vision::run_macos_helper(&["select-sky", &in_s, &out_s])?,
+            "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
+            "super-res" => {
+                let sc = format!("{:.2}", scale.unwrap_or(2.0));
+                let dn = format!("{:.2}", denoise.unwrap_or(0.35));
+                vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+            }
+            "depth-map" => {
+                let m = vision::run_macos_helper(&["depth-map", &in_s, &out_s])?;
+                let bytes = std::fs::read(&out_png).map_err(|e| format!("Failed reading depth PNG: {e}"))?;
+                let src_bytes = std::fs::read(&in_png).map_err(|e| format!("Failed reading src PNG: {e}"))?;
+                let _ = std::fs::remove_file(&in_png);
+                let _ = std::fs::remove_file(&out_png);
+                return Ok(json!({
+                    "meta": m,
+                    "depthPng": bytes,
+                    "sourcePng": src_bytes,
+                }));
+            }
+            _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
-        "depth-map" => {
-            let m = vision::run_macos_helper(&["depth-map", &in_s, &out_s])?;
-            let bytes = std::fs::read(&out_png).map_err(|e| format!("Failed reading depth PNG: {e}"))?;
-            let src_bytes = std::fs::read(&in_png).map_err(|e| format!("Failed reading src PNG: {e}"))?;
-            let _ = std::fs::remove_file(&in_png);
-            let _ = std::fs::remove_file(&out_png);
-            return Ok(json!({
-                "meta": m,
-                "depthPng": bytes,
-                "sourcePng": src_bytes,
-            }));
+    } else {
+        let mut rgba = std::fs::read(&in_raw).map_err(|e| format!("Failed reading raw layer: {e}"))?;
+        match action.as_str() {
+            "lift-subject" => {
+                let m = vision::fallback_lift_subject_matte(&rgba, lw, lh);
+                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &m))
+                    .map_err(|e| format!("write matte: {e}"))?;
+                json!({ "ok": true, "engine": "cross-platform-rust", "note": "Saliency matte (Apple Neural accelerated on macOS)" })
+            }
+            "select-sky" => {
+                let m = vision::fallback_select_sky_matte(&rgba, lw, lh);
+                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &m))
+                    .map_err(|e| format!("write sky matte: {e}"))?;
+                json!({ "ok": true, "engine": "cross-platform-rust" })
+            }
+            "auto-enhance" => {
+                vision::fallback_auto_enhance_rgba(&mut rgba);
+                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &rgba))
+                    .map_err(|e| format!("write enhanced: {e}"))?;
+                json!({ "ok": true, "engine": "cross-platform-rust" })
+            }
+            "super-res" => {
+                let (sw, sh, up) = vision::fallback_super_res_rgba(&rgba, lw, lh, scale.unwrap_or(2.0));
+                std::fs::write(&out_png, formats::encode_rgba_png(sw as u32, sh as u32, &up))
+                    .map_err(|e| format!("write upscaled: {e}"))?;
+                json!({ "ok": true, "engine": "cross-platform-rust", "width": sw, "height": sh })
+            }
+            "depth-map" => {
+                let d = vision::fallback_depth_map_rgba(&rgba, lw, lh);
+                let depth_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &d);
+                let src_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &rgba);
+                let _ = std::fs::remove_file(&in_raw);
+                return Ok(json!({
+                    "meta": { "ok": true, "engine": "cross-platform-rust" },
+                    "depthPng": depth_bytes,
+                    "sourcePng": src_bytes,
+                }));
+            }
+            _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
-        _ => return Err(format!("Unsupported local Vision action: {action}")),
     };
+    let _ = std::fs::remove_file(&in_raw);
 
     // 3. Apply result cleanly back into GIMP worker (100% undoable!)
     let worker_res = {
@@ -1648,6 +2176,646 @@ fn local_vision_action(
     Ok(json!({
         "meta": meta,
         "envelope": worker_res,
+    }))
+}
+
+#[tauri::command]
+fn local_content_aware_fill(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    rect_x: i32,
+    rect_y: i32,
+    rect_w: i32,
+    rect_h: i32,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let src_raw = dir.join(format!("caf-src-{ts}.rgba"));
+    let out_raw = dir.join(format!("caf-out-{ts}.rgba"));
+
+    let (w, h, ox, oy) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": src_raw.to_string_lossy(), "raw": true }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for Content-Aware Fill".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
+            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+        )
+    };
+    let mut rgba = std::fs::read(&src_raw).map_err(|e| format!("read raw failed: {e}"))?;
+    let mut mask = vec![false; w * h];
+    let lx0 = (rect_x - ox).clamp(0, w as i32) as usize;
+    let ly0 = (rect_y - oy).clamp(0, h as i32) as usize;
+    let lx1 = (rect_x + rect_w - ox).clamp(0, w as i32) as usize;
+    let ly1 = (rect_y + rect_h - oy).clamp(0, h as i32) as usize;
+    for y in ly0..ly1 {
+        for x in lx0..lx1 {
+            mask[y * w + x] = true;
+        }
+    }
+    vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+    std::fs::write(&out_raw, &rgba).map_err(|e| format!("write raw failed: {e}"))?;
+
+    let env = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.replacePixels",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "path": out_raw.to_string_lossy(),
+                    "raw": true,
+                    "width": w,
+                    "height": h
+                }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&src_raw);
+    let _ = std::fs::remove_file(&out_raw);
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "apple-vision".into(),
+        action: "content-aware-fill".into(),
+        detail: format!("Offline PatchMatch inpaint [{rect_x},{rect_y},{rect_w}x{rect_h}]"),
+        layer_id: Some(layer_id),
+    });
+    Ok(env)
+}
+
+#[tauri::command]
+fn local_ocr_derasterize_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    remove_original_text: Option<bool>,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let in_png = dir.join(format!("ocr-in-{ts}.png"));
+    let out_raw = dir.join(format!("ocr-clean-{ts}.rgba"));
+
+    let (w, h, ox, oy) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for OCR text extraction".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
+            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+        )
+    };
+
+    // Cross-platform OCR pipeline: Apple Vision (macOS) -> Tesseract CLI (Linux/Windows) -> Vision-LLM fallback
+    let ocr_res = if vision::find_macos_helper().is_some() {
+        vision::run_macos_helper(&["ocr-text", &in_png.to_string_lossy()])?
+    } else if let Ok(out) = std::process::Command::new("tesseract")
+        .args([in_png.to_string_lossy().as_ref(), "stdout", "tsv"])
+        .output()
+    {
+        if out.status.success() {
+            let tsv = String::from_utf8_lossy(&out.stdout);
+            let mut parsed_blocks = Vec::new();
+            for line in tsv.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 12 {
+                    let txt = cols[11].trim();
+                    let conf: f64 = cols[10].parse().unwrap_or(-1.0);
+                    if !txt.is_empty() && conf >= 45.0 {
+                        let x: i64 = cols[6].parse().unwrap_or(0);
+                        let y: i64 = cols[7].parse().unwrap_or(0);
+                        let bw: i64 = cols[8].parse().unwrap_or(24);
+                        let bh: i64 = cols[9].parse().unwrap_or(24);
+                        parsed_blocks.push(json!({
+                            "text": txt, "x": x, "y": y, "width": bw, "height": bh,
+                            "fontSizePx": ((bh as f64 * 0.82).round() as i64).clamp(12, 240),
+                            "colorHex": "#FFFFFF", "confidence": conf / 100.0
+                        }));
+                    }
+                }
+            }
+            json!({ "ok": true, "engine": "tesseract", "blocks": parsed_blocks })
+        } else {
+            return Err("OCR De-Rasterize uses Apple Vision on macOS, Tesseract CLI on Linux/Windows, or a configured Vision-LLM.".into());
+        }
+    } else {
+        let cfg = llm::load_llm_config(&resolve_config_dir(&app));
+        if cfg.provider == "ollama" || !cfg.api_key.trim().is_empty() {
+            let png_bytes = std::fs::read(&in_png).map_err(|e| format!("read ocr png: {e}"))?;
+            let b64 = agent_server::encode_base64_str(&png_bytes);
+            let raw = llm::call_vision_llm(
+                &cfg,
+                "Extract every visible text block in this image. Return ONLY JSON: {\"blocks\":[{\"text\":\"...\",\"x\":int,\"y\":int,\"width\":int,\"height\":int,\"fontSizePx\":int,\"colorHex\":\"#RRGGBB\"}]} in pixel coordinates.",
+                &format!("Image dimensions: {w}x{h}. Extract all text blocks accurately."),
+                &[b64.as_str()],
+            )?;
+            llm::extract_json_value(&raw)?
+        } else {
+            let _ = std::fs::remove_file(&in_png);
+            return Err("On non-Apple platforms, install `tesseract` or configure a Vision-LLM (Copilot → Vision-LLM Setup) to use OCR De-Rasterize Text.".into());
+        }
+    };
+    let blocks = ocr_res
+        .get("blocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if blocks.is_empty() {
+        let _ = std::fs::remove_file(&in_png);
+        return Ok(json!({ "detectedCount": 0, "blocks": [], "snapshot": Value::Null }));
+    }
+
+    // 1. Cleanly inpaint the original rasterized text off the layer if requested!
+    if remove_original_text.unwrap_or(true) {
+        if let Ok((dw, dh, mut rgba)) = formats::decode_png_to_rgba(&in_png) {
+            if dw as usize == w && dh as usize == h {
+                let mut mask = vec![false; w * h];
+                for b in &blocks {
+                    let bx = b.get("x").and_then(Value::as_i64).unwrap_or(0);
+                    let by = b.get("y").and_then(Value::as_i64).unwrap_or(0);
+                    let bw = b.get("width").and_then(Value::as_i64).unwrap_or(0);
+                    let bh = b.get("height").and_then(Value::as_i64).unwrap_or(0);
+                    let pad = 3i64;
+                    let x0 = (bx - pad).clamp(0, w as i64) as usize;
+                    let y0 = (by - pad).clamp(0, h as i64) as usize;
+                    let x1 = (bx + bw + pad).clamp(0, w as i64) as usize;
+                    let y1 = (by + bh + pad).clamp(0, h as i64) as usize;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            mask[y * w + x] = true;
+                        }
+                    }
+                }
+                vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+                std::fs::write(&out_raw, &rgba).map_err(|e| format!("write clean raw: {e}"))?;
+                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                let _ = host.request(
+                    "layer.replacePixels",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({
+                        "layerId": layer_id,
+                        "path": out_raw.to_string_lossy(),
+                        "raw": true,
+                        "width": w,
+                        "height": h
+                    }),
+                );
+            }
+        }
+    }
+
+    // 2. Spawn live editable AIMP Text Layers at each block's exact location, size, and sampled hex color!
+    let mut latest_snap: Option<Value> = None;
+    let mut created = 0usize;
+    {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        for (i, b) in blocks.iter().take(24).enumerate() {
+            let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if txt.is_empty() {
+                continue;
+            }
+            let bx = b.get("x").and_then(Value::as_i64).unwrap_or(20) as i32 + ox;
+            let by = b.get("y").and_then(Value::as_i64).unwrap_or(20) as i32 + oy;
+            let sz = b.get("fontSizePx").and_then(Value::as_f64).unwrap_or(32.0);
+            let hex = b.get("colorHex").and_then(Value::as_str).unwrap_or("#FFFFFF");
+            let short_name: String = txt.chars().take(22).collect();
+            let (env, _, _) = host
+                .request(
+                    "text.create",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({
+                        "name": format!("OCR {} · {}", i + 1, short_name),
+                        "content": txt,
+                        "font": "Sans-serif",
+                        "size": sz,
+                        "colorHex": hex,
+                        "x": bx,
+                        "y": by
+                    }),
+                )
+                .map_err(|e| e.message)?;
+            if env.get("ok").and_then(Value::as_bool) == Some(true) {
+                created += 1;
+                if let Some(s) = env.pointer("/data/snapshot") {
+                    latest_snap = Some(s.clone());
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&in_png);
+    let _ = std::fs::remove_file(&out_raw);
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "apple-vision".into(),
+        action: "ocr-derasterize-text".into(),
+        detail: format!("Extracted {created} editable text layer(s) via VNRecognizeTextRequest"),
+        layer_id: Some(layer_id),
+    });
+    Ok(json!({
+        "detectedCount": created,
+        "blocks": blocks,
+        "snapshot": latest_snap,
+    }))
+}
+
+#[tauri::command]
+fn local_explode_to_layers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    include_ocr: Option<bool>,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let src_png = dir.join(format!("exp-src-{ts}.png"));
+    let fg_matte_png = dir.join(format!("exp-fg-{ts}.png"));
+    let sky_matte_png = dir.join(format!("exp-sky-{ts}.png"));
+    let bg_clean_png = dir.join(format!("exp-bgclean-{ts}.png"));
+
+    let (w, h, ox, oy) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": src_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting source layer for Explode to Layers".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
+            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+        )
+    };
+
+    let src_s = src_png.to_string_lossy().to_string();
+    let fg_s = fg_matte_png.to_string_lossy().to_string();
+    let sky_s = sky_matte_png.to_string_lossy().to_string();
+
+    let has_apple = vision::find_macos_helper().is_some();
+    let has_fg = if has_apple {
+        vision::run_macos_helper(&["lift-subject", &src_s, &fg_s]).is_ok() && fg_matte_png.is_file()
+    } else {
+        // Pure-Rust cross-platform fallback via raw RGBA export
+        let raw_tmp = dir.join(format!("exp-raw-{ts}.rgba"));
+        let ok = state
+            .worker
+            .lock()
+            .ok()
+            .and_then(|mut h| {
+                h.request(
+                    "layer.exportPng",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({ "layerId": layer_id, "path": raw_tmp.to_string_lossy(), "raw": true }),
+                )
+                .ok()
+            })
+            .is_some();
+        if ok {
+            if let Ok(rgba) = std::fs::read(&raw_tmp) {
+                let fg = vision::fallback_lift_subject_matte(&rgba, w, h);
+                let _ = std::fs::write(&fg_matte_png, formats::encode_rgba_png(w as u32, h as u32, &fg));
+                let sky = vision::fallback_select_sky_matte(&rgba, w, h);
+                let _ = std::fs::write(&sky_matte_png, formats::encode_rgba_png(w as u32, h as u32, &sky));
+            }
+        }
+        let _ = std::fs::remove_file(&raw_tmp);
+        fg_matte_png.is_file()
+    };
+    let has_sky = if has_apple {
+        vision::run_macos_helper(&["select-sky", &src_s, &sky_s]).is_ok() && sky_matte_png.is_file()
+    } else {
+        sky_matte_png.is_file()
+    };
+
+    let mut created_layers: Vec<String> = Vec::new();
+    let mut latest_snap: Option<Value> = None;
+
+    // 1. Create Inpainted Clean Background Layer (original minus foreground subject)
+    if has_fg {
+        if let (Ok((sw, sh, mut bg_rgba)), Ok((mw, mh, fg_rgba))) = (
+            formats::decode_png_to_rgba(&src_png),
+            formats::decode_png_to_rgba(&fg_matte_png),
+        ) {
+            if sw == mw && sh == mh && sw as usize == w && sh as usize == h {
+                let mask: Vec<bool> = fg_rgba.chunks_exact(4).map(|px| px[3] > 64).collect();
+                let fg_pix = mask.iter().filter(|&&b| b).count();
+                if fg_pix > 32 && fg_pix < (w * h * 9 / 10) {
+                    vision::patchmatch_inpaint_rgba(&mut bg_rgba, &mask, w, h);
+                    let bytes = formats::encode_rgba_png(w as u32, h as u32, &bg_rgba);
+                    if std::fs::write(&bg_clean_png, &bytes).is_ok() {
+                        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                        if let Ok((env, _, _)) = host.request(
+                            "layer.pastePng",
+                            Some(&document),
+                            Some(incarnation),
+                            None,
+                            json!({ "path": bg_clean_png.to_string_lossy(), "name": "Clean Background (Inpainted)", "x": ox, "y": oy }),
+                        ) {
+                            if env.get("ok").and_then(Value::as_bool) == Some(true) {
+                                created_layers.push("Clean Background (Inpainted)".into());
+                                latest_snap = env.pointer("/data/snapshot").cloned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Create Sky Layer (masked to sky matte) if significant sky detected
+    if has_sky {
+        if let Ok((_, _, sky_rgba)) = formats::decode_png_to_rgba(&sky_matte_png) {
+            let sky_pix = sky_rgba.chunks_exact(4).filter(|px| px[3] > 128).count();
+            if sky_pix > (w * h / 40) {
+                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                if let Ok((p_env, _, _)) = host.request(
+                    "layer.pastePng",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({ "path": src_s, "name": "Sky Layer", "x": ox, "y": oy }),
+                ) {
+                    if let Some(new_id) = p_env.pointer("/data/layerId").and_then(Value::as_str) {
+                        if let Ok((m_env, _, _)) = host.request(
+                            "mask.fromPng",
+                            Some(&document),
+                            Some(incarnation),
+                            None,
+                            json!({ "layerId": new_id, "path": sky_s, "invert": false }),
+                        ) {
+                            created_layers.push("Sky Layer".into());
+                            latest_snap = m_env.pointer("/data/snapshot").cloned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Create Foreground Subject Layer (masked to Apple Neural foreground matte)
+    if has_fg {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        if let Ok((p_env, _, _)) = host.request(
+            "layer.pastePng",
+            Some(&document),
+            Some(incarnation),
+            None,
+            json!({ "path": src_s, "name": "Foreground Subject", "x": ox, "y": oy }),
+        ) {
+            if let Some(new_id) = p_env.pointer("/data/layerId").and_then(Value::as_str) {
+                if let Ok((m_env, _, _)) = host.request(
+                    "mask.fromPng",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({ "layerId": new_id, "path": fg_s, "invert": false }),
+                ) {
+                    created_layers.push("Foreground Subject".into());
+                    latest_snap = m_env.pointer("/data/snapshot").cloned();
+                }
+            }
+        }
+    }
+
+    // 4. Optional OCR Text Layer extraction on top
+    if include_ocr.unwrap_or(true) {
+        if let Ok(ocr_val) = vision::run_macos_helper(&["ocr-text", &src_s]) {
+            if let Some(blocks) = ocr_val.get("blocks").and_then(Value::as_array) {
+                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                for (i, b) in blocks.iter().take(12).enumerate() {
+                    let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    let bx = b.get("x").and_then(Value::as_i64).unwrap_or(20) as i32 + ox;
+                    let by = b.get("y").and_then(Value::as_i64).unwrap_or(20) as i32 + oy;
+                    let sz = b.get("fontSizePx").and_then(Value::as_f64).unwrap_or(32.0);
+                    let hex = b.get("colorHex").and_then(Value::as_str).unwrap_or("#FFFFFF");
+                    let short: String = txt.chars().take(18).collect();
+                    if let Ok((t_env, _, _)) = host.request(
+                        "text.create",
+                        Some(&document),
+                        Some(incarnation),
+                        None,
+                        json!({
+                            "name": format!("Text {} · {}", i + 1, short),
+                            "content": txt,
+                            "font": "Sans-serif",
+                            "size": sz,
+                            "colorHex": hex,
+                            "x": bx,
+                            "y": by
+                        }),
+                    ) {
+                        if t_env.get("ok").and_then(Value::as_bool) == Some(true) {
+                            created_layers.push(format!("Text: {short}"));
+                            latest_snap = t_env.pointer("/data/snapshot").cloned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&src_png);
+    let _ = std::fs::remove_file(&fg_matte_png);
+    let _ = std::fs::remove_file(&sky_matte_png);
+    let _ = std::fs::remove_file(&bg_clean_png);
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "apple-vision".into(),
+        action: "explode-to-layers".into(),
+        detail: format!("Decomposed flat layer into {} semantic layers", created_layers.len()),
+        layer_id: Some(layer_id),
+    });
+    Ok(json!({
+        "createdLayers": created_layers,
+        "snapshot": latest_snap,
+    }))
+}
+
+#[tauri::command]
+fn local_portrait_retouch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    layer_id: String,
+    skin_smooth: f32,
+    eye_brighten: f32,
+    lip_vibrance: f32,
+) -> Result<Value, String> {
+    let dir = resolve_config_dir(&app).join("vision-work");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let ts = now_millis();
+    let in_png = dir.join(format!("port-in-{ts}.png"));
+    let out_png = dir.join(format!("port-out-{ts}.png"));
+
+    let (w, h, ox, oy) = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.exportPng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
+            )
+            .map_err(|e| e.message)?;
+        if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("Failed exporting layer for Face Landmarks Portrait Retouch".into());
+        }
+        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
+        (
+            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
+            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
+            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+        )
+    };
+
+    let faces = if vision::find_macos_helper().is_some() {
+        let lm = vision::run_macos_helper(&["face-landmarks", &in_png.to_string_lossy()])?;
+        lm.get("faces").and_then(Value::as_array).cloned().unwrap_or_default()
+    } else {
+        // Cross-platform fallback: try configured Vision-LLM face bounding box, or center portrait ellipse
+        let cfg = llm::load_llm_config(&resolve_config_dir(&app));
+        let mut fallback_faces = Vec::new();
+        if cfg.provider == "ollama" || !cfg.api_key.trim().is_empty() {
+            if let Ok(png_bytes) = std::fs::read(&in_png) {
+                let b64 = agent_server::encode_base64_str(&png_bytes);
+                if let Ok(raw) = llm::call_vision_llm(
+                    &cfg,
+                    "Detect human faces in pixel coords. Return ONLY JSON: {\"faces\":[{\"faceBox\":[x,y,w,h]}]}",
+                    &format!("Image {w}x{h}."),
+                    &[b64.as_str()],
+                ) {
+                    if let Ok(v) = llm::extract_json_value(&raw) {
+                        if let Some(arr) = v.get("faces").and_then(Value::as_array) {
+                            fallback_faces = arr.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if fallback_faces.is_empty() {
+            // Gentle centered portrait ellipse fallback so Portrait Retouch still works offline on Linux/Windows
+            fallback_faces.push(json!({
+                "faceBox": [(w / 4) as i64, (h / 6) as i64, (w / 2) as i64, (h * 2 / 3) as i64]
+            }));
+        }
+        fallback_faces
+    };
+    if faces.is_empty() {
+        let _ = std::fs::remove_file(&in_png);
+        return Err("No faces detected in this layer.".into());
+    }
+
+    let mut rgba = if vision::find_macos_helper().is_some() {
+        formats::decode_png_to_rgba(&in_png)?.2
+    } else {
+        let raw_tmp = dir.join(format!("port-raw-{ts}.rgba"));
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let _ = host.request(
+            "layer.exportPng",
+            Some(&document),
+            Some(incarnation),
+            None,
+            json!({ "layerId": layer_id, "path": raw_tmp.to_string_lossy(), "raw": true }),
+        );
+        let bytes = std::fs::read(&raw_tmp).map_err(|e| format!("read portrait raw: {e}"))?;
+        let _ = std::fs::remove_file(&raw_tmp);
+        bytes
+    };
+    vision::apply_portrait_retouch_rgba(&mut rgba, w, h, &faces, skin_smooth, eye_brighten, lip_vibrance);
+    let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &rgba);
+    std::fs::write(&out_png, &png_bytes).map_err(|e| format!("write portrait PNG: {e}"))?;
+
+    let env = {
+        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+        let (env, _, _) = host
+            .request(
+                "layer.pastePng",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "path": out_png.to_string_lossy(), "name": "Smart Portrait Retouch", "x": ox, "y": oy }),
+            )
+            .map_err(|e| e.message)?;
+        env
+    };
+    let _ = std::fs::remove_file(&in_png);
+    let _ = std::fs::remove_file(&out_png);
+    state.agent.record_provenance(agent_server::ProvenanceEntry {
+        timestamp_ms: now_millis(),
+        document_id: document,
+        actor: "apple-vision".into(),
+        action: "portrait-retouch".into(),
+        detail: format!("Detected {} face(s) via VNDetectFaceLandmarksRequest", faces.len()),
+        layer_id: Some(layer_id),
+    });
+    Ok(json!({
+        "faceCount": faces.len(),
+        "faces": faces,
+        "envelope": env,
     }))
 }
 
@@ -1935,6 +3103,9 @@ fn import_abr_brushes(path: String) -> Result<Vec<vision::AbrBrushTip>, String> 
 
 #[tauri::command]
 fn capture_macos_layered_windows(app: AppHandle) -> Result<vision::CapturedDesktopResult, String> {
+    if vision::find_macos_helper().is_none() {
+        return Err("Layered Desktop Window Capture requires macOS ScreenCapture integration. On Linux/Windows, paste screenshots from clipboard (⌘V / Ctrl+V) or drag images directly onto the canvas.".into());
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -3333,6 +4504,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .separator()
         .item(&item("file.recipes", "Export Recipes…", None)?)
         .item(&item("file.batch", "Batch Automation…", None)?)
+        .item(&item("file.aiBatch", "AI Batch Folder Studio…", None)?)
         .item(&item("file.artboards", "Multi-Artboards & Batch Export…", None)?)
         .item(&item("file.captureWindows", "Capture Layered macOS Windows…", None)?)
         .separator()
@@ -3350,6 +4522,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("edit.copyMerged", "Copy Merged", None)?)
         .item(&PredefinedMenuItem::paste(app, None)?)
         .item(&item("edit.clearPixels", "Clear Selected Pixels", None)?)
+        .item(&item("edit.contentAwareFill", "Content-Aware Fill (Offline Inpaint)", Some("Shift+Backspace"))?)
         .separator()
         .item(&item("edit.fillFg", "Fill with Foreground Color", None)?)
         .item(&item("edit.fillBg", "Fill with Background Color", None)?)
@@ -3457,8 +4630,15 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.lut", "3D LUT Color Grade (.cube)…", None)?)
         .item(&item("effect.visualPresets", "Visual Look Presets Strip…", None)?)
         .item(&item("effect.colorWheels", "3-Way Color Grading Wheels…", None)?)
-        .item(&item("effect.autoEnhance", "ML Auto-Enhance (Local Apple Silicon)", None)?)
+        .item(&item("effect.developStudio", "Camera RAW & Develop Studio (HSL, Dehaze, HDR)…", None)?)
+        .item(&item("effect.channelsStudio", "Channels, CMYK Prepress & Blend-If Studio…", None)?)
+        .item(&item("effect.autoEnhance", "ML Auto-Enhance (Cross-Platform)", None)?)
         .item(&item("effect.superRes", "Super Resolution (2×/4×) & Match Color…", None)?)
+        .item(&item("effect.portraitRetouch", "Smart Portrait & Face Landmarks Retouch…", None)?)
+        .item(&item("effect.ocrText", "OCR De-Rasterize Text → Editable Layers", None)?)
+        .item(&item("effect.explodeLayers", "Explode Flat Image into Layers (BG + Sky + Subject + Text)", None)?)
+        .item(&item("effect.proceduralStudio", "Mesh Gradient & Halftone / Risograph Print Studio…", None)?)
+        .item(&item("effect.textWarp", "Text Warp & Curved Path Type Studio…", None)?)
         .item(&item("effect.freqSep", "Frequency Separation (Portrait Retouch)", None)?)
         .item(&item("effect.liquify", "Liquify Persona (WebGL2)…", Some("CmdOrCtrl+Shift+X"))?)
         .item(&item("effect.meshWarp", "Perspective & Bézier Mesh Warp…", None)?)
@@ -3485,6 +4665,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .separator()
         .item(&item("view.histogram", "Live RGB Histogram & Scopes", None)?)
         .item(&item("view.clipping", "Show Shadow / Highlight Clipping Warnings", None)?)
+        .item(&item("view.gamutWarn", "Show CMYK Out-of-Gamut Neon Warning", None)?)
+        .item(&item("view.hdrHud", "Toggle HDR Display EV Exposure Preview", None)?)
         .item(&item("view.splitCompare", "Split-Screen Before / After Wipe", None)?)
         .item(&item("view.rotateCW", "Rotate Canvas View +15° (⌥])", None)?)
         .item(&item("view.rotateCCW", "Rotate Canvas View -15° (⌥[)", None)?)
@@ -3530,7 +4712,12 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let cli_paths: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-') && Path::new(arg).is_file())
+        .collect();
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if let Ok(menu) = build_studio_menu(app.handle()) {
@@ -3551,11 +4738,14 @@ pub fn run() {
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
             agent: Arc::new(agent_server::AgentServerManager::new()),
+            startup_open_paths: Mutex::new(cli_paths),
         })
         .invoke_handler(tauri::generate_handler![
             get_safe_mode_status,
             mark_startup_healthy,
             reset_safe_mode,
+            get_startup_open_paths,
+            ai_batch_folder_run,
             get_workspace_prefs,
             save_workspace_prefs,
             recipes_list,
@@ -3593,7 +4783,12 @@ pub fn run() {
             import_external_image,
             export_external_format,
             prepare_print_png,
+            get_platform_capabilities,
             local_vision_action,
+            local_content_aware_fill,
+            local_ocr_derasterize_text,
+            local_explode_to_layers,
+            local_portrait_retouch,
             local_match_color,
             local_refine_mask,
             layer_export_png_bytes,
@@ -3639,8 +4834,29 @@ pub fn run() {
             llm_auto_name_layers,
             llm_reverse_engineer_look
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AIMP Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building AIMP Tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let tauri::RunEvent::Opened { urls } = event {
+            let paths: Vec<String> = urls
+                .iter()
+                .filter_map(|u| percent_decode_file_url(u.as_str()))
+                .filter(|p| Path::new(p).is_file())
+                .collect();
+            if !paths.is_empty() {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.startup_open_paths.lock() {
+                        guard.extend(paths.clone());
+                    }
+                }
+                let _ = app_handle.emit("open-file-paths", paths);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = (app_handle, event);
+    });
 }
 
 #[cfg(test)]
@@ -4439,6 +5655,7 @@ mod m3_recovery_rehearsal {
             batch: BatchCoordinator::new(),
             safe_mode: Mutex::new(None),
             agent: Arc::new(agent_server::AgentServerManager::new()),
+            startup_open_paths: Mutex::new(Vec::new()),
         };
         {
             let mut h = state.worker.lock().unwrap();

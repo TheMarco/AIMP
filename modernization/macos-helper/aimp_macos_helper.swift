@@ -394,6 +394,126 @@ func cmdDecodeRgba(_ inPath: String, _ outPath: String) {
     print("{\"ok\":true,\"width\":\(w),\"height\":\(h)}")
 }
 
+func cmdOcrText(_ inPath: String) {
+    let cg = loadCGImage(at: inPath)
+    let (w, h, rgba) = extractRGBA8(cg)
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = true
+    let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    do {
+        try handler.perform([req])
+    } catch {
+        fail("VNRecognizeTextRequest failed: \(error)")
+    }
+    var blocks: [[String: Any]] = []
+    for obs in (req.results ?? []) {
+        guard let top = obs.topCandidates(1).first else { continue }
+        let txt = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if txt.isEmpty { continue }
+        let bb = obs.boundingBox
+        let px = max(0, Int((bb.origin.x * Double(w)).rounded()))
+        let py = max(0, Int(((1.0 - bb.origin.y - bb.size.height) * Double(h)).rounded()))
+        let pw = max(4, Int((bb.size.width * Double(w)).rounded()))
+        let ph = max(8, Int((bb.size.height * Double(h)).rounded()))
+
+        // Sample border avg color vs highest-contrast interior pixel cluster to estimate text color!
+        var bgR = 0.0, bgG = 0.0, bgB = 0.0, bgN = 0.0
+        let x0 = max(0, px - 2), x1 = min(w - 1, px + pw + 2)
+        let y0 = max(0, py - 2), y1 = min(h - 1, py + ph + 2)
+        for sx in stride(from: x0, through: x1, by: max(1, (x1 - x0) / 16)) {
+            for sy in [y0, y1] {
+                let i = (sy * w + sx) * 4
+                bgR += Double(rgba[i]); bgG += Double(rgba[i + 1]); bgB += Double(rgba[i + 2]); bgN += 1
+            }
+        }
+        if bgN > 0 { bgR /= bgN; bgG /= bgN; bgB /= bgN }
+        var fgR = 0.0, fgG = 0.0, fgB = 0.0, fgW = 0.0
+        let stepX = max(1, pw / 24)
+        let stepY = max(1, ph / 14)
+        for sy in stride(from: py, to: min(h, py + ph), by: stepY) {
+            for sx in stride(from: px, to: min(w, px + pw), by: stepX) {
+                let i = (sy * w + sx) * 4
+                let r = Double(rgba[i]), g = Double(rgba[i + 1]), b = Double(rgba[i + 2])
+                let dist = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                if dist > 45 {
+                    let wt = dist * dist
+                    fgR += r * wt; fgG += g * wt; fgB += b * wt; fgW += wt
+                }
+            }
+        }
+        let fr = fgW > 0 ? Int((fgR / fgW).rounded()) : (bgR + bgG + bgB > 380 ? 18 : 245)
+        let fg = fgW > 0 ? Int((fgG / fgW).rounded()) : (bgR + bgG + bgB > 380 ? 20 : 247)
+        let fb = fgW > 0 ? Int((fgB / fgW).rounded()) : (bgR + bgG + bgB > 380 ? 24 : 250)
+        let hex = String(format: "#%02X%02X%02X", min(255, max(0, fr)), min(255, max(0, fg)), min(255, max(0, fb)))
+        let estSize = max(12, min(280, Int((Double(ph) * 0.82).rounded())))
+        blocks.append([
+            "text": txt,
+            "x": px,
+            "y": py,
+            "width": pw,
+            "height": ph,
+            "fontSizePx": estSize,
+            "colorHex": hex,
+            "confidence": Double(top.confidence),
+        ])
+    }
+    let payload: [String: Any] = ["ok": true, "width": w, "height": h, "blocks": blocks]
+    if let data = try? JSONSerialization.data(withJSONObject: payload),
+       let str = String(data: data, encoding: .utf8) {
+        print(str)
+    }
+}
+
+func cmdFaceLandmarks(_ inPath: String) {
+    let cg = loadCGImage(at: inPath)
+    let w = cg.width
+    let h = cg.height
+    let req = VNDetectFaceLandmarksRequest()
+    let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    do {
+        try handler.perform([req])
+    } catch {
+        fail("VNDetectFaceLandmarksRequest failed: \(error)")
+    }
+    func regionBox(_ region: VNFaceLandmarkRegion2D?, faceRect: CGRect) -> [Int]? {
+        guard let pts = region?.normalizedPoints, !pts.isEmpty else { return nil }
+        var minX = 1.0, minY = 1.0, maxX = 0.0, maxY = 0.0
+        for p in pts {
+            let gx = faceRect.origin.x + Double(p.x) * faceRect.size.width
+            let gy = 1.0 - (faceRect.origin.y + Double(p.y) * faceRect.size.height)
+            minX = min(minX, gx); maxX = max(maxX, gx)
+            minY = min(minY, gy); maxY = max(maxY, gy)
+        }
+        let x0 = max(0, Int((minX * Double(w)).rounded()))
+        let y0 = max(0, Int((minY * Double(h)).rounded()))
+        let bw = max(4, Int(((maxX - minX) * Double(w)).rounded()))
+        let bh = max(4, Int(((maxY - minY) * Double(h)).rounded()))
+        return [x0, y0, bw, bh]
+    }
+    var faces: [[String: Any]] = []
+    for obs in (req.results ?? []) {
+        let bb = obs.boundingBox
+        let fx = max(0, Int((bb.origin.x * Double(w)).rounded()))
+        let fy = max(0, Int(((1.0 - bb.origin.y - bb.size.height) * Double(h)).rounded()))
+        let fw = max(8, Int((bb.size.width * Double(w)).rounded()))
+        let fh = max(8, Int((bb.size.height * Double(h)).rounded()))
+        var entry: [String: Any] = [
+            "faceBox": [fx, fy, fw, fh],
+            "center": [fx + fw / 2, fy + fh / 2],
+        ]
+        if let le = regionBox(obs.landmarks?.leftEye, faceRect: bb) { entry["leftEyeBox"] = le }
+        if let re = regionBox(obs.landmarks?.rightEye, faceRect: bb) { entry["rightEyeBox"] = re }
+        if let lips = regionBox(obs.landmarks?.outerLips, faceRect: bb) { entry["lipsBox"] = lips }
+        faces.append(entry)
+    }
+    let payload: [String: Any] = ["ok": true, "width": w, "height": h, "faces": faces]
+    if let data = try? JSONSerialization.data(withJSONObject: payload),
+       let str = String(data: data, encoding: .utf8) {
+        print(str)
+    }
+}
+
 let args = CommandLine.arguments
 if args.count < 2 {
     fail("Usage: aimp-macos-helper <lift-subject|select-sky|super-res|auto-enhance|depth-map|capture-windows> ...")
@@ -422,6 +542,12 @@ case "capture-windows":
 case "decode-rgba":
     guard args.count >= 4 else { fail("decode-rgba <in.img> <out.rgba>") }
     cmdDecodeRgba(args[2], args[3])
+case "ocr-text":
+    guard args.count >= 3 else { fail("ocr-text <in.png>") }
+    cmdOcrText(args[2])
+case "face-landmarks":
+    guard args.count >= 3 else { fail("face-landmarks <in.png>") }
+    cmdFaceLandmarks(args[2])
 default:
     fail("Unknown subcommand \(args[1])")
 }

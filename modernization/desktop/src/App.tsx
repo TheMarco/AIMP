@@ -100,6 +100,7 @@ import {
   McpRunJob,
   McpServerConfig,
   PaintCoord,
+  PlatformCapabilities,
   RecordedSkillStep,
   RecoveryEntry,
   SafeModeStatus,
@@ -126,7 +127,9 @@ import {
   flattenLayers,
   getAssistConfig,
   getDefaultFixtures,
+  getPlatformCapabilities,
   getSafeModeStatus,
+  getStartupOpenPaths,
   getWorkerStatus,
   getWorkspacePrefs,
   importAbrBrushes,
@@ -137,7 +140,11 @@ import {
   listMcpServers,
   setSkillRecorderHook,
   listRecoverable,
+  localContentAwareFill,
+  localExplodeToLayers,
   localMatchColor,
+  localOcrDerasterizeText,
+  localPortraitRetouch,
   localRefineMask,
   localVisionAction,
   markStartupHealthy,
@@ -188,6 +195,12 @@ import {
 } from "./components/RadialPaletteHud";
 import { ArtboardsDialog } from "./components/ArtboardsDialog";
 import { DepthStudioDialog } from "./components/DepthStudioDialog";
+import { DevelopStudioDialog } from "./components/DevelopStudioDialog";
+import { ChannelsStudioDialog } from "./components/ChannelsStudioDialog";
+import { PortraitRetouchDialog } from "./components/PortraitAndAiToolsDialog";
+import { ProceduralStudioDialog } from "./components/ProceduralStudioDialog";
+import { TextWarpDialog } from "./components/TextWarpDialog";
+import { AiBatchFolderDialog } from "./components/AiBatchFolderDialog";
 import {
   AiCopilotDialog,
   CopilotStep,
@@ -530,6 +543,17 @@ export const App: React.FC = () => {
   const [artboardsOpen, setArtboardsOpen] = useState(false);
   const [artboardsByDoc, setArtboardsByDoc] = useState<Record<string, ArtboardFrame[]>>({});
   const [depthStudioOpen, setDepthStudioOpen] = useState(false);
+  const [platformCaps, setPlatformCaps] = useState<PlatformCapabilities | null>(null);
+  const [developStudioOpen, setDevelopStudioOpen] = useState(false);
+  const [channelsStudioOpen, setChannelsStudioOpen] = useState<false | "channels" | "blendif">(false);
+  const [portraitRetouchOpen, setPortraitRetouchOpen] = useState(false);
+  const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
+  const [textWarpOpen, setTextWarpOpen] = useState(false);
+  const [aiBatchOpen, setAiBatchOpen] = useState(false);
+  const [hdrExposureEv, setHdrExposureEv] = useState(0);
+  const [hdrHudOpen, setHdrHudOpen] = useState(false);
+  const [gamutWarning, setGamutWarning] = useState(false);
+  const [pendingDropPaths, setPendingDropPaths] = useState<string[] | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [agentMode, setAgentMode] = useState(false);
   const [agentHubOpen, setAgentHubOpen] = useState(false);
@@ -5269,6 +5293,160 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
+  const handlePlacePathAsLayer = useCallback(
+    async (filePath: string) => {
+      if (!doc) return;
+      setBusyCmd(true);
+      try {
+        let placeTarget = filePath;
+        if (/\.(heic|heif|psd)$/i.test(filePath)) {
+          const imp = await importExternalImage(filePath);
+          if (imp.rasterPath) placeTarget = imp.rasterPath;
+          else if (imp.layers[0]?.pngPath) placeTarget = imp.layers[0].pngPath;
+        }
+        const env = await docCommand<{
+          layerId: string;
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.placeLinked", {
+          document: doc.document,
+          incarnation: doc.incarnation,
+          baseRevision: doc.revision,
+          arguments: { path: placeTarget, x: 0, y: 0 },
+        });
+        recordCommandTiming("layer.placeLinked", env);
+        if (env.ok && env.data?.snapshot) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
+            layerId: env.data.layerId,
+            component: "layer",
+          });
+          announce("Placed dropped image as new layer");
+        } else {
+          handleProtocolFailure("layer.placeLinked", env);
+        }
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+  );
+
+  const handleContentAwareFill = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    const sel = doc.selection;
+    if (!sel || sel.empty || sel.width < 2 || sel.height < 2) {
+      setBanner({
+        severity: "info",
+        message: "Draw a selection over the object or blemish you want to erase, then press ⇧⌫ for Offline Content-Aware Fill.",
+      });
+      return;
+    }
+    setBusyCmd(true);
+    try {
+      const res = await localContentAwareFill({
+        document: doc.document,
+        incarnation: doc.incarnation,
+        layerId: activeLayer.id,
+        x: sel.x,
+        y: sel.y,
+        width: sel.width,
+        height: sel.height,
+      });
+      if (res.envelope?.ok && res.envelope.data?.snapshot) {
+        applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
+      }
+      announce(`Content-Aware Fill complete (${res.engine})`);
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [activeLayer, announce, applySnapshot, doc]);
+
+  const handleOcrDerasterizeText = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    setBusyCmd(true);
+    try {
+      const res = await localOcrDerasterizeText({
+        document: doc.document,
+        incarnation: doc.incarnation,
+        layerId: activeLayer.id,
+        inpaintBackground: true,
+      });
+      if (res.snapshot) {
+        applySnapshot(res.snapshot, [
+          { x: 0, y: 0, width: res.snapshot.width, height: res.snapshot.height },
+        ]);
+      }
+      announce(
+        res.createdLayers > 0
+          ? `De-rasterized ${res.createdLayers} editable text layer${res.createdLayers === 1 ? "" : "s"} (${res.engine})`
+          : `No text regions detected (${res.engine})`
+      );
+      if (res.createdLayers === 0) {
+        setBanner({
+          severity: "info",
+          message: `OCR scanned the layer via ${res.engine} but detected no text blocks.`,
+        });
+      }
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [activeLayer, announce, applySnapshot, doc]);
+
+  const handleExplodeToLayers = useCallback(async () => {
+    if (!doc || !activeLayer) return;
+    setBusyCmd(true);
+    try {
+      const res = await localExplodeToLayers({
+        document: doc.document,
+        incarnation: doc.incarnation,
+        layerId: activeLayer.id,
+      });
+      if (res.snapshot) {
+        applySnapshot(res.snapshot, [
+          { x: 0, y: 0, width: res.snapshot.width, height: res.snapshot.height },
+        ]);
+      }
+      announce(`Exploded image into ${res.createdLayers.length} editable layers (${res.engine})`);
+    } catch (err) {
+      setBanner({ severity: "error", message: String(err) });
+    } finally {
+      setBusyCmd(false);
+    }
+  }, [activeLayer, announce, applySnapshot, doc]);
+
+  const handlePortraitRetouch = useCallback(
+    async (opts: { skinSmooth: number; eyeBrighten: number; lipVibrance: number }) => {
+      if (!doc || !activeLayer) return;
+      setBusyCmd(true);
+      try {
+        const res = await localPortraitRetouch({
+          document: doc.document,
+          incarnation: doc.incarnation,
+          layerId: activeLayer.id,
+          skinSmooth: opts.skinSmooth,
+          eyeBrighten: opts.eyeBrighten,
+          lipVibrance: opts.lipVibrance,
+        });
+        if (res.envelope?.ok && res.envelope.data?.snapshot) {
+          applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
+        }
+        announce(`Portrait retouch applied (${res.faceCount} face${res.faceCount === 1 ? "" : "s"} · ${res.engine})`);
+        setPortraitRetouchOpen(false);
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [activeLayer, announce, applySnapshot, doc]
+  );
+
   // Pillar 3: Commit full-resolution WebGL2 Liquify or Mesh/Perspective Warp pixels cleanly back to layer
   const handleCommitWebglLayerPixels = useCallback(
     async (rgba: Uint8Array, width: number, height: number, label: string, asNewLayerName?: string) => {
@@ -8053,6 +8231,111 @@ export const App: React.FC = () => {
         run: () => setClippingOverlay((v) => !v),
       },
       {
+        id: "view.gamutWarn",
+        label: gamutWarning ? "Hide CMYK Out-of-Gamut Warning" : "Show CMYK Out-of-Gamut Neon Warning",
+        category: "View",
+        synonyms: ["cmyk", "gamut", "print", "prepress", "out of gamut", "neon", "ink"],
+        enabled: !!doc,
+        run: () => setGamutWarning((v) => !v),
+      },
+      {
+        id: "view.hdrHud",
+        label: hdrHudOpen ? "Hide HDR Display EV Scrubber" : "Show HDR Display EV Scrubber (-4 to +4 EV)",
+        category: "View",
+        synonyms: ["hdr", "exposure", "ev", "stops", "32 bit", "float", "exr"],
+        enabled: !!doc,
+        run: () => setHdrHudOpen((v) => !v),
+      },
+      {
+        id: "edit.contentAwareFill",
+        label: "Content-Aware Fill (Offline PatchMatch Inpaint)",
+        category: "Edit",
+        synonyms: ["content aware fill", "inpaint", "remove object", "erase", "patchmatch", "heal"],
+        shortcut: "⇧⌫",
+        enabled: !!doc && !!activeLayer,
+        run: () => void handleContentAwareFill(),
+      },
+      {
+        id: "ai.ocrText",
+        label: "OCR De-Rasterize Text → Live Editable Text Layers",
+        category: "Effects",
+        synonyms: ["ocr", "text", "extract text", "derasterize", "screenshot", "editable text"],
+        enabled: !!doc && !!activeLayer,
+        run: () => void handleOcrDerasterizeText(),
+      },
+      {
+        id: "ai.explodeLayers",
+        label: "Explode Flat Image into Layers (BG + Sky + Subject + Text)",
+        category: "Effects",
+        synonyms: ["explode", "separate layers", "decompose", "flat image", "subject", "sky", "background"],
+        enabled: !!doc && !!activeLayer,
+        run: () => void handleExplodeToLayers(),
+      },
+      {
+        id: "ai.portraitRetouch",
+        label: "Smart Portrait & Face Landmarks Retouch Studio…",
+        category: "Effects",
+        synonyms: ["portrait", "face", "skin", "smooth", "eyes", "lips", "beauty", "retouch"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setPortraitRetouchOpen(true),
+      },
+      {
+        id: "fx.developStudio",
+        label: "Camera RAW & Develop Studio (8-Channel HSL, Dehaze, Clarity, HDR)…",
+        category: "Effects",
+        synonyms: ["raw", "lightroom", "develop", "hsl", "dehaze", "clarity", "split toning", "gradient map", "tone mapping", "aces"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setDevelopStudioOpen(true),
+      },
+      {
+        id: "fx.channelsStudio",
+        label: "Channels, CMYK Prepress TAC & Blend-If Luminosity Sliders…",
+        category: "Effects",
+        synonyms: ["channels", "cmyk", "tac", "ink limit", "prepress", "blend if", "luminosity", "plates", "photoshop"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setChannelsStudioOpen("channels"),
+      },
+      {
+        id: "fx.blendIf",
+        label: "Photoshop Blend-If Luminosity Sliders…",
+        category: "Layers",
+        synonyms: ["blend if", "blending options", "luminosity", "knockout", "feather"],
+        enabled: !!doc && !!activeLayer,
+        run: () => setChannelsStudioOpen("blendif"),
+      },
+      {
+        id: "fx.meshGradient",
+        label: "Organic Mesh Gradient & Halftone / Risograph Print Studio…",
+        category: "Effects",
+        synonyms: ["mesh gradient", "aura", "halftone", "risograph", "cmyk dots", "screen print", "duotone"],
+        enabled: !!doc,
+        run: () => setProceduralStudioOpen("mesh"),
+      },
+      {
+        id: "fx.halftone",
+        label: "Halftone CMYK Rosette & Risograph Print Screen…",
+        category: "Effects",
+        synonyms: ["halftone", "risograph", "dots", "print", "comic", "pop art"],
+        enabled: !!doc,
+        run: () => setProceduralStudioOpen("halftone"),
+      },
+      {
+        id: "fx.textWarp",
+        label: "Text Warp & Curved Path Type Studio (Arc, Wave, Emblem)…",
+        category: "Effects",
+        synonyms: ["text warp", "curved text", "arc", "circle text", "path text", "logo", "emblem", "typography"],
+        enabled: !!doc,
+        run: () => setTextWarpOpen(true),
+      },
+      {
+        id: "file.aiBatch",
+        label: "AI Batch Folder Studio (Process Folder with AI Presets / Macro Skills)…",
+        category: "File",
+        synonyms: ["batch", "folder", "bulk", "ai batch", "macro", "convert", "upscale folder", "remove bg folder"],
+        enabled: true,
+        run: () => setAiBatchOpen(true),
+      },
+      {
         id: "layer.styles",
         label: "Layer Styles (fx): Stroke, Glow, Shadow, Bevel, Gradient…",
         category: "Layers",
@@ -9281,6 +9564,11 @@ export const App: React.FC = () => {
         const inLayerTree =
           e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
         if (!inLayerTree && doc && activeLayer) {
+          if (e.shiftKey && !mod && !e.altKey) {
+            e.preventDefault();
+            void handleContentAwareFill();
+            return;
+          }
           if (e.altKey && !mod) {
             e.preventDefault();
             void handleFillLayer(brushColor);
@@ -9474,10 +9762,46 @@ export const App: React.FC = () => {
     controllerRef.current?.setShowRulers(showRulers);
   }, [showRulers]);
 
-  // Keep GPU shadow/highlight clipping warnings synchronized
+  // Keep GPU shadow/highlight clipping warnings, HDR Display EV & CMYK gamut warning synchronized
   useEffect(() => {
     controllerRef.current?.setShowClippingOverlay(clippingOverlay);
   }, [clippingOverlay]);
+
+  useEffect(() => {
+    controllerRef.current?.setHdrExposureEv(hdrExposureEv);
+  }, [hdrExposureEv]);
+
+  useEffect(() => {
+    controllerRef.current?.setGamutWarning(gamutWarning);
+  }, [gamutWarning]);
+
+  // Detect platform capabilities & handle OS "Open With -> AIMP" / startup CLI paths
+  useEffect(() => {
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
+    void getPlatformCapabilities()
+      .then((c) => setPlatformCaps(c))
+      .catch(() => {});
+    void getStartupOpenPaths()
+      .then((paths) => {
+        for (const p of paths) {
+          void openAnyPath(p);
+        }
+      })
+      .catch(() => {});
+    let unlistenOpen: (() => void) | null = null;
+    void listen<string[]>("open-file-paths", (event) => {
+      for (const p of event.payload ?? []) {
+        void openAnyPath(p);
+      }
+    }).then((fn) => {
+      unlistenOpen = fn;
+    });
+    return () => {
+      unlistenOpen?.();
+    };
+  }, [openAnyPath]);
 
   // Keep GPU Viewport Rotation & Mirror View synchronized
   useEffect(() => {
@@ -9546,6 +9870,7 @@ export const App: React.FC = () => {
       } else if (id === "file.recipes") {
         if (doc) setRecipesOpen(true);
       } else if (id === "file.batch") setAutomationOpen(true);
+      else if (id === "file.aiBatch") setAiBatchOpen(true);
       else if (id === "file.artboards" && doc) setArtboardsOpen(true);
       else if (id === "file.captureWindows") void handleCaptureLayeredWindows();
       else if (id === "file.print") void handlePrintDocument();
@@ -9555,6 +9880,7 @@ export const App: React.FC = () => {
       else if (id === "edit.redo") void handleRedo();
       else if (id === "edit.copyMerged") void handleCopyPixels(true, false);
       else if (id === "edit.clearPixels") void handleClearSelectedPixels();
+      else if (id === "edit.contentAwareFill") void handleContentAwareFill();
       else if (id === "edit.fillFg") void handleFillLayer(brushColor);
       else if (id === "edit.fillBg") void handleFillLayer(secondaryColor);
       else if (id === "edit.freeTransform") setTool("move");
@@ -9656,6 +9982,8 @@ export const App: React.FC = () => {
           return !v;
         });
       } else if (id === "view.clipping") setClippingOverlay((v) => !v);
+      else if (id === "view.gamutWarn") setGamutWarning((v) => !v);
+      else if (id === "view.hdrHud") setHdrHudOpen((v) => !v);
       else if (id === "view.splitCompare") handleToggleSplitCompare();
       else if (id === "view.rotateCW") setViewRotationDeg((d) => d + 15);
       else if (id === "view.rotateCCW") setViewRotationDeg((d) => d - 15);
@@ -9673,6 +10001,13 @@ export const App: React.FC = () => {
       else if (id === "effect.liquify" && activeLayer) setLiquifyOpen(true);
       else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
       else if (id === "effect.depthStudio" && activeLayer) setDepthStudioOpen(true);
+      else if (id === "effect.developStudio" && activeLayer) setDevelopStudioOpen(true);
+      else if (id === "effect.channelsStudio" && activeLayer) setChannelsStudioOpen("channels");
+      else if (id === "effect.portraitRetouch" && activeLayer) setPortraitRetouchOpen(true);
+      else if (id === "effect.ocrText" && activeLayer) void handleOcrDerasterizeText();
+      else if (id === "effect.explodeLayers" && activeLayer) void handleExplodeToLayers();
+      else if (id === "effect.proceduralStudio" && doc) setProceduralStudioOpen("mesh");
+      else if (id === "effect.textWarp" && doc) setTextWarpOpen(true);
       else if (id === "effect.copilot" && doc) setCopilotOpen(true);
       else if (id === "effect.agentHub") {
         setAgentHubTab("mcp");
@@ -9753,10 +10088,17 @@ export const App: React.FC = () => {
           setDragHover(false);
         } else if (event.payload.type === "drop") {
           setDragHover(false);
-          for (const path of event.payload.paths) {
-            if (/\.(xcf|png|jpe?g|webp|tiff?)$/i.test(path)) {
+          const supported = event.payload.paths.filter((p) =>
+            /\.(xcf|psd|hdr|heic|heif|png|jpe?g|webp|tiff?|svg|pdf)$/i.test(p)
+          );
+          if (supported.length === 0) return;
+          const allProjects = supported.every((p) => /\.xcf$/i.test(p));
+          if (!doc || allProjects) {
+            for (const path of supported) {
               void openAnyPath(path);
             }
+          } else {
+            setPendingDropPaths(supported);
           }
         }
       })
@@ -12876,6 +13218,205 @@ export const App: React.FC = () => {
             handleCommitWebglLayerPixels(rgba, w, h, "3D Depth FX", name)
           }
         />
+      )}
+
+      {doc && (
+        <DevelopStudioDialog
+          open={developStudioOpen}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setDevelopStudioOpen(false)}
+          onCommit={(rgba, w, h, asNewLayerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "Develop Studio", asNewLayerName)
+          }
+        />
+      )}
+
+      {doc && (
+        <ChannelsStudioDialog
+          open={channelsStudioOpen !== false}
+          initialTab={channelsStudioOpen === "blendif" ? "blendif" : "channels"}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setChannelsStudioOpen(false)}
+          onApplyRgbaToLayer={(rgba, w, h, asNewLayerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "Channels / Blend-If", asNewLayerName)
+          }
+        />
+      )}
+
+      <PortraitRetouchDialog
+        open={portraitRetouchOpen}
+        busy={busyCmd}
+        caps={platformCaps}
+        onClose={() => setPortraitRetouchOpen(false)}
+        onApply={handlePortraitRetouch}
+      />
+
+      {doc && (
+        <ProceduralStudioDialog
+          open={proceduralStudioOpen !== false}
+          initialTab={proceduralStudioOpen === "halftone" ? "halftone" : "mesh"}
+          documentId={doc.document}
+          incarnation={doc.incarnation}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          layer={activeLayer}
+          busy={busyCmd}
+          onClose={() => setProceduralStudioOpen(false)}
+          onCommitLayer={(rgba, w, h, layerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+          }
+        />
+      )}
+
+      {doc && (
+        <TextWarpDialog
+          open={textWarpOpen}
+          docWidth={doc.width}
+          docHeight={doc.height}
+          busy={busyCmd}
+          onClose={() => setTextWarpOpen(false)}
+          onCommitLayer={(rgba, w, h, layerName) =>
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+          }
+        />
+      )}
+
+      <AiBatchFolderDialog
+        open={aiBatchOpen}
+        caps={platformCaps}
+        onClose={() => setAiBatchOpen(false)}
+      />
+
+      {doc && (hdrHudOpen || doc.precision === "half-linear" || doc.precision === "float-linear" || Math.abs(hdrExposureEv) > 0.01 || gamutWarning) && (
+        <div
+          className="glass-island"
+          role="region"
+          aria-label="HDR Exposure & CMYK Gamut HUD"
+          style={{
+            position: "fixed",
+            bottom: 42,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 62,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            padding: "6px 12px",
+            borderRadius: 999,
+            fontSize: 11,
+          }}
+        >
+          <span style={{ fontWeight: 700, color: "#fbbf24" }}>HDR EV</span>
+          <input
+            type="range"
+            min={-4}
+            max={4}
+            step={0.1}
+            value={hdrExposureEv}
+            aria-label="HDR Display Exposure EV"
+            onChange={(e) => setHdrExposureEv(Number(e.target.value))}
+            style={{ width: 110 }}
+          />
+          <span style={{ fontVariantNumeric: "tabular-nums", minWidth: 44 }}>
+            {hdrExposureEv > 0 ? `+${hdrExposureEv.toFixed(1)}` : hdrExposureEv.toFixed(1)} EV
+          </span>
+          {Math.abs(hdrExposureEv) > 0.01 && (
+            <button type="button" className="btn-ghost" style={{ padding: "2px 6px", fontSize: 10 }} onClick={() => setHdrExposureEv(0)}>
+              0 EV
+            </button>
+          )}
+          <button
+            type="button"
+            className={gamutWarning ? "btn-primary" : "btn-ghost"}
+            style={{ padding: "2px 8px", fontSize: 10 }}
+            onClick={() => setGamutWarning((v) => !v)}
+          >
+            {gamutWarning ? "CMYK Gamut: ON" : "CMYK Gamut"}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Close HDR HUD"
+            onClick={() => {
+              setHdrHudOpen(false);
+              setHdrExposureEv(0);
+              setGamutWarning(false);
+            }}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {pendingDropPaths && pendingDropPaths.length > 0 && (
+        <div
+          className="glass-island"
+          role="dialog"
+          aria-label="Choose how to open dropped image"
+          style={{
+            position: "fixed",
+            top: "50%",
+            left: "50%",
+            transform: "translate(-50%, -50%)",
+            zIndex: 90,
+            padding: 18,
+            borderRadius: 14,
+            width: 390,
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            boxShadow: "0 24px 60px rgba(0,0,0,0.65)",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <strong style={{ fontSize: 14 }}>
+              Dropped {pendingDropPaths.length} Image{pendingDropPaths.length === 1 ? "" : "s"}
+            </strong>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Cancel dropped file choice"
+              onClick={() => setPendingDropPaths(null)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+            Place into the active document as a smart linked layer, or open in a separate tab?
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ flex: 1 }}
+              onClick={() => {
+                const paths = pendingDropPaths;
+                setPendingDropPaths(null);
+                for (const p of paths) void handlePlacePathAsLayer(p);
+              }}
+            >
+              Place as New Layer
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ flex: 1 }}
+              onClick={() => {
+                const paths = pendingDropPaths;
+                setPendingDropPaths(null);
+                for (const p of paths) void openAnyPath(p);
+              }}
+            >
+              Open as New Tab
+            </button>
+          </div>
+        </div>
       )}
 
       {isRecordingSkill && (

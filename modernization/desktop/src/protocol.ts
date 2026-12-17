@@ -1716,3 +1716,107 @@ export async function llmReverseEngineerLook(params: {
 }> {
   return invoke("llm_reverse_engineer_look", params);
 }
+
+// --- Cross-Platform Capabilities & Local AI Wave 1–4 Commands ---
+
+export interface PlatformCapabilities {
+  os: string;
+  arch: string;
+  hasMacosHelper: boolean;
+  hasSips: boolean;
+  hasTesseract: boolean;
+  engineLabel: string;
+  layeredWindowCaptureAvailable: boolean;
+  notes: string[];
+}
+
+export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
+  return invoke<PlatformCapabilities>("get_platform_capabilities");
+}
+
+export async function getStartupOpenPaths(): Promise<string[]> {
+  return invoke<string[]>("get_startup_open_paths");
+}
+
+export async function localContentAwareFill(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<{
+  engine: string;
+  envelope: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("local_content_aware_fill", params);
+}
+
+export async function localOcrDerasterizeText(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  inpaintBackground?: boolean;
+}): Promise<{
+  engine: string;
+  createdLayers: number;
+  blocks: Array<{ text: string; x: number; y: number; width: number; height: number; colorHex?: string; fontSize?: number }>;
+  snapshot?: DocumentSnapshot;
+}> {
+  return invoke("local_ocr_derasterize_text", params);
+}
+
+export async function localExplodeToLayers(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+}): Promise<{
+  engine: string;
+  createdLayers: string[];
+  snapshot?: DocumentSnapshot;
+}> {
+  return invoke("local_explode_to_layers", params);
+}
+
+export async function localPortraitRetouch(params: {
+  document: string;
+  incarnation: number;
+  layerId: string;
+  skinSmooth: number;
+  eyeBrighten: number;
+  lipVibrance: number;
+}): Promise<{
+  engine: string;
+  faceCount: number;
+  envelope: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("local_portrait_retouch", params);
+}
+
+export interface AiBatchItemResult {
+  file: string;
+  status: "ok" | "failed";
+  outputPath?: string | null;
+  detail: string;
+}
+
+export interface AiBatchFolderReport {
+  total: number;
+  succeeded: number;
+  failed: number;
+  outputDir: string;
+  engine: string;
+  items: AiBatchItemResult[];
+}
+
+export async function aiBatchFolderRun(params: {
+  inputDir: string;
+  outputDir: string;
+  preset: string;
+  skillId?: string | null;
+  outputFormat: "png" | "jpeg" | "webp" | "cmyk-tiff";
+  quality?: number;
+}): Promise<AiBatchFolderReport> {
+  return invoke<AiBatchFolderReport>("ai_batch_folder_run", params);
+}

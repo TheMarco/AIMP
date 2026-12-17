@@ -127,6 +127,55 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>AIMP / GIMP Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>xcf</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Photoshop Document</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>psd</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Raster &amp; HDR Images</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>png</string>
+        <string>jpg</string>
+        <string>jpeg</string>
+        <string>webp</string>
+        <string>heic</string>
+        <string>heif</string>
+        <string>tif</string>
+        <string>tiff</string>
+        <string>hdr</string>
+        <string>svg</string>
+        <string>pdf</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF
@@ -144,14 +193,24 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
   "${APP_DIR}/Contents/MacOS/gimp-next-worker" \
   "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
 
-echo "==> [6/6] Archiving tarball, SHA256SUMS.txt, and RELEASE_BOM.json"
+echo "==> [6/6] Archiving tarball, drag-to-Applications .dmg, SHA256SUMS.txt, and RELEASE_BOM.json"
 TARBALL="${BUILD_DIR}/release/${DIST_NAME}.tar.gz"
 tar -C "${OUT_DIR}" -czf "${TARBALL}" AIMP.app
+
+DMG_PATH="${BUILD_DIR}/release/${DIST_NAME}.dmg"
+DMG_STAGE="${BUILD_DIR}/release/dmg-stage-${DIST_NAME}"
+rm -rf "${DMG_STAGE}" "${DMG_PATH}"
+mkdir -p "${DMG_STAGE}"
+cp -R "${APP_DIR}" "${DMG_STAGE}/AIMP.app"
+ln -s /Applications "${DMG_STAGE}/Applications"
+hdiutil create -volname "AIMP ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+rm -rf "${DMG_STAGE}"
 
 (
   cd "${BUILD_DIR}/release"
   shasum -a 256 \
     "${DIST_NAME}.tar.gz" \
+    "${DIST_NAME}.dmg" \
     "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-desktop" \
     "${DIST_NAME}/AIMP.app/Contents/MacOS/gimp-next-worker" \
     > "${OUT_DIR}/SHA256SUMS.txt"
@@ -193,4 +252,4 @@ bom = {
 Path(out).write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
 PY
 
-echo "RELEASE_BUNDLE_VERIFIED: ${TARBALL}"
+echo "RELEASE_BUNDLE_VERIFIED: ${TARBALL} + ${DMG_PATH}"

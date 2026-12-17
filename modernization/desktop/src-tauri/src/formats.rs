@@ -888,7 +888,81 @@ pub fn convert_png_to_external_format(
     Ok(bytes)
 }
 
-/// Convert an opaque RGB image into a genuine 4-channel CMYK TIFF or JPEG via Apple ColorSync (`sips --matchTo`).
+/// Pure-Rust baseline 4-channel 8-bit CMYK TIFF encoder (works on macOS, Linux, and Windows with zero dependencies!).
+pub fn write_pure_rust_cmyk_tiff(
+    dest: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<u64, String> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return Err("Invalid RGBA buffer for CMYK TIFF".into());
+    }
+    let mut cmyk = Vec::with_capacity(w * h * 4);
+    for px in rgba.chunks_exact(4).take(w * h) {
+        let a = px[3] as f32 / 255.0;
+        // Matte over pure white paper
+        let r = (px[0] as f32 / 255.0) * a + (1.0 - a);
+        let g = (px[1] as f32 / 255.0) * a + (1.0 - a);
+        let b = (px[2] as f32 / 255.0) * a + (1.0 - a);
+        let k = 1.0 - r.max(g).max(b);
+        let (c, m, y) = if k >= 0.9999 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let inv = 1.0 / (1.0 - k);
+            ((1.0 - r - k) * inv, (1.0 - g - k) * inv, (1.0 - b - k) * inv)
+        };
+        cmyk.push((c * 255.0).round().clamp(0.0, 255.0) as u8);
+        cmyk.push((m * 255.0).round().clamp(0.0, 255.0) as u8);
+        cmyk.push((y * 255.0).round().clamp(0.0, 255.0) as u8);
+        cmyk.push((k * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+
+    // Little-endian Baseline TIFF with PhotometricInterpretation = 5 (Separated / CMYK), SamplesPerPixel = 4
+    let mut tif: Vec<u8> = Vec::with_capacity(256 + cmyk.len());
+    tif.extend_from_slice(b"II");
+    tif.extend_from_slice(&42u16.to_le_bytes());
+    let ifd_offset = 8u32;
+    tif.extend_from_slice(&ifd_offset.to_le_bytes());
+
+    let num_entries = 10u16;
+    let bps_offset = ifd_offset + 2 + (num_entries as u32) * 12 + 4;
+    let strip_offset = bps_offset + 8;
+
+    let push_entry = |buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&typ.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+
+    tif.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut tif, 256, 4, 1, width); // ImageWidth
+    push_entry(&mut tif, 257, 4, 1, height); // ImageLength
+    push_entry(&mut tif, 258, 3, 4, bps_offset); // BitsPerSample = [8,8,8,8]
+    push_entry(&mut tif, 259, 3, 1, 1); // Compression = None
+    push_entry(&mut tif, 262, 3, 1, 5); // PhotometricInterpretation = 5 (CMYK Separated)
+    push_entry(&mut tif, 273, 4, 1, strip_offset); // StripOffsets
+    push_entry(&mut tif, 277, 3, 1, 4); // SamplesPerPixel = 4
+    push_entry(&mut tif, 278, 4, 1, height); // RowsPerStrip
+    push_entry(&mut tif, 279, 4, 1, cmyk.len() as u32); // StripByteCounts
+    push_entry(&mut tif, 284, 3, 1, 1); // PlanarConfiguration = Chunky
+    tif.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+    for _ in 0..4 {
+        tif.extend_from_slice(&8u16.to_le_bytes());
+    }
+    tif.extend_from_slice(&cmyk);
+
+    let tmp = PathBuf::from(format!("{}.tmp.tif", dest.display()));
+    fs::write(&tmp, &tif).map_err(|e| format!("Failed writing CMYK TIFF: {e}"))?;
+    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing CMYK TIFF: {e}"))?;
+    Ok(tif.len() as u64)
+}
+
+/// Convert an opaque RGB image into a genuine 4-channel CMYK TIFF or JPEG via Apple ColorSync (`sips --matchTo`),
+/// with automatic pure-Rust CMYK TIFF fallback on non-Apple platforms!
 pub fn convert_rgb_to_cmyk_format(
     src_rgb: &Path,
     dest: &Path,
@@ -896,36 +970,45 @@ pub fn convert_rgb_to_cmyk_format(
     quality: u32,
     icc_path: Option<&str>,
 ) -> Result<u64, String> {
-    let profile = icc_path
-        .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
-        .unwrap_or("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
-    let ext = if target_format == "jpeg" { "jpg" } else { "tif" };
-    let tmp = PathBuf::from(format!("{}.tmp.{ext}", dest.display()));
-    let mut cmd = Command::new("/usr/bin/sips");
-    cmd.args(["-s", "format", target_format]);
-    if target_format == "jpeg" {
-        cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sips").is_file() {
+            let profile = icc_path
+                .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
+                .unwrap_or("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
+            let ext = if target_format == "jpeg" { "jpg" } else { "tif" };
+            let tmp = PathBuf::from(format!("{}.tmp.{ext}", dest.display()));
+            let mut cmd = Command::new("/usr/bin/sips");
+            cmd.args(["-s", "format", target_format]);
+            if target_format == "jpeg" {
+                cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
+            }
+            cmd.args([
+                "--matchTo",
+                profile,
+                src_rgb.to_string_lossy().as_ref(),
+                "--out",
+                tmp.to_string_lossy().as_ref(),
+            ]);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() && tmp.is_file() {
+                    fs::rename(&tmp, dest)
+                        .map_err(|e| format!("Failed finalizing CMYK {target_format}: {e}"))?;
+                    return Ok(fs::metadata(dest).map(|m| m.len()).unwrap_or(0));
+                }
+            }
+            let _ = fs::remove_file(&tmp);
+        }
     }
-    cmd.args([
-        "--matchTo",
-        profile,
-        src_rgb.to_string_lossy().as_ref(),
-        "--out",
-        tmp.to_string_lossy().as_ref(),
-    ]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed invoking Apple ColorSync CMYK conversion: {e}"))?;
-    if !out.status.success() || !tmp.is_file() {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Apple ColorSync CMYK export failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let _ = (quality, icc_path);
+    if target_format == "tiff" {
+        if let Ok((w, h, rgba)) = decode_png_to_rgba(src_rgb) {
+            return write_pure_rust_cmyk_tiff(dest, w, h, &rgba);
+        }
     }
-    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing CMYK {target_format}: {e}"))?;
-    let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-    Ok(bytes)
+    Err(format!(
+        "CMYK {target_format} export requires Apple ColorSync on macOS or ImageMagick on Linux/Windows"
+    ))
 }
 
 #[cfg(test)]

@@ -243,9 +243,43 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform int u_clipping;
+uniform float u_exposureEv;
+uniform int u_gamutWarn;
 out vec4 outColor;
+
+vec3 srgbToLinear(vec3 s) {
+  return pow(max(s, vec3(0.0)), vec3(2.2));
+}
+vec3 linearToSrgb(vec3 l) {
+  return pow(clamp(l, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+}
+
+bool isOutOfCmykGamut(vec3 rgb) {
+  float mx = max(rgb.r, max(rgb.g, rgb.b));
+  float mn = min(rgb.r, min(rgb.g, rgb.b));
+  float ch = mx - mn;
+  if (ch < 0.42) return false;
+  // CMYK inks struggle hardest with luminous greens, electric blues, cyans, and pure neon magentas.
+  bool neonGreen = rgb.g > 0.72 && (rgb.g - max(rgb.r, rgb.b)) > 0.32;
+  bool electricBlue = rgb.b > 0.76 && (rgb.b - max(rgb.r, rgb.g)) > 0.34;
+  bool brightCyan = rgb.g > 0.75 && rgb.b > 0.75 && rgb.r < 0.25;
+  bool neonMagenta = rgb.r > 0.78 && rgb.b > 0.68 && rgb.g < 0.22;
+  bool hyperSat = ch > 0.78 && mx > 0.86;
+  return neonGreen || electricBlue || brightCyan || neonMagenta || hyperSat;
+}
+
 void main() {
   vec4 c = texture(u_tex, v_uv);
+  if (abs(u_exposureEv) > 0.001 && c.a > 0.001) {
+    vec3 lin = srgbToLinear(c.rgb) * exp2(u_exposureEv);
+    c.rgb = linearToSrgb(lin);
+  }
+  if (u_gamutWarn == 1 && c.a > 0.05 && isOutOfCmykGamut(c.rgb)) {
+    vec2 cell = floor(gl_FragCoord.xy / 4.0);
+    float stripe = mod(cell.x + cell.y, 2.0);
+    vec3 warnCol = mix(vec3(0.54, 0.56, 0.60), vec3(0.95, 0.24, 0.62), stripe);
+    c = vec4(mix(c.rgb, warnCol, 0.72), c.a);
+  }
   if (u_clipping == 1 && c.a > 0.05) {
     float hi = max(c.r, max(c.g, c.b));
     float lo = min(c.r, min(c.g, c.b));
@@ -379,6 +413,9 @@ export class TileCanvasController {
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
   private showClippingOverlay = false;
+  private hdrExposureEv = 0;
+  private showGamutWarning = false;
+  private snapBadges: Array<{ x1: number; y1: number; x2: number; y2: number; px: number }> = [];
   private viewRotationDeg = 0;
   private viewMirroredX = false;
   private stabilizer = 0;
@@ -743,6 +780,19 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  public setHdrExposureEv(ev: number): void {
+    const clamped = Math.max(-4, Math.min(4, Number.isFinite(ev) ? ev : 0));
+    if (Math.abs(this.hdrExposureEv - clamped) < 0.0001) return;
+    this.hdrExposureEv = clamped;
+    this.scheduleDraw();
+  }
+
+  public setGamutWarning(show: boolean): void {
+    if (this.showGamutWarning === show) return;
+    this.showGamutWarning = show;
+    this.scheduleDraw();
+  }
+
   public setViewTransform(rotationDeg: number, mirroredX: boolean): void {
     this.viewRotationDeg = ((rotationDeg % 360) + 540) % 360 - 180;
     this.viewMirroredX = mirroredX;
@@ -983,6 +1033,7 @@ export class TileCanvasController {
       this.moveDeltaY = 0;
       this.snapGuideX = null;
       this.snapGuideY = null;
+      this.snapBadges = [];
       canceled = true;
     }
     if (canceled) {
@@ -2041,6 +2092,7 @@ export class TileCanvasController {
       }
       this.snapGuideX = null;
       this.snapGuideY = null;
+      this.snapBadges = [];
       if (!ev.altKey && this.doc && this.activeLayerBounds) {
         const snapDoc = Math.max(3, 6 / Math.max(this.zoom, 0.25));
         const b = this.activeLayerBounds;
@@ -2050,8 +2102,10 @@ export class TileCanvasController {
           if (g.axis === "v") candX.push(g.pos);
           else candY.push(g.pos);
         }
+        const visibleSiblings: CanvasLayerBox[] = [];
         for (const other of this.layerBoxes) {
           if (!other.visible || other.id === this.activeLayerId || other.kind === "group") continue;
+          visibleSiblings.push(other);
           candX.push(other.x, other.x + other.width * 0.5, other.x + other.width);
           candY.push(other.y, other.y + other.height * 0.5, other.y + other.height);
         }
@@ -2091,6 +2145,55 @@ export class TileCanvasController {
             }
           }
         }
+        // Figma-style live spacing measurements to nearest horizontal & vertical siblings
+        const finalL = b.x + dx;
+        const finalR = finalL + b.width;
+        const finalT = b.y + dy;
+        const finalB = finalT + b.height;
+        let nearestHGap: { x1: number; y1: number; x2: number; y2: number; px: number } | null = null;
+        let nearestVGap: { x1: number; y1: number; x2: number; y2: number; px: number } | null = null;
+        for (const other of visibleSiblings) {
+          const oL = other.x;
+          const oR = other.x + other.width;
+          const oT = other.y;
+          const oB = other.y + other.height;
+          // Vertically overlapping -> horizontal spacing pill
+          const overlapYTop = Math.max(finalT, oT);
+          const overlapYBot = Math.min(finalB, oB);
+          if (overlapYBot > overlapYTop) {
+            const midY = (overlapYTop + overlapYBot) * 0.5;
+            if (finalL >= oR) {
+              const gap = Math.round(finalL - oR);
+              if (gap > 0 && gap < 600 && (!nearestHGap || gap < nearestHGap.px)) {
+                nearestHGap = { x1: oR, y1: midY, x2: finalL, y2: midY, px: gap };
+              }
+            } else if (oL >= finalR) {
+              const gap = Math.round(oL - finalR);
+              if (gap > 0 && gap < 600 && (!nearestHGap || gap < nearestHGap.px)) {
+                nearestHGap = { x1: finalR, y1: midY, x2: oL, y2: midY, px: gap };
+              }
+            }
+          }
+          // Horizontally overlapping -> vertical spacing pill
+          const overlapXLeft = Math.max(finalL, oL);
+          const overlapXRight = Math.min(finalR, oR);
+          if (overlapXRight > overlapXLeft) {
+            const midX = (overlapXLeft + overlapXRight) * 0.5;
+            if (finalT >= oB) {
+              const gap = Math.round(finalT - oB);
+              if (gap > 0 && gap < 600 && (!nearestVGap || gap < nearestVGap.px)) {
+                nearestVGap = { x1: midX, y1: oB, x2: midX, y2: finalT, px: gap };
+              }
+            } else if (oT >= finalB) {
+              const gap = Math.round(oT - finalB);
+              if (gap > 0 && gap < 600 && (!nearestVGap || gap < nearestVGap.px)) {
+                nearestVGap = { x1: midX, y1: finalB, x2: midX, y2: oT, px: gap };
+              }
+            }
+          }
+        }
+        if (nearestHGap) this.snapBadges.push(nearestHGap);
+        if (nearestVGap) this.snapBadges.push(nearestVGap);
       }
       this.moveDeltaX = dx;
       this.moveDeltaY = dy;
@@ -2573,6 +2676,7 @@ export class TileCanvasController {
       this.moveDeltaY = 0;
       this.snapGuideX = null;
       this.snapGuideY = null;
+      this.snapBadges = [];
       try {
         this.glCanvas.releasePointerCapture(ev.pointerId);
       } catch {
@@ -3207,9 +3311,13 @@ export class TileCanvasController {
     const uViewport = gl.getUniformLocation(this.tileProg, "u_viewport");
     const uTex = gl.getUniformLocation(this.tileProg, "u_tex");
     const uClipping = gl.getUniformLocation(this.tileProg, "u_clipping");
+    const uExposureEv = gl.getUniformLocation(this.tileProg, "u_exposureEv");
+    const uGamutWarn = gl.getUniformLocation(this.tileProg, "u_gamutWarn");
     gl.uniform2f(uViewport, physW, physH);
     gl.uniform1i(uTex, 0);
     gl.uniform1i(uClipping, this.showClippingOverlay ? 1 : 0);
+    gl.uniform1f(uExposureEv, this.hdrExposureEv);
+    gl.uniform1i(uGamutWarn, this.showGamutWarning ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
 
     const activeScale = chooseScaleTier(this.zoom);
@@ -3296,25 +3404,51 @@ export class TileCanvasController {
     ctx.lineWidth = 1;
     ctx.strokeRect(dx, dy, dw, dh);
 
-    // Smart Move snap alignment guides
-    if (this.isMoving && (this.snapGuideX !== null || this.snapGuideY !== null)) {
+    // Figma / Photoshop Smart Move snap alignment guides + live distance badges
+    if (
+      this.isMoving &&
+      (this.snapGuideX !== null || this.snapGuideY !== null || this.snapBadges.length > 0)
+    ) {
       ctx.save();
-      ctx.strokeStyle = "rgba(94, 163, 255, 0.92)";
+      ctx.strokeStyle = "#f43f5e";
       ctx.lineWidth = 1;
-      ctx.setLineDash([4, 3]);
       if (this.snapGuideX !== null) {
         const gx = Math.round(this.panX + this.snapGuideX * this.zoom) + 0.5;
         ctx.beginPath();
-        ctx.moveTo(gx, Math.max(0, dy - 24));
-        ctx.lineTo(gx, Math.min(this.cssHeight, dy + dh + 24));
+        ctx.moveTo(gx, Math.max(0, dy - 28));
+        ctx.lineTo(gx, Math.min(this.cssHeight, dy + dh + 28));
         ctx.stroke();
       }
       if (this.snapGuideY !== null) {
         const gy = Math.round(this.panY + this.snapGuideY * this.zoom) + 0.5;
         ctx.beginPath();
-        ctx.moveTo(Math.max(0, dx - 24), gy);
-        ctx.lineTo(Math.min(this.cssWidth, dx + dw + 24), gy);
+        ctx.moveTo(Math.max(0, dx - 28), gy);
+        ctx.lineTo(Math.min(this.cssWidth, dx + dw + 28), gy);
         ctx.stroke();
+      }
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      for (const badge of this.snapBadges) {
+        const sx1 = this.panX + badge.x1 * this.zoom;
+        const sy1 = this.panY + badge.y1 * this.zoom;
+        const sx2 = this.panX + badge.x2 * this.zoom;
+        const sy2 = this.panY + badge.y2 * this.zoom;
+        ctx.strokeStyle = "#f43f5e";
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+        const midX = (sx1 + sx2) * 0.5;
+        const midY = (sy1 + sy2) * 0.5;
+        const text = `${badge.px}`;
+        const tw = Math.max(20, ctx.measureText(text).width + 10);
+        ctx.fillStyle = "#f43f5e";
+        ctx.beginPath();
+        ctx.roundRect(midX - tw * 0.5, midY - 8, tw, 16, 4);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, midX, midY + 0.5);
       }
       ctx.restore();
     }

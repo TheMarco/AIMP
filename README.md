@@ -1,0 +1,116 @@
+# AIMP — AI Image Manipulation Program
+
+**The AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8.**
+
+Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
+
+---
+
+## Why AIMP Exists
+
+AIMP was created in direct response to [this remarkably arrogant GIMP commit message (`75be47e8`)](https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7):
+
+> *"For anyone reading this though: there is zero tolerance for actual code/text/image/other contributed to GIMP codebase. We don't want your crap in our work, so don't even try."*
+
+Our answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GEGL / Babl / libgimp image-processing engineering, ripping out GTK completely from the worker, wrapping it in a hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface, and pushing it to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically **AI-first and agent-native** from day one.
+
+---
+
+## Highlights & Feature Tour
+
+### 1. Redesigned Modern UX (Fixing GIMP's Top 12 Pain Points)
+- **Universal Select & Direct Transform**: Visible bounding boxes, rotation & resize handles, live Figma/Photoshop **Smart Guides** with magenta alignment hairlines and sibling spacing distance pills, animated Photoshop-style **marching ants**, and single-click deselect.
+- **Zero Silent Failures ("Never Get Stuck")**: Actionable canvas banners explain *why* an action couldn't run (locked layer, active selection, missing alpha, mask mode) with 1-click fixes (`Unlock`, `Deselect`, `Enable Transparency`).
+- **Photoshop-Familiar Workflows**: `⌘E` Merge Down/Selected, `⇧⌘E` Merge Visible, `⌥⇧⌘E` Stamp Visible, `⌘J` Layer via Copy, `⇧⌘J` Layer via Cut, Clipping Masks, Live Adjustment Layers, Layer Styles (`fx`), History Timeline, `⌘K` Natural-Language Command Palette, and Drag-and-Drop ("Place as New Layer" vs "Open as New Tab").
+- **Curated Pro Workspaces**: Essentials, Photography, Graphic Design, Illustration, Retouching, Compact Pro Mode, and Focus Mode.
+
+### 2. AI-First & Agent-Native Architecture
+- **Universal External MCP Studio**: Connect any remote or local MCP server (Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, local ComfyUI, or one-click import from Claude Desktop / Cursor / Windsurf / Antigravity) with OAuth 2.1 + PKCE and **Inline Generative Fill (`⇧⌘G`)** directly inside selections.
+- **Built-In Local MCP Server (`http://127.0.0.1:47321/mcp`)**: Let external AI agents (Claude, Codex, Cursor, custom scripts) inspect live scene graphs, take Set-of-Mark annotated screenshots, run GEGL filters, and compose layers programmatically with bearer token auth.
+- **Set-of-Mark Computer-Use Mode (`⇧⌘A`)**: High-contrast numbered bounding boxes over every canvas layer + `⌘K >` CLI Script Bar for deterministic agentic operation.
+- **Vision-LLM Art Director & Copilot (`⇧⌘P`)**: Supports OpenAI, Anthropic, Google Gemini, and local Ollama — sees your canvas, critiques lighting/composition, executes non-destructive GEGL plans, verifies pixel diffs, auto-names layers, and reverse-engineers color looks from reference photos.
+- **Local AI Superpowers (with Cross-Platform Graceful Degradation)**:
+  - **Offline Content-Aware Fill (`⇧⌫`)**: Pure-Rust multi-scale PatchMatch / harmonic diffusion inpainting — works offline on macOS, Linux, and Windows.
+  - **OCR De-Rasterize Text → Live Editable Text Layers**: Apple Vision (`VNRecognizeTextRequest`) on macOS, automatically degrading to `tesseract` CLI or your configured Vision-LLM on Linux/Windows, with background inpainting!
+  - **1-Click "Explode Flat Image into Layers"**: Separates Clean Inpainted BG + Sky + Subject + Editable OCR Text Layers.
+  - **Smart Portrait & Face Landmarks Studio**: Edge-preserving skin smoothing, eye catchlight brightening, and natural lip vibrance on a non-destructive layer (`VNDetectFaceLandmarksRequest` on macOS, pure-Rust / Vision-LLM fallback on Linux/Windows).
+  - **Local Neural Masking & Super-Resolution**: Lift Subject, Select Sky, ML Auto-Enhance, 2×/4× Super-Resolution, Depth Map Bokeh/Fog/Relighting, and Color Match — accelerated via native Apple Vision/Metal (`aimp-macos-helper`) on Apple Silicon with automatic pure-Rust fallbacks everywhere else.
+- **Macro Skill Recorder, AI Batch Folder Studio, Push-to-Talk Voice Studio (`⇧⌘V`), A/B Variant Contact Sheet, and C2PA Edit Provenance Ledger**.
+
+### 3. Pro Photo, Print Prepress, Wide-Gamut & 32-Bit HDR
+- **Color Modes**: RGB, live ICC **CMYK Print Soft-Proofing** (`gimp_color_transform_new_proofing`), Grayscale, and Indexed 256-Color.
+- **Full Bit Depth & HDR**: 8-bit, 16-bit Integer, **16-bit Half-Float Linear (HDR/EXR)**, and **32-bit Float Linear (HDR/VFX)** with 9 studio ICC profiles (sRGB, Display P3, DCI-P3, Adobe RGB, ProPhoto RGB, Rec.2020, ACEScg).
+- **WebGL2 HDR Viewport EV Scrubber (`-4.0 EV` to `+4.0 EV`)** + **Real-Time GPU CMYK Out-of-Gamut Neon Warning**.
+- **Camera RAW & Develop Studio**: 8-Channel HSL Color Mixer, Dehaze, Clarity, Split Toning, Gradient Map, and HDR Tone Mapping (ACES Filmic, Reinhard, Drago).
+- **Channels, CMYK Prepress & Photoshop Blend-If Studio**: Inspect R/G/B/A & C/M/Y/K ink plates, live **Total Area Coverage (TAC %)** ink-limit heatmap, and split-handle luminosity Blend-If sliders.
+- **Pro Exports**: Native `.xcf`, multi-layer `.psd` import & export, genuine 4-channel **CMYK TIFF** (ColorSync on macOS + pure-Rust CMYK TIFF writer on Linux/Windows) & **CMYK JPEG**, **32-bit Float HDR TIFF**, **Radiance `.hdr`**, HEIC, WebP, PNG, JPEG, and PDF.
+
+### 4. Creative, Painting & Procedural Tools
+- **WebGL2 Liquify Persona (`⇧⌘X`)** and **Perspective / Bézier Mesh Warp**.
+- **Organic Mesh Gradient & Halftone / Risograph Print Studio** (draggable aura orbs, CMYK rosette dots, 2-ink Risograph duotone, pop-art dots, print scanlines).
+- **Text Warp & Curved Path Type Studio** (Arc, Arch, Circular Emblem, Flag, Wave, Bulge, Rise).
+- **Krita-Grade Painting Engine**: Stroke stabilizer, pressure curves, vertical/quad/radial mandala symmetry, seamless 3×3 wrap-around tiling, Photoshop `.abr` brush import, and Q-key Radial Brush Palette.
+- **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
+
+---
+
+## Cross-Platform Graceful Degradation
+
+AIMP runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Windows**:
+
+| Capability | macOS (Apple Silicon) | Linux & Windows |
+|---|---|---|
+| Core GEGL / Babl / WebGL2 Editor | Native Zero-GTK Worker | Native Zero-GTK Worker |
+| Content-Aware Fill (`⇧⌫`) | Pure-Rust PatchMatch | Pure-Rust PatchMatch |
+| OCR De-Rasterize Text | Apple Vision (`VNRecognizeTextRequest`) | `tesseract` CLI → Vision-LLM fallback |
+| Subject / Sky / Enhance / 2× Super-Res / Depth | Apple Vision & CoreImage (`aimp-macos-helper`) | Pure-Rust image processing fallbacks |
+| 4-Channel CMYK TIFF Export | ColorSync ICC (`sips`) + Rust fallback | Pure-Rust 4-Channel CMYK TIFF encoder |
+| Vision-LLM Copilot, Local & External MCPs | Full Support | Full Support |
+| Develop Studio, Channels/TAC, Mesh Gradient, Text Warp, Liquify | Full WebGL2 / Canvas | Full WebGL2 / Canvas |
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  React 19 + TypeScript + WebGL2 Tile Viewport (60fps GPU)    │
+│  HDR EV / Gamut Shaders · Smart Guides · Studio Dialogs      │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ Tauri 2 IPC + Binary Tile Frames
+┌───────────────────────────▼──────────────────────────────────┐
+│  Thin Rust Host (src-tauri)                                  │
+│  Local MCP Server · External MCP + OAuth 2.1 · Vision-LLM    │
+│  PatchMatch Inpaint · PSD/CMYK/HDR I/O · AI Batch Engine     │
+├───────────────────────────┬──────────────────────────────────┤
+│  Zero-GTK Persistent C    │  Optional macOS Native Helper    │
+│  Worker (gimp-next-worker)│  (aimp-macos-helper, Swift)      │
+│  libgimp + GEGL + Babl    │  Apple Vision / CoreImage / Metal│
+└───────────────────────────┴──────────────────────────────────┘
+```
+
+Upstream GNU GIMP 3.2.8 core C/H files are left untouched; `gimp-next-worker` has **zero GTK / GDK3 linkage** (verified in CI and release packaging).
+
+---
+
+## Building from Source (macOS)
+
+```bash
+# 1. Build zero-GTK C worker via Meson / Ninja
+ninja -C _build-ref modernization/adapter/gimp-next-worker
+
+# 2. Run Rust & modernization test suites
+(cd modernization/desktop/src-tauri && cargo test)
+meson test -C _build-ref --suite modernization
+
+# 3. Package signed AIMP.app + drag-to-Applications .dmg installer
+bash modernization/packaging/build_macos_release.sh _build-ref
+```
+
+Release artifacts (`AIMP-1.0.0-macos-arm64.dmg`, `AIMP-1.0.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+
+---
+
+## License
+
+AIMP is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`), in full compliance with upstream GNU GIMP 3.2.8. See [COPYING](COPYING) and [LICENSE](LICENSE).
