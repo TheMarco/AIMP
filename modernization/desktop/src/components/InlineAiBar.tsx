@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowClockwise,
   Check,
+  Eye,
+  EyeSlash,
   FolderOpen,
   Image as ImageIcon,
+  PencilSimple,
   PlugsConnected,
   SlidersHorizontal,
   Sparkle,
@@ -45,6 +48,7 @@ export interface InlineAiLiveProgress {
 
 interface InlineAiBarProps {
   open: boolean;
+  hideCollapsedLauncher?: boolean;
   doc: DocumentSnapshot;
   activeLayer: LayerNode | null;
   servers: McpServerConfig[];
@@ -58,18 +62,33 @@ interface InlineAiBarProps {
     masked: boolean
   ) => Promise<string | null>;
   onDiscardLayer: (layerId: string) => Promise<void>;
+  onTogglePreviewVisibility?: (layerId: string, visible: boolean) => Promise<void> | void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onLiveProgressChange?: (progress: InlineAiLiveProgress | null) => void;
 }
 
 const LAST_TARGET_KEY = "aimp:inline-ai-target:v1";
 
+const DEMO_PREVIEW_DATA_URI =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="64" viewBox="0 0 96 64">' +
+      '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0%" stop-color="#6d28d9"/><stop offset="55%" stop-color="#2563eb"/>' +
+      '<stop offset="100%" stop-color="#10b981"/></linearGradient></defs>' +
+      '<rect width="96" height="64" rx="8" fill="url(#g)"/>' +
+      '<circle cx="34" cy="32" r="10" fill="#34d399" opacity="0.9"/>' +
+      '<circle cx="62" cy="32" r="10" fill="#34d399" opacity="0.9"/>' +
+      '<circle cx="34" cy="32" r="4" fill="#0f172a"/>' +
+      '<circle cx="62" cy="32" r="4" fill="#0f172a"/></svg>'
+  );
+
 const InlineAssetThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-    if (!isTauri) {
+    if (!isTauri || asset.path.startsWith("data:")) {
       setUrl(asset.path);
       return;
     }
@@ -104,6 +123,7 @@ const InlineAssetThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
 
 export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   open,
+  hideCollapsedLauncher = false,
   doc,
   activeLayer,
   servers,
@@ -112,6 +132,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   onOpenFullStudio,
   onInsertAssetAsLayer,
   onDiscardLayer,
+  onTogglePreviewVisibility,
   onOpenAssetAsDocument,
   onLiveProgressChange,
 }) => {
@@ -138,13 +159,30 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const [activeJob, setActiveJob] = useState<McpRunJob | null>(null);
   const [activeAssetIdx, setActiveAssetIdx] = useState<number>(0);
   const [previewLayerId, setPreviewLayerId] = useState<string | null>(null);
+  const [comparingOriginal, setComparingOriginal] = useState(false);
+  const [editingPrompt, setEditingPrompt] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [applyingAsset, setApplyingAsset] = useState(false);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [inlineError, setInlineError] = useState<string | null>(null);
+
+  // Refs isolated from polling cleanup so async layer insertion ALWAYS resolves cleanly!
+  const mountedRef = useRef(true);
+  const runGenRef = useRef(0);
   const autoAppliedJobIdRef = useRef<string | null>(null);
+  const onInsertRef = useRef(onInsertAssetAsLayer);
+  onInsertRef.current = onInsertAssetAsLayer;
   const demoTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      demoTimersRef.current.forEach((id) => window.clearTimeout(id));
+      onLiveProgressChange?.(null);
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const directTargets = useMemo(() => buildDirectInlineTargets(servers), [servers]);
   const allTargets = useMemo(
@@ -230,18 +268,62 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     }
   }, []);
 
-  // Poll the running inline MCP job and auto-apply its first output image live onto the canvas!
+  // Apply a completed job's output image cleanly onto the canvas, independent of poll interval cleanup
+  const applyCompletedJobAsset = useCallback(
+    async (job: McpRunJob, idx: number, genId: number) => {
+      const asset = job.assets[idx];
+      if (!asset) return;
+      if (mountedRef.current && runGenRef.current === genId) {
+        setActiveAssetIdx(idx);
+        setApplyingAsset(true);
+        setComparingOriginal(false);
+        setEditingPrompt(false);
+      }
+      try {
+        const masked = Boolean(job.capturedRegion?.maskPath);
+        const createdLayerId = await onInsertRef.current(job, asset, masked);
+        if (mountedRef.current && runGenRef.current === genId) {
+          setPreviewLayerId(createdLayerId);
+        }
+      } catch (err) {
+        if (mountedRef.current && runGenRef.current === genId) {
+          setInlineError(String(err));
+        }
+      } finally {
+        if (mountedRef.current && runGenRef.current === genId) {
+          setApplyingAsset(false);
+          setStartedAtMs(null);
+        }
+      }
+    },
+    []
+  );
+
+  // Key polling strictly on the running jobId so state transitions never cancel in-flight layer insertion!
+  const runningJobId = activeJob?.state === "running" ? activeJob.jobId : null;
+
   useEffect(() => {
-    if (!isTauri || !activeJob || activeJob.state !== "running") return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
+    if (!isTauri || !runningJobId) return;
+    let pollStopped = false;
+    const genId = runGenRef.current;
+
+    const pollOnce = () => {
       void listMcpJobs()
-        .then(async (list) => {
-          if (cancelled) return;
-          const fresh = list.find((j) => j.jobId === activeJob.jobId);
+        .then((list) => {
+          if (pollStopped || !mountedRef.current || runGenRef.current !== genId) return;
+          const fresh = list.find((j) => j.jobId === runningJobId);
           if (!fresh) return;
+
+          if (fresh.state === "running") {
+            setActiveJob(fresh);
+            return;
+          }
+
+          pollStopped = true;
           setActiveJob(fresh);
+
           if (fresh.state === "failed") {
+            setStartedAtMs(null);
             setInlineError(fresh.error || "Generation failed.");
           } else if (
             fresh.state === "completed" &&
@@ -249,24 +331,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
             autoAppliedJobIdRef.current !== fresh.jobId
           ) {
             autoAppliedJobIdRef.current = fresh.jobId;
-            setActiveAssetIdx(0);
-            setApplyingAsset(true);
-            try {
-              const masked = Boolean(fresh.capturedRegion?.maskPath);
-              const createdLayerId = await onInsertAssetAsLayer(
-                fresh,
-                fresh.assets[0],
-                masked
-              );
-              if (!cancelled) {
-                setPreviewLayerId(createdLayerId);
-              }
-            } finally {
-              if (!cancelled) {
-                setApplyingAsset(false);
-              }
-            }
+            void applyCompletedJobAsset(fresh, 0, genId);
           } else if (fresh.state === "completed" && fresh.assets.length === 0) {
+            setStartedAtMs(null);
             setInlineError(
               fresh.textOutput
                 ? fresh.textOutput.slice(0, 180)
@@ -275,30 +342,38 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           }
         })
         .catch(() => {});
-    }, 550);
+    };
+
+    const timer = window.setInterval(pollOnce, 500);
     return () => {
-      cancelled = true;
+      pollStopped = true;
       window.clearInterval(timer);
     };
-  }, [activeJob, isTauri, onInsertAssetAsLayer]);
+  }, [applyCompletedJobAsset, isTauri, runningJobId]);
 
   const handleRun = useCallback(async () => {
     if (!selectedTarget) return;
     if (!selectedTarget.promptOptional && !prompt.trim()) {
-      setInlineError("Type a short prompt first — e.g. \"warm studio rim light\" or \"red sports car\".");
+      setInlineError(
+        'Type a short prompt first — e.g. "make her eyes green" or "warm studio rim light".'
+      );
       inputRef.current?.focus();
       return;
     }
+
+    const genId = ++runGenRef.current;
     setInlineError(null);
+    setEditingPrompt(false);
+    setComparingOriginal(false);
 
     if (!isTauri) {
-      setInlineError(null);
       demoTimersRef.current.forEach((id) => window.clearTimeout(id));
       demoTimersRef.current = [];
       const demoId = `demo-${Date.now()}`;
       const now = Date.now();
       setStartedAtMs(now);
       setElapsedSec(0);
+      setApplyingAsset(false);
       setActiveJob({
         jobId: demoId,
         state: "running",
@@ -313,6 +388,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         textOutput: "",
       });
       const t1 = window.setTimeout(() => {
+        if (!mountedRef.current || runGenRef.current !== genId) return;
         setActiveJob((cur) =>
           cur && cur.jobId === demoId && cur.state === "running"
             ? {
@@ -322,22 +398,38 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
               }
             : cur
         );
-      }, 1400);
+      }, 1100);
       const t2 = window.setTimeout(() => {
+        if (!mountedRef.current || runGenRef.current !== genId) return;
+        setApplyingAsset(true);
         setActiveJob((cur) =>
-          cur && cur.jobId === demoId && cur.state === "running"
+          cur && cur.jobId === demoId
             ? {
                 ...cur,
                 state: "completed",
-                stage: "Done",
+                stage: "Fitting & blending into canvas…",
                 stageStep: 3,
-                durationMs: 3200,
-                textOutput: `Preview mode: would run "${selectedTarget.label}" (${scope}) with prompt "${prompt.trim() || "(auto)"}".`,
+                durationMs: 2400,
+                assets: [
+                  {
+                    index: 0,
+                    path: DEMO_PREVIEW_DATA_URI,
+                    mimeType: "image/svg+xml",
+                    bytes: 512,
+                    sourceLabel: selectedTarget.shortLabel,
+                  },
+                ],
+                textOutput: "",
               }
             : cur
         );
-      }, 3400);
-      demoTimersRef.current = [t1, t2];
+      }, 2300);
+      const t3 = window.setTimeout(() => {
+        if (!mountedRef.current || runGenRef.current !== genId) return;
+        setApplyingAsset(false);
+        setStartedAtMs(null);
+      }, 2900);
+      demoTimersRef.current = [t1, t2, t3];
       return;
     }
 
@@ -345,7 +437,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setStartedAtMs(Date.now());
     setElapsedSec(0);
     try {
-      // If regenerating over an unkept preview layer, remove the old preview first so stack stays tidy
+      // Remove any unkept preview layer before regenerating so the layer stack stays clean
       if (previewLayerId) {
         const oldId = previewLayerId;
         setPreviewLayerId(null);
@@ -360,14 +452,18 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         activeLayerId: activeLayer?.id ?? null,
         hasSelection,
       });
+      if (!mountedRef.current || runGenRef.current !== genId) return;
       autoAppliedJobIdRef.current = null;
       setActiveJob(job);
       setActiveAssetIdx(0);
     } catch (err) {
+      if (!mountedRef.current || runGenRef.current !== genId) return;
       setInlineError(String(err));
       setStartedAtMs(null);
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && runGenRef.current === genId) {
+        setSubmitting(false);
+      }
     }
   }, [
     activeLayer?.id,
@@ -386,38 +482,53 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     async (idx: number) => {
       if (!activeJob || !activeJob.assets[idx]) return;
       if (idx === activeAssetIdx && previewLayerId) return;
-      setActiveAssetIdx(idx);
+      const genId = ++runGenRef.current;
       if (previewLayerId) {
-        await onDiscardLayer(previewLayerId).catch(() => {});
+        const oldId = previewLayerId;
         setPreviewLayerId(null);
+        await onDiscardLayer(oldId).catch(() => {});
       }
-      const masked = Boolean(activeJob.capturedRegion?.maskPath);
-      const newLayerId = await onInsertAssetAsLayer(
-        activeJob,
-        activeJob.assets[idx],
-        masked
-      );
-      setPreviewLayerId(newLayerId);
+      await applyCompletedJobAsset(activeJob, idx, genId);
     },
-    [activeAssetIdx, activeJob, onDiscardLayer, onInsertAssetAsLayer, previewLayerId]
+    [activeAssetIdx, activeJob, applyCompletedJobAsset, onDiscardLayer, previewLayerId]
   );
 
-  const handleKeep = useCallback(() => {
+  const handleToggleCompare = useCallback(async () => {
+    if (!previewLayerId || !onTogglePreviewVisibility) {
+      setComparingOriginal((v) => !v);
+      return;
+    }
+    const nextOriginal = !comparingOriginal;
+    setComparingOriginal(nextOriginal);
+    await onTogglePreviewVisibility(previewLayerId, !nextOriginal);
+  }, [comparingOriginal, onTogglePreviewVisibility, previewLayerId]);
+
+  const handleKeep = useCallback(async () => {
+    if (comparingOriginal && previewLayerId && onTogglePreviewVisibility) {
+      await onTogglePreviewVisibility(previewLayerId, true);
+    }
+    setComparingOriginal(false);
+    setEditingPrompt(false);
     setPreviewLayerId(null);
     setActiveJob(null);
     setPrompt("");
-  }, []);
+    onToggleOpen(false);
+  }, [comparingOriginal, onToggleOpen, onTogglePreviewVisibility, previewLayerId]);
 
   const handleDiscard = useCallback(async () => {
+    setComparingOriginal(false);
+    setEditingPrompt(false);
     if (previewLayerId) {
       const id = previewLayerId;
       setPreviewLayerId(null);
       await onDiscardLayer(id).catch(() => {});
     }
     setActiveJob(null);
+    requestAnimationFrame(() => inputRef.current?.focus());
   }, [onDiscardLayer, previewLayerId]);
 
   const handleCancelRunning = useCallback(() => {
+    runGenRef.current += 1;
     demoTimersRef.current.forEach((id) => window.clearTimeout(id));
     demoTimersRef.current = [];
     if (isTauri && activeJob?.jobId) {
@@ -431,8 +542,13 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
 
   const isRunning = submitting || applyingAsset || activeJob?.state === "running";
   const hasReadyProviders = servers.some((s) => s.cachedTools.length > 0);
+  const hasCompletedAssets =
+    !isRunning &&
+    activeJob?.state === "completed" &&
+    activeJob.assets.length > 0;
+  const showReviewBar = hasCompletedAssets && !editingPrompt;
 
-  // Live 1-second elapsed timer while generating so the user ALWAYS sees real motion
+  // Live 1-second elapsed timer while generating
   useEffect(() => {
     if (!isRunning) {
       setElapsedSec(0);
@@ -448,12 +564,21 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const liveStageText = submitting
     ? `Preparing ${scope === "selection" ? "selection" : "canvas"}…`
     : applyingAsset
-    ? "Fitting & blending into canvas…"
+    ? "Blending into canvas…"
     : activeJob?.stage || `Generating with ${selectedTarget?.label ?? "AI Studio"}…`;
-  const liveStep = submitting ? 1 : applyingAsset ? (activeJob?.stageTotal ?? 3) : (activeJob?.stageStep ?? 1);
+  const liveStep = submitting
+    ? 1
+    : applyingAsset
+    ? activeJob?.stageTotal ?? 3
+    : activeJob?.stageStep ?? 1;
   const liveTotal = activeJob?.stageTotal ?? 3;
+  const progressPct = Math.min(
+    96,
+    Math.round(((liveStep - 0.35) / Math.max(1, liveTotal)) * 100)
+  );
+  const formattedTimer = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, "0")}`;
 
-  // Broadcast live progress to App.tsx for the on-canvas aurora shimmer overlay!
+  // Broadcast live progress to App.tsx for the translucent on-canvas aurora shimmer veil
   useEffect(() => {
     if (!onLiveProgressChange) return;
     if (!isRunning) {
@@ -508,13 +633,6 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     selectedTarget?.label,
   ]);
 
-  useEffect(() => {
-    return () => {
-      demoTimersRef.current.forEach((id) => window.clearTimeout(id));
-      onLiveProgressChange?.(null);
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
   // Group dropdown options cleanly by server name (must stay above early return!)
   const groupedTargets = useMemo(() => {
     const map = new Map<string, InlineAiTarget[]>();
@@ -526,24 +644,29 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     return Array.from(map.entries());
   }, [allTargets]);
 
-  // Collapsed sleek launcher pill (zero obstruction!)
+  // Collapsed state: if Selection Contextual Bar already renders Generative Fill, hide duplicate!
   if (!open) {
+    if (hideCollapsedLauncher && !isRunning) {
+      return null;
+    }
     return (
       <button
         type="button"
         className={`inline-ai-launcher ${isRunning ? "is-running" : ""}`}
         onClick={() => onToggleOpen(true)}
-        title="Open Inline AI Generative Bar (⌘⇧G)"
+        title="Open Inline AI Generative Bar (⇧⌘G)"
       >
         {isRunning ? (
           <>
             <span className="inline-ai-pulse" aria-hidden="true" />
-            <span>Generating…</span>
+            <span>
+              {liveStep}/{liveTotal} · {formattedTimer}
+            </span>
           </>
         ) : (
           <>
             <Sparkle size={13} weight="duotone" aria-hidden="true" />
-            <span>{hasSelection ? "Generative Fill" : "Generate / Edit"}</span>
+            <span>AI Edit</span>
             <kbd>⇧⌘G</kbd>
           </>
         )}
@@ -568,32 +691,13 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       role="region"
       aria-label="Inline AI Generative Bar"
     >
-      {/* Inline Progress Strip */}
-      {isRunning && (
-        <div className="inline-ai-status-pill is-running" role="status">
-          <span className="inline-ai-pulse" aria-hidden="true" />
-          <span className="inline-ai-step-tag tabular">
-            {liveStep}/{liveTotal}
-          </span>
-          <span className="truncate">{liveStageText}</span>
-          <span className="inline-ai-timer tabular">
-            {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, "0")}
-          </span>
-          <button
-            type="button"
-            className="text-btn inline-ai-cancel-link"
-            onClick={handleCancelRunning}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-
-      {/* Inline Error Pill */}
+      {/* Inline Error Chip (only appears if a run actually fails) */}
       {inlineError && !isRunning && (
         <div className="inline-ai-status-pill is-error" role="alert">
           <WarningCircle size={14} weight="fill" aria-hidden="true" />
-          <span style={{ flex: 1 }}>{inlineError}</span>
+          <span className="truncate" style={{ flex: 1 }}>
+            {inlineError}
+          </span>
           <button
             type="button"
             className="icon-btn mini-btn"
@@ -605,9 +709,62 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         </div>
       )}
 
-      {/* Non-Destructive Live Candidate Strip (auto-applied on canvas!) */}
-      {activeJob && activeJob.state === "completed" && activeJob.assets.length > 0 && (
-        <div className="inline-ai-result-strip" role="status">
+      {/* Non-image text notice (for non-image MCP tools) */}
+      {activeJob &&
+        activeJob.state === "completed" &&
+        activeJob.assets.length === 0 &&
+        activeJob.textOutput &&
+        !inlineError &&
+        !isRunning && (
+          <div className="inline-ai-status-pill is-info" role="status">
+            <Sparkle size={13} weight="fill" aria-hidden="true" />
+            <span className="truncate" style={{ flex: 1 }}>
+              {activeJob.textOutput}
+            </span>
+            <button
+              type="button"
+              className="icon-btn mini-btn"
+              aria-label="Dismiss AI output"
+              onClick={() => setActiveJob(null)}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+      {/* SINGLE CONTEXTUAL BAR: morphs cleanly between Progress → Review → Prompt */}
+      {isRunning ? (
+        <div
+          className="glass-island inline-ai-bar inline-ai-progress-bar is-busy"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="inline-ai-pulse" aria-hidden="true" />
+          <span className="inline-ai-step-tag tabular">
+            Step {liveStep}/{liveTotal}
+          </span>
+          <span className="inline-ai-stage-text truncate">{liveStageText}</span>
+          <div className="inline-ai-progress-track" aria-hidden="true">
+            <div
+              className="inline-ai-progress-fill"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+          <span className="inline-ai-timer tabular">{formattedTimer}</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs inline-ai-cancel-btn"
+            onClick={handleCancelRunning}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : showReviewBar && activeJob ? (
+        <div
+          className="glass-island inline-ai-bar inline-ai-review-bar"
+          role="status"
+          aria-live="polite"
+        >
           <div className="inline-ai-thumbs">
             {activeJob.assets.map((asset, i) => (
               <button
@@ -623,34 +780,49 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
               </button>
             ))}
           </div>
+
           <div className="inline-ai-result-meta">
-            <strong>Applied live as new layer</strong>
+            <strong>
+              {comparingOriginal
+                ? "Showing original"
+                : prompt.trim()
+                ? `"${prompt.trim()}"`
+                : "Applied as new layer"}
+            </strong>
             <span>
               {activeJob.capturedRegion?.maskPath
-                ? "Masked to your selection · 100% undoable"
+                ? "Masked layer · 100% undoable"
                 : `${activeJob.serverName} · ${activeJob.toolName}`}
             </span>
           </div>
+
           <div className="inline-ai-result-actions">
             <button
               type="button"
-              className="btn btn-primary btn-xs"
-              onClick={handleKeep}
+              className={`btn btn-secondary btn-xs ${
+                comparingOriginal ? "is-active" : ""
+              }`}
+              onClick={() => void handleToggleCompare()}
+              title="Toggle before / after comparison"
             >
-              <Check size={12} weight="bold" style={{ marginRight: 3 }} />
-              Keep
+              {comparingOriginal ? (
+                <EyeSlash size={12} style={{ marginRight: 4 }} aria-hidden="true" />
+              ) : (
+                <Eye size={12} style={{ marginRight: 4 }} aria-hidden="true" />
+              )}
+              {comparingOriginal ? "Original" : "Compare"}
             </button>
             <button
               type="button"
               className="btn btn-secondary btn-xs"
               onClick={() => {
-                const cur = activeJob.assets[activeAssetIdx];
-                if (cur) onOpenAssetAsDocument(cur);
+                setEditingPrompt(true);
+                requestAnimationFrame(() => inputRef.current?.focus());
               }}
-              title="Open generated result as a separate document"
+              title="Edit prompt or change model"
             >
-              <FolderOpen size={12} style={{ marginRight: 3 }} />
-              New Doc
+              <PencilSimple size={12} style={{ marginRight: 4 }} aria-hidden="true" />
+              Edit
             </button>
             <button
               type="button"
@@ -659,7 +831,19 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
               title="Regenerate"
               onClick={() => void handleRun()}
             >
-              <ArrowClockwise size={12} aria-hidden="true" />
+              <ArrowClockwise size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-btn mini-btn"
+              aria-label="Open generated image as new document"
+              title="Open as New Doc"
+              onClick={() => {
+                const cur = activeJob.assets[activeAssetIdx];
+                if (cur) onOpenAssetAsDocument(cur);
+              }}
+            >
+              <FolderOpen size={13} aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -668,185 +852,187 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
               title="Discard layer"
               onClick={() => void handleDiscard()}
             >
-              <Trash size={12} aria-hidden="true" />
+              <Trash size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs inline-ai-keep-btn"
+              onClick={() => void handleKeep()}
+            >
+              <Check size={12} weight="bold" style={{ marginRight: 4 }} aria-hidden="true" />
+              Keep
             </button>
           </div>
         </div>
-      )}
-
-      {/* Non-image text preview (browser preview / non-image MCP tools) */}
-      {activeJob &&
-        activeJob.state === "completed" &&
-        activeJob.assets.length === 0 &&
-        activeJob.textOutput &&
-        !inlineError && (
-          <div className="inline-ai-status-pill is-info" role="status">
-            <Sparkle size={13} weight="fill" aria-hidden="true" />
-            <span style={{ flex: 1 }}>{activeJob.textOutput}</span>
-            <button
-              type="button"
-              className="icon-btn mini-btn"
-              aria-label="Dismiss AI output"
-              onClick={() => setActiveJob(null)}
-            >
-              <X size={11} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-      {/* Main Floating Glass Prompt Bar */}
-      <div className={`glass-island inline-ai-bar ${isRunning ? "is-busy" : ""}`}>
-        {!hasReadyProviders ? (
-          <div className="inline-ai-empty">
-            <Sparkle size={15} weight="duotone" style={{ color: "#a78bfa" }} aria-hidden="true" />
-            <span>Connect Magnific, Hedra, Scenario, or any MCP to generate &amp; edit directly on canvas.</span>
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              onClick={() => onOpenFullStudio()}
-            >
-              <PlugsConnected size={12} style={{ marginRight: 4 }} />
-              Connect AI Studio
-            </button>
-            <button
-              type="button"
-              className="icon-btn mini-btn"
-              aria-label="Close Inline AI bar"
-              onClick={() => onToggleOpen(false)}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          </div>
-        ) : (
-          <>
-            {/* Compact Scope Switcher */}
-            <div className="segmented-mini inline-ai-scope" role="group" aria-label="AI edit target">
-              {hasSelection && (
-                <button
-                  type="button"
-                  className={scope === "selection" ? "is-active" : ""}
-                  onClick={() => setScope("selection")}
-                  title="Edit inside active selection with feathered mask"
-                >
-                  Selection
-                </button>
-              )}
+      ) : (
+        <div className="glass-island inline-ai-bar">
+          {!hasReadyProviders ? (
+            <div className="inline-ai-empty">
+              <Sparkle
+                size={15}
+                weight="duotone"
+                style={{ color: "#a78bfa", flexShrink: 0 }}
+                aria-hidden="true"
+              />
+              <span>
+                Connect Scenario, Magnific, Hedra, or any MCP to generate &amp; edit
+                directly on canvas.
+              </span>
               <button
                 type="button"
-                className={scope === "canvas" ? "is-active" : ""}
-                onClick={() => setScope("canvas")}
-                title="Send full canvas to AI tool"
+                className="btn btn-primary btn-xs"
+                onClick={() => onOpenFullStudio()}
               >
-                Canvas
+                <PlugsConnected size={12} style={{ marginRight: 4 }} aria-hidden="true" />
+                Connect AI Studio
               </button>
               <button
                 type="button"
-                className={scope === "layer" ? "is-active" : ""}
-                disabled={!activeLayer}
-                onClick={() => setScope("layer")}
-                title="Send active layer with transparency"
+                className="icon-btn mini-btn"
+                aria-label="Close Inline AI bar"
+                onClick={() => onToggleOpen(false)}
               >
-                Layer
-              </button>
-              <button
-                type="button"
-                className={scope === "generate" ? "is-active" : ""}
-                onClick={() => setScope("generate")}
-                title="Generate a brand-new image onto a new layer"
-              >
-                New
+                <X size={12} aria-hidden="true" />
               </button>
             </div>
+          ) : (
+            <>
+              <div
+                className="segmented-mini inline-ai-scope"
+                role="group"
+                aria-label="AI edit target"
+              >
+                {hasSelection && (
+                  <button
+                    type="button"
+                    className={scope === "selection" ? "is-active" : ""}
+                    onClick={() => setScope("selection")}
+                    title="Edit inside active selection with feathered mask"
+                  >
+                    Selection
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={scope === "canvas" ? "is-active" : ""}
+                  onClick={() => setScope("canvas")}
+                  title="Send full canvas to AI tool"
+                >
+                  Canvas
+                </button>
+                <button
+                  type="button"
+                  className={scope === "layer" ? "is-active" : ""}
+                  disabled={!activeLayer}
+                  onClick={() => setScope("layer")}
+                  title="Send active layer with transparency"
+                >
+                  Layer
+                </button>
+                <button
+                  type="button"
+                  className={scope === "generate" ? "is-active" : ""}
+                  onClick={() => setScope("generate")}
+                  title="Generate a brand-new image onto a new layer"
+                >
+                  New
+                </button>
+              </div>
 
-            {/* Inline Prompt Box */}
-            <input
-              ref={inputRef}
-              type="text"
-              className="inline-ai-input"
-              placeholder={placeholderText}
-              value={prompt}
-              disabled={isRunning}
-              onChange={(e) => {
-                if (inlineError) setInlineError(null);
-                setPrompt(e.target.value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleRun();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  onToggleOpen(false);
-                }
-              }}
-            />
+              <input
+                ref={inputRef}
+                type="text"
+                className="inline-ai-input"
+                placeholder={placeholderText}
+                value={prompt}
+                onChange={(e) => {
+                  if (inlineError) setInlineError(null);
+                  setPrompt(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleRun();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    if (hasCompletedAssets && editingPrompt) {
+                      setEditingPrompt(false);
+                    } else {
+                      onToggleOpen(false);
+                    }
+                  }
+                }}
+              />
 
-            {/* Connected MCP Model / Tool Picker */}
-            <select
-              aria-label="AI studio model or tool"
-              className="select-input inline-ai-select"
-              disabled={isRunning || (allTargets.length === 0 && loadingModels)}
-              value={selectedTarget?.key ?? ""}
-              onChange={(e) => selectTargetKey(e.target.value)}
-            >
-              {allTargets.length === 0 ? (
-                <option value="">
-                  {loadingModels ? "Loading models…" : "No image tools"}
-                </option>
-              ) : (
-                groupedTargets.map(([srvName, items]) => (
-                  <optgroup key={srvName} label={srvName}>
-                    {items.map((t) => (
-                      <option key={t.key} value={t.key}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))
-              )}
-            </select>
+              <select
+                aria-label="AI studio model or tool"
+                className="select-input inline-ai-select"
+                disabled={allTargets.length === 0 && loadingModels}
+                value={selectedTarget?.key ?? ""}
+                onChange={(e) => selectTargetKey(e.target.value)}
+              >
+                {allTargets.length === 0 ? (
+                  <option value="">
+                    {loadingModels ? "Loading models…" : "No image tools"}
+                  </option>
+                ) : (
+                  groupedTargets.map(([srvName, items]) => (
+                    <optgroup key={srvName} label={srvName}>
+                      {items.map((t) => (
+                        <option key={t.key} value={t.key}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))
+                )}
+              </select>
 
-            {/* Primary Generate / Apply CTA */}
-            <button
-              type="button"
-              className="btn btn-primary btn-xs inline-ai-go"
-              disabled={isRunning || !selectedTarget}
-              onClick={() => void handleRun()}
-            >
-              <Sparkle size={12} weight="fill" aria-hidden="true" />
-              <span>
-                {isRunning
-                  ? "Running…"
-                  : scope === "generate"
-                  ? "Generate"
-                  : scope === "selection"
-                  ? "Fill"
-                  : "Apply"}
-              </span>
-            </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs inline-ai-go"
+                disabled={!selectedTarget}
+                onClick={() => void handleRun()}
+              >
+                <Sparkle size={12} weight="fill" aria-hidden="true" />
+                <span>
+                  {scope === "generate"
+                    ? "Generate"
+                    : scope === "selection"
+                    ? "Fill"
+                    : "Apply"}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              className="icon-btn mini-btn"
-              aria-label="Open full AI and MCP Studio options"
-              title="Open full AI & MCP Studio (all parameters & providers)"
-              onClick={() => onOpenFullStudio(selectedTarget?.serverId)}
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-            </button>
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label="Open full AI and MCP Studio options"
+                title="Open full AI & MCP Studio (all parameters & providers)"
+                onClick={() => onOpenFullStudio(selectedTarget?.serverId)}
+              >
+                <SlidersHorizontal size={13} aria-hidden="true" />
+              </button>
 
-            <button
-              type="button"
-              className="icon-btn mini-btn"
-              aria-label="Close Inline AI bar"
-              title="Hide bar (Esc)"
-              onClick={() => onToggleOpen(false)}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          </>
-        )}
-      </div>
+              <button
+                type="button"
+                className="icon-btn mini-btn"
+                aria-label="Close Inline AI bar"
+                title="Hide bar (Esc)"
+                onClick={() => {
+                  if (hasCompletedAssets && editingPrompt) {
+                    setEditingPrompt(false);
+                  } else {
+                    onToggleOpen(false);
+                  }
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 };

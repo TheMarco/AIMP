@@ -6094,14 +6094,8 @@ export const App: React.FC = () => {
                       width: 640,
                       height: 360,
                     };
-                const clampedW = Math.max(88, screenRect.width);
-                const clampedH = Math.max(64, screenRect.height);
-                const pct = Math.min(
-                  96,
-                  Math.round(
-                    ((inlineAiProgress.step - 0.35) / Math.max(1, inlineAiProgress.total)) * 100
-                  )
-                );
+                const clampedW = Math.max(24, screenRect.width);
+                const clampedH = Math.max(24, screenRect.height);
                 return (
                   <div
                     className="canvas-ai-shimmer-region"
@@ -6111,39 +6105,9 @@ export const App: React.FC = () => {
                       width: `${clampedW}px`,
                       height: `${clampedH}px`,
                     }}
-                    role="status"
-                    aria-live="polite"
+                    aria-hidden="true"
                   >
-                    <div className="canvas-ai-shimmer-veil" aria-hidden="true" />
-                    <div className="canvas-ai-shimmer-card">
-                      <div className="canvas-ai-shimmer-head">
-                        <span className="inline-ai-pulse" aria-hidden="true" />
-                        <strong className="truncate">{inlineAiProgress.stage}</strong>
-                        <span className="inline-ai-timer tabular">
-                          {Math.floor(inlineAiProgress.elapsedSec / 60)}:
-                          {String(inlineAiProgress.elapsedSec % 60).padStart(2, "0")}
-                        </span>
-                      </div>
-                      <div className="canvas-ai-shimmer-track" aria-hidden="true">
-                        <div
-                          className="canvas-ai-shimmer-fill"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <div className="canvas-ai-shimmer-foot">
-                        <span className="truncate">
-                          Step {inlineAiProgress.step}/{inlineAiProgress.total} ·{" "}
-                          {inlineAiProgress.targetLabel}
-                        </span>
-                        <button
-                          type="button"
-                          className="text-btn inline-ai-cancel-link"
-                          onClick={inlineAiProgress.onCancel}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
+                    <div className="canvas-ai-shimmer-veil" />
                   </div>
                 );
               })()}
@@ -6905,7 +6869,7 @@ export const App: React.FC = () => {
               />
             )}
 
-            {/* Floating Bottom-Center Active Tool HUD Pill */}
+            {/* Floating Bottom-Center Single Contextual Task Bar */}
             {doc && panelVisibility.toolHud && (
               <div
                 className={`bottom-tool-hud ${inlineAiOpen ? "has-inline-ai" : ""} ${
@@ -6914,6 +6878,8 @@ export const App: React.FC = () => {
                 role="region"
                 aria-label="Active tool options"
               >
+                {!inlineAiOpen && !(doc.selection && !doc.selection.empty) && (
+                  <>
                 {(tool === "brush" ||
                   tool === "eraser" ||
                   tool === "pencil" ||
@@ -7390,8 +7356,10 @@ export const App: React.FC = () => {
                     <span className="inline-label">Click canvas to place · double-click any text to edit live</span>
                   </div>
                 )}
+                  </>
+                )}
 
-                {doc.selection && !doc.selection.empty && (
+                {!inlineAiOpen && doc.selection && !doc.selection.empty && (
                   <div className="glass-island context-pill is-selection-pill">
                     <button
                       type="button"
@@ -7465,9 +7433,10 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
-                {/* Inline On-Canvas AI Generative Prompt Bar (Photoshop Generative Fill × Universal MCP) */}
+                {/* Inline On-Canvas AI Generative Bar (single unified contextual task bar) */}
                 <InlineAiBar
                   open={inlineAiOpen}
+                  hideCollapsedLauncher={Boolean(doc.selection && !doc.selection.empty)}
                   doc={doc}
                   activeLayer={activeLayer}
                   servers={mcpServers}
@@ -7482,6 +7451,9 @@ export const App: React.FC = () => {
                   }}
                   onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
                   onDiscardLayer={handleDeleteLayer}
+                  onTogglePreviewVisibility={(layerId, visible) =>
+                    handleToggleVisibility(layerId, visible)
+                  }
                   onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
                   onLiveProgressChange={setInlineAiProgress}
                 />
