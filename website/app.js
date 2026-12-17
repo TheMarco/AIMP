@@ -1,0 +1,360 @@
+/* ==========================================================================
+   AIMP Website Interactive Controller
+   - Studio Deck switcher (7 flagship studios + keyboard arrow navigation)
+   - UX Redesign proof switcher
+   - Cross-Platform OS install switcher + Clipboard copy
+   - Native <dialog closedby="any"> lightbox with Safari light-dismiss fallback
+   - Progressive-enhancement IntersectionObserver fallback for scroll reveals
+   - Accessible mobile drawer toggle
+   ========================================================================== */
+
+(() => {
+  'use strict';
+
+  const STUDIOS = {
+    relight: {
+      src: 'manual/images/19-relight-3d-rig.jpg',
+      alt: 'AIMP Real-Time 3D WebGL2 Relighting Rig illuminating an architectural twilight photograph with draggable 3D Key, Rim, and Fill light orbs.',
+      title: 'Real-Time 3D WebGL2 Relighting Rig',
+      summary:
+        'Synthesizes multi-scale surface normal maps from any 2D photograph so you can drag Key, Rim, and Fill light orbs across 3D elevation at 60fps and commit directly as a non-destructive layer.',
+      specs: ['3× 3D Lights', 'Normal Map Inspector', 'Non-Destructive Layer'],
+    },
+    nodes: {
+      src: 'manual/images/20-node-graph-compositor.jpg',
+      alt: 'AIMP Visual Node-Graph Compositor wiring ML Auto-Enhance, Exposure Grade, and Micro-Sharpen nodes into Live Canvas Output.',
+      title: 'Visual Node-Graph Compositor & AI Pipeline',
+      summary:
+        'Drag and connect GEGL filters, neural cutouts, and tone nodes with live Bézier noodles, adjust parameters non-destructively, and save reusable .aimp-graph.json studio pipelines.',
+      specs: ['GEGL + AI Nodes', '.aimp-graph.json', 'Live Canvas DAG'],
+    },
+    develop: {
+      src: 'manual/images/06-develop-studio.jpg',
+      alt: 'AIMP Camera RAW and Develop Studio displaying 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
+      title: 'Camera RAW & 32-Bit Develop Studio',
+      summary:
+        'Precision photo grading with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, Gradient Map, and ACES Filmic / Reinhard / Drago HDR tone mapping on wide-gamut displays.',
+      specs: ['8-Ch HSL Mixer', 'ACES Filmic HDR', '9 Studio ICC Profiles'],
+    },
+    cmyk: {
+      src: 'manual/images/07-channels-cmyk-prepress.jpg',
+      alt: 'AIMP Channels and CMYK Prepress Studio showing C/M/Y/K ink plates, Total Area Coverage heatmap, and Photoshop-style Blend-If sliders.',
+      title: 'Channels, CMYK Prepress & Blend-If Studio',
+      summary:
+        'Inspect individual R/G/B/A and C/M/Y/K ink separations, monitor live Total Area Coverage (TAC %) limits with GPU out-of-gamut alerts, and dial split-handle Blend-If luminosity compositing.',
+      specs: ['Live C/M/Y/K Plates', 'TAC % Ink Heatmap', '4-Ch CMYK TIFF/JPEG'],
+    },
+    mockup: {
+      src: 'manual/images/23-smart-mockup.jpg',
+      alt: 'AIMP Live Smart Mockup Studio warping editorial artwork in perspective onto hardware and packaging surfaces.',
+      title: 'Live Smart-Object Mockups & Brand Kit',
+      summary:
+        'Corner-pin perspective warp maps any live artwork layer onto displays, packaging, and posters with shadow/specular blending, paired with a persistent Brand Kit & AI Style-Lock drawer.',
+      specs: ['Perspective Warp', 'Brand Kit Tokens', 'AI Style-Lock'],
+    },
+    animation: {
+      src: 'manual/images/25-animation-timeline.jpg',
+      alt: 'AIMP Animation and Motion Timeline showing onion skinning, keyframe tween tracks, and pure-Rust GIF89a export.',
+      title: 'Animation Timeline & Pure-Rust GIF89a',
+      summary:
+        'Animate frame-by-frame or keyframe layer transforms and opacity with translucent onion-skinning overlays, then export crisp looping GIF89a files using AIMP’s built-in Rust encoder.',
+      specs: ['Onion Skinning', 'Keyframe Tweens', 'Pure-Rust GIF89a'],
+    },
+    fx: {
+      src: 'manual/images/27-creative-fx-plugins.jpg',
+      alt: 'AIMP Pro Creative FX Suite showing 10 curated optical/analog effects alongside the custom JavaScript Pixel-Kernel Plugin Sandbox.',
+      title: '10 Pro Creative FX & JS Plugin Sandbox',
+      summary:
+        'Includes Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Dither, CRT Scanlines, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, and Aerochrome — plus a live JavaScript pixel-kernel editor.',
+      specs: ['10 Curated FX', 'JS Pixel Sandbox', 'Instant Preview'],
+    },
+  };
+
+  const UX_PROOFS = {
+    marching: {
+      src: 'manual/images/03-selection-marching-ants.jpg',
+      alt: 'AIMP selection marquee with animated marching ants and contextual Generative Fill and Mask Background action bar.',
+      title: 'Animated Marching Ants & Contextual Selection Bar',
+      caption:
+        'Photoshop-style marching ants with a floating contextual bar for Generative Fill (⇧⌘G), Mask Background, Feather, and single-click deselect.',
+    },
+    palette: {
+      src: 'manual/images/04-command-palette.jpg',
+      alt: 'AIMP natural-language Command Palette searching tools, filters, and agent commands with keyboard shortcuts.',
+      title: 'Natural-Language Command Palette (⌘K)',
+      caption:
+        'Search any tool, filter, studio, or setting using plain-English synonyms (“magic wand”, “outline”, “3D light”) — or prefix with > to run deterministic CLI agent scripts.',
+    },
+    export: {
+      src: 'manual/images/15-export-studio.jpg',
+      alt: 'AIMP Export Studio offering native XCF, layered PSD, 4-channel CMYK TIFF, 32-bit Float HDR TIFF, WebP, HEIC, and PDF exports.',
+      title: 'Honest Save vs. Pro Print & HDR Export Studio',
+      caption:
+        'Export native .xcf, multi-layer .psd, genuine 4-channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .hdr, WebP, HEIC, or PDF without cryptic warnings.',
+    },
+  };
+
+  const OS_INSTALLS = {
+    macos: {
+      note: 'Includes signed <code>AIMP.app</code> drag-to-Applications <code>.dmg</code> plus native Apple Vision &amp; Metal acceleration (<code>aimp-macos-helper</code>).',
+      label: 'Terminal · Homebrew Cask / DMG',
+      code: `# Install via Homebrew Cask or grab AIMP-1.0.0-macos-arm64.dmg from Releases
+git clone https://github.com/TheMarco/AIMP.git
+brew install --cask AIMP/modernization/packaging/homebrew/aimp.rb`,
+    },
+    linux: {
+      note: 'Native AppImage &amp; Debian <code>.deb</code> bundles built via GitHub Releases with zero GTK in the worker and pure-Rust offline PatchMatch / CMYK / AI fallbacks.',
+      label: 'Shell · Linux AppImage / DEB',
+      code: `# Download AIMP AppImage or .deb from GitHub Releases
+chmod +x AIMP-1.0.0-x86_64.AppImage
+./AIMP-1.0.0-x86_64.AppImage`,
+    },
+    windows: {
+      note: 'Native Tauri 2 MSI / NSIS installer with full WebGL2, 32-bit HDR, pure-Rust CMYK TIFF export, PatchMatch Fill, and two-way MCP support.',
+      label: 'PowerShell · Windows Installer',
+      code: `# Download AIMP-1.0.0-x64-setup.exe or .msi from GitHub Releases
+start https://github.com/TheMarco/AIMP/releases/latest`,
+    },
+    source: {
+      note: 'Upstream GNU GIMP 3.2.8 C/H files stay untouched. Build the zero-GTK C worker, run 48 Rust + 12 Meson tests, and bundle the desktop app locally.',
+      label: 'Shell · Build & Package from Source',
+      code: `git clone https://github.com/TheMarco/AIMP.git && cd AIMP
+ninja -C _build-ref modernization/adapter/gimp-next-worker
+(cd modernization/desktop/src-tauri && cargo test)
+bash modernization/packaging/build_macos_release.sh _build-ref`,
+    },
+  };
+
+  /* ------------------------------------------------------------------------
+     1. Mobile Navigation Drawer
+     ------------------------------------------------------------------------ */
+  const navToggle = document.getElementById('navToggle');
+  const mobileDrawer = document.getElementById('mobileDrawer');
+
+  function setDrawerOpen(open) {
+    if (!navToggle || !mobileDrawer) return;
+    navToggle.setAttribute('aria-expanded', String(open));
+    mobileDrawer.dataset.open = String(open);
+    mobileDrawer.hidden = !open;
+  }
+
+  if (navToggle && mobileDrawer) {
+    navToggle.addEventListener('click', () => {
+      const isOpen = navToggle.getAttribute('aria-expanded') === 'true';
+      setDrawerOpen(!isOpen);
+    });
+
+    mobileDrawer.querySelectorAll('a').forEach((link) => {
+      link.addEventListener('click', () => setDrawerOpen(false));
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') {
+        setDrawerOpen(false);
+        navToggle.focus();
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     2. Interactive Studio Deck Switcher
+     ------------------------------------------------------------------------ */
+  const studioTabs = Array.from(document.querySelectorAll('.studio-tab'));
+  const studioImg = document.getElementById('studioStageImg');
+  const studioHeading = document.getElementById('studioStageHeading');
+  const studioSummary = document.getElementById('studioStageSummary');
+  const studioSpecs = document.getElementById('studioStageSpecs');
+  const studioLightboxBtn = document.getElementById('studioLightboxBtn');
+
+  function activateStudio(key) {
+    const data = STUDIOS[key];
+    if (!data || !studioImg || !studioHeading || !studioSummary || !studioSpecs || !studioLightboxBtn) return;
+
+    studioTabs.forEach((tab) => {
+      const active = tab.dataset.studio === key;
+      tab.setAttribute('aria-selected', String(active));
+    });
+
+    studioImg.src = data.src;
+    studioImg.alt = data.alt;
+    studioHeading.textContent = data.title;
+    studioSummary.textContent = data.summary;
+
+    studioSpecs.replaceChildren(
+      ...data.specs.map((spec) => {
+        const pill = document.createElement('span');
+        pill.className = 'spec-pill';
+        pill.textContent = spec;
+        return pill;
+      })
+    );
+
+    studioLightboxBtn.dataset.lightboxSrc = data.src;
+    studioLightboxBtn.dataset.lightboxTitle = data.title;
+    studioLightboxBtn.dataset.lightboxCaption = data.summary;
+  }
+
+  studioTabs.forEach((tab, idx) => {
+    tab.addEventListener('click', () => activateStudio(tab.dataset.studio));
+    tab.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const next = studioTabs[(idx + 1) % studioTabs.length];
+        next.focus();
+        activateStudio(next.dataset.studio);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prev = studioTabs[(idx - 1 + studioTabs.length) % studioTabs.length];
+        prev.focus();
+        activateStudio(prev.dataset.studio);
+      }
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+     3. UX Proof Switcher
+     ------------------------------------------------------------------------ */
+  const proofTabs = Array.from(document.querySelectorAll('.ux-proof-tab'));
+  const proofImg = document.getElementById('uxProofImg');
+  const proofCaption = document.getElementById('uxProofCaption');
+  const proofLightboxBtn = document.getElementById('uxProofLightboxBtn');
+
+  proofTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const data = UX_PROOFS[tab.dataset.proof];
+      if (!data || !proofImg || !proofCaption || !proofLightboxBtn) return;
+
+      proofTabs.forEach((t) => t.setAttribute('aria-selected', String(t === tab)));
+      proofImg.src = data.src;
+      proofImg.alt = data.alt;
+      proofCaption.textContent = data.caption;
+      proofLightboxBtn.dataset.lightboxSrc = data.src;
+      proofLightboxBtn.dataset.lightboxTitle = data.title;
+      proofLightboxBtn.dataset.lightboxCaption = data.caption;
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+     4. Cross-Platform OS Install Switcher
+     ------------------------------------------------------------------------ */
+  const osTabs = Array.from(document.querySelectorAll('.os-tab'));
+  const installNote = document.getElementById('installNote');
+  const installLabel = document.getElementById('installLabel');
+  const installCode = document.getElementById('installCode');
+
+  osTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const data = OS_INSTALLS[tab.dataset.os];
+      if (!data || !installNote || !installLabel || !installCode) return;
+
+      osTabs.forEach((t) => t.setAttribute('aria-selected', String(t === tab)));
+      installNote.innerHTML = data.note;
+      installLabel.textContent = data.label;
+      installCode.querySelector('code').textContent = data.code;
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+     5. Copy-to-Clipboard Controls
+     ------------------------------------------------------------------------ */
+  document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const target = document.getElementById(btn.dataset.copyTarget);
+      if (!target) return;
+      const text = target.textContent.trim();
+      const prev = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        btn.textContent = 'Selected';
+      }
+      window.setTimeout(() => {
+        btn.textContent = prev;
+      }, 1800);
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+     6. Native <dialog closedby="any"> Lightbox + Safari Light-Dismiss Fallback
+     ------------------------------------------------------------------------ */
+  const lightbox = document.getElementById('lightbox');
+  const lightboxImg = document.getElementById('lightboxImg');
+  const lightboxTitle = document.getElementById('lightboxTitle');
+  const lightboxCaption = document.getElementById('lightboxCaption');
+  const lightboxClose = document.getElementById('lightboxClose');
+
+  function openLightbox(trigger) {
+    if (!lightbox || !lightboxImg || !lightboxTitle || !lightboxCaption) return;
+    const src = trigger.dataset.lightboxSrc;
+    if (!src) return;
+
+    lightboxImg.src = src;
+    lightboxImg.alt = trigger.dataset.lightboxTitle || 'AIMP screenshot';
+    lightboxTitle.textContent = trigger.dataset.lightboxTitle || 'AIMP Screenshot';
+    lightboxCaption.textContent = trigger.dataset.lightboxCaption || '';
+
+    if (typeof lightbox.showModal === 'function') {
+      lightbox.showModal();
+    } else {
+      lightbox.setAttribute('open', '');
+    }
+  }
+
+  document.querySelectorAll('[data-lightbox-src]').forEach((trigger) => {
+    trigger.addEventListener('click', () => openLightbox(trigger));
+  });
+
+  if (lightboxClose && lightbox) {
+    lightboxClose.addEventListener('click', () => lightbox.close());
+  }
+
+  // Mandatory Safari light-dismiss fallback when closedby="any" is unsupported
+  if (lightbox && !('closedBy' in HTMLDialogElement.prototype)) {
+    lightbox.addEventListener('click', (event) => {
+      if (event.target !== lightbox) return;
+      const rect = lightbox.getBoundingClientRect();
+      const clickedInside =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+      if (!clickedInside) {
+        lightbox.close();
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     7. Scroll-Reveal Progressive Enhancement (IO Fallback only when CSS view()
+        scroll-driven animations are unsupported and motion is allowed)
+     ------------------------------------------------------------------------ */
+  const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const supportsViewTimeline =
+    typeof CSS !== 'undefined' &&
+    CSS.supports('(animation-timeline: view()) and (animation-range: entry)');
+
+  if (!prefersReduced && !supportsViewTimeline && 'IntersectionObserver' in window) {
+    const reveals = document.querySelectorAll('.reveal');
+    reveals.forEach((el) => el.classList.add('is-hidden-io'));
+
+    const io = new IntersectionObserver(
+      (entries, observer) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible-io');
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08 }
+    );
+
+    reveals.forEach((el) => io.observe(el));
+  }
+})();

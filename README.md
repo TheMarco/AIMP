@@ -4,10 +4,11 @@
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Read the Complete Manual (18 Chapters · 27 Live Screenshots · 194-Entry A–Z Index):**
+> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 194-Entry A–Z Index):**
+> - **Product Website (`/website`):** Zero-build static site ready for GitHub Pages (`Settings → Pages → Source: GitHub Actions` via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml)) — also works locally via `python3 -m http.server --directory website`
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → AIMP Complete Manual…`** inside AIMP
 > - **GitHub Illustrated Manual:** [docs/manual/MANUAL.md](docs/manual/MANUAL.md)
-> - **Offline Searchable Web Manual:** Open [docs/manual/index.html](docs/manual/index.html) in any browser
+> - **Offline Searchable Web Manual:** Open [docs/manual/index.html](docs/manual/index.html) (or `website/manual/index.html`) in any browser
 
 ---
 

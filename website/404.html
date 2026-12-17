@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>404 — AIMP</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <style>
+    .not-found {
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 32px;
+      text-align: center;
+    }
+    .not-found-box {
+      max-width: 460px;
+    }
+    .not-found-code {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--accent-bright);
+      letter-spacing: 0.08em;
+      margin: 0 0 12px;
+    }
+    .not-found h1 {
+      margin: 0 0 12px;
+      font-size: 2rem;
+      letter-spacing: -0.03em;
+    }
+    .not-found p {
+      margin: 0 0 24px;
+      color: var(--ink-secondary);
+    }
+  </style>
+</head>
+<body>
+  <main class="not-found">
+    <div class="not-found-box">
+      <p class="not-found-code">ERROR 404</p>
+      <h1>Canvas out of bounds.</h1>
+      <p>The page you requested doesn't exist. Return to the AIMP studio homepage or open the Complete Manual.</p>
+      <div class="install-actions" style="justify-content: center;">
+        <a class="btn btn-primary" href="./">Back to AIMP</a>
+        <a class="btn btn-secondary" href="./manual/index.html">Open Manual</a>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
