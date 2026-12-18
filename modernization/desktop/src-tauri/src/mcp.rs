@@ -3491,17 +3491,25 @@ fn extract_assets_from_text(
     }
 }
 
+fn is_windows_drive_path(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && matches!(s.as_bytes()[2], b'\\' | b'/')
+}
+
 fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            let has_image_ext = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp");
             if s.starts_with("https://")
                 || s.starts_with("http://")
                 || s.starts_with("file://")
-                || (s.starts_with('/')
-                    && (s.ends_with(".png")
-                        || s.ends_with(".jpg")
-                        || s.ends_with(".jpeg")
-                        || s.ends_with(".webp")))
+                || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_ext)
             {
                 out.push(s.clone());
             }
@@ -4461,7 +4469,7 @@ for line in sys.stdin:
                 },
                 {
                     "type": "text",
-                    "text": format!("{{\"image_path\": \"{}\"}}", secret_png.display())
+                    "text": json!({ "image_path": secret_png.to_string_lossy() }).to_string()
                 }
             ]
         });
