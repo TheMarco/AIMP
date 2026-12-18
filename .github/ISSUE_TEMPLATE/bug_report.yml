@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a visual glitch, crash, UX issue, or file/AI bug in NeuralChroma
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve NeuralChroma! If you opened this from inside NeuralChroma (**Report a Bug…**), your anonymized system & GPU diagnostics are already filled in below. You can also paste screenshots or short screen recordings right into the description.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area / Category
+      options:
+        - GPU / Display Glitch
+        - Tool / UX
+        - Crash / Freeze
+        - Import / Export
+        - AI / MCP
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead. You can paste screenshots directly here.
+      placeholder: e.g. Holding Ctrl+Wheel zooms in huge steps, or viewport flashes when hovering panels...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce (optional)
+      description: Short numbered steps help us fix bugs much faster.
+      placeholder: |
+        1. Open any image
+        2. Select the ... tool
+        3. ...
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: System, GPU & Diagnostics
+      description: Auto-populated from NeuralChroma (never includes your images, file paths, prompts, or keys).
+      render: markdown

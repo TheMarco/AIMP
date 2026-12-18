@@ -1,0 +1,18 @@
+name: Feature Idea / UX Suggestion
+description: Suggest a workflow improvement, Photoshop/GIMP parity feature, or AI capability
+title: "[Idea]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like NeuralChroma to do?
+      description: Describe the workflow or feature and why it would help you.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Environment (optional)
+      render: markdown

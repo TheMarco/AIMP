@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from "react";
 import {
   ArrowCounterClockwise,
   Bandaids,
+  BugBeetle,
   Camera,
   Check,
   Layout,
@@ -36,6 +37,7 @@ interface WorkspacePopoverProps {
   onToggleLayoutLocked: () => void;
   onToggleAutoExpand: () => void;
   onToggleReducedGlass?: () => void;
+  onReportGpuBug?: () => void;
   onTogglePanel: (key: keyof PanelVisibility) => void;
   onResetWorkspace: () => void;
 }
@@ -99,6 +101,7 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
   onToggleLayoutLocked,
   onToggleAutoExpand,
   onToggleReducedGlass,
+  onReportGpuBug,
   onTogglePanel,
   onResetWorkspace,
 }) => {
@@ -251,6 +254,23 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
             onClick={onToggleReducedGlass}
           >
             <span>{reducedGlass ? "On" : "Off"}</span>
+          </button>
+        </div>
+      )}
+
+      {onReportGpuBug && (
+        <div className="ws-row">
+          <span className="ws-row-label">Seeing display glitches or a bug?</span>
+          <button
+            type="button"
+            className="ws-reset-btn"
+            onClick={() => {
+              onClose();
+              onReportGpuBug();
+            }}
+          >
+            <BugBeetle size={12} weight="bold" aria-hidden="true" />
+            Report Bug…
           </button>
         </div>
       )}

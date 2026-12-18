@@ -8447,6 +8447,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     let help_menu = SubmenuBuilder::new(app, "Help")
         .item(&item("help.manual", "NeuralChroma Complete Manual (18 Chapters & Index)…", Some("F1"))?)
         .separator()
+        .item(&item("help.reportBug", "Report a Bug / Send Feedback…", None)?)
         .item(&item("help.checkUpdates", "Check for Updates…", None)?)
         .item(&item("help.about", "About NeuralChroma (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)

@@ -241,6 +241,11 @@ import { PhotoMergeDialog } from "./components/PhotoMergeDialog";
 import { TetherStudioDialog } from "./components/TetherStudioDialog";
 import { CreativeFxPluginDialog } from "./components/CreativeFxPluginDialog";
 import { UpdateCheckDialog } from "./components/UpdateCheckDialog";
+import { BugReportDialog } from "./components/BugReportDialog";
+import {
+  BugReportCategory,
+  recordAppDiagnosticError,
+} from "./utils/bugReport";
 import {
   AiCopilotDialog,
   CopilotStep,
@@ -658,6 +663,37 @@ export const App: React.FC = () => {
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [bugReportOpen, setBugReportOpen] = useState(false);
+  const [bugReportSeed, setBugReportSeed] = useState<{
+    category?: BugReportCategory;
+    title?: string;
+    summary?: string;
+  }>({});
+
+  const openBugReport = useCallback(
+    (seed?: { category?: BugReportCategory; title?: string; summary?: string }) => {
+      setBugReportSeed(seed ?? {});
+      setBugReportOpen(true);
+    },
+    []
+  );
+
+  // Capture runtime errors & error banners into the sanitized in-memory diagnostic ring buffer
+  useEffect(() => {
+    const onWinErr = (ev: ErrorEvent) => {
+      recordAppDiagnosticError("runtime", ev.message || "Unhandled UI error");
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason ?? "Promise rejected");
+      recordAppDiagnosticError("promise", reason);
+    };
+    window.addEventListener("error", onWinErr);
+    window.addEventListener("unhandledrejection", onRej);
+    return () => {
+      window.removeEventListener("error", onWinErr);
+      window.removeEventListener("unhandledrejection", onRej);
+    };
+  }, []);
 
   const handleCheckForUpdates = useCallback(async (openDialog: boolean) => {
     if (openDialog) setUpdateDialogOpen(true);
@@ -7059,6 +7095,13 @@ export const App: React.FC = () => {
     }
   }, [prefs.autoStartAgentMcp]);
 
+  // Record error banners automatically into the anonymized diagnostic buffer
+  useEffect(() => {
+    if (banner && (banner.severity === "error" || banner.code === "ENGINE_EXITED")) {
+      recordAppDiagnosticError(banner.code || "banner", banner.message);
+    }
+  }, [banner]);
+
   // Silent non-blocking Check for Updates 3s after launch (only after prefs hydrate & when autoCheckUpdates !== false)
   const autoUpdateCheckedRef = useRef(false);
   useEffect(() => {
@@ -9320,6 +9363,14 @@ export const App: React.FC = () => {
         shortcut: "F1",
         enabled: true,
         run: () => setManualOpen(true),
+      },
+      {
+        id: "help.reportBug",
+        label: "Report a Bug / Send Feedback…",
+        category: "Help",
+        synonyms: ["bug", "report", "issue", "feedback", "github", "glitch", "flicker", "crash", "broken"],
+        enabled: true,
+        run: () => openBugReport(),
       },
       {
         id: "help.checkUpdates",
@@ -11974,6 +12025,7 @@ export const App: React.FC = () => {
         });
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
       else if (id === "help.manual") setManualOpen(true);
+      else if (id === "help.reportBug") openBugReport();
       else if (id === "help.checkUpdates") void handleCheckForUpdates(true);
       else if (id === "help.about") setAboutOpen(true);
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
@@ -12295,6 +12347,7 @@ export const App: React.FC = () => {
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
                 onOpenManual={() => setManualOpen(true)}
                 onOpenAbout={() => setAboutOpen(true)}
+                onReportBug={() => openBugReport()}
               />
             )}
 
@@ -12647,6 +12700,7 @@ export const App: React.FC = () => {
                       }))
                     }
                     onToggleReducedGlass={() => setReducedGlass((v) => !v)}
+                    onReportGpuBug={() => openBugReport({ category: "gpu" })}
                     onTogglePanel={(key) =>
                       setPanelVisibility((prev) => ({ ...prev, [key]: !prev[key] }))
                     }
@@ -12822,6 +12876,22 @@ export const App: React.FC = () => {
                         onClick={() => void handleRestartWorker()}
                       >
                         Restart Engine
+                      </button>
+                    )}
+                    {(banner.severity === "error" || banner.code === "ENGINE_EXITED") && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary banner-report-btn"
+                        title="Report this error with anonymized system & GPU diagnostics"
+                        onClick={() =>
+                          openBugReport({
+                            category: banner.code === "ENGINE_EXITED" ? "crash" : "ux",
+                            title: banner.message.slice(0, 72),
+                            summary: `Encountered error in NeuralChroma:\n\n> ${banner.message}`,
+                          })
+                        }
+                      >
+                        Report…
                       </button>
                     )}
                     <button
@@ -16197,6 +16267,26 @@ export const App: React.FC = () => {
         onOpenShortcuts={() => setKeyboardHelpOpen(true)}
         onOpenManual={() => setManualOpen(true)}
         onCheckUpdates={() => void handleCheckForUpdates(true)}
+        onReportBug={() => openBugReport()}
+      />
+
+      <BugReportDialog
+        open={bugReportOpen}
+        initialCategory={bugReportSeed.category}
+        initialTitle={bugReportSeed.title}
+        initialSummary={bugReportSeed.summary}
+        diagnosticsContext={{
+          appVersion: "1.4.3",
+          osLabel: platformCaps?.os,
+          archLabel: platformCaps?.arch,
+          reducedGlass,
+          theme: prefs.theme ?? "dark",
+          workerRunning: worker?.running ?? false,
+          docSummary: doc
+            ? `${doc.width}×${doc.height} px · ${doc.precision ?? "u8"} · ${doc.colorProfile?.name ?? "sRGB"} · ${doc.layers.length} layer(s)`
+            : null,
+        }}
+        onClose={() => setBugReportOpen(false)}
       />
 
       <UpdateCheckDialog

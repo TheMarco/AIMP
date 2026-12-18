@@ -6,6 +6,14 @@ import {
   isDiscreteMouseWheelDetent,
   stepCanonicalZoom,
 } from "../canvas/zoomMath";
+import {
+  buildGithubIssueUrl,
+  clearRecentDiagnosticErrors,
+  formatBugReportMarkdown,
+  getRecentDiagnosticErrors,
+  recordAppDiagnosticError,
+  sanitizeDiagnosticText,
+} from "../utils/bugReport";
 import appSrc from "../App.tsx?raw";
 import mcpDialogSrc from "../components/McpStudioDialog.tsx?raw";
 import updateDialogSrc from "../components/UpdateCheckDialog.tsx?raw";
@@ -105,5 +113,48 @@ describe("v1.4.3 Zoom UX, Software Updates Dialog & Security Hardening Regressio
       expect(src).not.toMatch(/\beval\s*\(/);
       expect(src).not.toContain("new Function(");
     }
+  });
+
+  it("bug report diagnostics redact home paths and secrets and build valid GitHub Issue Form URLs", () => {
+    const cleaned = sanitizeDiagnosticText(
+      "Failed reading /Users/alice/secret.xcf and C:\\Users\\bob\\doc.psd with Bearer tok_1234567890abcdef and nc_0123456789abcdef0123456789abcdef"
+    );
+    expect(cleaned).not.toContain("alice");
+    expect(cleaned).not.toContain("bob");
+    expect(cleaned).not.toContain("tok_1234567890abcdef");
+    expect(cleaned).not.toContain("nc_0123456789abcdef0123456789abcdef");
+    expect(cleaned).toContain("/Users/<user>");
+    expect(cleaned).toContain("C:\\Users\\<user>");
+
+    clearRecentDiagnosticErrors();
+    recordAppDiagnosticError("worker", "Error at /Users/marco/private.png");
+    const recent = getRecentDiagnosticErrors();
+    expect(recent).toHaveLength(1);
+    expect(recent[0].message).toContain("/Users/<user>/private.png");
+
+    const { url, truncated } = buildGithubIssueUrl({
+      category: "gpu",
+      title: "Viewport blink on RTX 5060",
+      summary: "Canvas flickers on hover",
+      steps: "1. Move mouse over dock",
+      includeDiagnostics: true,
+      diagnosticsMarkdown: "- **App Version:** NeuralChroma v1.4.3\n- **GPU:** RTX 5060",
+    });
+    expect(truncated).toBe(false);
+    expect(url).toContain("https://github.com/TheMarco/NeuralChroma/issues/new?");
+    expect(url).toContain("template=bug_report.yml");
+    expect(url).toContain("labels=bug%2Cgpu-rendering");
+    expect(url).toContain("category=GPU+%2F+Display+Glitch");
+
+    const md = formatBugReportMarkdown({
+      category: "ux",
+      title: "Ctrl+Wheel jump",
+      summary: "Jumps too far",
+      steps: "",
+      includeDiagnostics: true,
+      diagnosticsMarkdown: "- **OS:** Windows 10",
+    });
+    expect(md).toContain("### Ctrl+Wheel jump");
+    expect(md).toContain("- **OS:** Windows 10");
   });
 });

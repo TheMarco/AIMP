@@ -33,6 +33,7 @@ interface WelcomeStudioProps {
   onOpenShortcuts: () => void;
   onOpenManual: () => void;
   onOpenAbout: () => void;
+  onReportBug?: () => void;
 }
 
 interface QuickPreset {
@@ -128,6 +129,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onOpenShortcuts,
   onOpenManual,
   onOpenAbout,
+  onReportBug,
 }) => {
   return (
     <div className="welcome-studio">
@@ -258,6 +260,14 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
                 <button type="button" className="inline-link-btn" onClick={onOpenShortcuts}>
                   <kbd>?</kbd> shortcuts
                 </button>
+                {onReportBug && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button type="button" className="inline-link-btn" onClick={onReportBug}>
+                      Report a Bug
+                    </button>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <button type="button" className="inline-link-btn" onClick={onOpenAbout}>
                   About NeuralChroma

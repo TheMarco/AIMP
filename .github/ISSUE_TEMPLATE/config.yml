@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: NeuralChroma Complete Manual
+    url: https://themarco.github.io/NeuralChroma/manual/
+    about: Searchable 18-chapter illustrated manual, shortcuts, and troubleshooting guides.
+  - name: Latest Releases & Downloads
+    url: https://github.com/TheMarco/NeuralChroma/releases
+    about: Check if a newer release already fixes your issue.

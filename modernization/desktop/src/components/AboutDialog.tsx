@@ -3,6 +3,7 @@ import {
   ArrowSquareOut,
   ArrowsClockwise,
   BookOpenText,
+  BugBeetle,
   Cpu,
   GitCommit,
   Globe,
@@ -25,6 +26,7 @@ interface AboutDialogProps {
   onOpenShortcuts: () => void;
   onOpenManual?: () => void;
   onCheckUpdates?: () => void;
+  onReportBug?: () => void;
 }
 
 const CREATOR_X_URL = "https://x.com/aianddesign";
@@ -46,6 +48,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
   onOpenShortcuts,
   onOpenManual,
   onCheckUpdates,
+  onReportBug,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<"overview" | "license">("overview");
@@ -361,6 +364,19 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
             <Info size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
             Diagnostics
           </button>
+          {onReportBug && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                onClose();
+                onReportBug();
+              }}
+            >
+              <BugBeetle size={13} aria-hidden="true" />
+              Report a Bug…
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary"
