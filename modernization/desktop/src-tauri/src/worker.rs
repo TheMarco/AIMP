@@ -385,6 +385,8 @@ fn worker_bin_filename() -> &'static str {
 }
 
 pub fn locate_worker_binary() -> Result<PathBuf, String> {
+    // Only honor GIMP_NEXT_WORKER_BIN override in debug/test builds (prevents release binary planting)
+    #[cfg(debug_assertions)]
     if let Ok(env_bin) = env::var("GIMP_NEXT_WORKER_BIN") {
         let path = PathBuf::from(env_bin);
         if path.is_file() {
@@ -431,7 +433,8 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
         }
     }
 
-    // 3. Developer Meson build trees
+    // 3. Developer Meson build trees (debug/test builds ONLY — never walk ancestors up to C:\ in release builds!)
+    #[cfg(debug_assertions)]
     for build_dir in ["_build-ref", "_build-linux", "_build-win", "_build-ci"] {
         if let Some(root) = locate_repo_root() {
             let candidate = root
@@ -456,7 +459,7 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
     }
 
     Err(format!(
-        "Could not locate {bin_name} binary. Reinstall NeuralChroma, build `_build-ref/modernization/adapter/{bin_name}`, or set GIMP_NEXT_WORKER_BIN."
+        "Could not locate bundled {bin_name} binary. Please reinstall NeuralChroma."
     ))
 }
 

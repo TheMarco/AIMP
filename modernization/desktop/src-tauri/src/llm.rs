@@ -159,13 +159,14 @@ pub fn load_llm_config(config_dir: &Path) -> LlmConfig {
             }
         }
     } else if !cfg.api_key.trim().is_empty() {
-        // Migrate legacy plaintext key into per-provider/host OS Keychain automatically
+        cfg.api_key = crate::mcp::unprotect_fallback_secret(&cfg.api_key);
+        // Migrate legacy plaintext/fallback key into per-provider/host OS Keychain automatically
         if os_keychain_write(&account, &cfg.api_key) {
             cfg.stored_in_keychain = true;
             let mut on_disk = cfg.clone();
             on_disk.api_key = KEYCHAIN_SENTINEL.to_string();
             if let Ok(scrubbed) = serde_json::to_string_pretty(&on_disk) {
-                let _ = fs::write(&path, scrubbed);
+                let _ = crate::mcp::write_restricted_file(&path, scrubbed.as_bytes());
             }
         }
     }
@@ -237,15 +238,13 @@ pub fn save_llm_config(
     let mut disk_cfg = cfg.clone();
     if stored_in_keychain {
         disk_cfg.api_key = KEYCHAIN_SENTINEL.to_string();
+    } else if !disk_cfg.api_key.is_empty() {
+        disk_cfg.api_key = crate::mcp::protect_fallback_secret(&disk_cfg.api_key);
     }
     let text = serde_json::to_string_pretty(&disk_cfg).map_err(|e| e.to_string())?;
     let dest = config_path(config_dir);
-    fs::write(&dest, text).map_err(|e| format!("Failed saving Vision-LLM config: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-    }
+    crate::mcp::write_restricted_file(&dest, text.as_bytes())
+        .map_err(|e| format!("Failed saving Vision-LLM config: {e}"))?;
     Ok(cfg.to_public())
 }
 

@@ -3710,6 +3710,19 @@ async fn local_content_aware_fill(
     .map_err(|e| format!("Content-aware fill task failed: {e}"))?
 }
 
+fn is_loopback_llm_endpoint(cfg: &llm::LlmConfig) -> bool {
+    if cfg.provider != "ollama" {
+        return false;
+    }
+    let endpoint = cfg.effective_endpoint();
+    let after = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    mcp::is_loopback_authority(authority)
+}
+
 #[tauri::command]
 async fn local_ocr_derasterize_text(
     app: AppHandle,
@@ -3718,6 +3731,7 @@ async fn local_ocr_derasterize_text(
     incarnation: u64,
     layer_id: String,
     remove_original_text: Option<bool>,
+    allow_cloud_fallback: Option<bool>,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
@@ -3784,7 +3798,10 @@ async fn local_ocr_derasterize_text(
         }
     } else {
         let cfg = llm::load_llm_config(&resolve_config_dir(&app));
-        if cfg.provider == "ollama" || !cfg.api_key.trim().is_empty() {
+        let allow_cloud = allow_cloud_fallback.unwrap_or(false);
+        let can_use_local_ollama = is_loopback_llm_endpoint(&cfg);
+        let can_use_cloud_llm = allow_cloud && !cfg.api_key.trim().is_empty();
+        if can_use_local_ollama || can_use_cloud_llm {
             let png_bytes = std::fs::read(&in_png).map_err(|e| format!("read ocr png: {e}"))?;
             let b64 = agent_server::encode_base64_str(&png_bytes);
             let raw = llm::call_vision_llm(
@@ -3796,7 +3813,7 @@ async fn local_ocr_derasterize_text(
             llm::extract_json_value(&raw)?
         } else {
             let _ = std::fs::remove_file(&in_png);
-            return Err("On non-Apple platforms, install `tesseract` or configure a Vision-LLM (Copilot → Vision-LLM Setup) to use OCR De-Rasterize Text.".into());
+            return Err("Offline OCR De-Rasterize uses Apple Vision on macOS, local `tesseract` CLI, or loopback Ollama. Install `tesseract` locally (cloud Vision-LLM upload is disabled by default for offline privacy).".into());
         }
     };
     let blocks = ocr_res
@@ -4158,6 +4175,7 @@ async fn local_portrait_retouch(
     skin_smooth: f32,
     eye_brighten: f32,
     lip_vibrance: f32,
+    allow_cloud_fallback: Option<bool>,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
@@ -4190,14 +4208,21 @@ async fn local_portrait_retouch(
         )
     };
 
-    let faces = if vision::find_macos_helper().is_some() {
+    let (faces, portrait_engine, portrait_detail) = if vision::find_macos_helper().is_some() {
         let lm = vision::run_macos_helper(&["face-landmarks", &in_png.to_string_lossy()])?;
-        lm.get("faces").and_then(Value::as_array).cloned().unwrap_or_default()
+        let detected = lm.get("faces").and_then(Value::as_array).cloned().unwrap_or_default();
+        let detail = format!("Detected {} face(s) via Apple Vision VNDetectFaceLandmarksRequest", detected.len());
+        (detected, "apple-vision".to_string(), detail)
     } else {
-        // Cross-platform fallback: try configured Vision-LLM face bounding box, or center portrait ellipse
+        // Offline-first fallback: use loopback Ollama or explicit cloud opt-in if enabled;
+        // otherwise stay 100% offline with the pure-Rust centered portrait ellipse fallback.
         let cfg = llm::load_llm_config(&resolve_config_dir(&app));
+        let allow_cloud = allow_cloud_fallback.unwrap_or(false);
+        let can_use_local_ollama = is_loopback_llm_endpoint(&cfg);
+        let can_use_cloud_llm = allow_cloud && !cfg.api_key.trim().is_empty();
         let mut fallback_faces = Vec::new();
-        if cfg.provider == "ollama" || !cfg.api_key.trim().is_empty() {
+        let mut engine = "local-rust".to_string();
+        if can_use_local_ollama || can_use_cloud_llm {
             if let Ok(png_bytes) = std::fs::read(&in_png) {
                 let b64 = agent_server::encode_base64_str(&png_bytes);
                 if let Ok(raw) = llm::call_vision_llm(
@@ -4208,19 +4233,32 @@ async fn local_portrait_retouch(
                 ) {
                     if let Ok(v) = llm::extract_json_value(&raw) {
                         if let Some(arr) = v.get("faces").and_then(Value::as_array) {
-                            fallback_faces = arr.clone();
+                            if !arr.is_empty() {
+                                fallback_faces = arr.clone();
+                                engine = if can_use_local_ollama {
+                                    "local-ollama".to_string()
+                                } else {
+                                    "vision-llm".to_string()
+                                };
+                            }
                         }
                     }
                 }
             }
         }
         if fallback_faces.is_empty() {
-            // Gentle centered portrait ellipse fallback so Portrait Retouch still works offline on Linux/Windows
+            // Gentle centered portrait ellipse fallback so Portrait Retouch stays 100% offline on Linux/Windows
             fallback_faces.push(json!({
                 "faceBox": [(w / 4) as i64, (h / 6) as i64, (w / 2) as i64, (h * 2 / 3) as i64]
             }));
+            engine = "local-rust".to_string();
         }
-        fallback_faces
+        let detail = match engine.as_str() {
+            "local-ollama" => format!("Detected {} face(s) via local loopback Ollama", fallback_faces.len()),
+            "vision-llm" => format!("Detected {} face(s) via opted-in cloud Vision-LLM", fallback_faces.len()),
+            _ => format!("Applied offline pure-Rust portrait retouch fallback ({} region)", fallback_faces.len()),
+        };
+        (fallback_faces, engine, detail)
     };
     if faces.is_empty() {
         let _ = std::fs::remove_file(&in_png);
@@ -4265,14 +4303,15 @@ async fn local_portrait_retouch(
     state.agent.record_provenance(agent_server::ProvenanceEntry {
         timestamp_ms: now_millis(),
         document_id: document,
-        actor: "apple-vision".into(),
+        actor: portrait_engine.clone(),
         action: "portrait-retouch".into(),
-        detail: format!("Detected {} face(s) via VNDetectFaceLandmarksRequest", faces.len()),
+        detail: portrait_detail,
         layer_id: Some(layer_id),
     });
     Ok(json!({
         "faceCount": faces.len(),
         "faces": faces,
+        "engine": portrait_engine,
         "envelope": env,
     }))
     })
@@ -5273,6 +5312,75 @@ pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> 
     scan_value_for_disallowed_agent_paths(cmd, args, None)
 }
 
+pub(crate) fn enforce_vision_llm_command_policy(cmd: &str, args: &Value) -> Result<(), String> {
+    enforce_external_agent_command_policy(cmd, args).map_err(|e| {
+        format!("Vision-LLM plan step '{cmd}' blocked by filesystem sandbox: {e}")
+    })?;
+    let allowed = matches!(
+        cmd,
+        "filter.commitLive"
+            | "filter.updateLive"
+            | "filter.removeLive"
+            | "filter.toggleLive"
+            | "layer.applyLut"
+            | "layer.addAdjustment"
+            | "layer.setMode"
+            | "layer.translate"
+            | "layer.alignCenter"
+            | "layer.align"
+            | "layer.rename"
+            | "layer.setVisibility"
+            | "layer.duplicate"
+            | "layer.create"
+            | "layer.setTransform"
+            | "layer.applyStyle"
+            | "layer.fill"
+            | "layer.reorder"
+            | "layer.groupSelected"
+            | "layer.setClipping"
+            | "opacity.commit"
+            | "text.create"
+            | "text.update"
+            | "shape.create"
+            | "path.create"
+            | "path.stroke"
+            | "path.fill"
+            | "path.toSelection"
+            | "paint.gradient"
+            | "paint.bucketFill"
+            | "select.rect"
+            | "select.ellipse"
+            | "select.lasso"
+            | "select.clear"
+            | "select.invert"
+            | "select.feather"
+            | "select.grow"
+            | "select.shrink"
+            | "select.all"
+            | "select.fromLayerAlpha"
+            | "select.stroke"
+            | "mask.create"
+            | "mask.fromSelection"
+            | "mask.invert"
+            | "mask.setEnabled"
+            | "image.crop"
+            | "image.resize"
+            | "image.canvasSize"
+            | "image.flatten"
+            | "image.mergeVisible"
+            | "image.frequencySeparation"
+            | "vision.liftSubject"
+            | "vision.selectSky"
+            | "vision.autoEnhance"
+    );
+    if !allowed {
+        return Err(format!(
+            "Vision-LLM plan step '{cmd}' is not permitted; only sandboxed in-document editing commands are allowed."
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn enforce_plugin_pipeline_policy(
     permissions: &[String],
     cmd: &str,
@@ -5732,45 +5840,32 @@ where
             .unwrap_or(cmd)
             .to_string();
 
-        if actor == "plugin-pipeline" {
+        let policy_res = if actor == "plugin-pipeline" {
             let perms = plugin_permissions.unwrap_or(&[]);
-            if let Err(err) = enforce_plugin_pipeline_policy(perms, cmd, &raw_args) {
-                if atomic {
-                    let rb = rollback_to_baseline_undo_depth(
-                        worker,
-                        document,
-                        incarnation,
-                        baseline_undo_depth,
-                        latest_snapshot.as_ref(),
-                    );
-                    if rb > 0 {
-                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
-                            emit_updated(&snap, &[], 0);
-                        }
-                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
+            enforce_plugin_pipeline_policy(perms, cmd, &raw_args)
+        } else if actor == "vision-llm" {
+            enforce_vision_llm_command_policy(cmd, &raw_args)
+        } else {
+            // Default-deny filesystem/path policy for ALL automated actors (external-agent, skill-macro, ai-batch-skill, etc.)
+            enforce_external_agent_command_policy(cmd, &raw_args)
+        };
+        if let Err(err) = policy_res {
+            if atomic {
+                let rb = rollback_to_baseline_undo_depth(
+                    worker,
+                    document,
+                    incarnation,
+                    baseline_undo_depth,
+                    latest_snapshot.as_ref(),
+                );
+                if rb > 0 {
+                    if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                        emit_updated(&snap, &[], 0);
                     }
+                    return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
                 }
-                return Err(err);
             }
-        } else if actor == "external-agent" {
-            if let Err(err) = enforce_external_agent_command_policy(cmd, &raw_args) {
-                if atomic {
-                    let rb = rollback_to_baseline_undo_depth(
-                        worker,
-                        document,
-                        incarnation,
-                        baseline_undo_depth,
-                        latest_snapshot.as_ref(),
-                    );
-                    if rb > 0 {
-                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
-                            emit_updated(&snap, &[], 0);
-                        }
-                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
-                    }
-                }
-                return Err(err);
-            }
+            return Err(err);
         }
 
         let args = match resolve_step_layer_args(
@@ -6053,7 +6148,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.4.2",
+                "version": "1.4.3",
                 "activeDocument": st.active_document,
                 "activeLayerId": st.active_layer_id,
                 "skillCount": st.skill_count
@@ -6102,7 +6197,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.4.2" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.4.3" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -7576,6 +7671,11 @@ fn agent_save_skill(
     state: State<'_, AppState>,
     skill: agent_server::SavedAgentSkill,
 ) -> Result<agent_server::SavedAgentSkill, String> {
+    for step in &skill.steps {
+        enforce_external_agent_command_policy(&step.command, &step.arguments).map_err(|e| {
+            format!("Saved skill step '{}' blocked by filesystem sandbox: {e}", step.command)
+        })?;
+    }
     state.agent.set_config_dir(resolve_config_dir(&app));
     state.agent.save_skill(skill)
 }
@@ -7656,7 +7756,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.4.2 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.4.3 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -10510,5 +10610,55 @@ mod m3_recovery_rehearsal {
         assert_eq!(sel5["x"], json!(300));
         assert_eq!(sel5["width"], json!(60));
         assert_eq!(sel5["contours"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn vision_llm_and_skill_policies_block_file_paths_and_disallowed_commands() {
+        // Vision-LLM allows documented in-document creative edits
+        assert!(enforce_vision_llm_command_policy(
+            "filter.commitLive",
+            &json!({ "layerId": "L1", "operation": "gegl:exposure", "properties": { "exposure": 0.4 } })
+        )
+        .is_ok());
+        assert!(enforce_vision_llm_command_policy(
+            "layer.applyLut",
+            &json!({ "layerId": "L1", "preset": "kodak-portra", "strength": 0.6 })
+        )
+        .is_ok());
+
+        // Vision-LLM blocks all filesystem export/import/save commands (prompt-injection defense!)
+        for dangerous in [
+            ("document.exportImage", json!({ "destPath": "/tmp/pwned.png" })),
+            ("document.saveCopy", json!({ "path": "/tmp/pwned.xcf" })),
+            ("document.importImage", json!({ "path": "/etc/passwd" })),
+            ("layer.placeLinked", json!({ "path": "/Users/victim/secret.png" })),
+            ("export.recipeRun", json!({ "outputDir": "/tmp" })),
+            ("document.close", json!({})),
+        ] {
+            assert!(
+                enforce_vision_llm_command_policy(dangerous.0, &dangerous.1).is_err(),
+                "Vision-LLM policy must block {}",
+                dangerous.0
+            );
+        }
+
+        // Loopback Ollama helper accepts only loopback Ollama endpoints, never cloud APIs
+        let cloud_cfg = llm::LlmConfig {
+            provider: "openai".into(),
+            api_key: "sk-test".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(!is_loopback_llm_endpoint(&cloud_cfg));
+        let remote_ollama = llm::LlmConfig {
+            provider: "ollama".into(),
+            base_url: "https://remote-ollama.example.com/api/chat".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(!is_loopback_llm_endpoint(&remote_ollama));
+        let local_ollama = llm::LlmConfig {
+            provider: "ollama".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(is_loopback_llm_endpoint(&local_ollama));
     }
 }

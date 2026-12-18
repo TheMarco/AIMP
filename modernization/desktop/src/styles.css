@@ -181,6 +181,10 @@ body,
 /* Buttons */
 .btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 26px;
   padding: 0 10px;
   border-radius: var(--radius-control);
@@ -993,8 +997,14 @@ input[type="range"]::-moz-range-thumb {
   color: var(--ink-primary);
 }
 
+.native-dialog:modal {
+  overscroll-behavior: contain;
+}
+
 .native-dialog::backdrop {
   background: rgba(10, 12, 16, 0.65);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .dialog-header {
@@ -5862,6 +5872,8 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   background: rgba(255, 255, 255, 0.14);
   border: 1px solid rgba(255, 255, 255, 0.22);
   color: #f1f5f9;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .about-gpl-pill {
@@ -10863,4 +10875,267 @@ html[data-reduced-glass="1"] .inline-ai-bar {
 .inline-ai-bar:focus-within {
   border-color: var(--accent-focus);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-focus) 24%, transparent);
+}
+
+/* Software Updates Dialog — responsive layout, formatted release notes, never overflows frame */
+.update-dialog {
+  inline-size: min(620px, calc(100dvw - 32px));
+  max-inline-size: calc(100dvw - 32px);
+  max-block-size: calc(100dvh - 32px);
+}
+
+.update-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.update-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.update-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-inline-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.update-status-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.update-hero-card {
+  gap: 8px;
+  background: light-dark(
+    linear-gradient(135deg, rgba(14, 165, 233, 0.09), rgba(139, 92, 246, 0.08)),
+    linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(168, 85, 247, 0.1))
+  );
+  border-color: light-dark(rgba(2, 132, 199, 0.32), rgba(56, 189, 248, 0.42));
+}
+
+.update-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.update-hero-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.update-hero-kicker {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: light-dark(#0369a1, #7dd3fc);
+}
+
+.update-hero-title {
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.update-ver-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: light-dark(rgba(15, 23, 42, 0.08), rgba(255, 255, 255, 0.12));
+  border: 1px solid light-dark(rgba(15, 23, 42, 0.16), rgba(255, 255, 255, 0.2));
+  color: var(--ink-primary);
+}
+
+.update-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.update-asset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-inline-size: 100%;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-primary);
+  background: light-dark(rgba(15, 23, 42, 0.06), rgba(255, 255, 255, 0.07));
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-notes-card {
+  gap: 8px;
+}
+
+.update-notes-label {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+}
+
+.update-notes-scroll {
+  max-block-size: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline-end: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.update-notes-heading {
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-block-start: 4px;
+}
+
+.update-notes-heading.is-h1,
+.update-notes-heading.is-h2 {
+  font-size: 12.5px;
+  padding-block-end: 2px;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.update-notes-heading.is-h3 {
+  font-size: 12px;
+  color: light-dark(#0369a1, #93c5fd);
+}
+
+.update-notes-p {
+  margin: 0;
+  color: var(--ink-secondary);
+}
+
+.update-notes-list {
+  margin: 0;
+  padding-inline-start: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-notes-list li {
+  color: var(--ink-primary);
+}
+
+.update-notes-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: light-dark(rgba(15, 23, 42, 0.07), rgba(255, 255, 255, 0.09));
+  border: 1px solid var(--border-subtle);
+}
+
+.update-notes-quote {
+  margin: 2px 0 0 0;
+  padding: 6px 10px;
+  border-inline-start: 2px solid var(--accent-focus);
+  background: light-dark(rgba(15, 23, 42, 0.04), rgba(255, 255, 255, 0.04));
+  border-radius: 0 6px 6px 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.update-brew-card {
+  gap: 6px;
+}
+
+.update-brew-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-brew-label {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.update-brew-cmd {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.28));
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.update-auto-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.update-dialog-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+.update-dialog-footer .btn-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.update-dialog-primary-actions {
+  margin-inline-start: auto;
+}
+
+.update-dialog-footer .btn {
+  height: 30px;
+  padding: 0 12px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.update-dialog-footer .btn svg {
+  flex-shrink: 0;
 }

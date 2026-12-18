@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -618,7 +619,181 @@ fn keychain_account_name(config_dir: &Path, server_id: &str) -> String {
     }
 }
 
-pub(crate) fn os_keychain_write(account: &str, secret: &str) -> bool {
+const KEYCHAIN_CHUNK_PREFIX: &str = "__nc_chunks__:";
+const KEYCHAIN_MAX_SINGLE_BYTES: usize = 1600;
+const DPAPI_SECRET_PREFIX: &str = "__nc_dpapi_v1__:";
+
+/// Writes a sensitive file with owner-only `0600` permissions atomically at file creation time on Unix
+/// (eliminating the brief default-umask exposure window between `fs::write` and `set_permissions`).
+pub(crate) fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    f.flush()
+        .map_err(|e| format!("Failed flushing {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod win_dpapi {
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut std::ffi::c_void,
+            p_prompt_struct: *mut std::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut std::ffi::c_void,
+            p_prompt_struct: *mut std::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        if plain.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut input = plain.to_vec();
+        let in_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+        }
+        Some(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+        if cipher.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut input = cipher.to_vec();
+        let in_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+        }
+        Some(result)
+    }
+}
+
+/// On Windows, encrypts fallback disk secrets using per-user DPAPI (`CryptProtectData`) so fallback
+/// storage never leaves plaintext keys on disk when Credential Manager is unavailable.
+pub(crate) fn protect_fallback_secret(plain: &str) -> String {
+    if plain.is_empty() || plain == KEYCHAIN_SENTINEL || plain.starts_with(DPAPI_SECRET_PREFIX) {
+        return plain.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(blob) = win_dpapi::protect(plain.as_bytes()) {
+            let b64 = crate::agent_server::encode_base64_str(&blob);
+            return format!("{DPAPI_SECRET_PREFIX}{b64}");
+        }
+    }
+    plain.to_string()
+}
+
+pub(crate) fn unprotect_fallback_secret(stored: &str) -> String {
+    if let Some(b64) = stored.strip_prefix(DPAPI_SECRET_PREFIX) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(cipher) = base64_decode(b64) {
+                if let Some(plain) = win_dpapi::unprotect(&cipher) {
+                    if let Ok(s) = String::from_utf8(plain) {
+                        return s;
+                    }
+                }
+            }
+        }
+        let _ = b64;
+    }
+    stored.to_string()
+}
+
+fn os_keychain_write_raw(account: &str, secret: &str) -> bool {
     #[cfg(test)]
     {
         if let Ok(mut g) = test_keychain_store().lock() {
@@ -639,7 +814,7 @@ pub(crate) fn os_keychain_write(account: &str, secret: &str) -> bool {
     }
 }
 
-pub(crate) fn os_keychain_read(account: &str) -> KeychainRead {
+fn os_keychain_read_raw(account: &str) -> KeychainRead {
     #[cfg(test)]
     {
         if test_keychain_fail_accounts()
@@ -671,7 +846,7 @@ pub(crate) fn os_keychain_read(account: &str) -> KeychainRead {
     }
 }
 
-pub(crate) fn os_keychain_delete(account: &str) {
+fn os_keychain_delete_raw(account: &str) {
     #[cfg(test)]
     {
         if let Ok(mut g) = test_keychain_store().lock() {
@@ -684,6 +859,89 @@ pub(crate) fn os_keychain_delete(account: &str) {
             let _ = entry.delete_credential();
         }
     }
+}
+
+/// Writes secrets to OS Keychain, automatically chunking blobs > 1,600 bytes so Windows
+/// Credential Manager's 2,560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` cap is never exceeded by OAuth JWTs.
+pub(crate) fn os_keychain_write(account: &str, secret: &str) -> bool {
+    if secret.len() <= KEYCHAIN_MAX_SINGLE_BYTES {
+        let ok = os_keychain_write_raw(account, secret);
+        if ok {
+            for idx in 0..16 {
+                os_keychain_delete_raw(&format!("{account}:chunk:{idx}"));
+            }
+        }
+        return ok;
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < secret.len() {
+        let mut end = (start + KEYCHAIN_MAX_SINGLE_BYTES).min(secret.len());
+        while end > start && !secret.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&secret[start..end]);
+        start = end;
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if !os_keychain_write_raw(&format!("{account}:chunk:{idx}"), chunk) {
+            for prev in 0..idx {
+                os_keychain_delete_raw(&format!("{account}:chunk:{prev}"));
+            }
+            return false;
+        }
+    }
+    let manifest = format!("{KEYCHAIN_CHUNK_PREFIX}{}", chunks.len());
+    if !os_keychain_write_raw(account, &manifest) {
+        for idx in 0..chunks.len() {
+            os_keychain_delete_raw(&format!("{account}:chunk:{idx}"));
+        }
+        return false;
+    }
+    for idx in chunks.len()..(chunks.len() + 4) {
+        os_keychain_delete_raw(&format!("{account}:chunk:{idx}"));
+    }
+    true
+}
+
+pub(crate) fn os_keychain_read(account: &str) -> KeychainRead {
+    match os_keychain_read_raw(account) {
+        KeychainRead::Found(v) => {
+            if let Some(rest) = v.strip_prefix(KEYCHAIN_CHUNK_PREFIX) {
+                let Ok(count) = rest.trim().parse::<usize>() else {
+                    return KeychainRead::NotFound;
+                };
+                if count == 0 || count > 64 {
+                    return KeychainRead::NotFound;
+                }
+                let mut combined = String::new();
+                for idx in 0..count {
+                    match os_keychain_read_raw(&format!("{account}:chunk:{idx}")) {
+                        KeychainRead::Found(part) => combined.push_str(&part),
+                        KeychainRead::Unavailable(e) => return KeychainRead::Unavailable(e),
+                        KeychainRead::NotFound => return KeychainRead::NotFound,
+                    }
+                }
+                KeychainRead::Found(combined)
+            } else {
+                KeychainRead::Found(v)
+            }
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn os_keychain_delete(account: &str) {
+    if let KeychainRead::Found(v) = os_keychain_read_raw(account) {
+        if let Some(rest) = v.strip_prefix(KEYCHAIN_CHUNK_PREFIX) {
+            if let Ok(count) = rest.trim().parse::<usize>() {
+                for idx in 0..count.min(64) {
+                    os_keychain_delete_raw(&format!("{account}:chunk:{idx}"));
+                }
+            }
+        }
+    }
+    os_keychain_delete_raw(account);
 }
 
 fn keychain_write_secret(config_dir: &Path, server_id: &str, secret_json: &str) -> bool {
@@ -776,8 +1034,10 @@ fn strip_secrets_into_keychain(config_dir: &Path, srv: &McpServerConfig) -> McpS
         return redacted;
     }
 
+    let mut stored_in_keychain = false;
     if let Ok(json_str) = serde_json::to_string(&bundle) {
         if keychain_write_secret(config_dir, &srv.id, &json_str) {
+            stored_in_keychain = true;
             for k in bundle.headers.keys() {
                 redacted.headers.insert(k.clone(), KEYCHAIN_SENTINEL.to_string());
             }
@@ -797,25 +1057,51 @@ fn strip_secrets_into_keychain(config_dir: &Path, srv: &McpServerConfig) -> McpS
             }
         }
     }
+    if !stored_in_keychain {
+        for k in bundle.headers.keys() {
+            if let Some(v) = redacted.headers.get(k).cloned() {
+                redacted.headers.insert(k.clone(), protect_fallback_secret(&v));
+            }
+        }
+        for k in bundle.env.keys() {
+            if let Some(v) = redacted.env.get(k).cloned() {
+                redacted.env.insert(k.clone(), protect_fallback_secret(&v));
+            }
+        }
+        if let Some(ref mut oa) = redacted.oauth {
+            if let Some(ref t) = oa.access_token {
+                oa.access_token = Some(protect_fallback_secret(t));
+            }
+            if let Some(ref t) = oa.refresh_token {
+                oa.refresh_token = Some(protect_fallback_secret(t));
+            }
+            if let Some(ref t) = oa.client_secret {
+                oa.client_secret = Some(protect_fallback_secret(t));
+            }
+        }
+    }
     redacted
 }
 
 fn hydrate_secrets_from_keychain(config_dir: &Path, mut srv: McpServerConfig) -> (McpServerConfig, bool) {
     let mut had_plaintext = false;
-    for (k, v) in &srv.headers {
+    for (k, v) in srv.headers.iter_mut() {
         if is_sensitive_header_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
+            *v = unprotect_fallback_secret(v);
             had_plaintext = true;
         }
     }
-    for (k, v) in &srv.env {
+    for (k, v) in srv.env.iter_mut() {
         if is_sensitive_env_key(k) && !v.trim().is_empty() && v != KEYCHAIN_SENTINEL {
+            *v = unprotect_fallback_secret(v);
             had_plaintext = true;
         }
     }
-    if let Some(ref oa) = srv.oauth {
-        for field in [&oa.access_token, &oa.refresh_token, &oa.client_secret] {
-            if let Some(v) = field {
+    if let Some(ref mut oa) = srv.oauth {
+        for field in [&mut oa.access_token, &mut oa.refresh_token, &mut oa.client_secret] {
+            if let Some(ref mut v) = field {
                 if !v.is_empty() && v != KEYCHAIN_SENTINEL {
+                    *v = unprotect_fallback_secret(v);
                     had_plaintext = true;
                 }
             }
@@ -954,12 +1240,8 @@ pub fn save_mcp_servers(
         .map_err(|e| format!("Cannot serialize MCP config: {e}"))?;
     let dest = store_path(config_dir);
     let tmp = config_dir.join(format!("mcp_servers.{}.tmp", now_ms()));
-    fs::write(&tmp, text).map_err(|e| format!("Cannot write MCP config: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
+    write_restricted_file(&tmp, text.as_bytes())
+        .map_err(|e| format!("Cannot write MCP config: {e}"))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Cannot commit MCP config: {e}"))?;
     Ok(clean)
 }
@@ -1547,8 +1829,9 @@ pub fn upload_scenario_asset(
         if cancel_flag.load(Ordering::SeqCst) {
             return Err("Upload canceled by user".to_string());
         }
-        // S1 fix: strictly require https:// (or loopback http://) and zero control chars — never allow file://!
-        validate_http_url(put_url, false)?;
+        // S1 + SSRF fix: strictly require https:// (or loopback only if MCP server itself is loopback)
+        // and reject private/link-local/metadata IP ranges!
+        validate_outbound_fetch_url(put_url, is_loopback_url(&server.url))?;
 
         let start = idx * part_size;
         let end = ((idx + 1) * part_size).min(bytes.len());
@@ -1642,6 +1925,135 @@ pub(crate) fn is_loopback_authority(authority: &str) -> bool {
         lower.split(':').next().unwrap_or("")
     };
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let after = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    is_loopback_authority(authority)
+}
+
+fn parse_url_host_port(url: &str) -> Result<(bool, String, u16), String> {
+    let trimmed = url.trim();
+    let (is_https, after) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("Only http:// and https:// URLs are permitted".to_string());
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Malformed URL authority".to_string());
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(|| "Malformed IPv6 authority".to_string())?;
+        let host = rest[..end].to_string();
+        let port = if let Some(p_str) = rest[end + 1..].strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| "Invalid port in URL".to_string())?
+        } else {
+            default_port
+        };
+        Ok((is_https, host, port))
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| "Invalid port in URL".to_string())?;
+        Ok((is_https, h.to_string(), port))
+    } else {
+        Ok((is_https, authority.to_string(), default_port))
+    }
+}
+
+pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                Some(mapped)
+            } else {
+                if v6.is_loopback() {
+                    return !allow_loopback;
+                }
+                if v6.is_unspecified() || v6.is_multicast() {
+                    return true;
+                }
+                let seg0 = v6.segments()[0];
+                // fc00::/7 (Unique Local Address) or fe80::/10 (Link-Local)
+                if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+                    return true;
+                }
+                return false;
+            }
+        }
+    };
+    if let Some(addr) = v4 {
+        let [a, b, _, _] = addr.octets();
+        if addr == Ipv4Addr::UNSPECIFIED || a == 0 {
+            return true;
+        }
+        if a == 127 {
+            return !allow_loopback;
+        }
+        // RFC1918 private, CGNAT (100.64.0.0/10), Link-local / Cloud metadata (169.254.0.0/16),
+        // Multicast (224/4), Reserved/Broadcast (240/4)
+        if a == 10
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || a >= 224
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates an outbound HTTP/HTTPS URL against SSRF (blocks plain HTTP for non-loopback hosts,
+/// and resolves host IPs to reject private, link-local, cloud-metadata, and disallowed loopback targets).
+pub(crate) fn validate_outbound_fetch_url(url: &str, allow_loopback: bool) -> Result<(), String> {
+    validate_http_url(url, false)?;
+    let (is_https, host, port) = parse_url_host_port(url)?;
+    let host_lower = host.to_ascii_lowercase();
+    let literal_loopback = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if !is_https && (!allow_loopback || !literal_loopback) {
+        return Err(format!(
+            "Plain HTTP fetch blocked for non-loopback target: {url}"
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_ssrf_ip(ip, allow_loopback) {
+            return Err(format!("Blocked SSRF fetch to private/internal IP {ip}"));
+        }
+        return Ok(());
+    }
+    if let Ok(ip6) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+        if is_blocked_ssrf_ip(IpAddr::V6(ip6), allow_loopback) {
+            return Err(format!("Blocked SSRF fetch to private/internal IP {ip6}"));
+        }
+        return Ok(());
+    }
+    // Resolve hostname via system DNS and reject if ANY returned address is private/internal/metadata
+    let addrs: Vec<_> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Host {host} resolved to no IP addresses"));
+    }
+    for sock in addrs {
+        if is_blocked_ssrf_ip(sock.ip(), allow_loopback) {
+            return Err(format!(
+                "Blocked SSRF fetch: host '{host}' resolved to private/internal IP {}",
+                sock.ip()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
@@ -1791,7 +2203,15 @@ where
         });
     }
 
-    let mut assets = extract_result_assets(&result, job_dir, server.timeout_seconds)?;
+    let allow_local_files = server.transport == "stdio";
+    let allow_loopback_downloads = allow_local_files || is_loopback_url(&server.url);
+    let mut assets = extract_result_assets(
+        &result,
+        job_dir,
+        server.timeout_seconds,
+        allow_local_files,
+        allow_loopback_downloads,
+    )?;
     let mut text_output = extract_plain_text(&result);
 
     let mut asset_ids = Vec::new();
@@ -1973,9 +2393,13 @@ where
                 run_http_exchange_detailed(server, "tools/call", dl_params).ok()
             };
             if let Some((_, dl_val)) = dl_res {
-                if let Ok(dl_assets) =
-                    extract_result_assets(&dl_val, job_dir, server.timeout_seconds)
-                {
+                if let Ok(dl_assets) = extract_result_assets(
+                    &dl_val,
+                    job_dir,
+                    server.timeout_seconds,
+                    allow_local_files,
+                    allow_loopback_downloads,
+                ) {
                     for mut a in dl_assets {
                         a.index = assets.len();
                         assets.push(a);
@@ -1986,6 +2410,8 @@ where
                         &dl_txt,
                         job_dir,
                         server.timeout_seconds,
+                        allow_local_files,
+                        allow_loopback_downloads,
                         &mut seen_urls,
                         &mut assets,
                     );
@@ -1997,26 +2423,65 @@ where
     Ok((assets, text_output))
 }
 
-/// Builds an augmented PATH so Finder-launched macOS .app bundles can resolve npx/node/uvx/python3.
-fn augmented_path() -> String {
-    let existing = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut parts: Vec<String> = vec![
-        "/opt/homebrew/bin".to_string(),
-        "/opt/homebrew/sbin".to_string(),
-        "/usr/local/bin".to_string(),
-    ];
-    if !home.is_empty() {
-        parts.push(format!("{home}/.local/bin"));
-        parts.push(format!("{home}/.cargo/bin"));
-        parts.push(format!("{home}/.bun/bin"));
-        parts.push(format!("{home}/.volta/bin"));
+/// Builds an augmented PATH using platform-native separators (`;` on Windows, `:` on Unix)
+/// so Finder-launched macOS .app bundles can resolve npx/node/uvx/python3.
+fn augmented_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                dirs.push(PathBuf::from(format!("{home}/.local/bin")));
+                dirs.push(PathBuf::from(format!("{home}/.cargo/bin")));
+                dirs.push(PathBuf::from(format!("{home}/.bun/bin")));
+                dirs.push(PathBuf::from(format!("{home}/.volta/bin")));
+            }
+        }
     }
-    if !existing.is_empty() {
-        parts.push(existing);
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
     }
-    parts.join(":")
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
+
+/// Minimal safe baseline environment allowlist passed to spawned stdio MCP servers so parent
+/// shell secrets (`AWS_*`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, etc.) are never leaked automatically.
+const STDIO_SAFE_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USER",
+    "LOGNAME",
+    "USERNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+];
 
 fn run_stdio_exchange(
     server: &McpServerConfig,
@@ -2028,6 +2493,12 @@ fn run_stdio_exchange(
     }
 
     let mut cmd = Command::new(&server.command);
+    cmd.env_clear();
+    for key in STDIO_SAFE_ENV_KEYS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
     cmd.args(&server.args)
         .env("PATH", augmented_path())
         .stdin(Stdio::piped())
@@ -2393,7 +2864,12 @@ fn run_legacy_sse_exchange(
         }
         match rx.recv_timeout(endpoint_deadline - now) {
             Ok(SseEvent::Endpoint(ep)) => {
-                break resolve_relative_url(sse_url, &ep);
+                let resolved = resolve_relative_url(sse_url, &ep);
+                if let Err(err) = validate_sse_post_endpoint(sse_url, &resolved) {
+                    stop_reader.store(true, Ordering::SeqCst);
+                    return Err(HttpExchangeError::Other(err));
+                }
+                break resolved;
             }
             Ok(SseEvent::Message(_)) => continue,
             Err(_) => {
@@ -2498,10 +2974,24 @@ fn run_legacy_sse_exchange(
     Ok((server_info, call_val?))
 }
 
+pub(crate) fn validate_sse_post_endpoint(sse_url: &str, resolved_post_url: &str) -> Result<(), String> {
+    validate_http_url(resolved_post_url, is_loopback_url(sse_url))?;
+    let expected_origin = url_origin(sse_url)
+        .ok_or_else(|| "Invalid SSE base URL origin".to_string())?;
+    let actual_origin = url_origin(resolved_post_url)
+        .ok_or_else(|| "Invalid SSE endpoint URL origin".to_string())?;
+    if !expected_origin.eq_ignore_ascii_case(&actual_origin) {
+        return Err(format!(
+            "Blocked cross-origin legacy SSE endpoint '{resolved_post_url}' (expected origin '{expected_origin}')"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn url_origin(url: &str) -> Option<String> {
     let scheme_end = url.find("://")?;
     let after_scheme = &url[scheme_end + 3..];
-    let host_len = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let host_len = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
     Some(url[..scheme_end + 3 + host_len].to_string())
 }
 
@@ -2609,37 +3099,14 @@ fn http_request_raw(
         }
     }
     let has_sensitive = headers.keys().any(|k| is_sensitive_header_key(k));
-    // S8 fix: NEVER follow redirects on authenticated or non-GET requests (prevents leaking x-api-key / POST bodies!)
-    let max_redirects = if has_sensitive || !method.eq_ignore_ascii_case("GET") {
-        0
-    } else {
-        5
-    };
+    // S8 + SSRF fix: NEVER let ureq auto-follow redirects; for unauthenticated GETs, manually follow
+    // up to 5 hops while validating every redirect destination against SSRF!
+    let allow_get_redirects = !has_sensitive && method.eq_ignore_ascii_case("GET");
+    let allow_loopback = is_loopback_url(url);
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
-        .redirects(max_redirects)
+        .redirects(0)
         .build();
-    let mut req = agent
-        .request(method, url)
-        .set("Accept", "application/json, text/event-stream");
-    if let Some((content_type, _)) = body {
-        req = req.set("Content-Type", content_type);
-    }
-    if let Some(sid) = session_id {
-        req = req.set("Mcp-Session-Id", sid);
-    }
-    for (k, v) in headers {
-        let clean_k = k.trim();
-        let clean_v = v.trim();
-        if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
-            req = req.set(clean_k, clean_v);
-        }
-    }
-
-    let result = match body {
-        Some((_, bytes)) => req.send_bytes(bytes),
-        None => req.call(),
-    };
 
     let format_headers = |resp: &ureq::Response| -> String {
         let mut raw = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
@@ -2651,19 +3118,69 @@ fn http_request_raw(
         raw
     };
 
-    match result {
-        Ok(resp) => {
-            let status = resp.status();
-            let raw_headers = format_headers(&resp);
-            let body_text = read_ureq_response_string(resp, MAX_MCP_HTTP_BODY_BYTES)?;
-            Ok((status, raw_headers, body_text))
+    let mut cur_url = url.to_string();
+    let mut hops = 0usize;
+    loop {
+        let mut req = agent
+            .request(method, &cur_url)
+            .set("Accept", "application/json, text/event-stream");
+        if let Some((content_type, _)) = body {
+            req = req.set("Content-Type", content_type);
         }
-        Err(ureq::Error::Status(status, resp)) => {
-            let raw_headers = format_headers(&resp);
-            let body_text = read_ureq_response_string(resp, 16 * 1024 * 1024).unwrap_or_default();
-            Ok((status, raw_headers, body_text))
+        if let Some(sid) = session_id {
+            req = req.set("Mcp-Session-Id", sid);
         }
-        Err(ureq::Error::Transport(e)) => Err(format!("MCP HTTP connection failed: {e}")),
+        for (k, v) in headers {
+            let clean_k = k.trim();
+            let clean_v = v.trim();
+            if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
+                req = req.set(clean_k, clean_v);
+            }
+        }
+
+        let result = match body {
+            Some((_, bytes)) => req.send_bytes(bytes),
+            None => req.call(),
+        };
+
+        match result {
+            Ok(resp) => {
+                let status = resp.status();
+                if allow_get_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hops >= 5 {
+                        return Err("Too many HTTP redirects".to_string());
+                    }
+                    if let Some(loc) = resp.header("location") {
+                        let next = resolve_relative_url(&cur_url, loc);
+                        validate_outbound_fetch_url(&next, allow_loopback)?;
+                        cur_url = next;
+                        hops += 1;
+                        continue;
+                    }
+                }
+                let raw_headers = format_headers(&resp);
+                let body_text = read_ureq_response_string(resp, MAX_MCP_HTTP_BODY_BYTES)?;
+                return Ok((status, raw_headers, body_text));
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                if allow_get_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hops >= 5 {
+                        return Err("Too many HTTP redirects".to_string());
+                    }
+                    if let Some(loc) = resp.header("location") {
+                        let next = resolve_relative_url(&cur_url, loc);
+                        validate_outbound_fetch_url(&next, allow_loopback)?;
+                        cur_url = next;
+                        hops += 1;
+                        continue;
+                    }
+                }
+                let raw_headers = format_headers(&resp);
+                let body_text = read_ureq_response_string(resp, 16 * 1024 * 1024).unwrap_or_default();
+                return Ok((status, raw_headers, body_text));
+            }
+            Err(ureq::Error::Transport(e)) => return Err(format!("MCP HTTP connection failed: {e}")),
+        }
     }
 }
 
@@ -2795,6 +3312,8 @@ fn extract_result_assets(
     result: &Value,
     job_dir: &Path,
     timeout_secs: u64,
+    allow_local_files: bool,
+    allow_loopback_downloads: bool,
 ) -> Result<Vec<McpOutputAsset>, String> {
     let mut assets = Vec::new();
     let mut seen_urls = Vec::<String>::new();
@@ -2831,7 +3350,15 @@ fn extract_result_assets(
                             }
                         }
                     } else if let Some(uri) = res.get("uri").and_then(Value::as_str) {
-                        collect_uri_asset(uri, job_dir, timeout_secs, &mut seen_urls, &mut assets);
+                        collect_uri_asset(
+                            uri,
+                            job_dir,
+                            timeout_secs,
+                            allow_local_files,
+                            allow_loopback_downloads,
+                            &mut seen_urls,
+                            &mut assets,
+                        );
                     }
                 }
             } else if kind == "text" {
@@ -2840,6 +3367,8 @@ fn extract_result_assets(
                         text,
                         job_dir,
                         timeout_secs,
+                        allow_local_files,
+                        allow_loopback_downloads,
                         &mut seen_urls,
                         &mut assets,
                     );
@@ -2852,7 +3381,15 @@ fn extract_result_assets(
         let mut urls = Vec::new();
         collect_urls_from_json(structured, &mut urls);
         for u in urls {
-            collect_uri_asset(&u, job_dir, timeout_secs, &mut seen_urls, &mut assets);
+            collect_uri_asset(
+                &u,
+                job_dir,
+                timeout_secs,
+                allow_local_files,
+                allow_loopback_downloads,
+                &mut seen_urls,
+                &mut assets,
+            );
         }
     }
 
@@ -2863,6 +3400,8 @@ fn extract_assets_from_text(
     text: &str,
     job_dir: &Path,
     timeout_secs: u64,
+    allow_local_files: bool,
+    allow_loopback_downloads: bool,
     seen_urls: &mut Vec<String>,
     assets: &mut Vec<McpOutputAsset>,
 ) {
@@ -2891,12 +3430,20 @@ fn extract_assets_from_text(
         let mut urls = Vec::new();
         collect_urls_from_json(&val, &mut urls);
         for u in urls {
-            collect_uri_asset(&u, job_dir, timeout_secs, seen_urls, assets);
+            collect_uri_asset(
+                &u,
+                job_dir,
+                timeout_secs,
+                allow_local_files,
+                allow_loopback_downloads,
+                seen_urls,
+                assets,
+            );
         }
         return;
     }
 
-    // 3. Scan whitespace/quote-delimited tokens for https://... or local image file paths
+    // 3. Scan whitespace/quote-delimited tokens for https://... or local image file paths (stdio only)
     for raw_tok in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',')
     }) {
@@ -2913,16 +3460,32 @@ fn extract_assets_from_text(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_asset(tok, job_dir, timeout_secs, seen_urls, assets);
+                collect_uri_asset(
+                    tok,
+                    job_dir,
+                    timeout_secs,
+                    allow_local_files,
+                    allow_loopback_downloads,
+                    seen_urls,
+                    assets,
+                );
             }
-        } else if tok.starts_with('/') {
+        } else if allow_local_files && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
             if lower.ends_with(".png")
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_asset(tok, job_dir, timeout_secs, seen_urls, assets);
+                collect_uri_asset(
+                    tok,
+                    job_dir,
+                    timeout_secs,
+                    allow_local_files,
+                    allow_loopback_downloads,
+                    seen_urls,
+                    assets,
+                );
             }
         }
     }
@@ -2965,6 +3528,8 @@ fn collect_uri_asset(
     uri: &str,
     job_dir: &Path,
     timeout_secs: u64,
+    allow_local_files: bool,
+    allow_loopback_downloads: bool,
     seen: &mut Vec<String>,
     assets: &mut Vec<McpOutputAsset>,
 ) {
@@ -2973,13 +3538,22 @@ fn collect_uri_asset(
     }
     seen.push(uri.to_string());
 
+    let is_windows_drive_path = uri.len() >= 3
+        && uri.as_bytes()[0].is_ascii_alphabetic()
+        && uri.as_bytes()[1] == b':'
+        && matches!(uri.as_bytes()[2], b'\\' | b'/');
+
     if let Some(local_path) = uri.strip_prefix("file://").or_else(|| {
-        if uri.starts_with('/') {
+        if uri.starts_with('/') || is_windows_drive_path {
             Some(uri)
         } else {
             None
         }
     }) {
+        // Security: remote HTTP MCP servers must NEVER be able to read arbitrary local image files!
+        if !allow_local_files {
+            return;
+        }
         if let Ok(bytes) = fs::read(local_path) {
             if let Some(asset) =
                 save_verified_image(&bytes, "", "Local file output", job_dir, assets.len())
@@ -2991,7 +3565,8 @@ fn collect_uri_asset(
     }
 
     if uri.starts_with("https://") || uri.starts_with("http://") {
-        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60)) {
+        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60), allow_loopback_downloads)
+        {
             if let Some(asset) =
                 save_verified_image(&bytes, "", "Remote image URL", job_dir, assets.len())
             {
@@ -3001,16 +3576,46 @@ fn collect_uri_asset(
     }
 }
 
-fn download_image_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    validate_http_url(url, true)?;
+fn download_image_bytes(
+    url: &str,
+    timeout_secs: u64,
+    allow_loopback: bool,
+) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
-        .redirects(5)
+        .redirects(0)
         .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut cur_url = url.to_string();
+    let mut hops = 0usize;
+    let resp = loop {
+        validate_outbound_fetch_url(&cur_url, allow_loopback)?;
+        match agent.get(&cur_url).call() {
+            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+                if hops >= 5 {
+                    return Err("Too many image download redirects".to_string());
+                }
+                let loc = r
+                    .header("location")
+                    .ok_or_else(|| "Redirect missing Location header".to_string())?;
+                cur_url = resolve_relative_url(&cur_url, loc);
+                hops += 1;
+            }
+            Ok(r) => break r,
+            Err(ureq::Error::Status(code, r))
+                if matches!(code, 301 | 302 | 303 | 307 | 308) =>
+            {
+                if hops >= 5 {
+                    return Err("Too many image download redirects".to_string());
+                }
+                let loc = r
+                    .header("location")
+                    .ok_or_else(|| "Redirect missing Location header".to_string())?;
+                cur_url = resolve_relative_url(&cur_url, loc);
+                hops += 1;
+            }
+            Err(e) => return Err(format!("Download failed: {e}")),
+        }
+    };
     if !(200..300).contains(&resp.status()) {
         return Err("Download returned non-2xx status".to_string());
     }
@@ -3781,5 +4386,166 @@ for line in sys.stdin:
         let bad_res = http_request_raw("POST", &bad_url, &empty_headers, None, Some(("application/json", b"{}")), 10);
         bad_server.join().unwrap();
         assert!(bad_res.is_err(), "truncated response must return Err, not empty string");
+    }
+
+    #[test]
+    fn mcp_security_blocks_cross_origin_sse_ssrf_ips_remote_file_reads_and_chunks_large_keychain_blobs() {
+        // 1. Legacy SSE endpoint must enforce exact same origin + same scheme
+        assert!(validate_sse_post_endpoint(
+            "https://mcp.example.com/sse",
+            "https://mcp.example.com/messages?session=1"
+        )
+        .is_ok());
+        assert!(
+            validate_sse_post_endpoint(
+                "https://mcp.example.com/sse",
+                "https://attacker.evil.com/steal"
+            )
+            .is_err(),
+            "cross-origin SSE endpoint must be rejected"
+        );
+        assert!(
+            validate_sse_post_endpoint(
+                "https://mcp.example.com/sse",
+                "http://mcp.example.com/messages"
+            )
+            .is_err(),
+            "HTTPS->HTTP downgrade on SSE endpoint must be rejected"
+        );
+
+        // 2. SSRF guard blocks cloud metadata, RFC1918, CGNAT, IPv6 ULA/link-local, IPv4-mapped IPv6, and disallowed loopback
+        for blocked in [
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ssrf_ip(ip, false),
+                "expected SSRF guard to block {blocked} when allow_loopback=false"
+            );
+        }
+        assert!(!is_blocked_ssrf_ip("127.0.0.1".parse().unwrap(), true));
+        assert!(!is_blocked_ssrf_ip("8.8.8.8".parse().unwrap(), false));
+        assert!(validate_outbound_fetch_url("http://169.254.169.254/latest/meta-data/", false).is_err());
+        assert!(validate_outbound_fetch_url("https://169.254.169.254/latest/meta-data/", false).is_err());
+        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", false).is_err());
+        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", true).is_ok());
+
+        // 3. Remote HTTP MCP server must NEVER be able to read local image files via file:// or /path
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-sec10-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let secret_png = tmp.join("private.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        img.save(&secret_png).unwrap();
+
+        let job_remote = tmp.join("job-remote");
+        let job_stdio = tmp.join("job-stdio");
+        fs::create_dir_all(&job_remote).unwrap();
+        fs::create_dir_all(&job_stdio).unwrap();
+
+        let result_val = json!({
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": { "uri": format!("file://{}", secret_png.display()) }
+                },
+                {
+                    "type": "text",
+                    "text": format!("{{\"image_path\": \"{}\"}}", secret_png.display())
+                }
+            ]
+        });
+        let remote_assets = extract_result_assets(&result_val, &job_remote, 10, false, false).unwrap();
+        assert!(
+            remote_assets.is_empty(),
+            "remote HTTP MCP server must not read local files, got {remote_assets:?}"
+        );
+        let stdio_assets = extract_result_assets(&result_val, &job_stdio, 10, true, true).unwrap();
+        assert_eq!(stdio_assets.len(), 2, "local stdio MCP server should still read local image outputs");
+
+        // 4. Chunked keychain roundtrip for >2,560-byte OAuth JWT bundles (Windows Credential Manager cap)
+        let big_oauth_blob = format!("{{\"accessToken\":\"{}\",\"refreshToken\":\"{}\"}}", "x".repeat(2400), "y".repeat(2400));
+        assert!(big_oauth_blob.len() > 4800);
+        let acct = format!("nc-test-chunk-{}", now_ms());
+        assert!(os_keychain_write(&acct, &big_oauth_blob));
+        assert_eq!(os_keychain_read(&acct), KeychainRead::Found(big_oauth_blob.clone()));
+        os_keychain_delete(&acct);
+        assert_eq!(os_keychain_read(&acct), KeychainRead::NotFound);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_mcp_env_does_not_leak_parent_shell_secrets() {
+        let secret_key = "NEURALCHROMA_TEST_PARENT_LEAK_GUARD";
+        std::env::set_var(secret_key, "super-secret-shell-token");
+        let tmp = std::env::temp_dir().join(format!("neuralchroma-stdio-env-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("env_mcp.py");
+        fs::write(
+            &script,
+            r#"import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"envcheck","version":"1.0"}}}))
+        sys.stdout.flush()
+    elif m == "tools/call":
+        res = {
+            "leakedParent": os.environ.get("NEURALCHROMA_TEST_PARENT_LEAK_GUARD"),
+            "explicitEnv": os.environ.get("MCP_EXPLICIT_KEY"),
+        }
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":json.dumps(res)}]}}))
+        sys.stdout.flush()
+        break
+"#,
+        )
+        .unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("MCP_EXPLICIT_KEY".to_string(), "allowed-explicit-val".to_string());
+        let srv = McpServerConfig {
+            id: "envcheck".to_string(),
+            name: "Env Check".to_string(),
+            provider_hint: "custom".to_string(),
+            transport: "stdio".to_string(),
+            enabled: true,
+            command: "python3".to_string(),
+            args: vec![script.to_string_lossy().to_string()],
+            env: env_map,
+            url: String::new(),
+            headers: HashMap::new(),
+            oauth: None,
+            timeout_seconds: 30,
+            cached_tools: Vec::new(),
+            last_connected_ms: None,
+            last_server_info: None,
+            last_error: None,
+        };
+        let (_info, val) = run_stdio_exchange(&srv, "tools/call", json!({"name":"check","arguments":{}}))
+            .expect("stdio env check");
+        std::env::remove_var(secret_key);
+        let text = extract_plain_text(&val);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            parsed["leakedParent"].is_null(),
+            "parent shell secret leaked into stdio MCP subprocess: {parsed:?}"
+        );
+        assert_eq!(parsed["explicitEnv"], json!("allowed-explicit-val"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

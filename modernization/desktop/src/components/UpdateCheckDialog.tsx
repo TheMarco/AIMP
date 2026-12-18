@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowSquareOut,
   ArrowsClockwise,
@@ -6,6 +6,7 @@ import {
   CheckCircle,
   Copy,
   DownloadSimple,
+  Package,
   Sparkle,
   WarningCircle,
   X,
@@ -31,6 +32,157 @@ function launchUrl(url: string): void {
     window.open(url, "_blank", "noopener,noreferrer");
   });
 }
+
+function formatDownloadCta(result: UpdateCheckResult | null, isMac: boolean): string {
+  const version = result?.latestVersion ? `v${result.latestVersion}` : "Update";
+  const asset = result?.downloadAssetName?.trim() ?? "";
+  if (asset) {
+    const lower = asset.toLowerCase();
+    if (lower.endsWith(".dmg")) return `Download ${version} (.dmg)`;
+    if (lower.endsWith(".tar.gz")) return `Download ${version} (.tar.gz)`;
+    if (lower.endsWith(".appimage")) return `Download ${version} (.AppImage)`;
+    if (lower.endsWith(".deb")) return `Download ${version} (.deb)`;
+    if (lower.endsWith(".exe")) return `Download ${version} (.exe)`;
+    if (lower.endsWith(".msi")) return `Download ${version} (.msi)`;
+  }
+  return isMac ? `Download ${version} (macOS)` : `Download ${version}`;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const pattern = /(\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    if (match[2] !== undefined) {
+      nodes.push(<strong key={key++}>{match[2]}</strong>);
+    } else if (match[3] !== undefined) {
+      nodes.push(
+        <code key={key++} className="update-notes-code">
+          {match[3]}
+        </code>
+      );
+    } else if (match[4] !== undefined) {
+      nodes.push(<em key={key++}>{match[4]}</em>);
+    }
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+const ReleaseNotesMarkdown: React.FC<{ markdown: string; releaseName?: string }> = ({
+  markdown,
+  releaseName,
+}) => {
+  const blocks = useMemo(() => {
+    const rawLines = markdown.replace(/\r\n/g, "\n").split("\n");
+    const out: React.ReactNode[] = [];
+    let listItems: string[] = [];
+    let paraLines: string[] = [];
+    let key = 0;
+
+    const flushPara = () => {
+      if (paraLines.length === 0) return;
+      const joined = paraLines.join(" ").trim();
+      paraLines = [];
+      if (joined) {
+        out.push(
+          <p key={key++} className="update-notes-p">
+            {renderInlineMarkdown(joined)}
+          </p>
+        );
+      }
+    };
+
+    const flushList = () => {
+      if (listItems.length === 0) return;
+      const items = listItems;
+      listItems = [];
+      out.push(
+        <ul key={key++} className="update-notes-list">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>
+      );
+    };
+
+    const normalizedRelease = (releaseName ?? "").trim().toLowerCase();
+
+    for (const rawLine of rawLines) {
+      const line = rawLine.trim();
+      if (!line) {
+        flushPara();
+        flushList();
+        continue;
+      }
+
+      const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (headingMatch) {
+        flushPara();
+        flushList();
+        const level = headingMatch[1].length;
+        const headingText = headingMatch[2].trim();
+        // Avoid repeating the main release title banner inside the body
+        if (
+          level === 1 &&
+          normalizedRelease &&
+          headingText.toLowerCase().startsWith(normalizedRelease.slice(0, 24))
+        ) {
+          continue;
+        }
+        out.push(
+          <div
+            key={key++}
+            className={`update-notes-heading is-h${Math.min(level, 3)}`}
+          >
+            {renderInlineMarkdown(headingText)}
+          </div>
+        );
+        continue;
+      }
+
+      const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
+      if (bulletMatch) {
+        flushPara();
+        listItems.push(bulletMatch[1].trim());
+        continue;
+      }
+
+      const quoteMatch = /^>\s+(.+)$/.exec(line);
+      if (quoteMatch) {
+        flushPara();
+        flushList();
+        out.push(
+          <blockquote key={key++} className="update-notes-quote">
+            {renderInlineMarkdown(quoteMatch[1].trim())}
+          </blockquote>
+        );
+        continue;
+      }
+
+      if (listItems.length > 0) {
+        flushList();
+      }
+      paraLines.push(line);
+    }
+
+    flushPara();
+    flushList();
+    return out;
+  }, [markdown, releaseName]);
+
+  return <div className="update-notes-scroll scroller">{blocks}</div>;
+};
 
 export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
   open,
@@ -59,17 +211,15 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
   if (!open) return null;
 
   const isMac = result?.os === "macos" || navigator.platform.toLowerCase().includes("mac");
-  const downloadLabel = result?.downloadAssetName
+  const downloadLabel = formatDownloadCta(result, isMac);
+  const downloadTitle = result?.downloadAssetName
     ? `Download ${result.downloadAssetName}`
-    : isMac
-      ? "Download Latest macOS Release"
-      : "Download Latest Release";
+    : downloadLabel;
 
   return (
     <dialog
       ref={dialogRef}
-      className="native-dialog"
-      style={{ width: 560, maxWidth: "calc(100vw - 32px)" }}
+      className="native-dialog update-dialog"
       aria-labelledby="update-check-title"
       onCancel={(e) => {
         e.preventDefault();
@@ -77,18 +227,18 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
       }}
     >
       <div className="dialog-header">
-        <h2 id="update-check-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <h2 id="update-check-title" className="dialog-title update-dialog-title">
           <Sparkle size={17} weight="duotone" color="#38bdf8" aria-hidden="true" />
-          Software Updates · NeuralChroma
+          <span>Software Updates · NeuralChroma</span>
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Software Updates" onClick={onClose}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
 
-      <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="dialog-body update-dialog-body scroller">
         {checking && (
-          <div className="enhance-card" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <div className="enhance-card update-status-row">
             <ArrowsClockwise size={18} aria-hidden="true" />
             <div>
               <strong style={{ fontSize: 13 }}>Checking GitHub Releases for updates…</strong>
@@ -101,7 +251,7 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
 
         {!checking && error && (
           <div className="enhance-card" style={{ gap: 6, borderColor: "rgba(239,68,68,0.35)" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "#fca5a5" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ink-error, #fca5a5)" }}>
               <WarningCircle size={17} weight="fill" aria-hidden="true" />
               <strong style={{ fontSize: 13 }}>Could not reach update server</strong>
             </div>
@@ -111,7 +261,7 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
 
         {!checking && !error && result && !result.updateAvailable && (
           <div className="enhance-card" style={{ gap: 6, borderColor: "rgba(52,211,153,0.35)" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "#6ee7b7" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "light-dark(#059669, #6ee7b7)" }}>
               <CheckCircle size={18} weight="fill" aria-hidden="true" />
               <strong style={{ fontSize: 13.5 }}>NeuralChroma is up to date!</strong>
             </div>
@@ -123,55 +273,47 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
 
         {!checking && !error && result && result.updateAvailable && (
           <>
-            <div
-              className="enhance-card"
-              style={{
-                gap: 6,
-                background: "linear-gradient(135deg, rgba(56,189,248,0.12), rgba(168,85,247,0.10))",
-                borderColor: "rgba(56,189,248,0.45)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <strong style={{ fontSize: 14, color: "#e0f2fe" }}>
-                  {result.releaseName} is available!
-                </strong>
-                <span className="about-ver-pill tabular">
+            <div className="enhance-card update-hero-card">
+              <div className="update-hero-top">
+                <div className="update-hero-heading">
+                  <span className="update-hero-kicker">Update Available</span>
+                  <strong className="update-hero-title">{result.releaseName}</strong>
+                </div>
+                <span className="update-ver-pill tabular">
                   v{result.currentVersion} → v{result.latestVersion}
                 </span>
               </div>
-              {result.publishedAt && (
-                <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                  Published {new Date(result.publishedAt).toLocaleDateString()} · Signed &amp; verified on GitHub Releases
-                </div>
-              )}
+              <div className="update-hero-meta">
+                {result.publishedAt && (
+                  <span>
+                    Published {new Date(result.publishedAt).toLocaleDateString()} · Signed &amp; verified on GitHub Releases
+                  </span>
+                )}
+                {result.downloadAssetName && (
+                  <span className="update-asset-chip" title={result.downloadAssetName}>
+                    <Package size={12} aria-hidden="true" />
+                    <span>{result.downloadAssetName}</span>
+                  </span>
+                )}
+              </div>
             </div>
 
             {result.releaseNotes.trim() && (
-              <div className="enhance-card" style={{ gap: 6 }}>
-                <strong style={{ fontSize: 11, textTransform: "uppercase", color: "var(--ink-secondary)" }}>
+              <div className="enhance-card update-notes-card">
+                <strong className="update-notes-label">
                   What&apos;s New in v{result.latestVersion}
                 </strong>
-                <pre
-                  style={{
-                    margin: 0,
-                    maxHeight: 200,
-                    overflowY: "auto",
-                    whiteSpace: "pre-wrap",
-                    fontFamily: "var(--font-ui)",
-                    fontSize: 11.5,
-                    lineHeight: 1.48,
-                    color: "var(--ink-primary)",
-                  }}
-                >
-                  {result.releaseNotes}
-                </pre>
+                <ReleaseNotesMarkdown
+                  markdown={result.releaseNotes}
+                  releaseName={result.releaseName}
+                />
               </div>
             )}
 
             {isMac && (
-              <div className="enhance-card" style={{ gap: 5 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>Or upgrade via Homebrew Cask:</span>
+              <div className="enhance-card update-brew-card">
+                <div className="update-brew-head">
+                  <span className="update-brew-label">Or upgrade via Homebrew Cask:</span>
                   <button
                     type="button"
                     className="btn btn-secondary btn-xs"
@@ -182,16 +324,16 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
                     }}
                   >
                     {copiedBrew ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                    {copiedBrew ? "Copied" : "Copy Command"}
+                    <span>{copiedBrew ? "Copied" : "Copy Command"}</span>
                   </button>
                 </div>
-                <code style={{ fontSize: 11 }}>{BREW_UPGRADE_CMD}</code>
+                <code className="update-brew-cmd">{BREW_UPGRADE_CMD}</code>
               </div>
             )}
           </>
         )}
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 11.5, color: "var(--ink-secondary)", cursor: "pointer" }}>
+        <label className="update-auto-check">
           <input
             type="checkbox"
             checked={autoCheckEnabled}
@@ -201,10 +343,11 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
         </label>
       </div>
 
-      <div className="dialog-footer" style={{ justifyContent: "space-between" }}>
+      <div className="dialog-footer update-dialog-footer">
         <div className="btn-group">
           <button type="button" className="btn btn-secondary" disabled={checking} onClick={onRecheck}>
-            <ArrowsClockwise size={13} aria-hidden="true" /> Check Again
+            <ArrowsClockwise size={13} aria-hidden="true" />
+            <span>Check Again</span>
           </button>
           {result?.updateAvailable && (
             <button
@@ -220,26 +363,30 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
           )}
         </div>
 
-        <div className="btn-group">
+        <div className="btn-group update-dialog-primary-actions">
           {result && (
             <button
               type="button"
               className="btn btn-secondary"
               onClick={() => launchUrl(result.releaseUrl)}
             >
-              <ArrowSquareOut size={13} aria-hidden="true" /> Release Page
+              <ArrowSquareOut size={13} aria-hidden="true" />
+              <span>Release Page</span>
             </button>
           )}
           {result?.updateAvailable ? (
             <button
               type="button"
               className="btn btn-primary"
+              title={downloadTitle}
+              autoFocus
               onClick={() => launchUrl(result.downloadUrl)}
             >
-              <DownloadSimple size={14} weight="bold" aria-hidden="true" /> {downloadLabel}
+              <DownloadSimple size={14} weight="bold" aria-hidden="true" />
+              <span>{downloadLabel}</span>
             </button>
           ) : (
-            <button type="button" className="btn btn-primary" onClick={onClose}>
+            <button type="button" className="btn btn-primary" autoFocus onClick={onClose}>
               Done
             </button>
           )}

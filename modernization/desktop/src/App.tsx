@@ -523,6 +523,7 @@ const BROWSER_PREVIEW_MCP_SERVERS: McpServerConfig[] = [
 
 export const App: React.FC = () => {
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [worker, setWorker] = useState<WorkerStatus | null>(null);
   const [fixtures, setFixtures] = useState<DefaultFixtures | null>(null);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
@@ -2833,7 +2834,8 @@ export const App: React.FC = () => {
           recentFiles: loaded.recentFiles.filter((r) => !isInternalRecoveryPath(r.path)),
         })
       )
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setPrefsLoaded(true));
     void listRecoverable()
       .then((entries) => setRecoverable(entries))
       .catch(() => {});
@@ -7057,16 +7059,16 @@ export const App: React.FC = () => {
     }
   }, [prefs.autoStartAgentMcp]);
 
-  // Silent non-blocking Check for Updates 3s after launch (when autoCheckUpdates !== false)
+  // Silent non-blocking Check for Updates 3s after launch (only after prefs hydrate & when autoCheckUpdates !== false)
   const autoUpdateCheckedRef = useRef(false);
   useEffect(() => {
-    if (prefs.autoCheckUpdates === false || autoUpdateCheckedRef.current) return;
+    if (!prefsLoaded || prefs.autoCheckUpdates === false || autoUpdateCheckedRef.current) return;
     autoUpdateCheckedRef.current = true;
     const timer = window.setTimeout(() => {
       void handleCheckForUpdates(false);
     }, 3000);
     return () => window.clearTimeout(timer);
-  }, [prefs.autoCheckUpdates, handleCheckForUpdates]);
+  }, [prefsLoaded, prefs.autoCheckUpdates, handleCheckForUpdates]);
 
   // Hook Macro Skill Recorder directly into protocol docCommand pipeline
   useEffect(() => {
@@ -7439,12 +7441,12 @@ export const App: React.FC = () => {
         return;
       }
       if (/zoom\s+in/.test(p)) {
-        controllerRef.current?.zoomByFactor(1.35);
+        controllerRef.current?.stepZoom(1);
         announce("Voice: zoom in");
         return;
       }
       if (/zoom\s+out/.test(p)) {
-        controllerRef.current?.zoomByFactor(0.75);
+        controllerRef.current?.stepZoom(-1);
         announce("Voice: zoom out");
         return;
       }
@@ -11357,12 +11359,12 @@ export const App: React.FC = () => {
       }
       if (mod && !e.altKey && isZoomInShortcut(e)) {
         e.preventDefault();
-        controllerRef.current?.zoomByFactor(1.25);
+        controllerRef.current?.stepZoom(1);
         return;
       }
       if (mod && !e.altKey && isZoomOutShortcut(e)) {
         e.preventDefault();
-        controllerRef.current?.zoomByFactor(0.8);
+        controllerRef.current?.stepZoom(-1);
         return;
       }
       if (mod && e.key === "0") {
@@ -12318,7 +12320,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.4.2 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.4.3 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -14258,7 +14260,7 @@ export const App: React.FC = () => {
                   className="icon-btn zoom-hud-btn"
                   aria-label="Zoom out"
                   title="Zoom out"
-                  onClick={() => controllerRef.current?.zoomByFactor(0.8)}
+                  onClick={() => controllerRef.current?.stepZoom(-1)}
                 >
                   <Minus size={13} weight="bold" aria-hidden="true" />
                 </button>
@@ -14275,7 +14277,7 @@ export const App: React.FC = () => {
                   className="icon-btn zoom-hud-btn"
                   aria-label="Zoom in"
                   title="Zoom in"
-                  onClick={() => controllerRef.current?.zoomByFactor(1.25)}
+                  onClick={() => controllerRef.current?.stepZoom(1)}
                 >
                   <Plus size={13} weight="bold" aria-hidden="true" />
                 </button>

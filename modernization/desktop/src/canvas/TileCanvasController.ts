@@ -17,6 +17,11 @@ import {
   computeMarqueeBox,
   pointInSelectionContours,
 } from "./selectionGeometry";
+import {
+  clampZoom,
+  computeWheelZoomTarget,
+  stepCanonicalZoom,
+} from "./zoomMath";
 
 export type { ZoomToolMode };
 
@@ -1926,14 +1931,14 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
-  public zoomByFactor(factor: number, anchorCssX?: number, anchorCssY?: number): void {
+  public zoomToLevel(targetZoom: number, anchorCssX?: number, anchorCssY?: number): void {
     const { left, right, top, bottom } = this.viewportInsets;
     const defaultCx = left + Math.max(80, this.cssWidth - left - right) * 0.5;
     const defaultCy = top + Math.max(80, this.cssHeight - top - bottom) * 0.5;
     const cx = anchorCssX ?? defaultCx;
     const cy = anchorCssY ?? defaultCy;
     const docPt = this.cssToDoc(cx, cy);
-    const nextZoom = Math.max(0.05, Math.min(16.0, this.zoom * factor));
+    const nextZoom = clampZoom(targetZoom);
     // Re-anchor so docPt remains under (cx, cy) even under rotated/mirrored view transforms
     const prevCss = this.docToCss(docPt.x, docPt.y);
     this.zoom = nextZoom;
@@ -1944,6 +1949,15 @@ export class TileCanvasController {
     this.emitViewport();
     this.requestVisibleTiles();
     this.scheduleDraw();
+  }
+
+  public stepZoom(direction: 1 | -1, anchorCssX?: number, anchorCssY?: number): void {
+    const nextZoom = stepCanonicalZoom(this.zoom, direction);
+    this.zoomToLevel(nextZoom, anchorCssX, anchorCssY);
+  }
+
+  public zoomByFactor(factor: number, anchorCssX?: number, anchorCssY?: number): void {
+    this.zoomToLevel(this.zoom * factor, anchorCssX, anchorCssY);
   }
 
   public async cancelActiveStroke(): Promise<boolean> {
@@ -3882,8 +3896,7 @@ export class TileCanvasController {
       this.zoomScrubbed = false;
       this.releaseCaptureSafe(ev.pointerId);
       if (!wasScrub) {
-        const factor = effectiveMode === "out" ? 1 / 1.35 : 1.35;
-        this.zoomByFactor(factor, anchorX, anchorY);
+        this.stepZoom(effectiveMode === "out" ? -1 : 1, anchorX, anchorY);
       }
       this.updateCursorStyle();
       return;
@@ -4359,11 +4372,15 @@ export class TileCanvasController {
       ev.altKey ||
       (ev.deltaMode !== 0 && Math.abs(ev.deltaX) < 0.01)
     ) {
-      const clampedDy = Math.max(-240, Math.min(240, rawDy));
-      // Pinch-to-zoom (ctrlKey on trackpad) sends smaller deltas; scale smoothly
-      const gain = ev.ctrlKey && ev.deltaMode === 0 ? 0.0085 : 0.0024;
-      const factor = Math.exp(-clampedDy * gain);
-      this.zoomByFactor(factor, css.x, css.y);
+      const nextZoom = computeWheelZoomTarget(this.zoom, {
+        deltaX: ev.deltaX,
+        deltaY: ev.deltaY,
+        deltaMode: ev.deltaMode,
+        ctrlKey: ev.ctrlKey,
+        metaKey: ev.metaKey,
+        altKey: ev.altKey,
+      });
+      this.zoomToLevel(nextZoom, css.x, css.y);
     } else {
       const delta = this.screenDeltaToViewDelta(-rawDx, -rawDy);
       this.panX += delta.dx;

@@ -726,21 +726,18 @@ pub fn sign_out_oauth(config_dir: &Path, server_id: &str) -> Result<Vec<McpServe
     Ok(list)
 }
 
-/// Scans well-known local AI desktop apps on macOS for existing MCP configs (zero secrets exposed).
-pub fn scan_local_mcp_apps(config_dir: &Path) -> Vec<DiscoveredLocalMcp> {
-    let home = std::env::var("HOME").unwrap_or_default();
+fn known_local_mcp_candidates() -> Vec<(&'static str, PathBuf)> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
     if home.is_empty() {
         return Vec::new();
     }
     let home_path = PathBuf::from(&home);
-    let candidates: Vec<(&str, PathBuf)> = vec![
+    let mut candidates: Vec<(&'static str, PathBuf)> = vec![
         (
             "Antigravity",
             home_path.join(".gemini/antigravity/mcp_config.json"),
-        ),
-        (
-            "Claude Desktop",
-            home_path.join("Library/Application Support/Claude/claude_desktop_config.json"),
         ),
         ("Cursor", home_path.join(".cursor/mcp.json")),
         (
@@ -748,12 +745,73 @@ pub fn scan_local_mcp_apps(config_dir: &Path) -> Vec<DiscoveredLocalMcp> {
             home_path.join(".codeium/windsurf/mcp_config.json"),
         ),
         ("Claude Code", home_path.join(".claude.json")),
-        (
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push((
+            "Claude Desktop",
+            home_path.join("Library/Application Support/Claude/claude_desktop_config.json"),
+        ));
+        candidates.push((
             "VS Code",
             home_path.join("Library/Application Support/Code/User/mcp.json"),
-        ),
-    ];
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            let ap = PathBuf::from(appdata);
+            candidates.push(("Claude Desktop", ap.join("Claude/claude_desktop_config.json")));
+            candidates.push(("VS Code", ap.join("Code/User/mcp.json")));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push((
+            "Claude Desktop",
+            home_path.join(".config/Claude/claude_desktop_config.json"),
+        ));
+        candidates.push(("VS Code", home_path.join(".config/Code/User/mcp.json")));
+    }
+    candidates
+}
 
+fn redact_endpoint_preview(srv: &McpServerConfig) -> String {
+    if srv.transport == "stdio" {
+        let bin = Path::new(&srv.command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(srv.command.as_str());
+        if srv.args.is_empty() {
+            bin.to_string()
+        } else {
+            format!("{bin} (+{} arg{})", srv.args.len(), if srv.args.len() == 1 { "" } else { "s" })
+        }
+    } else {
+        // Strip query string, fragment, and any embedded userinfo from URL preview
+        let no_query = srv.url.split(['?', '#']).next().unwrap_or(&srv.url);
+        if let Some(scheme_end) = no_query.find("://") {
+            let scheme = &no_query[..scheme_end + 3];
+            let rest = &no_query[scheme_end + 3..];
+            if let Some(slash) = rest.find('/') {
+                let auth = &rest[..slash];
+                let path = &rest[slash..];
+                let clean_auth = auth.rsplit('@').next().unwrap_or(auth);
+                format!("{scheme}{clean_auth}{path}")
+            } else {
+                let clean_auth = rest.rsplit('@').next().unwrap_or(rest);
+                format!("{scheme}{clean_auth}")
+            }
+        } else {
+            no_query.to_string()
+        }
+    }
+}
+
+/// Scans well-known local AI desktop apps for existing MCP configs (invoked explicitly on user action;
+/// strips env/headers and redacts CLI args & URL query strings from previews).
+pub fn scan_local_mcp_apps(config_dir: &Path) -> Vec<DiscoveredLocalMcp> {
+    let candidates = known_local_mcp_candidates();
     scan_local_mcp_paths(config_dir, &candidates)
 }
 
@@ -777,11 +835,7 @@ pub(crate) fn scan_local_mcp_paths(
                     || (!srv.url.is_empty()
                         && e.url.trim_end_matches('/') == srv.url.trim_end_matches('/'))
             });
-            let preview = if srv.transport == "stdio" {
-                format!("{} {}", srv.command, srv.args.join(" ")).trim().to_string()
-            } else {
-                srv.url.clone()
-            };
+            let preview = redact_endpoint_preview(&srv);
             found.push(DiscoveredLocalMcp {
                 source_app: (*app_name).to_string(),
                 config_path: path.display().to_string(),
@@ -797,15 +851,35 @@ pub(crate) fn scan_local_mcp_paths(
     found
 }
 
-/// Imports selected servers directly from discovered local app config files into NeuralChroma.
+/// Imports selected servers directly from allowlisted local app config files into NeuralChroma.
 pub fn import_local_mcp_servers(
     config_dir: &Path,
     picks: &[LocalMcpImportPick],
 ) -> Result<Vec<McpServerConfig>, String> {
+    let allowed: Vec<PathBuf> = known_local_mcp_candidates()
+        .into_iter()
+        .filter_map(|(_, p)| fs::canonicalize(p).ok())
+        .collect();
+    import_local_mcp_servers_allowlisted(config_dir, picks, &allowed)
+}
+
+pub(crate) fn import_local_mcp_servers_allowlisted(
+    config_dir: &Path,
+    picks: &[LocalMcpImportPick],
+    allowed_canonical_paths: &[PathBuf],
+) -> Result<Vec<McpServerConfig>, String> {
     let mut imported_any = false;
     for pick in picks {
-        let raw = fs::read_to_string(&pick.config_path)
-            .map_err(|e| format!("Cannot read {}: {e}", pick.config_path))?;
+        let canon = fs::canonicalize(&pick.config_path)
+            .map_err(|e| format!("Cannot resolve {}: {e}", pick.config_path))?;
+        if !allowed_canonical_paths.iter().any(|p| p == &canon) {
+            return Err(format!(
+                "Refusing to import MCP config from non-allowlisted path: {}",
+                pick.config_path
+            ));
+        }
+        let raw = fs::read_to_string(&canon)
+            .map_err(|e| format!("Cannot read {}: {e}", canon.display()))?;
         let parsed = parse_mcp_servers_json(&raw)?;
         if let Some(srv) = parsed.into_iter().find(|s| s.id == pick.server_id) {
             upsert_mcp_server(config_dir, srv)?;
@@ -1534,6 +1608,47 @@ mod tests {
         assert_eq!(parsed[0].id, "fal");
         assert_eq!(parsed[0].url, "https://mcp.fal.ai/mcp-relay");
         assert_eq!(parsed[0].provider_hint, "fal");
+
+        // Security (#1): verify endpoint_preview redacts CLI secrets, URL query strings, and userinfo,
+        // and that import_local_mcp_servers_allowlisted rejects non-allowlisted config paths!
+        let sensitive_cfg = tmp.join("cursor_mcp.json");
+        fs::write(
+            &sensitive_cfg,
+            r#"{
+              "mcpServers": {
+                "cli_tool": {
+                  "command": "/usr/local/bin/my-mcp",
+                  "args": ["--api-key=DO_NOT_LEAK_ARG"]
+                },
+                "query_http": {
+                  "url": "https://user:pass@api.example.com/mcp?api_key=DO_NOT_LEAK_QUERY#frag"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let sensitive_found = scan_local_mcp_paths(&tmp, &[("Cursor", sensitive_cfg.clone())]);
+        let dump = serde_json::to_string(&sensitive_found).unwrap();
+        assert!(!dump.contains("DO_NOT_LEAK_ARG"), "stdio args leaked into preview: {dump}");
+        assert!(!dump.contains("DO_NOT_LEAK_QUERY"), "URL query leaked into preview: {dump}");
+        assert!(!dump.contains("user:pass"), "URL userinfo leaked into preview: {dump}");
+        let cli_item = sensitive_found.iter().find(|d| d.server_id == "cli_tool").unwrap();
+        assert_eq!(cli_item.endpoint_preview, "my-mcp (+1 arg)");
+        let http_item = sensitive_found.iter().find(|d| d.server_id == "query_http").unwrap();
+        assert_eq!(http_item.endpoint_preview, "https://api.example.com/mcp");
+
+        let disallowed_import = import_local_mcp_servers_allowlisted(
+            &tmp,
+            &[LocalMcpImportPick {
+                config_path: sensitive_cfg.display().to_string(),
+                server_id: "cli_tool".to_string(),
+            }],
+            &[fs::canonicalize(&claude_cfg).unwrap()],
+        );
+        assert!(
+            disallowed_import.is_err(),
+            "non-allowlisted config_path must be rejected by import_local_mcp_servers"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

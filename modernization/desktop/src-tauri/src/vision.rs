@@ -37,28 +37,37 @@ pub struct AbrBrushTip {
 }
 
 pub fn find_macos_helper() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("NEURALCHROMA_MACOS_HELPER") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        return None;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("neuralchroma-macos-helper");
-            if bundled.is_file() {
-                return Some(bundled);
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(debug_assertions)]
+        if let Ok(env_path) = std::env::var("NEURALCHROMA_MACOS_HELPER") {
+            let p = PathBuf::from(env_path);
+            if p.is_file() {
+                return Some(p);
             }
-            // Walk up from target/debug or target/release into repo _build-ref/modernization
-            for anc in dir.ancestors().take(6) {
-                let dev = anc.join("_build-ref/modernization/neuralchroma-macos-helper");
-                if dev.is_file() {
-                    return Some(dev);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let bundled = dir.join("neuralchroma-macos-helper");
+                if bundled.is_file() {
+                    return Some(bundled);
+                }
+                // Walk up from target/debug into repo _build-ref/modernization (debug builds only)
+                #[cfg(debug_assertions)]
+                for anc in dir.ancestors().take(6) {
+                    let dev = anc.join("_build-ref/modernization/neuralchroma-macos-helper");
+                    if dev.is_file() {
+                        return Some(dev);
+                    }
                 }
             }
         }
+        None
     }
-    None
 }
 
 pub fn run_macos_helper(args: &[&str]) -> Result<Value, String> {

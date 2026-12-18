@@ -520,7 +520,15 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                     1-Click Client Setup (Zero-Config Agent DX 2.0)
                   </strong>
                   <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                    <code>--mcp-stdio</code> reads your persisted Keychain token &amp; active port automatically — configs never break on restart or token rotation!
+                    {transportMode === "http" ? (
+                      <span style={{ color: "light-dark(#b45309, #fcd34d)" }}>
+                        Note: Streamable HTTP mode writes a plaintext bearer token into the target client&apos;s config file (backed up first; <code>0600</code> on macOS/Linux). Prefer <code>--mcp-stdio</code> to keep tokens exclusively in your OS Keychain.
+                      </span>
+                    ) : (
+                      <>
+                        <code>--mcp-stdio</code> reads your persisted Keychain token &amp; active port automatically — zero tokens written to external config files!
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="segmented-control" role="radiogroup" aria-label="MCP transport mode">

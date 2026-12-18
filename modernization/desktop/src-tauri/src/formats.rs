@@ -1796,6 +1796,7 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
     Ok((width, height))
 }
 
+#[cfg(target_os = "macos")]
 fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
     let out = Command::new("/usr/bin/sips")
         .args([
@@ -1816,6 +1817,25 @@ fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sips_to_png(src: &Path, _dst_png: &Path) -> Result<(), String> {
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_ascii_uppercase();
+    Err(format!(
+        "Importing .{ext} requires macOS ImageIO/sips or a supported cross-platform decoder (PNG, JPEG, WebP, TIFF, GIF, BMP, PSD/PSB, XCF)."
+    ))
+}
+
+fn decode_with_image_crate_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
+    let img = image::open(src)
+        .map_err(|e| format!("Built-in decoder could not read {}: {e}", src.display()))?;
+    let rgba = img.to_rgba8();
+    write_rgba_png(dst_png, rgba.width(), rgba.height(), rgba.as_raw())
 }
 
 /// Convert any non-native external format (PSD, HEIC, AVIF, SVG, PDF, RAW, GIF, BMP)
@@ -1882,11 +1902,14 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
 
     if ext == "svg" {
         let out_png = job_dir.join(format!("{stem}.png"));
+        #[cfg(target_os = "macos")]
         let rsvg_bin = if Path::new("/opt/homebrew/bin/rsvg-convert").is_file() {
             "/opt/homebrew/bin/rsvg-convert"
         } else {
             "rsvg-convert"
         };
+        #[cfg(not(target_os = "macos"))]
+        let rsvg_bin = "rsvg-convert";
         let status = Command::new(rsvg_bin)
             .args([
                 "-w",
@@ -1925,11 +1948,14 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
     if ext == "pdf" {
         let prefix = job_dir.join(&stem);
         let out_png = job_dir.join(format!("{stem}.png"));
+        #[cfg(target_os = "macos")]
         let pdftoppm = if Path::new("/opt/homebrew/bin/pdftoppm").is_file() {
             "/opt/homebrew/bin/pdftoppm"
         } else {
             "pdftoppm"
         };
+        #[cfg(not(target_os = "macos"))]
+        let pdftoppm = "pdftoppm";
         let status = Command::new(pdftoppm)
             .args([
                 "-png",
@@ -1969,9 +1995,12 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         });
     }
 
-    // HEIC, HEIF, AVIF, GIF, BMP, and Camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RAF)
+    // Cross-platform pure-Rust decode first for GIF, BMP, PNG, JPEG, WebP;
+    // macOS sips handles HEIC, HEIF, AVIF, and Camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RAF).
     let out_png = job_dir.join(format!("{stem}.png"));
-    sips_to_png(src, &out_png)?;
+    if decode_with_image_crate_to_png(src, &out_png).is_err() {
+        sips_to_png(src, &out_png)?;
+    }
     Ok(ExternalImportResult {
         kind: "raster".into(),
         name: stem,
@@ -1990,30 +2019,40 @@ pub fn convert_png_to_external_format(
     format: &str,
     quality: u32,
 ) -> Result<u64, String> {
-    let mut cmd = Command::new("/usr/bin/sips");
-    cmd.args(["-s", "format", format]);
-    if format == "heic" {
-        cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
-    }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), format));
-    cmd.args([
-        src_png.to_string_lossy().as_ref(),
-        "--out",
-        tmp.to_string_lossy().as_ref(),
-    ]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed invoking macOS sips for {format} export: {e}"))?;
-    if !out.status.success() || !tmp.is_file() {
-        let _ = fs::remove_file(&tmp);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src_png, dest, quality);
         return Err(format!(
-            "macOS sips failed exporting {format}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "Exporting .{format} via Apple sips is only available on macOS; use PNG, JPEG, WebP, TIFF, PSD/PSB, or XCF on this platform."
         ));
     }
-    fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing {format}: {e}"))?;
-    let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-    Ok(bytes)
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/usr/bin/sips");
+        cmd.args(["-s", "format", format]);
+        if format == "heic" {
+            cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
+        }
+        let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), format));
+        cmd.args([
+            src_png.to_string_lossy().as_ref(),
+            "--out",
+            tmp.to_string_lossy().as_ref(),
+        ]);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed invoking macOS sips for {format} export: {e}"))?;
+        if !out.status.success() || !tmp.is_file() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "macOS sips failed exporting {format}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        fs::rename(&tmp, dest).map_err(|e| format!("Failed finalizing {format}: {e}"))?;
+        let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        Ok(bytes)
+    }
 }
 
 /// Pure-Rust baseline 4-channel 8-bit CMYK TIFF encoder (works on macOS, Linux, and Windows with zero dependencies!).

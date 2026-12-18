@@ -91,15 +91,8 @@ fn persist_token_to_storage(config_dir: &Path, token: &str) -> bool {
     }
     let _ = std::fs::create_dir_all(config_dir);
     let path = config_dir.join(FALLBACK_TOKEN_FILE);
-    if std::fs::write(&path, token).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        return true;
-    }
-    false
+    let protected = crate::mcp::protect_fallback_secret(token);
+    crate::mcp::write_restricted_file(&path, protected.as_bytes()).is_ok()
 }
 
 pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
@@ -112,7 +105,8 @@ pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
         }
     }
     if let Ok(raw) = std::fs::read_to_string(config_dir.join(FALLBACK_TOKEN_FILE)) {
-        let t = raw.trim().to_string();
+        let unprotected = crate::mcp::unprotect_fallback_secret(raw.trim());
+        let t = unprotected.trim().to_string();
         if t.starts_with("nc_") && t.len() >= 16 {
             return Some(t);
         }
@@ -2217,7 +2211,8 @@ pub fn install_mcp_client_config_at(
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
 
-    // Back up any pre-existing client config file before modifying it
+    // Back up any pre-existing client config file before modifying it (always owner-only 0600 on Unix
+    // regardless of transport, in case the previous config held plaintext tokens or API keys).
     let backup_path = if config_path.exists() {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2228,13 +2223,10 @@ pub fn install_mcp_client_config_at(
             .and_then(|s| s.to_str())
             .unwrap_or("mcp.json");
         let bak = config_path.with_file_name(format!("{fname}.bak-{ts}"));
-        std::fs::copy(config_path, &bak)
+        let orig_bytes = std::fs::read(config_path)
+            .map_err(|e| format!("Failed reading existing config for backup: {e}"))?;
+        crate::mcp::write_restricted_file(&bak, &orig_bytes)
             .map_err(|e| format!("Failed backing up existing config to {}: {e}", bak.display()))?;
-        #[cfg(unix)]
-        if transport == "http" {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
-        }
         Some(bak.display().to_string())
     } else {
         None

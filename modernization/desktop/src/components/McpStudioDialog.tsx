@@ -440,6 +440,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
   // Easy-connect states
   const [discoveredLocal, setDiscoveredLocal] = useState<DiscoveredLocalMcp[]>([]);
+  const [scanningLocal, setScanningLocal] = useState(false);
+  const [hasScannedLocal, setHasScannedLocal] = useState(false);
   const [importingLocal, setImportingLocal] = useState(false);
   const [quickInput, setQuickInput] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
@@ -546,9 +548,10 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       }
       if (isTauri) {
         void listMcpJobs().then(setJobs).catch(() => {});
-        void scanLocalMcpApps().then(setDiscoveredLocal).catch(() => {});
+        // Security (#1): do NOT automatically read other AI apps' MCP configs on dialog open.
+        // Users trigger local discovery explicitly via the "Scan Local AI Apps" button.
       } else {
-        setDiscoveredLocal(DEMO_DISCOVERED_LOCAL);
+        setDiscoveredLocal([]);
       }
     } else if (el.open) {
       el.close();
@@ -934,7 +937,32 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     }
   }, [handleConnectOutcome, isTauri, onServersChanged, quickInput, servers]);
 
-  // 1-Click Auto-Import from Claude Desktop / Antigravity / Cursor / Windsurf / VS Code
+  // Explicit opt-in scan of Claude Desktop / Antigravity / Cursor / Windsurf / Claude Code / VS Code
+  const handleScanLocalApps = useCallback(async () => {
+    if (!isTauri) {
+      setDiscoveredLocal(DEMO_DISCOVERED_LOCAL);
+      setHasScannedLocal(true);
+      return;
+    }
+    setScanningLocal(true);
+    try {
+      const found = await scanLocalMcpApps();
+      setDiscoveredLocal(found);
+      setHasScannedLocal(true);
+      if (found.length === 0) {
+        setStatusMsg({
+          tone: "info",
+          text: "No external MCP server configs found in Claude Desktop, Cursor, Windsurf, Antigravity, Claude Code, or VS Code.",
+        });
+      }
+    } catch (err) {
+      setStatusMsg({ tone: "err", text: String(err) });
+    } finally {
+      setScanningLocal(false);
+    }
+  }, [isTauri]);
+
+  // Opt-in Import from Local AI Apps (NEVER auto-executes imported stdio commands without review!)
   const handleImportDiscovered = useCallback(
     async (items: DiscoveredLocalMcp[]) => {
       if (items.length === 0) return;
@@ -948,7 +976,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         );
         setStatusMsg({
           tone: "ok",
-          text: `Imported ${items.length} MCP server${items.length === 1 ? "" : "s"} from local apps.`,
+          text: `Imported ${items.length} MCP server${items.length === 1 ? "" : "s"} — review settings and click Connect when ready.`,
         });
         return;
       }
@@ -964,17 +992,26 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         onServersChanged(list);
         const refreshedScan = await scanLocalMcpApps().catch(() => []);
         setDiscoveredLocal(refreshedScan);
-        // Auto-connect the first imported server immediately!
         if (items.length === 1) {
           const target = list.find((s) => s.id === items[0].serverId);
           if (target) {
-            const res = await connectMcpServer(target.id);
-            await handleConnectOutcome(res, list);
+            setSelectedServerId(target.id);
+            if (target.transport === "stdio") {
+              // Security (#3): NEVER auto-spawn an imported stdio command before the user reviews it!
+              const previewCmd = `${target.command} ${target.args.join(" ")}`.trim();
+              setStatusMsg({
+                tone: "ok",
+                text: `Imported "${target.name}" (stdio: ${previewCmd}). Review the command in Saved Servers and click Connect when ready.`,
+              });
+            } else {
+              const res = await connectMcpServer(target.id);
+              await handleConnectOutcome(res, list);
+            }
           }
         } else {
           setStatusMsg({
             tone: "ok",
-            text: `Imported ${items.length} MCP servers — click any server to connect or sign in!`,
+            text: `Imported ${items.length} MCP servers — review each command/URL and click Connect when ready.`,
           });
         }
       } catch (err) {
@@ -1636,35 +1673,51 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             </div>
           )}
 
-          {/* 1-Click Auto-Import from Already-Configured Local AI Apps */}
-          {unimportedLocal.length > 0 && (
-            <div className="mcp-autodiscover-card">
-              <div className="mcp-autodiscover-head">
-                <div>
-                  <strong>
-                    <DownloadSimple
-                      size={14}
-                      weight="bold"
-                      style={{ marginRight: 5, verticalAlign: "-2px" }}
-                      aria-hidden="true"
-                    />
-                    Found {unimportedLocal.length} MCP server
-                    {unimportedLocal.length === 1 ? "" : "s"} already on your Mac
-                  </strong>
-                  <p className="mcp-field-help">
-                    Detected from{" "}
-                    {Array.from(new Set(unimportedLocal.map((d) => d.sourceApp))).join(", ")} — import in one click.
-                  </p>
-                </div>
+          {/* Explicit Opt-In Scan & Import from Other Local AI Apps */}
+          <div className="mcp-autodiscover-card">
+            <div className="mcp-autodiscover-head">
+              <div>
+                <strong>
+                  <DownloadSimple
+                    size={14}
+                    weight="bold"
+                    style={{ marginRight: 5, verticalAlign: "-2px" }}
+                    aria-hidden="true"
+                  />
+                  {unimportedLocal.length > 0
+                    ? `Found ${unimportedLocal.length} MCP server${unimportedLocal.length === 1 ? "" : "s"} in local AI apps`
+                    : "Import MCP Servers from Local AI Apps"}
+                </strong>
+                <p className="mcp-field-help">
+                  {unimportedLocal.length > 0
+                    ? `Detected from ${Array.from(new Set(unimportedLocal.map((d) => d.sourceApp))).join(", ")} — imported stdio commands are never run until you review and click Connect.`
+                    : hasScannedLocal
+                      ? "No new external MCP configs found. Click Rescan anytime to check Claude Desktop, Cursor, Windsurf, Antigravity, Claude Code, or VS Code."
+                      : "NeuralChroma never reads other AI tools' config files automatically. Click Scan to check Claude Desktop, Cursor, Windsurf, Antigravity, Claude Code, or VS Code."}
+                </p>
+              </div>
+              <div className="btn-group">
                 <button
                   type="button"
-                  className="btn btn-primary btn-xs"
-                  disabled={importingLocal}
-                  onClick={() => void handleImportDiscovered(unimportedLocal)}
+                  className="btn btn-secondary btn-xs"
+                  disabled={scanningLocal || importingLocal}
+                  onClick={() => void handleScanLocalApps()}
                 >
-                  {importingLocal ? "Importing…" : `Import All (${unimportedLocal.length})`}
+                  {scanningLocal ? "Scanning…" : hasScannedLocal ? "Rescan" : "Scan Local AI Apps"}
                 </button>
+                {unimportedLocal.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    disabled={importingLocal}
+                    onClick={() => void handleImportDiscovered(unimportedLocal)}
+                  >
+                    {importingLocal ? "Importing…" : `Import All (${unimportedLocal.length})`}
+                  </button>
+                )}
               </div>
+            </div>
+            {unimportedLocal.length > 0 && (
               <div className="mcp-autodiscover-pills">
                 {unimportedLocal.map((item) => (
                   <button
@@ -1673,7 +1726,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                     className="mcp-discovered-pill"
                     disabled={importingLocal}
                     onClick={() => void handleImportDiscovered([item])}
-                    title={`Import ${item.name} from ${item.sourceApp}`}
+                    title={`Import ${item.name} (${item.transport}: ${item.endpointPreview}) from ${item.sourceApp}`}
                   >
                     <Plus size={11} weight="bold" aria-hidden="true" />
                     <span>{item.name}</span>
@@ -1681,8 +1734,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   </button>
                 ))}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {/* Curated MCP Provider Marketplace */}
           <div className="mcp-section-block">
