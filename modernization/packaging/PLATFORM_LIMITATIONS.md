@@ -1,12 +1,12 @@
-# NeuralChroma 1.4.3 — Platform Support, Feature Matrix & Published Limitations
+# NeuralChroma 1.4.4 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.4.3`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.4.4`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
 
 ## 1. Platform & WebView Support Matrix
 
 | Platform | Architecture & Minimum OS | WebView Runtime | Native C Worker | Desktop Shell & Verification Status |
 |---|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (13 Meson modernization tests, 87 Rust tests, 37 Vitest tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
+| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (13 Meson modernization tests, 87 Rust tests, 38 Vitest tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
 | **Linux** | `x86_64` (Ubuntu 24.04+ / Debian 13+ / glibc 2.39+) | WebKitGTK 4.1 | Built in CI on `ubuntu-24.04` with staged `babl`/`gegl`/`libgimp*` & zero-GTK check | **CI `.AppImage` + `.deb` built & smoke-tested · interactive Wayland/X11 & stylus QA ongoing** |
 | **Windows** | `x86_64` (Windows 10/11) | Microsoft Edge WebView2 | Built in CI via MSYS2 UCRT64 with staged standalone DLLs & zero-GTK check | **CI NSIS `.exe` + `.msi` built & Rust unit-tested · hardened WebGL2 swapchain (`desynchronized: false`, `preserveDrawingBuffer: true`, context-loss recovery) + GPU Safe Mode toggle for D3D11/NVIDIA systems** |
 
