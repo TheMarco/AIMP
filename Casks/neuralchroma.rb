@@ -1,6 +1,6 @@
 cask "neuralchroma" do
-  version "1.3.1"
-  sha256 "624063f2c07793bd46b19b3c40a24766a4c0e4a5b9e7fd67ffacb110349910af"
+  version "1.4.0"
+  sha256 "726d57fe2188c69023bc498c971f06a9517ec8cbcce3c5b3efdb9b97d6ed14c6"
 
   url "https://github.com/TheMarco/NeuralChroma/releases/download/v#{version}/NeuralChroma-#{version}-macos-arm64.dmg"
   name "NeuralChroma"
@@ -11,6 +11,7 @@ cask "neuralchroma" do
   depends_on arch: :arm64
 
   app "NeuralChroma.app"
+  binary "#{appdir}/NeuralChroma.app/Contents/MacOS/neuralchroma", target: "neuralchroma"
 
   zap trash: [
     "~/Library/Application Support/org.neuralchroma.studio",
