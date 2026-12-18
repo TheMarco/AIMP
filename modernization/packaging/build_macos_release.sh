@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 NeuralChroma 1.3.1 release bundle
+# Packages a self-contained, verified macOS arm64 NeuralChroma 1.4.0 release bundle
 # (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.3.1"
+VERSION="1.4.0"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
@@ -42,6 +42,7 @@ mkdir -p \
   "${APP_DIR}/Contents/Resources"
 
 cp "${DESKTOP_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
+ln -sf gimp-next-desktop "${APP_DIR}/Contents/MacOS/neuralchroma"
 cp "${WORKER_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 chmod 755 "${APP_DIR}/Contents/MacOS/gimp-next-desktop" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 

@@ -57,23 +57,33 @@ interface AgentHubDialogProps {
 
 const CORE_MCP_TOOLS = [
   { name: "neuralchroma_create_document", desc: "Create & open a new live canvas tab (width, height, bg, precision)" },
-  { name: "neuralchroma_add_text", desc: "Add live editable vector text layer (font, size, hex, justify)" },
-  { name: "neuralchroma_add_shape", desc: "Draw parametric shape (rect, rounded-rect, ellipse, line, arrow)" },
-  { name: "neuralchroma_add_image_layer", desc: "Paste base64 PNG/JPEG/WebP as layer (sandboxed, zero FS read)" },
+  { name: "neuralchroma_list_documents", desc: "List all open documents, dimensions, layer counts & active tab" },
+  { name: "neuralchroma_activate_document", desc: "Switch active MCP target & UI tab by document ID or name" },
+  { name: "neuralchroma_add_text", desc: "Live vector text (anchorX/Y, letterSpacing, lineSpacing, boxWidth, rotation, parentGroup)" },
+  { name: "neuralchroma_list_fonts", desc: "Search installed Pango/system font families cleanly" },
+  { name: "neuralchroma_add_shape", desc: "Vector shapes: rect, ellipse, line/arrow (x1/y1/x2/y2), polygon, SVG Bezier path, rotation, gradients, CAD hatches & dashes" },
+  { name: "neuralchroma_fill_gradient", desc: "Multi-stop linear/radial/conical gradient onto layer, clipped new layer, or layer mask" },
+  { name: "neuralchroma_apply_layer_style", desc: "Photoshop Layer Styles: drop/inner shadow, outer/inner glow, bevel, stroke, overlays" },
+  { name: "neuralchroma_add_adjustment_layer", desc: "Independent clippable Curves, Levels, Exposure, Hue-Sat & Color Balance layers" },
+  { name: "neuralchroma_draw_path", desc: "Native cubic Bezier or SVG path -> stroke, fill, selection, or vector mask" },
+  { name: "neuralchroma_mask_from_selection", desc: "Apply current selection as non-destructive layer mask (feather, invert, replace)" },
+  { name: "neuralchroma_group_layers", desc: "Group layers by name or ID into a named Layer Group (Cmd+G)" },
+  { name: "neuralchroma_import_svg_as_layers", desc: "Native SVG-to-layers importer: <g> groups, vector shapes/gradients & live <text>" },
+  { name: "neuralchroma_add_image_layer", desc: "Paste base64 PNG/JPEG/WebP as layer with parentGroup/clip/opacity (zero FS read)" },
   { name: "neuralchroma_apply_filter", desc: "Attach live GEGL/GIMP filter by layer name or 'active'" },
-  { name: "neuralchroma_adjust_layer", desc: "Opacity, blend mode, visibility, clip, move, rename, merge, delete" },
-  { name: "neuralchroma_select_and_mask", desc: "Rect/ellipse/all/clear/invert selections + subject/sky/bg masks" },
+  { name: "neuralchroma_adjust_layer", desc: "Opacity, blend, clip, move, align/relativeTo, rotate, scale, reorder, rename, merge, delete" },
+  { name: "neuralchroma_select_and_mask", desc: "Rect/ellipse/lasso/layer-alpha/all/clear/invert selections + subject/sky/bg masks" },
   { name: "neuralchroma_undo_redo", desc: "Undo or redo 1–20 steps with live GUI sync" },
   { name: "neuralchroma_sample_and_histogram", desc: "Sample pixel RGBA/hex + compute RGB/luminance histogram" },
-  { name: "neuralchroma_describe_command", desc: "Inspect exact schemas & examples for all 118 engine commands" },
+  { name: "neuralchroma_describe_command", desc: "100% schemas & examples for all 120 native GIMP commands + 4 Vision shortcuts" },
   { name: "neuralchroma_export_preview", desc: "Return inline PNG/JPEG preview (sandboxed, zero FS write)" },
   { name: "neuralchroma_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
   { name: "neuralchroma_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
-  { name: "neuralchroma_batch_execute", desc: "Multi-step GIMP commands with atomic rollback & returnPreview" },
+  { name: "neuralchroma_batch_execute", desc: "Multi-step GIMP commands returning per-step data, $lastLayer/$lastPath & atomic rollback" },
   { name: "neuralchroma_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
   { name: "neuralchroma_vision_action", desc: "Apple Neural Engine / Metal (lift-subject, select-sky, super-res)" },
   { name: "neuralchroma_semantic_mask", desc: "Ground normalized [x,y,w,h] object box onto foreground matte" },
-  { name: "neuralchroma_list_commands", desc: "Full 118-command engine inventory" },
+  { name: "neuralchroma_list_commands", desc: "Full 120-command engine inventory" },
   { name: "neuralchroma_provenance_report", desc: "C2PA-style edit & AI provenance ledger" },
 ];
 
@@ -160,7 +170,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
 
   const endpoint = status?.endpoint ?? `http://127.0.0.1:${portInput || "47321"}/mcp`;
   const authToken = status?.authToken ?? "<start-server-to-reveal-token>";
-  const binaryPath = status?.binaryPath || "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop";
+  const binaryPath = status?.binaryPath || "/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma";
 
   const stdioConfig = JSON.stringify(
     {

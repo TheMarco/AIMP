@@ -61,6 +61,7 @@ const ALLOWED_JSON_COMMANDS: &[&str] = &[
     "session.ping",
     "session.inventory",
     "session.commands",
+    "session.documents",
     "batch.resizeExport",
     "document.create",
     "document.open",

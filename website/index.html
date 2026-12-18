@@ -26,7 +26,7 @@
       <a class="brand" href="#top" aria-label="NeuralChroma home">
         <img src="assets/neuralchroma-icon.png" alt="NeuralChroma icon" width="30" height="30" />
         <span>NeuralChroma</span>
-        <span class="brand-version">v1.3.1</span>
+        <span class="brand-version">v1.4.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -96,7 +96,7 @@
             class="hero-stage-btn"
             type="button"
             data-lightbox-src="manual/images/02-main-workspace.jpg"
-            data-lightbox-title="NeuralChroma v1.3.1 — Main WebGL2 Studio Workspace"
+            data-lightbox-title="NeuralChroma v1.4.0 — Main WebGL2 Studio Workspace"
             data-lightbox-caption="Zero-GTK Tauri 2 + WebGL2 workspace running on top of GNU GIMP 3.2.8 GEGL/Babl core with non-destructive layer FX, smart transform handles, and inline AI Edit."
             aria-label="Inspect full-resolution screenshot of the NeuralChroma workspace">
             <img
@@ -138,7 +138,7 @@
             <span class="telemetry-label">ICC proof + TAC % heatmap</span>
           </li>
           <li class="telemetry-item">
-            <span class="telemetry-value">118+ Ops</span>
+            <span class="telemetry-value">120 Ops</span>
             <span class="telemetry-label">GEGL / Babl worker core</span>
           </li>
           <li class="telemetry-item">
@@ -341,16 +341,16 @@
             </button>
           </article>
 
-          <!-- Tile 3: Built-In Local MCP Server (Agent DX 2.0 — Zero-Token --mcp-stdio) -->
+          <!-- Tile 3: Built-In Local MCP Server (v1.4.0 — 29 Tools, 120 Documented Ops, Native Vector/SVG Authoring) -->
           <article class="bento-tile span-5">
             <div class="bento-body">
               <div class="bento-kicker">
-                <span>Local MCP · Agent DX 2.0</span>
+                <span>New in v1.4.0 · Local MCP Studio</span>
                 <span class="mono">--mcp-stdio</span>
               </div>
-              <h3 class="bento-title">1-Click Setup for Claude, Cursor, Windsurf, Codex &amp; Antigravity</h3>
+              <h3 class="bento-title">Native Vector, SVG &amp; PSD Workflows for Claude, Cursor, Windsurf, Codex &amp; Antigravity</h3>
               <p class="bento-copy">
-                Zero token copy-pasting: NeuralChroma’s native <code>--mcp-stdio</code> bridge reads your persistent OS Keychain token automatically. Exposes <strong>19 semantic &amp; power tools</strong>, human-friendly layer names (<code>"active"</code> / <code>"Background"</code>), single-turn PNG previews, <code>atomic</code> rollback, 4 live MCP Resources, and 5 Prompts.
+                Zero token copy-pasting via <code>neuralchroma --mcp-stdio</code> (reads Keychain automatically). Exposes <strong>29 native tools</strong> &amp; <strong>120/120 documented commands</strong>: Bezier/SVG vector shapes, CAD hatches, multi-stop gradients &amp; mask fills, Layer Styles, Adjustment Layers, one-shot <strong>SVG-to-Layers</strong> import, multi-doc switcher, and <code>atomic</code> rollback.
               </p>
             </div>
             <div class="code-panel">
@@ -361,7 +361,7 @@
               <pre id="mcpConfigCode"><code>{
   <span class="tok-key">"mcpServers"</span>: {
     <span class="tok-key">"neuralchroma"</span>: {
-      <span class="tok-key">"command"</span>: <span class="tok-str">"/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop"</span>,
+      <span class="tok-key">"command"</span>: <span class="tok-str">"/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma"</span>,
       <span class="tok-key">"args"</span>: [<span class="tok-str">"--mcp-stdio"</span>]
     }
   }
@@ -429,7 +429,7 @@
           <article class="bento-tile span-12">
             <div class="bento-body">
               <div class="bento-kicker">
-                <span>New in v1.3.1 · Hardened Pure-Rust Adobe Parsers &amp; Sandboxed Plugin SDK 2.0</span>
+                <span>Hardened Pure-Rust Adobe Parsers &amp; Sandboxed Plugin SDK 2.0</span>
               </div>
               <h3 class="bento-title">Cancel Adobe without leaving your creative library behind</h3>
             </div>
@@ -611,7 +611,7 @@
             <thead>
               <tr>
                 <th scope="col">Capability</th>
-                <th scope="col" class="col-neuralchroma">NeuralChroma v1.3.1</th>
+                <th scope="col" class="col-neuralchroma">NeuralChroma v1.4.0</th>
                 <th scope="col">Adobe Photoshop</th>
                 <th scope="col">Classic GIMP 3.2</th>
               </tr>
@@ -668,11 +668,11 @@
                 <td class="compare-muted">None (explicitly rejected)</td>
               </tr>
               <tr>
-                <td class="compare-feature">Built-In Local MCP Server (Agent DX 2.0)</td>
+                <td class="compare-feature">Built-In Local MCP Server (Native Vector &amp; SVG)</td>
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 19 tools + Resources/Prompts
+                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 29 tools + 120/120 schemas + SVG-to-Layers
                   </span>
                 </td>
                 <td class="compare-muted">Not built-in</td>
@@ -752,15 +752,15 @@
                   <span id="installLabel">macOS · Signed &amp; Notarized DMG / Homebrew</span>
                   <button class="copy-btn" type="button" data-copy-target="installCode">Copy</button>
                 </div>
-                <pre id="installCode"><code># Download NeuralChroma-1.3.1-macos-arm64.dmg (macOS 15+ Apple Silicon) or install via Homebrew Tap
+                <pre id="installCode"><code># Download NeuralChroma-1.4.0-macos-arm64.dmg (macOS 15+ Apple Silicon) or install via Homebrew Tap
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
 brew install --cask themarco/neuralchroma/neuralchroma</code></pre>
               </div>
             </div>
 
             <div class="install-actions">
-              <a class="btn btn-primary" id="installPrimaryBtn" href="https://github.com/TheMarco/NeuralChroma/releases/download/v1.3.1/NeuralChroma-1.3.1-macos-arm64.dmg" target="_blank" rel="noopener noreferrer">Download macOS .dmg</a>
-              <a class="btn btn-secondary" id="installSecondaryBtn" href="https://github.com/TheMarco/NeuralChroma/releases/tag/v1.3.1" target="_blank" rel="noopener noreferrer">All v1.3.1 Binaries</a>
+              <a class="btn btn-primary" id="installPrimaryBtn" href="https://github.com/TheMarco/NeuralChroma/releases/download/v1.4.0/NeuralChroma-1.4.0-macos-arm64.dmg" target="_blank" rel="noopener noreferrer">Download macOS .dmg</a>
+              <a class="btn btn-secondary" id="installSecondaryBtn" href="https://github.com/TheMarco/NeuralChroma/releases/tag/v1.4.0" target="_blank" rel="noopener noreferrer">All v1.4.0 Binaries</a>
             </div>
           </div>
 

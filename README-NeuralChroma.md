@@ -1,4 +1,4 @@
-# NeuralChroma — The AI-Age Image Studio (v1.3.1)
+# NeuralChroma — The AI-Age Image Studio (v1.4.0)
 
 **NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
 
@@ -12,7 +12,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 ## Highlights
 
 - **Universal AI & MCP Studio (`stdio` + Streamable HTTP / SSE)** — Connect **Hedra**, **Magnific / Freepik**, **Higgsfield**, **Scenario**, **Fal.ai**, **Replicate**, local **ComfyUI**, or any custom MCP server via quick-add templates or pasting standard `mcpServers` JSON. Automatically discovers `tools/list` schemas into dynamic studio forms with 1-click **Canvas Source Binders** (*Full Canvas*, *Active Layer*, *Selection Crop*, *Selection Mask*, *Disk File*), registers every discovered tool inside the **`⌘K` Command Palette**, and returns generated images non-destructively as a **New Layer**, **Masked Layer at Selection**, or **New Document**.
-- **Zero-GTK Persistent GIMP 3.2.8 C Worker** (`84` atomic Protocol v1 commands, `100%` native `.xcf` roundtrip up to 32-bit float with embedded ICC profiles).
+- **Zero-GTK Persistent GIMP 3.2.8 C Worker** (`120` atomic Protocol v1 commands with 100% MCP schema coverage, `100%` native `.xcf` roundtrip up to 32-bit float with embedded ICC profiles, plus 8/16-bit layered `.psd`/`.psb` read & write).
 - **60 FPS WebGL2 Studio Viewport** with interactive bounding-box resize & corner rotation handles, pixel-alpha hit-testing, direct on-canvas live typography editing, Freehand Lasso (`L`), and WebGL2 `SCISSOR_TEST` Before/After Split-Screen Wipe (`\`).
 - **Pro Color Studio** with continuous 360° Hue Wheel + live harmony pins, 2D Spectrum Box, multi-space tonal gradient sliders (`OKLCH`, `HSB`, `RGB`, `HSL`, `CMYK`), split before/after comparison, WCAG contrast badge, and Cinema / Studio / Portrait / UI Pro / Saved swatch libraries.
 - **10 Live Non-Destructive GEGL Effects** (`Exposure`, `White Balance`, `Hue & Chroma`, `Shadows & Highlights`, `Tone Curve`, `Levels`, `Gaussian Blur`, `Drop Shadow`, `Sharpen`, `Lens Vignette`) with Lightroom color-graded sliders.
@@ -21,10 +21,10 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 ## Build & Verify (macOS Apple Silicon)
 
 ```bash
-# 1. Run full Meson modernization test suite (24 tests across 2 repeats)
-meson test -C _build-ref --suite modernization --repeat=2
+# 1. Run full Meson modernization test suite (13 suites)
+meson test -C _build-ref --suite modernization
 
-# 2. Run Rust Tauri host & MCP integration test suite (29 tests)
+# 2. Run Rust Tauri host & MCP integration test suite (82 tests)
 cargo test --manifest-path modernization/desktop/src-tauri/Cargo.toml
 
 # 3. Build, sign & verify standalone NeuralChroma.app + SHA256SUMS + BOM

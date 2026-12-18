@@ -2488,10 +2488,15 @@ change_mask (Request   *r,
   if (str_eq (r->command, "mask.add"))
     {
       const gchar    *init = optional_string (r->args, "init", "white");
+      gboolean        replace = FALSE;
+      gboolean        invert_selection = FALSE;
       GimpAddMaskType type;
       GError         *error = NULL;
 
-      if (mask)
+      if (json_object_has_member (r->args, "replace") &&
+          ! get_bool (r->args, "replace", &replace))
+        return invalid (r, "replace");
+      if (mask && ! replace)
         return invalid (r, "layerId");
       if (g_strcmp0 (init, "white") == 0)
         type = GIMP_ADD_MASK_WHITE;
@@ -2499,15 +2504,37 @@ change_mask (Request   *r,
         type = GIMP_ADD_MASK_BLACK;
       else if (g_strcmp0 (init, "alpha") == 0)
         type = GIMP_ADD_MASK_ALPHA;
+      else if (g_strcmp0 (init, "selection") == 0)
+        type = GIMP_ADD_MASK_SELECTION;
+      else if (g_strcmp0 (init, "selection-inverted") == 0)
+        {
+          type = GIMP_ADD_MASK_SELECTION;
+          invert_selection = TRUE;
+        }
       else
         return invalid (r, "init");
 
+      if (type == GIMP_ADD_MASK_SELECTION &&
+          gimp_channel_is_empty (gimp_image_get_mask (r->doc->image)))
+        return fail (r, "INVALID_TARGET", "No active selection to convert into a mask", "init");
+
+      if (mask && replace)
+        {
+          gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_MASK, "Replace layer mask");
+          gimp_layer_apply_mask (layer, GIMP_MASK_DISCARD, TRUE);
+        }
       mask = gimp_layer_create_mask (layer, type, NULL);
+      if (mask && invert_selection)
+        gimp_channel_invert (GIMP_CHANNEL (mask), FALSE);
       if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
         {
           g_clear_object (&mask);
+          if (replace)
+            gimp_image_undo_group_end (r->doc->image);
           return native_error (r, error, "layerId");
         }
+      if (replace)
+        gimp_image_undo_group_end (r->doc->image);
       set_id (r->data, "maskId", "mask", gimp_item_get_id (GIMP_ITEM (mask)));
     }
   else if (! mask)
@@ -3325,6 +3352,8 @@ change_text (Request   *r,
   const gchar *hex = get_string (args, "colorHex");
   const gchar *justify_str = get_string (args, "justify");
   const gchar *box_mode_str = get_string (args, "boxMode");
+  const gchar *anchor_x = optional_string (args, "anchorX", "left");
+  const gchar *anchor_y = optional_string (args, "anchorY", "top");
   GimpText    *text = NULL;
   GimpFont    *font = NULL;
   GeglColor   *color;
@@ -3333,11 +3362,14 @@ change_text (Request   *r,
   gdouble      letter_spacing = 0.0;
   gdouble      box_width = 0.0;
   gdouble      box_height = 0.0;
+  gdouble      rotation = 0.0;
   gint         justify = GIMP_TEXT_JUSTIFY_LEFT;
   gint         box_mode = GIMP_TEXT_BOX_DYNAMIC;
   gboolean     clear_markup = TRUE;
   gboolean     has_typo_arg = FALSE;
   gint         x = 40, y = 40;
+  GimpLayer   *parent_group = NULL;
+  gint         insert_pos = 0;
 
   if (layer)
     {
@@ -3362,6 +3394,17 @@ change_text (Request   *r,
         return invalid (r, "x");
       if (! optional_offset (args, "y", &y))
         return invalid (r, "y");
+      if (! anchor_x || (! str_eq (anchor_x, "left") && ! str_eq (anchor_x, "center") && ! str_eq (anchor_x, "right")))
+        return invalid (r, "anchorX");
+      if (! anchor_y || (! str_eq (anchor_y, "top") && ! str_eq (anchor_y, "middle") &&
+                         ! str_eq (anchor_y, "bottom") && ! str_eq (anchor_y, "baseline")))
+        return invalid (r, "anchorY");
+      if (json_object_has_member (args, "rotation") &&
+          (! get_number (args, "rotation", &rotation) || rotation < -360.0 || rotation > 360.0))
+        return invalid (r, "rotation");
+      if ((json_object_has_member (args, "parentId") || json_object_has_member (args, "position")) &&
+          ! layer_destination (r, NULL, &parent_group, &insert_pos))
+        return FALSE;
     }
   if ((! layer || json_object_has_member (args, "content")) &&
       (! content || ! *content || strlen (content) > 8192 || ! g_utf8_validate (content, -1, NULL)))
@@ -3403,6 +3446,12 @@ change_text (Request   *r,
     {
       if (! get_number (args, "boxWidth", &box_width) || box_width < 0.0 || box_width > GIMP_MAX_IMAGE_SIZE)
         return invalid (r, "boxWidth");
+      if (box_width > 0.0 && ! json_object_has_member (args, "boxMode"))
+        {
+          box_mode = GIMP_TEXT_BOX_FIXED;
+          if (! json_object_has_member (args, "boxHeight") && box_height <= 0.0)
+            box_height = MAX (size * 8.0, (gdouble) gimp_image_get_height (image));
+        }
       has_typo_arg = TRUE;
     }
   if (json_object_has_member (args, "boxHeight"))
@@ -3509,11 +3558,54 @@ change_text (Request   *r,
               gimp_object_set_name (GIMP_OBJECT (layer), name);
             }
           gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Add text");
-          if (gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+          if (gimp_image_add_layer (image, layer, parent_group, insert_pos, TRUE))
             {
+              gint lw = gimp_item_get_width (item);
+              gint lh = gimp_item_get_height (item);
+              gint tx = x;
+              gint ty = y;
+
+              if (str_eq (anchor_x, "center"))
+                tx = x - lw / 2;
+              else if (str_eq (anchor_x, "right"))
+                tx = x - lw;
+
+              if (str_eq (anchor_y, "middle"))
+                ty = y - lh / 2;
+              else if (str_eq (anchor_y, "bottom"))
+                ty = y - lh;
+              else if (str_eq (anchor_y, "baseline"))
+                ty = y - (gint) llround (size * 0.82);
+
               gimp_item_get_offset (item, &ox, &oy);
-              if (x != ox || y != oy)
-                gimp_item_translate (item, x - ox, y - oy, TRUE);
+              if (tx != ox || ty != oy)
+                gimp_item_translate (item, tx - ox, ty - oy, TRUE);
+
+              if (fabs (rotation) >= 0.01)
+                {
+                  gdouble     cx = x;
+                  gdouble     cy = y;
+                  gdouble     rad = rotation * G_PI / 180.0;
+                  GimpMatrix3 matrix;
+
+                  if (str_eq (anchor_x, "left"))
+                    cx = tx + lw * 0.5;
+                  else if (str_eq (anchor_x, "right"))
+                    cx = tx + lw * 0.5;
+                  if (str_eq (anchor_y, "top"))
+                    cy = ty + lh * 0.5;
+                  else if (str_eq (anchor_y, "bottom") || str_eq (anchor_y, "baseline"))
+                    cy = ty + lh * 0.5;
+
+                  gimp_matrix3_identity (&matrix);
+                  gimp_matrix3_translate (&matrix, -cx, -cy);
+                  gimp_matrix3_rotate (&matrix, rad);
+                  gimp_matrix3_translate (&matrix, cx, cy);
+                  gimp_item_transform (item, gimp_get_user_context (image->gimp),
+                                       &matrix, GIMP_TRANSFORM_FORWARD,
+                                       GIMP_INTERPOLATION_CUBIC,
+                                       GIMP_TRANSFORM_RESIZE_ADJUST, NULL);
+                }
               set_id (r->data, "layerId", "layer", gimp_item_get_id (item));
             }
           else
@@ -3655,7 +3747,20 @@ align_layers (Request *r)
       g_array_append_val (items, ai);
     }
 
-  if (items->len > 1)
+  if (json_object_has_member (r->args, "relativeTo") &&
+      ! JSON_NODE_HOLDS_NULL (json_object_get_member (r->args, "relativeTo")))
+    {
+      GimpLayer *rel = lookup_layer (r, "relativeTo");
+      if (! rel)
+        {
+          g_array_unref (items);
+          return FALSE;
+        }
+      gimp_item_get_offset (GIMP_ITEM (rel), &ref_x, &ref_y);
+      ref_w = gimp_item_get_width (GIMP_ITEM (rel));
+      ref_h = gimp_item_get_height (GIMP_ITEM (rel));
+    }
+  else if (items->len > 1)
     {
       gint min_x = G_MAXINT, min_y = G_MAXINT;
       gint max_x = G_MININT, max_y = G_MININT;
@@ -3924,118 +4029,826 @@ cairo_rounded_rect (cairo_t *cr,
   cairo_close_path (cr);
 }
 
-static void
-attach_shape_parasite (GimpLayer   *layer,
-                       const gchar *kind,
-                       gdouble      x,
-                       gdouble      y,
-                       gdouble      w,
-                       gdouble      h,
-                       gdouble      x1,
-                       gdouble      y1,
-                       gdouble      x2,
-                       gdouble      y2,
-                       gdouble      corner_radius,
-                       gboolean     fill_enabled,
-                       const gchar *fill_hex,
-                       gboolean     stroke_enabled,
-                       const gchar *stroke_hex,
-                       gdouble      stroke_width,
-                       gboolean     push_undo)
+typedef struct
 {
-  g_autoptr (JsonBuilder) b = json_builder_new ();
-  g_autoptr (JsonGenerator) gen = json_generator_new ();
-  g_autoptr (JsonNode) root = NULL;
-  g_autofree gchar *json = NULL;
-  GimpParasite     *parasite;
+  const gchar *p;
+} SvgPathCursor;
 
-  json_builder_begin_object (b);
-  json_builder_set_member_name (b, "kind");
-  json_builder_add_string_value (b, kind);
-  json_builder_set_member_name (b, "x");
-  json_builder_add_double_value (b, x);
-  json_builder_set_member_name (b, "y");
-  json_builder_add_double_value (b, y);
-  json_builder_set_member_name (b, "width");
-  json_builder_add_double_value (b, w);
-  json_builder_set_member_name (b, "height");
-  json_builder_add_double_value (b, h);
-  json_builder_set_member_name (b, "x1");
-  json_builder_add_double_value (b, x1);
-  json_builder_set_member_name (b, "y1");
-  json_builder_add_double_value (b, y1);
-  json_builder_set_member_name (b, "x2");
-  json_builder_add_double_value (b, x2);
-  json_builder_set_member_name (b, "y2");
-  json_builder_add_double_value (b, y2);
-  json_builder_set_member_name (b, "cornerRadius");
-  json_builder_add_double_value (b, corner_radius);
-  json_builder_set_member_name (b, "fillEnabled");
-  json_builder_add_boolean_value (b, fill_enabled);
-  json_builder_set_member_name (b, "fillHex");
-  json_builder_add_string_value (b, fill_hex);
-  json_builder_set_member_name (b, "strokeEnabled");
-  json_builder_add_boolean_value (b, stroke_enabled);
-  json_builder_set_member_name (b, "strokeHex");
-  json_builder_add_string_value (b, stroke_hex);
-  json_builder_set_member_name (b, "strokeWidth");
-  json_builder_add_double_value (b, stroke_width);
-  json_builder_end_object (b);
-
-  root = json_builder_get_root (b);
-  json_generator_set_root (gen, root);
-  json = json_generator_to_data (gen, NULL);
-  parasite = gimp_parasite_new (SHAPE_PARASITE_NAME,
-                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
-                                (guint32) strlen (json) + 1, json);
-  gimp_item_parasite_attach (GIMP_ITEM (layer), parasite, push_undo);
-  gimp_parasite_free (parasite);
+static void
+svg_skip_ws_comma (SvgPathCursor *c)
+{
+  while (*c->p && (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n' || *c->p == ','))
+    c->p++;
 }
 
-static cairo_surface_t *
-render_shape_cairo (const gchar *kind,
-                    gdouble      x,
-                    gdouble      y,
-                    gdouble      w,
-                    gdouble      h,
-                    gdouble      x1,
-                    gdouble      y1,
-                    gdouble      x2,
-                    gdouble      y2,
-                    gdouble      corner_radius,
-                    gboolean     fill_enabled,
-                    const gchar *fill_hex,
-                    gboolean     stroke_enabled,
-                    const gchar *stroke_hex,
-                    gdouble      stroke_width,
-                    gint        *out_ox,
-                    gint        *out_oy,
-                    gint        *out_bw,
-                    gint        *out_bh)
+static gboolean
+svg_next_is_number (const SvgPathCursor *c)
 {
-  gboolean         is_open = str_eq (kind, "line") || str_eq (kind, "arrow");
-  gdouble          min_x, min_y, max_x, max_y, pad;
-  gint             ox, oy, bw, bh;
-  cairo_surface_t *surface;
-  cairo_t         *cr;
-  gdouble          fr, fg, fb, sr, sg, sb;
+  const gchar *q = c->p;
+  while (*q && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n' || *q == ','))
+    q++;
+  return (*q >= '0' && *q <= '9') || *q == '-' || *q == '+' || *q == '.';
+}
 
-  if (is_open)
+static gboolean
+svg_read_number (SvgPathCursor *c,
+                 gdouble       *out)
+{
+  gchar *end = NULL;
+  svg_skip_ws_comma (c);
+  if (! ((*c->p >= '0' && *c->p <= '9') || *c->p == '-' || *c->p == '+' || *c->p == '.'))
+    return FALSE;
+  *out = g_ascii_strtod (c->p, &end);
+  if (! end || end == c->p || ! isfinite (*out))
+    return FALSE;
+  c->p = end;
+  return TRUE;
+}
+
+static gboolean
+svg_read_flag (SvgPathCursor *c,
+               gint          *out)
+{
+  svg_skip_ws_comma (c);
+  if (*c->p == '0' || *c->p == '1')
     {
-      min_x = MIN (x1, x2);
-      min_y = MIN (y1, y2);
-      max_x = MAX (x1, x2);
-      max_y = MAX (y1, y2);
-      pad = ceil (stroke_width * 2.5 + (str_eq (kind, "arrow") ? MAX (18.0, stroke_width * 4.5) : 4.0));
+      *out = (*c->p == '1') ? 1 : 0;
+      c->p++;
+      return TRUE;
+    }
+  return FALSE;
+}
+
+static void
+cairo_svg_arc_to (cairo_t *cr,
+                  gdouble  x1,
+                  gdouble  y1,
+                  gdouble  rx,
+                  gdouble  ry,
+                  gdouble  phi_deg,
+                  gint     large_arc,
+                  gint     sweep,
+                  gdouble  x2,
+                  gdouble  y2)
+{
+  gdouble phi, cos_p, sin_p, dx2, dy2, x1p, y1p, rx2, ry2, x1p2, y1p2;
+  gdouble lambda, num, den, sq, coef, cxp, cyp, cx, cy;
+  gdouble ux, uy, vx, vy, theta1, dtheta, seg_delta;
+  gint    n_segs, i;
+
+  if (fabs (x1 - x2) < 1e-6 && fabs (y1 - y2) < 1e-6)
+    return;
+  rx = fabs (rx);
+  ry = fabs (ry);
+  if (rx < 1e-6 || ry < 1e-6)
+    {
+      cairo_line_to (cr, x2, y2);
+      return;
+    }
+
+  phi = phi_deg * G_PI / 180.0;
+  cos_p = cos (phi);
+  sin_p = sin (phi);
+  dx2 = (x1 - x2) * 0.5;
+  dy2 = (y1 - y2) * 0.5;
+  x1p = cos_p * dx2 + sin_p * dy2;
+  y1p = -sin_p * dx2 + cos_p * dy2;
+
+  rx2 = rx * rx;
+  ry2 = ry * ry;
+  x1p2 = x1p * x1p;
+  y1p2 = y1p * y1p;
+  lambda = x1p2 / rx2 + y1p2 / ry2;
+  if (lambda > 1.0)
+    {
+      gdouble s = sqrt (lambda);
+      rx *= s;
+      ry *= s;
+      rx2 = rx * rx;
+      ry2 = ry * ry;
+    }
+
+  den = rx2 * y1p2 + ry2 * x1p2;
+  num = MAX (0.0, rx2 * ry2 - den);
+  sq = (den > 1e-12) ? sqrt (num / den) : 0.0;
+  coef = (large_arc == sweep) ? -sq : sq;
+  cxp = coef * (rx * y1p / ry);
+  cyp = coef * (-ry * x1p / rx);
+  cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5;
+  cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5;
+
+  ux = (x1p - cxp) / rx;
+  uy = (y1p - cyp) / ry;
+  vx = (-x1p - cxp) / rx;
+  vy = (-y1p - cyp) / ry;
+
+  theta1 = atan2 (uy, ux);
+  dtheta = atan2 (ux * vy - uy * vx, ux * vx + uy * vy);
+  if (! sweep && dtheta > 0.0)
+    dtheta -= 2.0 * G_PI;
+  else if (sweep && dtheta < 0.0)
+    dtheta += 2.0 * G_PI;
+
+  n_segs = MAX (1, (gint) ceil (fabs (dtheta) / (G_PI * 0.5)));
+  seg_delta = dtheta / n_segs;
+  for (i = 0; i < n_segs; i++)
+    {
+      gdouble t1 = theta1 + i * seg_delta;
+      gdouble t2 = t1 + seg_delta;
+      gdouble alpha = (4.0 / 3.0) * tan ((t2 - t1) * 0.25);
+      gdouble ct1 = cos (t1), st1 = sin (t1);
+      gdouble ct2 = cos (t2), st2 = sin (t2);
+      gdouble p1x = ct1 - alpha * st1, p1y = st1 + alpha * ct1;
+      gdouble p2x = ct2 + alpha * st2, p2y = st2 - alpha * ct2;
+      gdouble c1x = cx + cos_p * rx * p1x - sin_p * ry * p1y;
+      gdouble c1y = cy + sin_p * rx * p1x + cos_p * ry * p1y;
+      gdouble c2x = cx + cos_p * rx * p2x - sin_p * ry * p2y;
+      gdouble c2y = cy + sin_p * rx * p2x + cos_p * ry * p2y;
+      gdouble ex  = cx + cos_p * rx * ct2 - sin_p * ry * st2;
+      gdouble ey  = cy + sin_p * rx * ct2 + cos_p * ry * st2;
+      cairo_curve_to (cr, c1x, c1y, c2x, c2y, ex, ey);
+    }
+}
+
+static gboolean
+cairo_apply_svg_path (cairo_t     *cr,
+                      const gchar *d)
+{
+  SvgPathCursor cur;
+  gchar         cmd = 0;
+  gdouble       cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+  gdouble       last_cx = 0.0, last_cy = 0.0;
+  gchar         last_cmd = 0;
+  gint          ops = 0;
+
+  if (! d || ! *d)
+    return FALSE;
+  cur.p = d;
+  while (*cur.p && ops < 8192)
+    {
+      svg_skip_ws_comma (&cur);
+      if (! *cur.p)
+        break;
+      if (g_ascii_isalpha (*cur.p))
+        {
+          cmd = *cur.p;
+          cur.p++;
+        }
+      else if (cmd == 0)
+        return FALSE;
+
+      ops++;
+      switch (cmd)
+        {
+        case 'M':
+        case 'm':
+          {
+            gdouble x, y;
+            if (! svg_read_number (&cur, &x) || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'm') { x += cx; y += cy; }
+            cairo_move_to (cr, x, y);
+            cx = sx = last_cx = x;
+            cy = sy = last_cy = y;
+            last_cmd = cmd;
+            cmd = (cmd == 'm') ? 'l' : 'L';
+            break;
+          }
+        case 'L':
+        case 'l':
+          {
+            gdouble x, y;
+            if (! svg_read_number (&cur, &x) || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'l') { x += cx; y += cy; }
+            cairo_line_to (cr, x, y);
+            cx = last_cx = x;
+            cy = last_cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'H':
+        case 'h':
+          {
+            gdouble x;
+            if (! svg_read_number (&cur, &x))
+              return FALSE;
+            if (cmd == 'h') x += cx;
+            cairo_line_to (cr, x, cy);
+            cx = last_cx = x;
+            last_cy = cy;
+            last_cmd = cmd;
+            break;
+          }
+        case 'V':
+        case 'v':
+          {
+            gdouble y;
+            if (! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'v') y += cy;
+            cairo_line_to (cr, cx, y);
+            cy = last_cy = y;
+            last_cx = cx;
+            last_cmd = cmd;
+            break;
+          }
+        case 'C':
+        case 'c':
+          {
+            gdouble x1, y1, x2, y2, x, y;
+            if (! svg_read_number (&cur, &x1) || ! svg_read_number (&cur, &y1) ||
+                ! svg_read_number (&cur, &x2) || ! svg_read_number (&cur, &y2) ||
+                ! svg_read_number (&cur, &x)  || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'c')
+              {
+                x1 += cx; y1 += cy;
+                x2 += cx; y2 += cy;
+                x  += cx; y  += cy;
+              }
+            cairo_curve_to (cr, x1, y1, x2, y2, x, y);
+            last_cx = x2; last_cy = y2;
+            cx = x; cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'S':
+        case 's':
+          {
+            gdouble x1, y1, x2, y2, x, y;
+            if (! svg_read_number (&cur, &x2) || ! svg_read_number (&cur, &y2) ||
+                ! svg_read_number (&cur, &x)  || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (last_cmd == 'C' || last_cmd == 'c' || last_cmd == 'S' || last_cmd == 's')
+              {
+                x1 = 2.0 * cx - last_cx;
+                y1 = 2.0 * cy - last_cy;
+              }
+            else
+              {
+                x1 = cx;
+                y1 = cy;
+              }
+            if (cmd == 's')
+              {
+                x2 += cx; y2 += cy;
+                x  += cx; y  += cy;
+              }
+            cairo_curve_to (cr, x1, y1, x2, y2, x, y);
+            last_cx = x2; last_cy = y2;
+            cx = x; cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'Q':
+        case 'q':
+          {
+            gdouble qx, qy, x, y, c1x, c1y, c2x, c2y;
+            if (! svg_read_number (&cur, &qx) || ! svg_read_number (&cur, &qy) ||
+                ! svg_read_number (&cur, &x)  || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'q')
+              {
+                qx += cx; qy += cy;
+                x  += cx; y  += cy;
+              }
+            c1x = cx + (2.0 / 3.0) * (qx - cx);
+            c1y = cy + (2.0 / 3.0) * (qy - cy);
+            c2x = x  + (2.0 / 3.0) * (qx - x);
+            c2y = y  + (2.0 / 3.0) * (qy - y);
+            cairo_curve_to (cr, c1x, c1y, c2x, c2y, x, y);
+            last_cx = qx; last_cy = qy;
+            cx = x; cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'T':
+        case 't':
+          {
+            gdouble qx, qy, x, y, c1x, c1y, c2x, c2y;
+            if (! svg_read_number (&cur, &x) || ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (last_cmd == 'Q' || last_cmd == 'q' || last_cmd == 'T' || last_cmd == 't')
+              {
+                qx = 2.0 * cx - last_cx;
+                qy = 2.0 * cy - last_cy;
+              }
+            else
+              {
+                qx = cx;
+                qy = cy;
+              }
+            if (cmd == 't') { x += cx; y += cy; }
+            c1x = cx + (2.0 / 3.0) * (qx - cx);
+            c1y = cy + (2.0 / 3.0) * (qy - cy);
+            c2x = x  + (2.0 / 3.0) * (qx - x);
+            c2y = y  + (2.0 / 3.0) * (qy - y);
+            cairo_curve_to (cr, c1x, c1y, c2x, c2y, x, y);
+            last_cx = qx; last_cy = qy;
+            cx = x; cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'A':
+        case 'a':
+          {
+            gdouble rx, ry, xrot, x, y;
+            gint    la, sw;
+            if (! svg_read_number (&cur, &rx) || ! svg_read_number (&cur, &ry) ||
+                ! svg_read_number (&cur, &xrot) || ! svg_read_flag (&cur, &la) ||
+                ! svg_read_flag (&cur, &sw) || ! svg_read_number (&cur, &x) ||
+                ! svg_read_number (&cur, &y))
+              return FALSE;
+            if (cmd == 'a') { x += cx; y += cy; }
+            cairo_svg_arc_to (cr, cx, cy, rx, ry, xrot, la, sw, x, y);
+            cx = last_cx = x;
+            cy = last_cy = y;
+            last_cmd = cmd;
+            break;
+          }
+        case 'Z':
+        case 'z':
+          cairo_close_path (cr);
+          cx = last_cx = sx;
+          cy = last_cy = sy;
+          last_cmd = cmd;
+          cmd = 0;
+          break;
+        default:
+          return FALSE;
+        }
+      if (cmd && ! svg_next_is_number (&cur))
+        cmd = 0;
+    }
+  return ops > 0;
+}
+
+typedef struct
+{
+  gdouble x;
+  gdouble y;
+} ShapePoint;
+
+typedef struct
+{
+  const gchar *kind;
+  gdouble      x, y, w, h;
+  gdouble      x1, y1, x2, y2;
+  gdouble      corner_radius;
+  gboolean     fill_enabled;
+  const gchar *fill_hex;
+  gdouble      fill_opacity;
+  gboolean     stroke_enabled;
+  const gchar *stroke_hex;
+  gdouble      stroke_width;
+  gdouble      stroke_opacity;
+  gdouble      rotation;
+  gboolean     has_pivot;
+  gdouble      pivot_x, pivot_y;
+  const gchar *line_cap;
+  const gchar *line_join;
+  gdouble      miter_limit;
+  gdouble      dashes[32];
+  gint         n_dashes;
+  gdouble      dash_offset;
+  const gchar *fill_rule;
+  gboolean     closed;
+  const gchar *svg_path;
+  ShapePoint  *points;
+  gint         n_points;
+  JsonObject  *fill_gradient; /* borrowed */
+  JsonObject  *fill_pattern;  /* borrowed */
+} ShapeSpec;
+
+static gboolean
+parse_shape_points (JsonObject  *obj,
+                    ShapePoint **out_pts,
+                    gint        *out_n)
+{
+  JsonNode  *node = json_object_get_member (obj, "points");
+  JsonArray *arr;
+  guint      len, i;
+  ShapePoint *pts;
+
+  *out_pts = NULL;
+  *out_n = 0;
+  if (! node || ! JSON_NODE_HOLDS_ARRAY (node))
+    return FALSE;
+  arr = json_node_get_array (node);
+  len = json_array_get_length (arr);
+  if (len < 2 || len > 4096)
+    return FALSE;
+  pts = g_new0 (ShapePoint, len);
+  for (i = 0; i < len; i++)
+    {
+      JsonNode *el = json_array_get_element (arr, i);
+      if (JSON_NODE_HOLDS_ARRAY (el))
+        {
+          JsonArray *pair = json_node_get_array (el);
+          if (json_array_get_length (pair) < 2)
+            {
+              g_free (pts);
+              return FALSE;
+            }
+          pts[i].x = json_array_get_double_element (pair, 0);
+          pts[i].y = json_array_get_double_element (pair, 1);
+        }
+      else if (JSON_NODE_HOLDS_OBJECT (el))
+        {
+          JsonObject *po = json_node_get_object (el);
+          if (! get_number (po, "x", &pts[i].x) || ! get_number (po, "y", &pts[i].y))
+            {
+              g_free (pts);
+              return FALSE;
+            }
+        }
+      else
+        {
+          g_free (pts);
+          return FALSE;
+        }
+      if (! isfinite (pts[i].x) || ! isfinite (pts[i].y))
+        {
+          g_free (pts);
+          return FALSE;
+        }
+    }
+  *out_pts = pts;
+  *out_n = (gint) len;
+  return TRUE;
+}
+
+static gboolean
+parse_shape_dashes (JsonObject *obj,
+                    gdouble    *out_dashes,
+                    gint       *out_n)
+{
+  JsonNode  *node = json_object_get_member (obj, "dashArray");
+  JsonArray *arr;
+  guint      len, i;
+
+  *out_n = 0;
+  if (! node || JSON_NODE_HOLDS_NULL (node))
+    return TRUE;
+  if (! JSON_NODE_HOLDS_ARRAY (node))
+    return FALSE;
+  arr = json_node_get_array (node);
+  len = json_array_get_length (arr);
+  if (len > 32)
+    return FALSE;
+  for (i = 0; i < len; i++)
+    {
+      JsonNode *el = json_array_get_element (arr, i);
+      GType     t = json_node_get_value_type (el);
+      gdouble   v;
+      if (t != G_TYPE_DOUBLE && t != G_TYPE_INT64)
+        return FALSE;
+      v = (t == G_TYPE_DOUBLE) ? json_node_get_double (el) : (gdouble) json_node_get_int (el);
+      if (! isfinite (v) || v < 0.0 || v > 2000.0)
+        return FALSE;
+      out_dashes[i] = v;
+    }
+  *out_n = (gint) len;
+  return TRUE;
+}
+
+static void
+cairo_build_shape_geometry (cairo_t         *cr,
+                            const ShapeSpec *s)
+{
+  if (str_eq (s->kind, "rect") || str_eq (s->kind, "rounded-rect"))
+    {
+      cairo_rounded_rect (cr, s->x, s->y, s->w, s->h,
+                          str_eq (s->kind, "rounded-rect") ? s->corner_radius : 0.0);
+    }
+  else if (str_eq (s->kind, "ellipse"))
+    {
+      cairo_save (cr);
+      cairo_translate (cr, s->x + s->w * 0.5, s->y + s->h * 0.5);
+      cairo_scale (cr, MAX (0.5, s->w * 0.5), MAX (0.5, s->h * 0.5));
+      cairo_arc (cr, 0.0, 0.0, 1.0, 0.0, 2.0 * G_PI);
+      cairo_restore (cr);
+    }
+  else if (str_eq (s->kind, "polygon") || str_eq (s->kind, "polyline"))
+    {
+      gint i;
+      if (s->n_points >= 2)
+        {
+          cairo_move_to (cr, s->points[0].x, s->points[0].y);
+          for (i = 1; i < s->n_points; i++)
+            cairo_line_to (cr, s->points[i].x, s->points[i].y);
+          if (s->closed)
+            cairo_close_path (cr);
+        }
+    }
+  else if (str_eq (s->kind, "path"))
+    {
+      if (s->svg_path)
+        cairo_apply_svg_path (cr, s->svg_path);
     }
   else
     {
-      min_x = x;
-      min_y = y;
-      max_x = x + w;
-      max_y = y + h;
-      pad = stroke_enabled ? ceil (stroke_width + 2.0) : 2.0;
+      gdouble angle = atan2 (s->y2 - s->y1, s->x2 - s->x1);
+      gdouble head_len = MAX (14.0, s->stroke_width * 3.4);
+      gdouble line_end_x = str_eq (s->kind, "arrow") ? s->x2 - cos (angle) * (head_len * 0.65) : s->x2;
+      gdouble line_end_y = str_eq (s->kind, "arrow") ? s->y2 - sin (angle) * (head_len * 0.65) : s->y2;
+      cairo_move_to (cr, s->x1, s->y1);
+      cairo_line_to (cr, line_end_x, line_end_y);
     }
+}
+
+static void
+apply_shape_stroke_style (cairo_t         *cr,
+                          const ShapeSpec *s)
+{
+  cairo_line_cap_t  cap = CAIRO_LINE_CAP_ROUND;
+  cairo_line_join_t join = CAIRO_LINE_JOIN_ROUND;
+
+  if (s->line_cap)
+    {
+      if (str_eq (s->line_cap, "butt")) cap = CAIRO_LINE_CAP_BUTT;
+      else if (str_eq (s->line_cap, "square")) cap = CAIRO_LINE_CAP_SQUARE;
+      else cap = CAIRO_LINE_CAP_ROUND;
+    }
+  if (s->line_join)
+    {
+      if (str_eq (s->line_join, "miter")) join = CAIRO_LINE_JOIN_MITER;
+      else if (str_eq (s->line_join, "bevel")) join = CAIRO_LINE_JOIN_BEVEL;
+      else join = CAIRO_LINE_JOIN_ROUND;
+    }
+  cairo_set_line_width (cr, s->stroke_width);
+  cairo_set_line_cap (cr, cap);
+  cairo_set_line_join (cr, join);
+  cairo_set_miter_limit (cr, CLAMP (s->miter_limit, 1.0, 100.0));
+  if (s->n_dashes > 0)
+    cairo_set_dash (cr, s->dashes, s->n_dashes, s->dash_offset);
+  else
+    cairo_set_dash (cr, NULL, 0, 0.0);
+}
+
+static gboolean
+apply_shape_fill_source (cairo_t         *cr,
+                         const ShapeSpec *s,
+                         gdouble          u_min_x,
+                         gdouble          u_min_y,
+                         gdouble          u_max_x,
+                         gdouble          u_max_y)
+{
+  gdouble uw = MAX (1.0, u_max_x - u_min_x);
+  gdouble uh = MAX (1.0, u_max_y - u_min_y);
+
+  if (s->fill_gradient)
+    {
+      const gchar     *gtype = optional_string (s->fill_gradient, "type", "linear");
+      const gchar     *units = optional_string (s->fill_gradient, "units", "objectBoundingBox");
+      gboolean         bbox = ! str_eq (units, "userSpaceOnUse");
+      cairo_pattern_t *pat = NULL;
+      JsonNode        *stops_node = json_object_get_member (s->fill_gradient, "stops");
+
+      if (str_eq (gtype, "radial"))
+        {
+          gdouble cx = bbox ? 0.5 : (u_min_x + uw * 0.5);
+          gdouble cy = bbox ? 0.5 : (u_min_y + uh * 0.5);
+          gdouble r  = bbox ? 0.5 : (MAX (uw, uh) * 0.5);
+          gdouble fx, fy;
+          get_number (s->fill_gradient, "cx", &cx);
+          get_number (s->fill_gradient, "cy", &cy);
+          get_number (s->fill_gradient, "r",  &r);
+          fx = cx; fy = cy;
+          get_number (s->fill_gradient, "fx", &fx);
+          get_number (s->fill_gradient, "fy", &fy);
+          if (bbox)
+            {
+              gdouble pcx = u_min_x + cx * uw, pcy = u_min_y + cy * uh;
+              gdouble pfx = u_min_x + fx * uw, pfy = u_min_y + fy * uh;
+              gdouble pr  = r * MAX (uw, uh);
+              pat = cairo_pattern_create_radial (pfx, pfy, 0.0, pcx, pcy, MAX (1.0, pr));
+            }
+          else
+            pat = cairo_pattern_create_radial (fx, fy, 0.0, cx, cy, MAX (1.0, r));
+        }
+      else
+        {
+          gdouble gx1 = 0.0, gy1 = 0.0, gx2 = 1.0, gy2 = 0.0;
+          if (json_object_has_member (s->fill_gradient, "angle") &&
+              ! json_object_has_member (s->fill_gradient, "x1"))
+            {
+              gdouble ang = 90.0;
+              gdouble rad, dx, dy;
+              get_number (s->fill_gradient, "angle", &ang);
+              rad = (ang - 90.0) * G_PI / 180.0;
+              dx = cos (rad) * 0.5;
+              dy = sin (rad) * 0.5;
+              gx1 = 0.5 - dx; gy1 = 0.5 - dy;
+              gx2 = 0.5 + dx; gy2 = 0.5 + dy;
+              bbox = TRUE;
+            }
+          else
+            {
+              if (! bbox)
+                {
+                  gx1 = u_min_x; gy1 = u_min_y;
+                  gx2 = u_max_x; gy2 = u_min_y;
+                }
+              get_number (s->fill_gradient, "x1", &gx1);
+              get_number (s->fill_gradient, "y1", &gy1);
+              get_number (s->fill_gradient, "x2", &gx2);
+              get_number (s->fill_gradient, "y2", &gy2);
+            }
+          if (bbox)
+            pat = cairo_pattern_create_linear (u_min_x + gx1 * uw, u_min_y + gy1 * uh,
+                                               u_min_x + gx2 * uw, u_min_y + gy2 * uh);
+          else
+            pat = cairo_pattern_create_linear (gx1, gy1, gx2, gy2);
+        }
+
+      if (pat && stops_node && JSON_NODE_HOLDS_ARRAY (stops_node))
+        {
+          JsonArray *arr = json_node_get_array (stops_node);
+          guint      len = json_array_get_length (arr);
+          guint      i;
+          for (i = 0; i < len && i < 64; i++)
+            {
+              JsonNode *sn = json_array_get_element (arr, i);
+              if (JSON_NODE_HOLDS_OBJECT (sn))
+                {
+                  JsonObject  *so = json_node_get_object (sn);
+                  gdouble      off = (len > 1) ? ((gdouble) i / (len - 1)) : 0.0;
+                  gdouble      sop = 1.0, rr = 1.0, gg = 1.0, bb = 1.0;
+                  const gchar *col = optional_string (so, "color", "#ffffff");
+                  get_number (so, "offset", &off);
+                  get_number (so, "opacity", &sop);
+                  parse_hex_rgb (col, &rr, &gg, &bb);
+                  cairo_pattern_add_color_stop_rgba (pat, CLAMP (off, 0.0, 1.0),
+                                                     rr, gg, bb,
+                                                     CLAMP (sop * s->fill_opacity, 0.0, 1.0));
+                }
+            }
+        }
+      if (pat)
+        {
+          cairo_set_source (cr, pat);
+          cairo_fill_preserve (cr);
+          cairo_pattern_destroy (pat);
+          return TRUE;
+        }
+    }
+
+  if (s->fill_pattern)
+    {
+      const gchar     *pkind = optional_string (s->fill_pattern, "kind", "hatch");
+      const gchar     *pcol  = optional_string (s->fill_pattern, "color", s->fill_hex);
+      const gchar     *bgcol = optional_string (s->fill_pattern, "backgroundHex", NULL);
+      gdouble          spacing = 10.0, lw = 1.5, angle = 45.0, pop = 1.0;
+      gdouble          pr, pg, pb;
+      gint             tile_sz;
+      cairo_surface_t *tile;
+      cairo_t         *tcr;
+      cairo_pattern_t *pat;
+      cairo_matrix_t   mat;
+
+      get_number (s->fill_pattern, "spacing", &spacing);
+      get_number (s->fill_pattern, "lineWidth", &lw);
+      get_number (s->fill_pattern, "angle", &angle);
+      get_number (s->fill_pattern, "opacity", &pop);
+      spacing = CLAMP (spacing, 3.0, 200.0);
+      lw = CLAMP (lw, 0.5, 32.0);
+      tile_sz = MAX (4, (gint) llround (spacing));
+
+      if (bgcol && valid_hex (bgcol))
+        {
+          gdouble br, bg, bb;
+          parse_hex_rgb (bgcol, &br, &bg, &bb);
+          cairo_set_source_rgba (cr, br, bg, bb, CLAMP (s->fill_opacity, 0.0, 1.0));
+          cairo_fill_preserve (cr);
+        }
+
+      tile = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, tile_sz, tile_sz);
+      tcr = cairo_create (tile);
+      parse_hex_rgb (pcol, &pr, &pg, &pb);
+      cairo_set_source_rgba (tcr, pr, pg, pb, CLAMP (pop * s->fill_opacity, 0.0, 1.0));
+      cairo_set_line_width (tcr, lw);
+      if (str_eq (pkind, "dots"))
+        {
+          cairo_arc (tcr, tile_sz * 0.5, tile_sz * 0.5, MAX (0.8, lw), 0.0, 2.0 * G_PI);
+          cairo_fill (tcr);
+        }
+      else if (str_eq (pkind, "grid") || str_eq (pkind, "crosshatch"))
+        {
+          cairo_move_to (tcr, 0.0, tile_sz * 0.5);
+          cairo_line_to (tcr, tile_sz, tile_sz * 0.5);
+          cairo_move_to (tcr, tile_sz * 0.5, 0.0);
+          cairo_line_to (tcr, tile_sz * 0.5, tile_sz);
+          cairo_stroke (tcr);
+        }
+      else
+        {
+          cairo_move_to (tcr, 0.0, tile_sz * 0.5);
+          cairo_line_to (tcr, tile_sz, tile_sz * 0.5);
+          cairo_stroke (tcr);
+        }
+      cairo_destroy (tcr);
+      pat = cairo_pattern_create_for_surface (tile);
+      cairo_pattern_set_extend (pat, CAIRO_EXTEND_REPEAT);
+      cairo_matrix_init_rotate (&mat, -angle * G_PI / 180.0);
+      cairo_pattern_set_matrix (pat, &mat);
+      cairo_set_source (cr, pat);
+      cairo_fill_preserve (cr);
+      cairo_pattern_destroy (pat);
+      cairo_surface_destroy (tile);
+      return TRUE;
+    }
+
+  {
+    gdouble fr, fg, fb;
+    parse_hex_rgb (s->fill_hex, &fr, &fg, &fb);
+    cairo_set_source_rgba (cr, fr, fg, fb, CLAMP (s->fill_opacity, 0.0, 1.0));
+    cairo_fill_preserve (cr);
+    return TRUE;
+  }
+}
+
+static cairo_surface_t *
+render_shape_spec_cairo (const ShapeSpec *s,
+                         gint            *out_ox,
+                         gint            *out_oy,
+                         gint            *out_bw,
+                         gint            *out_bh)
+{
+  gboolean         is_line_or_arrow = str_eq (s->kind, "line") || str_eq (s->kind, "arrow");
+  cairo_surface_t *probe;
+  cairo_t         *pcr;
+  gdouble          u_min_x = 0.0, u_min_y = 0.0, u_max_x = 0.0, u_max_y = 0.0;
+  gdouble          piv_x, piv_y, rot_rad;
+  gdouble          min_x = G_MAXDOUBLE, min_y = G_MAXDOUBLE;
+  gdouble          max_x = -G_MAXDOUBLE, max_y = -G_MAXDOUBLE;
+  gdouble          pad;
+  gint             ox, oy, bw, bh;
+  cairo_surface_t *surface;
+  cairo_t         *cr;
+  gdouble          sr, sg, sb;
+
+  /* 1. Measure exact unrotated + rotated path bounds via flattened Cairo path */
+  probe = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, 1, 1);
+  pcr = cairo_create (probe);
+  cairo_build_shape_geometry (pcr, s);
+  cairo_path_extents (pcr, &u_min_x, &u_min_y, &u_max_x, &u_max_y);
+  if (u_max_x <= u_min_x && u_max_y <= u_min_y)
+    {
+      u_min_x = s->x; u_min_y = s->y;
+      u_max_x = s->x + MAX (2.0, s->w);
+      u_max_y = s->y + MAX (2.0, s->h);
+    }
+
+  piv_x = s->has_pivot ? s->pivot_x : (u_min_x + u_max_x) * 0.5;
+  piv_y = s->has_pivot ? s->pivot_y : (u_min_y + u_max_y) * 0.5;
+  rot_rad = s->rotation * G_PI / 180.0;
+
+  if (fabs (s->rotation) < 1e-4)
+    {
+      min_x = u_min_x; min_y = u_min_y;
+      max_x = u_max_x; max_y = u_max_y;
+    }
+  else
+    {
+      cairo_path_t *flat = cairo_copy_path_flat (pcr);
+      gdouble       cr_cos = cos (rot_rad), cr_sin = sin (rot_rad);
+      gint          i;
+      for (i = 0; i < flat->num_data; i += flat->data[i].header.length)
+        {
+          cairo_path_data_t *d = &flat->data[i];
+          if (d->header.type == CAIRO_PATH_MOVE_TO || d->header.type == CAIRO_PATH_LINE_TO)
+            {
+              gdouble dx = d[1].point.x - piv_x;
+              gdouble dy = d[1].point.y - piv_y;
+              gdouble rx = piv_x + dx * cr_cos - dy * cr_sin;
+              gdouble ry = piv_y + dx * cr_sin + dy * cr_cos;
+              if (rx < min_x) min_x = rx;
+              if (ry < min_y) min_y = ry;
+              if (rx > max_x) max_x = rx;
+              if (ry > max_y) max_y = ry;
+            }
+        }
+      cairo_path_destroy (flat);
+      if (min_x > max_x)
+        {
+          min_x = u_min_x; min_y = u_min_y;
+          max_x = u_max_x; max_y = u_max_y;
+        }
+    }
+  cairo_destroy (pcr);
+  cairo_surface_destroy (probe);
+
+  if (str_eq (s->kind, "arrow"))
+    {
+      gdouble head_len = MAX (18.0, s->stroke_width * 4.5);
+      pad = ceil (s->stroke_width * 2.5 + head_len);
+    }
+  else if (is_line_or_arrow || s->stroke_enabled)
+    pad = ceil (s->stroke_width * 2.0 + 4.0);
+  else
+    pad = 3.0;
 
   ox = (gint) floor (min_x - pad);
   oy = (gint) floor (min_y - pad);
@@ -4053,75 +4866,62 @@ render_shape_cairo (const gchar *kind,
   cr = cairo_create (surface);
   cairo_set_antialias (cr, CAIRO_ANTIALIAS_BEST);
   cairo_translate (cr, -ox, -oy);
-  parse_hex_rgb (fill_hex, &fr, &fg, &fb);
-  parse_hex_rgb (stroke_hex, &sr, &sg, &sb);
+  if (fabs (s->rotation) >= 1e-4)
+    {
+      cairo_translate (cr, piv_x, piv_y);
+      cairo_rotate (cr, rot_rad);
+      cairo_translate (cr, -piv_x, -piv_y);
+    }
 
-  if (str_eq (kind, "rect") || str_eq (kind, "rounded-rect"))
-    {
-      cairo_rounded_rect (cr, x, y, w, h, str_eq (kind, "rounded-rect") ? corner_radius : 0.0);
-      if (fill_enabled)
-        {
-          cairo_set_source_rgba (cr, fr, fg, fb, 1.0);
-          cairo_fill_preserve (cr);
-        }
-      if (stroke_enabled)
-        {
-          cairo_set_source_rgba (cr, sr, sg, sb, 1.0);
-          cairo_set_line_width (cr, stroke_width);
-          cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
-          cairo_stroke (cr);
-        }
-      else
-        cairo_new_path (cr);
-    }
-  else if (str_eq (kind, "ellipse"))
-    {
-      cairo_save (cr);
-      cairo_translate (cr, x + w * 0.5, y + h * 0.5);
-      cairo_scale (cr, w * 0.5, h * 0.5);
-      cairo_arc (cr, 0.0, 0.0, 1.0, 0.0, 2.0 * G_PI);
-      cairo_restore (cr);
-      if (fill_enabled)
-        {
-          cairo_set_source_rgba (cr, fr, fg, fb, 1.0);
-          cairo_fill_preserve (cr);
-        }
-      if (stroke_enabled)
-        {
-          cairo_set_source_rgba (cr, sr, sg, sb, 1.0);
-          cairo_set_line_width (cr, stroke_width);
-          cairo_stroke (cr);
-        }
-      else
-        cairo_new_path (cr);
-    }
+  if (s->fill_rule && str_eq (s->fill_rule, "evenodd"))
+    cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
   else
-    {
-      gdouble angle = atan2 (y2 - y1, x2 - x1);
-      gdouble head_len = MAX (14.0, stroke_width * 3.4);
-      gdouble line_end_x = str_eq (kind, "arrow") ? x2 - cos (angle) * (head_len * 0.65) : x2;
-      gdouble line_end_y = str_eq (kind, "arrow") ? y2 - sin (angle) * (head_len * 0.65) : y2;
-      gdouble col_r = stroke_enabled ? sr : fr;
-      gdouble col_g = stroke_enabled ? sg : fg;
-      gdouble col_b = stroke_enabled ? sb : fb;
+    cairo_set_fill_rule (cr, CAIRO_FILL_RULE_WINDING);
 
-      cairo_set_source_rgba (cr, col_r, col_g, col_b, 1.0);
-      cairo_set_line_width (cr, stroke_width);
-      cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
-      cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
-      cairo_move_to (cr, x1, y1);
-      cairo_line_to (cr, line_end_x, line_end_y);
+  parse_hex_rgb (s->stroke_hex, &sr, &sg, &sb);
+
+  if (is_line_or_arrow)
+    {
+      gdouble angle = atan2 (s->y2 - s->y1, s->x2 - s->x1);
+      gdouble head_len = MAX (14.0, s->stroke_width * 3.4);
+      gdouble fr, fg, fb;
+      gdouble col_r, col_g, col_b, col_a;
+
+      parse_hex_rgb (s->fill_hex, &fr, &fg, &fb);
+      col_r = s->stroke_enabled ? sr : fr;
+      col_g = s->stroke_enabled ? sg : fg;
+      col_b = s->stroke_enabled ? sb : fb;
+      col_a = s->stroke_enabled ? s->stroke_opacity : s->fill_opacity;
+
+      cairo_build_shape_geometry (cr, s);
+      cairo_set_source_rgba (cr, col_r, col_g, col_b, CLAMP (col_a, 0.0, 1.0));
+      apply_shape_stroke_style (cr, s);
       cairo_stroke (cr);
 
-      if (str_eq (kind, "arrow"))
+      if (str_eq (s->kind, "arrow"))
         {
           gdouble wing = 0.44;
-          cairo_move_to (cr, x2, y2);
-          cairo_line_to (cr, x2 - head_len * cos (angle - wing), y2 - head_len * sin (angle - wing));
-          cairo_line_to (cr, x2 - head_len * cos (angle + wing), y2 - head_len * sin (angle + wing));
+          cairo_set_dash (cr, NULL, 0, 0.0);
+          cairo_move_to (cr, s->x2, s->y2);
+          cairo_line_to (cr, s->x2 - head_len * cos (angle - wing), s->y2 - head_len * sin (angle - wing));
+          cairo_line_to (cr, s->x2 - head_len * cos (angle + wing), s->y2 - head_len * sin (angle + wing));
           cairo_close_path (cr);
           cairo_fill (cr);
         }
+    }
+  else
+    {
+      cairo_build_shape_geometry (cr, s);
+      if (s->fill_enabled)
+        apply_shape_fill_source (cr, s, u_min_x, u_min_y, u_max_x, u_max_y);
+      if (s->stroke_enabled)
+        {
+          cairo_set_source_rgba (cr, sr, sg, sb, CLAMP (s->stroke_opacity, 0.0, 1.0));
+          apply_shape_stroke_style (cr, s);
+          cairo_stroke (cr);
+        }
+      else
+        cairo_new_path (cr);
     }
 
   cairo_surface_flush (surface);
@@ -4133,6 +4933,104 @@ render_shape_cairo (const gchar *kind,
   return surface;
 }
 
+static void
+attach_shape_spec_parasite (GimpLayer       *layer,
+                            const ShapeSpec *s,
+                            gint             ox,
+                            gint             oy,
+                            gboolean         push_undo)
+{
+  JsonObject            *obj = json_object_new ();
+  g_autoptr (JsonGenerator) gen = json_generator_new ();
+  JsonNode              *root = json_node_new (JSON_NODE_OBJECT);
+  g_autofree gchar      *json = NULL;
+  GimpParasite          *parasite;
+
+  json_object_set_string_member (obj, "kind", s->kind);
+  json_object_set_double_member (obj, "x", s->x - ox);
+  json_object_set_double_member (obj, "y", s->y - oy);
+  json_object_set_double_member (obj, "width", s->w);
+  json_object_set_double_member (obj, "height", s->h);
+  json_object_set_double_member (obj, "x1", s->x1 - ox);
+  json_object_set_double_member (obj, "y1", s->y1 - oy);
+  json_object_set_double_member (obj, "x2", s->x2 - ox);
+  json_object_set_double_member (obj, "y2", s->y2 - oy);
+  json_object_set_double_member (obj, "cornerRadius", s->corner_radius);
+  json_object_set_boolean_member (obj, "fillEnabled", s->fill_enabled);
+  json_object_set_string_member (obj, "fillHex", s->fill_hex);
+  json_object_set_double_member (obj, "fillOpacity", s->fill_opacity);
+  json_object_set_boolean_member (obj, "strokeEnabled", s->stroke_enabled);
+  json_object_set_string_member (obj, "strokeHex", s->stroke_hex);
+  json_object_set_double_member (obj, "strokeWidth", s->stroke_width);
+  json_object_set_double_member (obj, "strokeOpacity", s->stroke_opacity);
+  json_object_set_double_member (obj, "rotation", s->rotation);
+  if (s->has_pivot)
+    {
+      json_object_set_double_member (obj, "pivotX", s->pivot_x - ox);
+      json_object_set_double_member (obj, "pivotY", s->pivot_y - oy);
+    }
+  if (s->line_cap)
+    json_object_set_string_member (obj, "lineCap", s->line_cap);
+  if (s->line_join)
+    json_object_set_string_member (obj, "lineJoin", s->line_join);
+  json_object_set_double_member (obj, "miterLimit", s->miter_limit);
+  json_object_set_double_member (obj, "dashOffset", s->dash_offset);
+  if (s->n_dashes > 0)
+    {
+      JsonArray *da = json_array_new ();
+      gint       i;
+      for (i = 0; i < s->n_dashes; i++)
+        json_array_add_double_element (da, s->dashes[i]);
+      json_object_set_array_member (obj, "dashArray", da);
+    }
+  if (s->fill_rule)
+    json_object_set_string_member (obj, "fillRule", s->fill_rule);
+  json_object_set_boolean_member (obj, "closed", s->closed);
+  if (s->svg_path)
+    {
+      json_object_set_string_member (obj, "svgPath", s->svg_path);
+      json_object_set_double_member (obj, "originOffsetX", (gdouble) ox);
+      json_object_set_double_member (obj, "originOffsetY", (gdouble) oy);
+    }
+  if (s->points && s->n_points > 0)
+    {
+      JsonArray *pa = json_array_new ();
+      gint       i;
+      for (i = 0; i < s->n_points; i++)
+        {
+          JsonArray *pair = json_array_new ();
+          json_array_add_double_element (pair, s->points[i].x - ox);
+          json_array_add_double_element (pair, s->points[i].y - oy);
+          json_array_add_array_element (pa, pair);
+        }
+      json_object_set_array_member (obj, "points", pa);
+    }
+  if (s->fill_gradient)
+    {
+      JsonNode *gn = json_node_new (JSON_NODE_OBJECT);
+      json_node_set_object (gn, s->fill_gradient);
+      json_object_set_member (obj, "fillGradient", json_node_copy (gn));
+      json_node_unref (gn);
+    }
+  if (s->fill_pattern)
+    {
+      JsonNode *pn = json_node_new (JSON_NODE_OBJECT);
+      json_node_set_object (pn, s->fill_pattern);
+      json_object_set_member (obj, "fillPattern", json_node_copy (pn));
+      json_node_unref (pn);
+    }
+
+  json_node_take_object (root, obj);
+  json_generator_set_root (gen, root);
+  json = json_generator_to_data (gen, NULL);
+  json_node_unref (root);
+  parasite = gimp_parasite_new (SHAPE_PARASITE_NAME,
+                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                                (guint32) strlen (json) + 1, json);
+  gimp_item_parasite_attach (GIMP_ITEM (layer), parasite, push_undo);
+  gimp_parasite_free (parasite);
+}
+
 static gboolean
 create_shape (Request *r)
 {
@@ -4140,116 +5038,188 @@ create_shape (Request *r)
   JsonObject      *args = r->args;
   const gchar     *kind = get_string (args, "kind");
   const gchar     *name = get_string (args, "name");
-  const gchar     *fill_hex = optional_string (args, "fillHex", "#5ea3ff");
-  const gchar     *stroke_hex = optional_string (args, "strokeHex", "#ffffff");
+  ShapeSpec        spec;
+  GimpLayer       *parent_group = NULL;
+  gint             insert_pos = 0;
   gboolean         is_open;
-  gboolean         fill_enabled;
-  gboolean         stroke_enabled;
-  gdouble          x = 0, y = 0, w = 0, h = 0;
-  gdouble          x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-  gdouble          corner_radius = 0.0;
-  gdouble          stroke_width = 4.0;
   gint             ox, oy, bw, bh;
   cairo_surface_t *surface;
   GimpLayer       *layer;
   GeglRectangle    rect;
 
+  memset (&spec, 0, sizeof (spec));
   if (! kind || (! str_eq (kind, "rect") &&
                  ! str_eq (kind, "rounded-rect") &&
                  ! str_eq (kind, "ellipse") &&
                  ! str_eq (kind, "line") &&
-                 ! str_eq (kind, "arrow")))
+                 ! str_eq (kind, "arrow") &&
+                 ! str_eq (kind, "polygon") &&
+                 ! str_eq (kind, "polyline") &&
+                 ! str_eq (kind, "path")))
     return invalid (r, "kind");
 
-  is_open = str_eq (kind, "line") || str_eq (kind, "arrow");
-  fill_enabled = ! is_open;
-  stroke_enabled = is_open;
+  is_open = str_eq (kind, "line") || str_eq (kind, "arrow") || str_eq (kind, "polyline");
+  spec.kind = kind;
+  spec.fill_enabled = ! is_open;
+  spec.stroke_enabled = is_open;
+  spec.fill_hex = optional_string (args, "fillHex", "#5ea3ff");
+  spec.stroke_hex = optional_string (args, "strokeHex", "#ffffff");
+  spec.fill_opacity = 1.0;
+  spec.stroke_opacity = 1.0;
+  spec.stroke_width = 4.0;
+  spec.miter_limit = 10.0;
+  spec.closed = ! str_eq (kind, "polyline");
+  spec.line_cap = optional_string (args, "lineCap", is_open ? "round" : "butt");
+  spec.line_join = optional_string (args, "lineJoin", "round");
+  spec.fill_rule = optional_string (args, "fillRule", "nonzero");
 
   if (json_object_has_member (args, "name") && ! valid_name (name))
     return invalid (r, "name");
-  if (! valid_hex (fill_hex))
+  if (! valid_hex (spec.fill_hex))
     return invalid (r, "fillHex");
-  if (! valid_hex (stroke_hex))
+  if (! valid_hex (spec.stroke_hex))
     return invalid (r, "strokeHex");
-  if (json_object_has_member (args, "fillEnabled") &&
-      ! get_bool (args, "fillEnabled", &fill_enabled))
+  if (json_object_has_member (args, "fillEnabled") && ! get_bool (args, "fillEnabled", &spec.fill_enabled))
     return invalid (r, "fillEnabled");
-  if (json_object_has_member (args, "strokeEnabled") &&
-      ! get_bool (args, "strokeEnabled", &stroke_enabled))
+  if (json_object_has_member (args, "strokeEnabled") && ! get_bool (args, "strokeEnabled", &spec.stroke_enabled))
     return invalid (r, "strokeEnabled");
+  if (json_object_has_member (args, "fillOpacity") &&
+      (! get_number (args, "fillOpacity", &spec.fill_opacity) || spec.fill_opacity < 0.0 || spec.fill_opacity > 1.0))
+    return invalid (r, "fillOpacity");
+  if (json_object_has_member (args, "strokeOpacity") &&
+      (! get_number (args, "strokeOpacity", &spec.stroke_opacity) || spec.stroke_opacity < 0.0 || spec.stroke_opacity > 1.0))
+    return invalid (r, "strokeOpacity");
   if (json_object_has_member (args, "strokeWidth") &&
-      (! get_number (args, "strokeWidth", &stroke_width) || stroke_width < 0.5 || stroke_width > 120.0))
+      (! get_number (args, "strokeWidth", &spec.stroke_width) || spec.stroke_width < 0.25 || spec.stroke_width > 200.0))
     return invalid (r, "strokeWidth");
   if (json_object_has_member (args, "cornerRadius") &&
-      (! get_number (args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
+      (! get_number (args, "cornerRadius", &spec.corner_radius) || spec.corner_radius < 0.0 || spec.corner_radius > 2000.0))
     return invalid (r, "cornerRadius");
   if (str_eq (kind, "rounded-rect") && ! json_object_has_member (args, "cornerRadius"))
-    corner_radius = 18.0;
-
-  if (is_open)
+    spec.corner_radius = 18.0;
+  if (json_object_has_member (args, "rotation") &&
+      (! get_number (args, "rotation", &spec.rotation) || spec.rotation < -3600.0 || spec.rotation > 3600.0))
+    return invalid (r, "rotation");
+  if (json_object_has_member (args, "pivotX") || json_object_has_member (args, "pivotY"))
     {
-      if (! get_number (args, "x1", &x1) || ! get_number (args, "y1", &y1) ||
-          ! get_number (args, "x2", &x2) || ! get_number (args, "y2", &y2))
+      if (! get_number (args, "pivotX", &spec.pivot_x) || ! get_number (args, "pivotY", &spec.pivot_y))
+        return invalid (r, "pivotX");
+      spec.has_pivot = TRUE;
+    }
+  if (json_object_has_member (args, "miterLimit") &&
+      (! get_number (args, "miterLimit", &spec.miter_limit) || spec.miter_limit < 1.0 || spec.miter_limit > 100.0))
+    return invalid (r, "miterLimit");
+  if (json_object_has_member (args, "dashOffset") && ! get_number (args, "dashOffset", &spec.dash_offset))
+    return invalid (r, "dashOffset");
+  if (! parse_shape_dashes (args, spec.dashes, &spec.n_dashes))
+    return invalid (r, "dashArray");
+  if (json_object_has_member (args, "closed") && ! get_bool (args, "closed", &spec.closed))
+    return invalid (r, "closed");
+  if (! spec.line_cap || (! str_eq (spec.line_cap, "butt") && ! str_eq (spec.line_cap, "round") && ! str_eq (spec.line_cap, "square")))
+    return invalid (r, "lineCap");
+  if (! spec.line_join || (! str_eq (spec.line_join, "miter") && ! str_eq (spec.line_join, "round") && ! str_eq (spec.line_join, "bevel")))
+    return invalid (r, "lineJoin");
+  if (! spec.fill_rule || (! str_eq (spec.fill_rule, "nonzero") && ! str_eq (spec.fill_rule, "evenodd")))
+    return invalid (r, "fillRule");
+
+  if (json_object_has_member (args, "fillGradient") &&
+      ! JSON_NODE_HOLDS_NULL (json_object_get_member (args, "fillGradient")))
+    {
+      JsonNode *gn = json_object_get_member (args, "fillGradient");
+      if (! JSON_NODE_HOLDS_OBJECT (gn))
+        return invalid (r, "fillGradient");
+      spec.fill_gradient = json_node_get_object (gn);
+      if (! json_object_has_member (args, "fillEnabled"))
+        spec.fill_enabled = TRUE;
+    }
+  if (json_object_has_member (args, "fillPattern") &&
+      ! JSON_NODE_HOLDS_NULL (json_object_get_member (args, "fillPattern")))
+    {
+      JsonNode *pn = json_object_get_member (args, "fillPattern");
+      if (! JSON_NODE_HOLDS_OBJECT (pn))
+        return invalid (r, "fillPattern");
+      spec.fill_pattern = json_node_get_object (pn);
+      if (! json_object_has_member (args, "fillEnabled"))
+        spec.fill_enabled = TRUE;
+    }
+  if ((json_object_has_member (args, "parentId") || json_object_has_member (args, "position")) &&
+      ! layer_destination (r, NULL, &parent_group, &insert_pos))
+    return FALSE;
+
+  if (str_eq (kind, "polygon") || str_eq (kind, "polyline"))
+    {
+      if (! parse_shape_points (args, &spec.points, &spec.n_points))
+        return invalid (r, "points");
+    }
+  else if (str_eq (kind, "path"))
+    {
+      spec.svg_path = get_string (args, "svgPath");
+      if (! spec.svg_path || ! *spec.svg_path || strlen (spec.svg_path) > 65536)
+        return invalid (r, "svgPath");
+    }
+  else if (str_eq (kind, "line") || str_eq (kind, "arrow"))
+    {
+      if (! get_number (args, "x1", &spec.x1) || ! get_number (args, "y1", &spec.y1) ||
+          ! get_number (args, "x2", &spec.x2) || ! get_number (args, "y2", &spec.y2))
         {
-          if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
-              ! get_number (args, "width", &w) || ! get_number (args, "height", &h))
+          if (! get_number (args, "x", &spec.x) || ! get_number (args, "y", &spec.y) ||
+              ! get_number (args, "width", &spec.w) || ! get_number (args, "height", &spec.h))
             return invalid (r, "bounds");
-          x1 = x;
-          y1 = y;
-          x2 = x + w;
-          y2 = y + h;
+          spec.x1 = spec.x;
+          spec.y1 = spec.y;
+          spec.x2 = spec.x + spec.w;
+          spec.y2 = spec.y + spec.h;
         }
-      x = MIN (x1, x2);
-      y = MIN (y1, y2);
-      w = MAX (2.0, fabs (x2 - x1));
-      h = MAX (2.0, fabs (y2 - y1));
+      spec.x = MIN (spec.x1, spec.x2);
+      spec.y = MIN (spec.y1, spec.y2);
+      spec.w = MAX (2.0, fabs (spec.x2 - spec.x1));
+      spec.h = MAX (2.0, fabs (spec.y2 - spec.y1));
     }
   else
     {
-      if (! get_number (args, "x", &x) || ! get_number (args, "y", &y) ||
-          ! get_number (args, "width", &w) || ! get_number (args, "height", &h) ||
-          w < 2.0 || h < 2.0 || w > GIMP_MAX_IMAGE_SIZE || h > GIMP_MAX_IMAGE_SIZE)
+      if (! get_number (args, "x", &spec.x) || ! get_number (args, "y", &spec.y) ||
+          ! get_number (args, "width", &spec.w) || ! get_number (args, "height", &spec.h) ||
+          spec.w < 2.0 || spec.h < 2.0 || spec.w > GIMP_MAX_IMAGE_SIZE || spec.h > GIMP_MAX_IMAGE_SIZE)
         return invalid (r, "bounds");
-      x1 = x;
-      y1 = y;
-      x2 = x + w;
-      y2 = y + h;
+      spec.x1 = spec.x;
+      spec.y1 = spec.y;
+      spec.x2 = spec.x + spec.w;
+      spec.y2 = spec.y + spec.h;
     }
 
-  surface = render_shape_cairo (kind, x, y, w, h, x1, y1, x2, y2, corner_radius,
-                                fill_enabled, fill_hex, stroke_enabled, stroke_hex,
-                                stroke_width, &ox, &oy, &bw, &bh);
+  surface = render_shape_spec_cairo (&spec, &ox, &oy, &bw, &bh);
   if (! surface)
-    return fail (r, "FAILED", "Cannot render shape surface", "bounds");
+    {
+      g_free (spec.points);
+      return fail (r, "FAILED", "Cannot render shape surface", "bounds");
+    }
 
   if (! name)
     {
       name = str_eq (kind, "rect") ? "Rectangle" :
              str_eq (kind, "rounded-rect") ? "Rounded Rectangle" :
              str_eq (kind, "ellipse") ? "Ellipse" :
+             str_eq (kind, "polygon") ? "Polygon" :
+             str_eq (kind, "polyline") ? "Polyline" :
+             str_eq (kind, "path") ? "Vector Path" :
              str_eq (kind, "line") ? "Line" : "Arrow";
     }
   layer = gimp_layer_new (image, bw, bh, gimp_image_get_layer_format (image, TRUE),
                           name, 1.0, gimp_image_get_default_new_layer_mode (image));
   if (layer)
     {
-      rect.x = 0;
-      rect.y = 0;
-      rect.width = bw;
-      rect.height = bh;
+      rect.x = 0; rect.y = 0; rect.width = bw; rect.height = bh;
       gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)),
                        &rect, 0, babl_format ("cairo-ARGB32"),
                        cairo_image_surface_get_data (surface),
                        cairo_image_surface_get_stride (surface));
       gimp_item_set_offset (GIMP_ITEM (layer), ox, oy);
-      attach_shape_parasite (layer, kind, x - ox, y - oy, w, h,
-                             x1 - ox, y1 - oy, x2 - ox, y2 - oy,
-                             corner_radius, fill_enabled, fill_hex,
-                             stroke_enabled, stroke_hex, stroke_width, FALSE);
-      if (! gimp_image_add_layer (image, layer, NULL, 0, TRUE))
+      attach_shape_spec_parasite (layer, &spec, ox, oy, FALSE);
+      if (! gimp_image_add_layer (image, layer, parent_group, insert_pos, TRUE))
         g_clear_object (&layer);
     }
   cairo_surface_destroy (surface);
+  g_free (spec.points);
   if (! layer)
     return fail (r, "FAILED", "Cannot create shape layer", "kind");
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
@@ -4263,14 +5233,8 @@ update_shape (Request *r)
   GimpImage       *image = r->doc->image;
   GimpLayer       *layer = lookup_layer (r, "layerId");
   JsonObject      *existing;
-  const gchar     *kind;
-  const gchar     *fill_hex;
-  const gchar     *stroke_hex;
-  gboolean         fill_enabled;
-  gboolean         stroke_enabled;
-  gdouble          x, y, w, h, x1, y1, x2, y2;
-  gdouble          corner_radius, stroke_width;
-  gint             cur_ox, cur_oy, new_ox, new_oy, bw, bh;
+  ShapeSpec        spec;
+  gint             cur_ox, cur_oy, new_ox, new_oy, bw, bh, i;
   cairo_surface_t *surface;
   GeglBuffer      *new_buf;
   GeglRectangle    rect, bounds;
@@ -4283,102 +5247,143 @@ update_shape (Request *r)
   if (! existing)
     return fail (r, "INVALID_TARGET", "Layer is not an editable parametric shape", "layerId");
 
+  memset (&spec, 0, sizeof (spec));
   gimp_item_get_offset (GIMP_ITEM (layer), &cur_ox, &cur_oy);
-  kind = optional_string (r->args, "kind", optional_string (existing, "kind", "rounded-rect"));
-  fill_hex = optional_string (r->args, "fillHex", optional_string (existing, "fillHex", "#5ea3ff"));
-  stroke_hex = optional_string (r->args, "strokeHex", optional_string (existing, "strokeHex", "#ffffff"));
-  fill_enabled = TRUE;
-  stroke_enabled = FALSE;
-  get_bool (existing, "fillEnabled", &fill_enabled);
-  get_bool (existing, "strokeEnabled", &stroke_enabled);
-  if (json_object_has_member (r->args, "fillEnabled"))
-    get_bool (r->args, "fillEnabled", &fill_enabled);
-  if (json_object_has_member (r->args, "strokeEnabled"))
-    get_bool (r->args, "strokeEnabled", &stroke_enabled);
+  spec.kind = optional_string (r->args, "kind", optional_string (existing, "kind", "rounded-rect"));
+  spec.fill_hex = optional_string (r->args, "fillHex", optional_string (existing, "fillHex", "#5ea3ff"));
+  spec.stroke_hex = optional_string (r->args, "strokeHex", optional_string (existing, "strokeHex", "#ffffff"));
+  spec.fill_enabled = TRUE;
+  spec.stroke_enabled = FALSE;
+  spec.fill_opacity = 1.0;
+  spec.stroke_opacity = 1.0;
+  spec.miter_limit = 10.0;
+  spec.closed = TRUE;
+  get_bool (existing, "fillEnabled", &spec.fill_enabled);
+  get_bool (existing, "strokeEnabled", &spec.stroke_enabled);
+  get_number (existing, "fillOpacity", &spec.fill_opacity);
+  get_number (existing, "strokeOpacity", &spec.stroke_opacity);
+  get_number (existing, "rotation", &spec.rotation);
+  get_number (existing, "miterLimit", &spec.miter_limit);
+  get_number (existing, "dashOffset", &spec.dash_offset);
+  get_bool (existing, "closed", &spec.closed);
+  spec.line_cap = optional_string (r->args, "lineCap", optional_string (existing, "lineCap", "round"));
+  spec.line_join = optional_string (r->args, "lineJoin", optional_string (existing, "lineJoin", "round"));
+  spec.fill_rule = optional_string (r->args, "fillRule", optional_string (existing, "fillRule", "nonzero"));
+  spec.svg_path = optional_string (r->args, "svgPath", optional_string (existing, "svgPath", NULL));
+  parse_shape_dashes (existing, spec.dashes, &spec.n_dashes);
 
-  x = 0; y = 0; w = 100; h = 100; x1 = 0; y1 = 0; x2 = 100; y2 = 100;
-  corner_radius = 18.0; stroke_width = 4.0;
-  get_number (existing, "x", &x);
-  get_number (existing, "y", &y);
-  get_number (existing, "width", &w);
-  get_number (existing, "height", &h);
-  get_number (existing, "x1", &x1);
-  get_number (existing, "y1", &y1);
-  get_number (existing, "x2", &x2);
-  get_number (existing, "y2", &y2);
-  get_number (existing, "cornerRadius", &corner_radius);
-  get_number (existing, "strokeWidth", &stroke_width);
+  if (json_object_has_member (existing, "fillGradient") &&
+      JSON_NODE_HOLDS_OBJECT (json_object_get_member (existing, "fillGradient")))
+    spec.fill_gradient = json_object_get_object_member (existing, "fillGradient");
+  if (json_object_has_member (existing, "fillPattern") &&
+      JSON_NODE_HOLDS_OBJECT (json_object_get_member (existing, "fillPattern")))
+    spec.fill_pattern = json_object_get_object_member (existing, "fillPattern");
 
-  /* Stored coordinates are layer-local; shift to current image offset. */
-  x += cur_ox; y += cur_oy;
-  x1 += cur_ox; y1 += cur_oy;
-  x2 += cur_ox; y2 += cur_oy;
+  if (json_object_has_member (r->args, "fillEnabled")) get_bool (r->args, "fillEnabled", &spec.fill_enabled);
+  if (json_object_has_member (r->args, "strokeEnabled")) get_bool (r->args, "strokeEnabled", &spec.stroke_enabled);
+  if (json_object_has_member (r->args, "fillOpacity")) get_number (r->args, "fillOpacity", &spec.fill_opacity);
+  if (json_object_has_member (r->args, "strokeOpacity")) get_number (r->args, "strokeOpacity", &spec.stroke_opacity);
+  if (json_object_has_member (r->args, "rotation")) get_number (r->args, "rotation", &spec.rotation);
+  if (json_object_has_member (r->args, "closed")) get_bool (r->args, "closed", &spec.closed);
+  if (json_object_has_member (r->args, "dashArray") && ! parse_shape_dashes (r->args, spec.dashes, &spec.n_dashes))
+    {
+      json_object_unref (existing);
+      return invalid (r, "dashArray");
+    }
+  if (json_object_has_member (r->args, "fillGradient"))
+    {
+      JsonNode *gn = json_object_get_member (r->args, "fillGradient");
+      spec.fill_gradient = JSON_NODE_HOLDS_OBJECT (gn) ? json_node_get_object (gn) : NULL;
+    }
+  if (json_object_has_member (r->args, "fillPattern"))
+    {
+      JsonNode *pn = json_object_get_member (r->args, "fillPattern");
+      spec.fill_pattern = JSON_NODE_HOLDS_OBJECT (pn) ? json_node_get_object (pn) : NULL;
+    }
 
-  if (json_object_has_member (r->args, "x") && ! get_number (r->args, "x", &x))
+  spec.x = 0; spec.y = 0; spec.w = 100; spec.h = 100;
+  spec.x1 = 0; spec.y1 = 0; spec.x2 = 100; spec.y2 = 100;
+  spec.corner_radius = 18.0; spec.stroke_width = 4.0;
+  get_number (existing, "x", &spec.x);
+  get_number (existing, "y", &spec.y);
+  get_number (existing, "width", &spec.w);
+  get_number (existing, "height", &spec.h);
+  get_number (existing, "x1", &spec.x1);
+  get_number (existing, "y1", &spec.y1);
+  get_number (existing, "x2", &spec.x2);
+  get_number (existing, "y2", &spec.y2);
+  get_number (existing, "cornerRadius", &spec.corner_radius);
+  get_number (existing, "strokeWidth", &spec.stroke_width);
+  if (json_object_has_member (existing, "pivotX") && json_object_has_member (existing, "pivotY"))
     {
-      json_object_unref (existing);
-      return invalid (r, "x");
+      get_number (existing, "pivotX", &spec.pivot_x);
+      get_number (existing, "pivotY", &spec.pivot_y);
+      spec.pivot_x += cur_ox;
+      spec.pivot_y += cur_oy;
+      spec.has_pivot = TRUE;
     }
-  if (json_object_has_member (r->args, "y") && ! get_number (r->args, "y", &y))
+
+  spec.x += cur_ox; spec.y += cur_oy;
+  spec.x1 += cur_ox; spec.y1 += cur_oy;
+  spec.x2 += cur_ox; spec.y2 += cur_oy;
+
+  if (json_object_has_member (r->args, "points"))
     {
-      json_object_unref (existing);
-      return invalid (r, "y");
+      if (! parse_shape_points (r->args, &spec.points, &spec.n_points))
+        {
+          json_object_unref (existing);
+          return invalid (r, "points");
+        }
     }
-  if (json_object_has_member (r->args, "x1") && ! get_number (r->args, "x1", &x1))
+  else if (json_object_has_member (existing, "points"))
     {
-      json_object_unref (existing);
-      return invalid (r, "x1");
+      if (parse_shape_points (existing, &spec.points, &spec.n_points))
+        {
+          for (i = 0; i < spec.n_points; i++)
+            {
+              spec.points[i].x += cur_ox;
+              spec.points[i].y += cur_oy;
+            }
+        }
     }
-  if (json_object_has_member (r->args, "y1") && ! get_number (r->args, "y1", &y1))
-    {
-      json_object_unref (existing);
-      return invalid (r, "y1");
-    }
-  if (json_object_has_member (r->args, "x2") && ! get_number (r->args, "x2", &x2))
-    {
-      json_object_unref (existing);
-      return invalid (r, "x2");
-    }
-  if (json_object_has_member (r->args, "y2") && ! get_number (r->args, "y2", &y2))
-    {
-      json_object_unref (existing);
-      return invalid (r, "y2");
-    }
+
+  if (json_object_has_member (r->args, "x") && ! get_number (r->args, "x", &spec.x))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "x"); }
+  if (json_object_has_member (r->args, "y") && ! get_number (r->args, "y", &spec.y))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "y"); }
+  if (json_object_has_member (r->args, "x1") && ! get_number (r->args, "x1", &spec.x1))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "x1"); }
+  if (json_object_has_member (r->args, "y1") && ! get_number (r->args, "y1", &spec.y1))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "y1"); }
+  if (json_object_has_member (r->args, "x2") && ! get_number (r->args, "x2", &spec.x2))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "x2"); }
+  if (json_object_has_member (r->args, "y2") && ! get_number (r->args, "y2", &spec.y2))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "y2"); }
   if (json_object_has_member (r->args, "width") &&
-      (! get_number (r->args, "width", &w) || w < 2.0 || w > GIMP_MAX_IMAGE_SIZE))
-    {
-      json_object_unref (existing);
-      return invalid (r, "width");
-    }
+      (! get_number (r->args, "width", &spec.w) || spec.w < 2.0 || spec.w > GIMP_MAX_IMAGE_SIZE))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "width"); }
   if (json_object_has_member (r->args, "height") &&
-      (! get_number (r->args, "height", &h) || h < 2.0 || h > GIMP_MAX_IMAGE_SIZE))
-    {
-      json_object_unref (existing);
-      return invalid (r, "height");
-    }
+      (! get_number (r->args, "height", &spec.h) || spec.h < 2.0 || spec.h > GIMP_MAX_IMAGE_SIZE))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "height"); }
   if (json_object_has_member (r->args, "cornerRadius") &&
-      (! get_number (r->args, "cornerRadius", &corner_radius) || corner_radius < 0.0 || corner_radius > 2000.0))
-    {
-      json_object_unref (existing);
-      return invalid (r, "cornerRadius");
-    }
+      (! get_number (r->args, "cornerRadius", &spec.corner_radius) || spec.corner_radius < 0.0 || spec.corner_radius > 2000.0))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "cornerRadius"); }
   if (json_object_has_member (r->args, "strokeWidth") &&
-      (! get_number (r->args, "strokeWidth", &stroke_width) || stroke_width < 0.5 || stroke_width > 120.0))
+      (! get_number (r->args, "strokeWidth", &spec.stroke_width) || spec.stroke_width < 0.25 || spec.stroke_width > 200.0))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "strokeWidth"); }
+  if (json_object_has_member (r->args, "pivotX") || json_object_has_member (r->args, "pivotY"))
     {
-      json_object_unref (existing);
-      return invalid (r, "strokeWidth");
+      if (! get_number (r->args, "pivotX", &spec.pivot_x) || ! get_number (r->args, "pivotY", &spec.pivot_y))
+        { g_free (spec.points); json_object_unref (existing); return invalid (r, "pivotX"); }
+      spec.has_pivot = TRUE;
     }
-  if (! valid_hex (fill_hex) || ! valid_hex (stroke_hex))
-    {
-      json_object_unref (existing);
-      return invalid (r, "colorHex");
-    }
+  if (! valid_hex (spec.fill_hex) || ! valid_hex (spec.stroke_hex))
+    { g_free (spec.points); json_object_unref (existing); return invalid (r, "colorHex"); }
 
-  surface = render_shape_cairo (kind, x, y, w, h, x1, y1, x2, y2, corner_radius,
-                                fill_enabled, fill_hex, stroke_enabled, stroke_hex,
-                                stroke_width, &new_ox, &new_oy, &bw, &bh);
+  surface = render_shape_spec_cairo (&spec, &new_ox, &new_oy, &bw, &bh);
   if (! surface)
     {
+      g_free (spec.points);
       json_object_unref (existing);
       return fail (r, "FAILED", "Cannot re-render shape", "layerId");
     }
@@ -4393,11 +5398,8 @@ update_shape (Request *r)
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Edit shape");
   gimp_drawable_set_buffer_full (GIMP_DRAWABLE (layer), TRUE, "Edit shape", new_buf, &bounds, TRUE);
-  /* F11 fix: attach_shape_parasite reads kind/fill_hex/stroke_hex BEFORE unreffing `existing`! */
-  attach_shape_parasite (layer, kind, x - new_ox, y - new_oy, w, h,
-                         x1 - new_ox, y1 - new_oy, x2 - new_ox, y2 - new_oy,
-                         corner_radius, fill_enabled, fill_hex,
-                         stroke_enabled, stroke_hex, stroke_width, TRUE);
+  attach_shape_spec_parasite (layer, &spec, new_ox, new_oy, TRUE);
+  g_free (spec.points);
   json_object_unref (existing);
   gimp_image_undo_group_end (image);
   g_object_unref (new_buf);
@@ -6126,7 +7128,17 @@ add_adjustment_cmd (Request *r)
   if (clip_to_below)
     gimp_layer_set_composite_mode (adj_layer, GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP, FALSE);
 
-  if (anchor)
+  if (json_object_has_member (r->args, "parentId") &&
+      ! JSON_NODE_HOLDS_NULL (json_object_get_member (r->args, "parentId")))
+    {
+      if (! layer_destination (r, NULL, &parent, &pos))
+        {
+          g_object_unref (adj_layer);
+          gimp_image_undo_group_end (image);
+          return FALSE;
+        }
+    }
+  else if (anchor)
     {
       GimpItem *pitem = gimp_item_get_parent (GIMP_ITEM (anchor));
       if (pitem && GIMP_IS_LAYER (pitem))
@@ -7684,6 +8696,21 @@ bucket_fill_cmd (Request   *r,
   return TRUE;
 }
 
+typedef struct
+{
+  gdouble offset;
+  gdouble r, g, b, a;
+} GradStopSpec;
+
+static gint
+cmp_grad_stop (gconstpointer a,
+               gconstpointer b)
+{
+  const GradStopSpec *sa = a;
+  const GradStopSpec *sb = b;
+  return (sa->offset < sb->offset) ? -1 : (sa->offset > sb->offset) ? 1 : 0;
+}
+
 static gboolean
 gradient_cmd (Request   *r,
               GimpLayer *layer)
@@ -7694,16 +8721,22 @@ gradient_cmd (Request   *r,
   const gchar      *bg_hex = optional_string (r->args, "bgHex", "#ffffff");
   const gchar      *shape_str = optional_string (r->args, "shape", "linear");
   const gchar      *mode_str = optional_string (r->args, "mode", "fg-bg");
+  const gchar      *target_str = optional_string (r->args, "target", "layer");
   gdouble           sx, sy, ex, ey, opacity = 1.0;
   gboolean          reverse = FALSE;
+  gboolean          to_mask = FALSE;
   gint              ox = 0, oy = 0;
   GimpGradientType  gtype = GIMP_GRADIENT_LINEAR;
   GimpGradient     *grad;
-  GeglColor        *c_left;
-  GeglColor        *c_right;
+  GimpDrawable     *drawable;
+  JsonNode         *stops_node = json_object_get_member (r->args, "stops");
 
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
-    return fail (r, "INVALID_TARGET", "Gradient requires a raster layer", "layerId");
+  if (! target_str || (! str_eq (target_str, "layer") && ! str_eq (target_str, "mask")))
+    return invalid (r, "target");
+  to_mask = str_eq (target_str, "mask");
+
+  if (! to_mask && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+    return fail (r, "INVALID_TARGET", "Gradient requires a raster layer (or target='mask')", "layerId");
   if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
   if (! get_number (r->args, "startX", &sx) || ! get_number (r->args, "startY", &sy) ||
@@ -7732,40 +8765,170 @@ gradient_cmd (Request   *r,
     return invalid (r, "shape");
 
   grad = GIMP_GRADIENT (gimp_gradient_new (context, "NeuralChroma Gradient"));
-  c_left = gegl_color_new (fg_hex);
-  if (str_eq (mode_str, "fg-transparent"))
+  if (stops_node && ! JSON_NODE_HOLDS_NULL (stops_node))
     {
-      gdouble rgba[4] = { 0, 0, 0, 0 };
-      c_right = gegl_color_new (fg_hex);
-      gegl_color_get_rgba (c_right, &rgba[0], &rgba[1], &rgba[2], &rgba[3]);
-      gegl_color_set_rgba (c_right, rgba[0], rgba[1], rgba[2], 0.0);
-    }
-  else
-    c_right = gegl_color_new (bg_hex);
+      JsonArray    *arr;
+      guint         len, i;
+      GradStopSpec  stops[64];
+      gint          ns = 0;
 
-  if (grad && grad->segments)
-    {
-      grad->segments->left_color_type = GIMP_GRADIENT_COLOR_FIXED;
-      grad->segments->right_color_type = GIMP_GRADIENT_COLOR_FIXED;
-      g_clear_object (&grad->segments->left_color);
-      g_clear_object (&grad->segments->right_color);
-      grad->segments->left_color = c_left;
-      grad->segments->right_color = c_right;
+      if (! JSON_NODE_HOLDS_ARRAY (stops_node))
+        {
+          g_clear_object (&grad);
+          return invalid (r, "stops");
+        }
+      arr = json_node_get_array (stops_node);
+      len = json_array_get_length (arr);
+      if (len < 2 || len > 64)
+        {
+          g_clear_object (&grad);
+          return invalid (r, "stops");
+        }
+      for (i = 0; i < len; i++)
+        {
+          JsonNode    *sn = json_array_get_element (arr, i);
+          JsonObject  *so;
+          const gchar *col;
+          gdouble      off = (gdouble) i / (len - 1);
+          gdouble      op = 1.0;
+
+          if (! JSON_NODE_HOLDS_OBJECT (sn))
+            {
+              g_clear_object (&grad);
+              return invalid (r, "stops");
+            }
+          so = json_node_get_object (sn);
+          col = optional_string (so, "color", "#ffffff");
+          if (! valid_hex (col))
+            {
+              g_clear_object (&grad);
+              return invalid (r, "stops");
+            }
+          get_number (so, "offset", &off);
+          get_number (so, "opacity", &op);
+          stops[ns].offset = CLAMP (off, 0.0, 1.0);
+          parse_hex_rgb (col, &stops[ns].r, &stops[ns].g, &stops[ns].b);
+          stops[ns].a = CLAMP (op, 0.0, 1.0);
+          ns++;
+        }
+      qsort (stops, ns, sizeof (GradStopSpec), cmp_grad_stop);
+      stops[0].offset = 0.0;
+      stops[ns - 1].offset = 1.0;
+
+      if (grad)
+        {
+          GimpGradientSegment *head = NULL, *tail = NULL;
+          gint                 k;
+
+          for (k = 0; k < ns - 1; k++)
+            {
+              GimpGradientSegment *seg;
+              gdouble              l = stops[k].offset;
+              gdouble              rv = stops[k + 1].offset;
+              GeglColor           *cl, *cr;
+
+              if (rv - l < 1e-6 && k < ns - 2)
+                continue;
+              seg = gimp_gradient_segment_new ();
+              seg->left = l;
+              seg->right = rv;
+              seg->middle = (l + rv) * 0.5;
+              seg->left_color_type = GIMP_GRADIENT_COLOR_FIXED;
+              seg->right_color_type = GIMP_GRADIENT_COLOR_FIXED;
+              cl = gegl_color_new ("#000000");
+              gegl_color_set_rgba (cl, stops[k].r, stops[k].g, stops[k].b, stops[k].a);
+              cr = gegl_color_new ("#000000");
+              gegl_color_set_rgba (cr, stops[k + 1].r, stops[k + 1].g, stops[k + 1].b, stops[k + 1].a);
+              g_clear_object (&seg->left_color);
+              g_clear_object (&seg->right_color);
+              seg->left_color = cl;
+              seg->right_color = cr;
+              if (! head)
+                head = tail = seg;
+              else
+                {
+                  tail->next = seg;
+                  seg->prev = tail;
+                  tail = seg;
+                }
+            }
+          if (head)
+            {
+              gimp_gradient_segments_free (grad->segments);
+              grad->segments = head;
+            }
+        }
     }
   else
     {
-      g_object_unref (c_left);
-      g_object_unref (c_right);
+      GeglColor *c_left = gegl_color_new (fg_hex);
+      GeglColor *c_right;
+      if (str_eq (mode_str, "fg-transparent"))
+        {
+          gdouble rgba[4] = { 0, 0, 0, 0 };
+          c_right = gegl_color_new (fg_hex);
+          gegl_color_get_rgba (c_right, &rgba[0], &rgba[1], &rgba[2], &rgba[3]);
+          gegl_color_set_rgba (c_right, rgba[0], rgba[1], rgba[2], 0.0);
+        }
+      else
+        c_right = gegl_color_new (bg_hex);
+
+      if (grad && grad->segments)
+        {
+          grad->segments->left_color_type = GIMP_GRADIENT_COLOR_FIXED;
+          grad->segments->right_color_type = GIMP_GRADIENT_COLOR_FIXED;
+          g_clear_object (&grad->segments->left_color);
+          g_clear_object (&grad->segments->right_color);
+          grad->segments->left_color = c_left;
+          grad->segments->right_color = c_right;
+        }
+      else
+        {
+          g_object_unref (c_left);
+          g_object_unref (c_right);
+        }
     }
 
   gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
-  if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
-    gimp_layer_add_alpha (layer);
-  gimp_drawable_gradient (GIMP_DRAWABLE (layer), context, grad,
-                          GEGL_DISTANCE_METRIC_EUCLIDEAN, GIMP_LAYER_MODE_NORMAL,
-                          gtype, opacity, 0.0, GIMP_REPEAT_NONE, reverse,
-                          GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, FALSE, 3, 0.2, TRUE,
-                          sx - ox, sy - oy, ex - ox, ey - oy, NULL);
+  if (to_mask)
+    {
+      GimpLayerMask *mask = gimp_layer_get_mask (layer);
+      gboolean       created_mask = FALSE;
+      if (! mask)
+        {
+          GError *error = NULL;
+          gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, "Gradient on mask");
+          mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_WHITE, NULL);
+          if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
+            {
+              g_clear_object (&mask);
+              g_clear_object (&grad);
+              gimp_image_undo_group_end (image);
+              return native_error (r, error, "layerId");
+            }
+          created_mask = TRUE;
+        }
+      drawable = GIMP_DRAWABLE (mask);
+      gimp_drawable_gradient (drawable, context, grad,
+                              GEGL_DISTANCE_METRIC_EUCLIDEAN, GIMP_LAYER_MODE_NORMAL,
+                              gtype, opacity, 0.0, GIMP_REPEAT_NONE, reverse,
+                              GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, FALSE, 3, 0.2, TRUE,
+                              sx - ox, sy - oy, ex - ox, ey - oy, NULL);
+      if (created_mask)
+        gimp_image_undo_group_end (image);
+    }
+  else
+    {
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
+      drawable = GIMP_DRAWABLE (layer);
+      gimp_drawable_gradient (drawable, context, grad,
+                              GEGL_DISTANCE_METRIC_EUCLIDEAN, GIMP_LAYER_MODE_NORMAL,
+                              gtype, opacity, 0.0, GIMP_REPEAT_NONE, reverse,
+                              GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, FALSE, 3, 0.2, TRUE,
+                              sx - ox, sy - oy, ex - ox, ey - oy, NULL);
+    }
+
   g_clear_object (&grad);
   r->doc->revision++;
   return TRUE;
@@ -8047,6 +9210,40 @@ session_ping (Request *r)
 }
 
 static gboolean
+session_documents (Request *r)
+{
+  JsonArray      *arr = json_array_new ();
+  GHashTableIter  iter;
+  gpointer        key, val;
+
+  g_hash_table_iter_init (&iter, r->worker->documents);
+  while (g_hash_table_iter_next (&iter, &key, &val))
+    {
+      Document      *doc = val;
+      GimpImage     *img = doc->image;
+      GimpContainer *layers = gimp_image_get_layers (img);
+      JsonObject    *entry = json_object_new ();
+
+      json_object_set_string_member (entry, "document", doc->id);
+      json_object_set_int_member (entry, "incarnation", (gint64) doc->incarnation);
+      json_object_set_string_member (entry, "name", doc->name ? doc->name : "Untitled");
+      if (doc->path)
+        json_object_set_string_member (entry, "path", doc->path);
+      else
+        json_object_set_null_member (entry, "path");
+      json_object_set_int_member (entry, "width", gimp_image_get_width (img));
+      json_object_set_int_member (entry, "height", gimp_image_get_height (img));
+      json_object_set_int_member (entry, "revision", (gint64) doc->revision);
+      json_object_set_int_member (entry, "layerCount",
+                                  layers ? gimp_container_get_n_children (layers) : 0);
+      json_array_add_object_element (arr, entry);
+    }
+  json_object_set_array_member (r->data, "documents", arr);
+  json_object_set_int_member (r->data, "count", json_array_get_length (arr));
+  return TRUE;
+}
+
+static gboolean
 close_document (Request *r)
 {
   cancel_interaction (r->doc);
@@ -8169,6 +9366,7 @@ static const CommandSpec commands[] =
   { "session.ping",           RUN_SESSION, session_ping,        0,        { NULL } },
   { "session.inventory",      RUN_SESSION, session_inventory,   0,        { NULL } },
   { "session.commands",       RUN_SESSION, session_commands,    0,        { NULL } },
+  { "session.documents",      RUN_SESSION, session_documents,   0,        { NULL } },
   { "batch.resizeExport",     RUN_SESSION, batch_resize_export, PREVIEW,  { "read:file", "write:destination" } },
   { "document.open",          RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.importImage",   RUN_SESSION, open_document,       0,        { "read:file" } },

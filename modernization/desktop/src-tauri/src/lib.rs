@@ -1,7 +1,10 @@
+#![recursion_limit = "256"]
+
 mod adobe_assets;
 mod agent_server;
 mod assist;
 mod automation;
+mod command_schemas;
 mod formats;
 mod llm;
 mod vision;
@@ -10,6 +13,7 @@ mod mcp_auth;
 mod prefs;
 mod recipes;
 mod recovery;
+mod svg_import;
 mod worker;
 
 use assist::{
@@ -5192,21 +5196,29 @@ fn run_semantic_mask_impl(
     Ok(env)
 }
 
-fn scan_value_for_disallowed_agent_paths(val: &Value, key_hint: Option<&str>) -> Result<(), String> {
+fn scan_value_for_disallowed_agent_paths(
+    cmd: &str,
+    val: &Value,
+    key_hint: Option<&str>,
+) -> Result<(), String> {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                scan_value_for_disallowed_agent_paths(v, Some(k.as_str()))?;
+                scan_value_for_disallowed_agent_paths(cmd, v, Some(k.as_str()))?;
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                scan_value_for_disallowed_agent_paths(item, key_hint)?;
+                scan_value_for_disallowed_agent_paths(cmd, item, key_hint)?;
             }
         }
         Value::String(s) => {
             if let Some(k) = key_hint {
                 let kl = k.to_ascii_lowercase();
+                // `svgPath` on shape.create / shape.update is an SVG geometry `d`-string, never a filesystem path.
+                if kl == "svgpath" && matches!(cmd, "shape.create" | "shape.update") {
+                    return Ok(());
+                }
                 let is_path_key = kl == "path"
                     || kl.ends_with("path")
                     || kl == "file"
@@ -5252,7 +5264,7 @@ pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> 
             "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
         ));
     }
-    scan_value_for_disallowed_agent_paths(args, None)
+    scan_value_for_disallowed_agent_paths(cmd, args, None)
 }
 
 pub(crate) fn enforce_plugin_pipeline_policy(
@@ -5284,6 +5296,7 @@ pub(crate) fn enforce_plugin_pipeline_policy(
         | "session.ping"
         | "session.inventory"
         | "session.commands"
+        | "session.documents"
         | "color.sample"
         | "image.histogram"
         | "history.list"
@@ -5382,32 +5395,209 @@ fn rollback_to_baseline_undo_depth(
     rollback_agent_steps(worker, document, incarnation, to_undo)
 }
 
+fn resolve_layer_ref_with_aliases(
+    raw_target: &str,
+    snapshot: Option<&Value>,
+    active_layer_id: Option<&str>,
+    last_layer_id: Option<&str>,
+    saved_layers: &std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let trimmed = raw_target.trim();
+    if trimmed == "$lastLayer" {
+        if let Some(lid) = last_layer_id {
+            return Ok(lid.to_string());
+        }
+        return Err("No layer has been created yet in this batch for '$lastLayer'.".into());
+    }
+    if let Some(saved) = saved_layers.get(trimmed) {
+        return Ok(saved.clone());
+    }
+    if let Some(snap) = snapshot {
+        agent_server::resolve_target_layer_id(snap, Some(trimmed), active_layer_id)
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 fn resolve_step_layer_args(
     args: &Value,
     snapshot: Option<&Value>,
     active_layer_id: Option<&str>,
+    last_layer_id: Option<&str>,
+    last_path_id: Option<&str>,
+    saved_layers: &std::collections::HashMap<String, String>,
 ) -> Result<Value, String> {
     let Some(map) = args.as_object() else {
         return Ok(args.clone());
     };
     let mut cloned = map.clone();
-    // Support friendly `layer` alias in addition to `layerId`
+    // Support friendly aliases (`layer` -> `layerId`, `parentGroup` -> `parentId`, `afterLayer` -> `afterLayerId`)
     if !cloned.contains_key("layerId") {
         if let Some(layer_val) = cloned.remove("layer") {
             cloned.insert("layerId".to_string(), layer_val);
         }
     }
-    if let Some(raw_target) = cloned.get("layerId").and_then(Value::as_str).map(String::from) {
-        if let Some(snap) = snapshot {
-            let resolved = agent_server::resolve_target_layer_id(
-                snap,
-                Some(raw_target.as_str()),
-                active_layer_id,
-            )?;
-            cloned.insert("layerId".to_string(), Value::String(resolved));
+    if !cloned.contains_key("parentId") {
+        if let Some(parent_val) = cloned.remove("parentGroup") {
+            cloned.insert("parentId".to_string(), parent_val);
+        }
+    }
+    if !cloned.contains_key("afterLayerId") {
+        if let Some(after_val) = cloned.remove("afterLayer") {
+            cloned.insert("afterLayerId".to_string(), after_val);
+        }
+    }
+    for key in ["layerId", "parentId", "afterLayerId", "relativeTo", "sourceLayerId"] {
+        if let Some(raw_target) = cloned.get(key).and_then(Value::as_str).map(String::from) {
+            if !raw_target.trim().is_empty() {
+                let resolved = resolve_layer_ref_with_aliases(
+                    &raw_target,
+                    snapshot,
+                    active_layer_id,
+                    last_layer_id,
+                    saved_layers,
+                )?;
+                cloned.insert(key.to_string(), Value::String(resolved));
+            }
+        }
+    }
+    if let Some(arr) = cloned.get("layerIds").and_then(Value::as_array).cloned() {
+        let mut resolved_arr = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let resolved = resolve_layer_ref_with_aliases(
+                    s,
+                    snapshot,
+                    active_layer_id,
+                    last_layer_id,
+                    saved_layers,
+                )?;
+                resolved_arr.push(Value::String(resolved));
+            } else {
+                resolved_arr.push(item);
+            }
+        }
+        cloned.insert("layerIds".to_string(), Value::Array(resolved_arr));
+    }
+    if let Some(raw_path) = cloned.get("pathId").and_then(Value::as_str).map(String::from) {
+        if raw_path.trim() == "$lastPath" {
+            let pid = last_path_id.ok_or_else(|| {
+                "No path has been created yet in this batch for '$lastPath'.".to_string()
+            })?;
+            cloned.insert("pathId".to_string(), Value::String(pid.to_string()));
         }
     }
     Ok(Value::Object(cloned))
+}
+
+fn find_layer_position_in_tree(
+    nodes: &[Value],
+    target_id: &str,
+    parent_id: Option<&str>,
+) -> Option<(Option<String>, usize)> {
+    for (idx, n) in nodes.iter().enumerate() {
+        let nid = n.get("id").and_then(Value::as_str).unwrap_or("");
+        if nid == target_id {
+            return Some((parent_id.map(String::from), idx));
+        }
+        if let Some(children) = n.get("children").and_then(Value::as_array) {
+            if let Some(found) = find_layer_position_in_tree(children, target_id, Some(nid)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_layer_position(snapshot: &Value, target_id: &str) -> Option<(Option<String>, usize)> {
+    let layers = snapshot.get("layers").and_then(Value::as_array)?;
+    find_layer_position_in_tree(layers, target_id, None)
+}
+
+fn find_layer_bounds_in_tree(nodes: &[Value], target_id: &str) -> Option<(f64, f64, f64, f64)> {
+    for n in nodes {
+        let nid = n.get("id").and_then(Value::as_str).unwrap_or("");
+        if nid == target_id {
+            let ox = n.get("offsetX").and_then(Value::as_f64).unwrap_or(0.0);
+            let oy = n.get("offsetY").and_then(Value::as_f64).unwrap_or(0.0);
+            let w = n.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let h = n.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            return Some((ox, oy, w, h));
+        }
+        if let Some(children) = n.get("children").and_then(Value::as_array) {
+            if let Some(found) = find_layer_bounds_in_tree(children, target_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_layer_bounds(snapshot: &Value, target_id: &str) -> Option<(f64, f64, f64, f64)> {
+    let layers = snapshot.get("layers").and_then(Value::as_array)?;
+    find_layer_bounds_in_tree(layers, target_id)
+}
+
+fn strip_snapshot_from_step_data(data: &Value) -> Value {
+    match data.as_object() {
+        Some(obj) => {
+            let mut trimmed = serde_json::Map::new();
+            for (k, v) in obj {
+                if k == "snapshot" || k == "dirtyRegions" {
+                    continue;
+                }
+                trimmed.insert(k.clone(), v.clone());
+            }
+            Value::Object(trimmed)
+        }
+        None => data.clone(),
+    }
+}
+
+pub(crate) fn list_worker_documents(worker: &Arc<Mutex<WorkerHost>>) -> Result<Vec<Value>, String> {
+    let mut host = worker
+        .lock()
+        .map_err(|_| "Worker lock poisoned".to_string())?;
+    let (env, _, _) = host
+        .request("session.documents", None, None, None, json!({}))
+        .map_err(|e| e.message)?;
+    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(env
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed listing open documents")
+            .to_string());
+    }
+    Ok(env
+        .pointer("/data/documents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+pub(crate) fn refresh_active_doc_fallback(
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+) -> Option<(String, u64)> {
+    let docs = list_worker_documents(worker).ok()?;
+    let current = agent.active_doc.lock().ok().and_then(|g| g.clone());
+    if let Some(ref ptr) = current {
+        if docs.iter().any(|d| {
+            d.get("document").and_then(Value::as_str) == Some(ptr.document.as_str())
+                && d.get("incarnation").and_then(Value::as_u64) == Some(ptr.incarnation)
+        }) {
+            return Some((ptr.document.clone(), ptr.incarnation));
+        }
+    }
+    if let Some(first) = docs.first() {
+        let doc_id = first.get("document").and_then(Value::as_str)?.to_string();
+        let inc = first.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
+        agent.set_active_doc(Some(doc_id.clone()), Some(inc), None);
+        Some((doc_id, inc))
+    } else {
+        agent.set_active_doc(None, None, None);
+        None
+    }
 }
 
 fn rollback_agent_steps(
@@ -5498,6 +5688,10 @@ where
     let baseline_undo_depth = snapshot_undo_depth(latest_snapshot.as_ref());
     let mut all_dirty: Vec<Value> = Vec::new();
     let active_layer_hint = agent.active_layer();
+    let mut last_created_layer: Option<String> = None;
+    let mut last_created_path: Option<String> = None;
+    let mut saved_layers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut doc_closed = false;
 
     for (idx, step) in steps.iter().enumerate() {
         let cmd = match step.get("command").and_then(Value::as_str) {
@@ -5577,6 +5771,9 @@ where
             &raw_args,
             latest_snapshot.as_ref(),
             active_layer_hint.as_deref(),
+            last_created_layer.as_deref(),
+            last_created_path.as_deref(),
+            &saved_layers,
         ) {
             Ok(a) => a,
             Err(err) => {
@@ -5741,9 +5938,30 @@ where
             ));
         }
 
-        if let Some(snap) = env.pointer("/data/snapshot") {
+        let step_data = env
+            .get("data")
+            .map(strip_snapshot_from_step_data)
+            .unwrap_or_else(|| json!({}));
+
+        if ok {
+            if let Some(new_lid) = step_data.get("layerId").and_then(Value::as_str) {
+                last_created_layer = Some(new_lid.to_string());
+                if let Some(save_as) = step.get("saveAs").and_then(Value::as_str) {
+                    saved_layers.insert(save_as.to_string(), new_lid.to_string());
+                }
+            }
+            if let Some(new_pid) = step_data.get("pathId").and_then(Value::as_str) {
+                last_created_path = Some(new_pid.to_string());
+            }
+        }
+
+        if ok && cmd == "document.close" {
+            doc_closed = true;
+            latest_snapshot = None;
+            let _ = refresh_active_doc_fallback(worker, agent);
+        } else if let Some(snap) = env.pointer("/data/snapshot") {
             latest_snapshot = Some(snap.clone());
-        } else if ok {
+        } else if ok && !doc_closed {
             if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
                 latest_snapshot = Some(snap);
             }
@@ -5757,18 +5975,23 @@ where
             actor: actor.to_string(),
             action: cmd.to_string(),
             detail: label.clone(),
-            layer_id: args.get("layerId").and_then(Value::as_str).map(String::from),
+            layer_id: args
+                .get("layerId")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| step_data.get("layerId").and_then(Value::as_str).map(String::from)),
         });
         results.push(json!({
             "step": idx + 1,
             "command": cmd,
             "label": label,
             "ok": ok,
+            "data": step_data,
             "error": env.get("error").cloned().unwrap_or(Value::Null),
         }));
     }
 
-    if latest_snapshot.is_none() {
+    if latest_snapshot.is_none() && !doc_closed {
         latest_snapshot = fetch_document_snapshot(worker, document, incarnation).ok();
     }
 
@@ -5824,7 +6047,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.3.1",
+                "version": "1.4.0",
                 "activeDocument": st.active_document,
                 "activeLayerId": st.active_layer_id,
                 "skillCount": st.skill_count
@@ -5860,10 +6083,10 @@ fn handle_neuralchroma_mcp_rpc(
     let work_dir = config_dir.join("agent-work");
 
     let resolve_doc = || -> Result<(String, u64), String> {
-        let active = agent.active_doc.lock().ok().and_then(|g| g.clone());
-        match active {
-            Some(ptr) => Ok((ptr.document, ptr.incarnation)),
-            None => Err("No open document in NeuralChroma. Call `neuralchroma_create_document` to create a canvas, or open one in the desktop app.".into()),
+        if let Some((doc_id, inc)) = refresh_active_doc_fallback(worker, agent) {
+            Ok((doc_id, inc))
+        } else {
+            Err("No open document in NeuralChroma. Call `neuralchroma_create_document` to create a canvas, or open one in the desktop app.".into())
         }
     };
 
@@ -5873,7 +6096,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.3.1" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.4.0" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -6033,6 +6256,129 @@ fn handle_neuralchroma_mcp_rpc(
                         })
                     }
                 })(),
+                "neuralchroma_list_documents" => (|| -> Result<Vec<Value>, String> {
+                    let docs = list_worker_documents(worker)?;
+                    let active_id = refresh_active_doc_fallback(worker, agent).map(|(d, _)| d);
+                    let enriched: Vec<Value> = docs
+                        .into_iter()
+                        .map(|mut d| {
+                            let is_active = active_id
+                                .as_deref()
+                                .map(|aid| d.get("document").and_then(Value::as_str) == Some(aid))
+                                .unwrap_or(false);
+                            if let Some(obj) = d.as_object_mut() {
+                                obj.insert("active".to_string(), json!(is_active));
+                            }
+                            d
+                        })
+                        .collect();
+                    let out = json!({
+                        "count": enriched.len(),
+                        "activeDocument": active_id,
+                        "documents": enriched
+                    });
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                })(),
+                "neuralchroma_activate_document" => (|| -> Result<Vec<Value>, String> {
+                    let docs = list_worker_documents(worker)?;
+                    if docs.is_empty() {
+                        return Err("No open documents in NeuralChroma. Call `neuralchroma_create_document` first.".into());
+                    }
+                    let query = args
+                        .get("document")
+                        .or_else(|| args.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let picked = if query.is_empty() {
+                        docs.first().cloned()
+                    } else {
+                        docs.iter()
+                            .find(|d| d.get("document").and_then(Value::as_str) == Some(query))
+                            .or_else(|| {
+                                docs.iter().find(|d| {
+                                    d.get("name")
+                                        .and_then(Value::as_str)
+                                        .map(|n| n.eq_ignore_ascii_case(query))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .or_else(|| {
+                                let low = query.to_ascii_lowercase();
+                                docs.iter().find(|d| {
+                                    d.get("name")
+                                        .and_then(Value::as_str)
+                                        .map(|n| n.to_ascii_lowercase().contains(&low))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .cloned()
+                    };
+                    let Some(target) = picked else {
+                        let avail: Vec<String> = docs
+                            .iter()
+                            .map(|d| {
+                                format!(
+                                    "'{}' ({})",
+                                    d.get("name").and_then(Value::as_str).unwrap_or("Untitled"),
+                                    d.get("document").and_then(Value::as_str).unwrap_or("")
+                                )
+                            })
+                            .collect();
+                        return Err(format!("Document '{query}' not found. Open documents: {}", avail.join(", ")));
+                    };
+                    let doc_id = target.get("document").and_then(Value::as_str).unwrap_or("").to_string();
+                    let inc = target.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
+                    let snap = fetch_document_snapshot(worker, &doc_id, inc)?;
+                    let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
+                    agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
+                    let _ = app.emit(
+                        "agent-doc-opened",
+                        json!({ "document": doc_id, "incarnation": inc, "snapshot": snap, "actor": "external-agent" }),
+                    );
+                    let compact = json!({
+                        "ok": true,
+                        "document": doc_id,
+                        "incarnation": inc,
+                        "sceneGraph": agent_server::compact_scene_graph(&snap)
+                    });
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })])
+                })(),
+                "neuralchroma_list_fonts" => (|| -> Result<Vec<Value>, String> {
+                    let filter = args
+                        .get("filter")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(120).clamp(1, 500) as usize;
+                    let env = {
+                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+                        host.request("text.listFonts", None, None, None, json!({}))
+                            .map(|(env, _, _)| env)
+                            .map_err(|e| e.message)?
+                    };
+                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed listing fonts").to_string());
+                    }
+                    let all_fonts: Vec<String> = env
+                        .pointer("/data/fonts")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                        .unwrap_or_default();
+                    let total = all_fonts.len();
+                    let filtered: Vec<String> = all_fonts
+                        .into_iter()
+                        .filter(|f| filter.is_empty() || f.to_ascii_lowercase().contains(&filter))
+                        .take(limit)
+                        .collect();
+                    let out = json!({
+                        "totalFonts": total,
+                        "returnedCount": filtered.len(),
+                        "filter": filter,
+                        "fonts": filtered
+                    });
+                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() })])
+                })(),
                 "neuralchroma_add_text" => resolve_doc().and_then(|(doc, inc)| {
                     let content = args
                         .get("text")
@@ -6047,47 +6393,543 @@ fn handle_neuralchroma_mcp_rpc(
                         "colorHex": args.get("colorHex").and_then(Value::as_str).unwrap_or("#ffffff"),
                         "justify": args.get("justify").and_then(Value::as_str).unwrap_or("left")
                     });
-                    if let Some(font) = args.get("font").and_then(Value::as_str) {
-                        cmd_args["font"] = json!(font);
+                    for key in [
+                        "font", "name", "letterSpacing", "lineSpacing", "boxMode",
+                        "boxWidth", "boxHeight", "anchorX", "anchorY", "rotation",
+                        "position"
+                    ] {
+                        if let Some(v) = args.get(key) {
+                            if !v.is_null() {
+                                cmd_args[key] = v.clone();
+                            }
+                        }
                     }
-                    if let Some(name) = args.get("name").and_then(Value::as_str) {
-                        cmd_args["name"] = json!(name);
+                    if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                        if !pg.is_null() {
+                            cmd_args["parentId"] = pg.clone();
+                        }
                     }
-                    let steps = vec![json!({ "command": "text.create", "arguments": cmd_args, "label": format!("Add Text: {content}") })];
+                    let mut steps = vec![json!({ "command": "text.create", "arguments": cmd_args, "label": format!("Add Text: {content}") })];
+                    if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                        steps.push(json!({ "command": "opacity.commit", "label": "Text Opacity", "arguments": { "layerId": "$lastLayer", "opacity": op.clamp(0.0, 1.0) } }));
+                    }
+                    if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                        steps.push(json!({ "command": "layer.setMode", "label": format!("Text Blend Mode: {mode}"), "arguments": { "layerId": "$lastLayer", "mode": mode } }));
+                    }
                     let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
-                    let compact = json!({ "ok": true, "sceneGraph": out.get("sceneGraph") });
+                    let layer_id = out.pointer("/results/0/data/layerId").cloned().unwrap_or(Value::Null);
+                    let compact = json!({ "ok": true, "layerId": layer_id, "sceneGraph": out.get("sceneGraph") });
                     let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                 }),
                 "neuralchroma_add_shape" => resolve_doc().and_then(|(doc, inc)| {
-                    let kind = args.get("kind").and_then(Value::as_str).ok_or("Missing required 'kind' (rect|rounded-rect|ellipse|line|arrow)")?;
-                    let x = args.get("x").and_then(Value::as_f64).ok_or("Missing numeric 'x'")?;
-                    let y = args.get("y").and_then(Value::as_f64).ok_or("Missing numeric 'y'")?;
-                    let width = args.get("width").and_then(Value::as_f64).ok_or("Missing numeric 'width'")?;
-                    let height = args.get("height").and_then(Value::as_f64).ok_or("Missing numeric 'height'")?;
-                    let mut cmd_args = json!({
-                        "kind": kind,
-                        "x": x,
-                        "y": y,
-                        "width": width,
-                        "height": height,
-                        "fillHex": args.get("fillHex").and_then(Value::as_str).unwrap_or("#5ea3ff"),
-                        "strokeHex": args.get("strokeHex").and_then(Value::as_str).unwrap_or("#ffffff"),
-                        "strokeWidth": args.get("strokeWidth").and_then(Value::as_f64).unwrap_or(4.0),
-                        "cornerRadius": args.get("cornerRadius").and_then(Value::as_f64).unwrap_or(18.0)
-                    });
-                    if let Some(fe) = args.get("fillEnabled").and_then(Value::as_bool) {
-                        cmd_args["fillEnabled"] = json!(fe);
+                    let kind = args.get("kind").and_then(Value::as_str).ok_or("Missing required 'kind' (rect|rounded-rect|ellipse|line|arrow|polygon|polyline|path)")?;
+                    let mut cmd_args = serde_json::Map::new();
+                    cmd_args.insert("kind".into(), json!(kind));
+                    for key in [
+                        "x", "y", "width", "height", "x1", "y1", "x2", "y2",
+                        "points", "closed", "svgPath", "fillRule",
+                        "rotation", "pivotX", "pivotY",
+                        "fillHex", "fillOpacity", "fillEnabled", "fillGradient", "fillPattern",
+                        "strokeHex", "strokeOpacity", "strokeEnabled", "strokeWidth",
+                        "dashArray", "dashOffset", "lineCap", "lineJoin", "miterLimit",
+                        "cornerRadius", "name", "position"
+                    ] {
+                        if let Some(v) = args.get(key) {
+                            if !v.is_null() {
+                                cmd_args.insert(key.into(), v.clone());
+                            }
+                        }
                     }
-                    if let Some(se) = args.get("strokeEnabled").and_then(Value::as_bool) {
-                        cmd_args["strokeEnabled"] = json!(se);
+                    if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                        if !pg.is_null() {
+                            cmd_args.insert("parentId".into(), pg.clone());
+                        }
                     }
-                    if let Some(name) = args.get("name").and_then(Value::as_str) {
-                        cmd_args["name"] = json!(name);
+                    let mut steps = vec![json!({ "command": "shape.create", "arguments": Value::Object(cmd_args), "label": format!("Add Shape ({kind})") })];
+                    if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                        steps.push(json!({ "command": "opacity.commit", "label": "Shape Opacity", "arguments": { "layerId": "$lastLayer", "opacity": op.clamp(0.0, 1.0) } }));
                     }
-                    let steps = vec![json!({ "command": "shape.create", "arguments": cmd_args, "label": format!("Add Shape ({kind})") })];
+                    if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                        steps.push(json!({ "command": "layer.setMode", "label": format!("Shape Blend Mode: {mode}"), "arguments": { "layerId": "$lastLayer", "mode": mode } }));
+                    }
+                    if let Some(clip) = args.get("clipToBelow").and_then(Value::as_bool) {
+                        steps.push(json!({ "command": "layer.setClipping", "label": "Shape Clipping Mask", "arguments": { "layerId": "$lastLayer", "clipped": clip } }));
+                    }
                     let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
-                    let compact = json!({ "ok": true, "sceneGraph": out.get("sceneGraph") });
+                    let layer_id = out.pointer("/results/0/data/layerId").cloned().unwrap_or(Value::Null);
+                    let compact = json!({ "ok": true, "layerId": layer_id, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_fill_gradient" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let create_layer = args.get("createLayer").and_then(Value::as_bool).unwrap_or(false);
+                    let clip_to_below = args.get("clipToBelow").and_then(Value::as_bool).unwrap_or(false);
+                    let target_comp = args.get("target").and_then(Value::as_str).unwrap_or("layer");
+                    let canvas_w = snap.get("width").and_then(Value::as_f64).unwrap_or(1024.0);
+                    let canvas_h = snap.get("height").and_then(Value::as_f64).unwrap_or(1024.0);
+
+                    let mut steps: Vec<Value> = Vec::new();
+                    let anchor_lid = if args.get("layer").is_some() || args.get("layerId").is_some() || !create_layer {
+                        Some(resolve_layer_for_tool(&snap, &args)?)
+                    } else {
+                        None
+                    };
+
+                    let grad_layer_ref = if create_layer {
+                        let lname = args.get("name").and_then(Value::as_str).unwrap_or("Gradient Fill");
+                        let mut create_args = json!({
+                            "kind": "layer",
+                            "name": lname,
+                            "fill": "transparent"
+                        });
+                        if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                            if !pg.is_null() {
+                                create_args["parentId"] = pg.clone();
+                                create_args["position"] = json!(0);
+                            }
+                        } else if clip_to_below {
+                            if let Some(ref alid) = anchor_lid {
+                                if let Some((parent, idx)) = find_layer_position(&snap, alid) {
+                                    if let Some(p) = parent {
+                                        create_args["parentId"] = json!(p);
+                                    }
+                                    create_args["position"] = json!(idx);
+                                }
+                            }
+                        }
+                        steps.push(json!({ "command": "layer.create", "saveAs": "$gradLayer", "label": format!("Create Gradient Layer: {lname}"), "arguments": create_args }));
+                        "$gradLayer".to_string()
+                    } else {
+                        anchor_lid.clone().ok_or("Missing target 'layer'")?
+                    };
+
+                    let (bx, by, bw, bh) = anchor_lid
+                        .as_deref()
+                        .and_then(|lid| find_layer_bounds(&snap, lid))
+                        .filter(|&(_, _, w, h)| w > 1.0 && h > 1.0)
+                        .unwrap_or((0.0, 0.0, canvas_w, canvas_h));
+
+                    let (sx, sy, ex, ey) = if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                        args.get("startX").and_then(Value::as_f64),
+                        args.get("startY").and_then(Value::as_f64),
+                        args.get("endX").and_then(Value::as_f64),
+                        args.get("endY").and_then(Value::as_f64),
+                    ) {
+                        (x1, y1, x2, y2)
+                    } else {
+                        let ang = args.get("angle").and_then(Value::as_f64).unwrap_or(180.0);
+                        let rad = (ang - 90.0).to_radians();
+                        let dx = rad.cos() * 0.5;
+                        let dy = rad.sin() * 0.5;
+                        (
+                            bx + (0.5 - dx) * bw,
+                            by + (0.5 - dy) * bh,
+                            bx + (0.5 + dx) * bw,
+                            by + (0.5 + dy) * bh,
+                        )
+                    };
+
+                    let layer_op = args.get("opacity").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0);
+                    let mut gargs = json!({
+                        "layerId": grad_layer_ref,
+                        "startX": sx,
+                        "startY": sy,
+                        "endX": ex,
+                        "endY": ey,
+                        "shape": args.get("shape").and_then(Value::as_str).unwrap_or("linear"),
+                        "mode": args.get("mode").and_then(Value::as_str).unwrap_or("fg-bg"),
+                        "fgHex": args.get("fgHex").and_then(Value::as_str).unwrap_or("#ffffff"),
+                        "bgHex": args.get("bgHex").and_then(Value::as_str).unwrap_or("#000000"),
+                        "target": target_comp,
+                        "opacity": if create_layer { 1.0 } else { layer_op },
+                        "reverse": args.get("reverse").and_then(Value::as_bool).unwrap_or(false)
+                    });
+                    if let Some(stops) = args.get("stops") {
+                        if stops.is_array() {
+                            gargs["stops"] = stops.clone();
+                        }
+                    }
+                    steps.push(json!({ "command": "paint.gradient", "label": "Fill Gradient", "arguments": gargs }));
+
+                    if create_layer && layer_op < 0.999 {
+                        steps.push(json!({ "command": "opacity.commit", "label": "Gradient Opacity", "arguments": { "layerId": "$gradLayer", "opacity": layer_op } }));
+                    }
+                    if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                        steps.push(json!({ "command": "layer.setMode", "label": format!("Blend Mode: {mode}"), "arguments": { "layerId": grad_layer_ref, "mode": mode } }));
+                    }
+                    if create_layer && clip_to_below {
+                        steps.push(json!({ "command": "layer.setClipping", "label": "Clip Gradient to Below", "arguments": { "layerId": "$gradLayer", "clipped": true } }));
+                    }
+
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let out_lid = if create_layer {
+                        out.pointer("/results/0/data/layerId").cloned().unwrap_or(Value::Null)
+                    } else {
+                        json!(grad_layer_ref)
+                    };
+                    let compact = json!({ "ok": true, "layerId": out_lid, "target": target_comp, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_apply_layer_style" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
+                    let src_styles = args.get("styles").and_then(Value::as_object).or_else(|| args.as_object());
+                    let mut styles_obj = serde_json::Map::new();
+                    if let Some(src) = src_styles {
+                        if let Some(gla) = src.get("globalLightAngle").and_then(Value::as_f64) {
+                            styles_obj.insert("globalLightAngle".into(), json!(gla));
+                        }
+                        for fx_key in [
+                            "dropShadow", "innerShadow", "outerGlow", "innerGlow",
+                            "bevel", "stroke", "colorOverlay", "gradientOverlay"
+                        ] {
+                            if let Some(fx_val) = src.get(fx_key).and_then(Value::as_object) {
+                                let mut fx_clone = fx_val.clone();
+                                if !fx_clone.contains_key("enabled") {
+                                    fx_clone.insert("enabled".into(), json!(true));
+                                }
+                                styles_obj.insert(fx_key.into(), Value::Object(fx_clone));
+                            }
+                        }
+                    }
+                    let steps = vec![json!({
+                        "command": "layer.applyStyle",
+                        "label": "Apply Layer Styles",
+                        "arguments": { "layerId": lid, "styles": Value::Object(styles_obj) }
+                    })];
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let fx_lid = out.pointer("/results/0/data/fxLayerId").cloned().unwrap_or(Value::Null);
+                    let compact = json!({ "ok": true, "layerId": lid, "fxLayerId": fx_lid, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_add_adjustment_layer" => resolve_doc().and_then(|(doc, inc)| {
+                    let kind = args.get("kind").and_then(Value::as_str).ok_or("Missing required adjustment 'kind'")?;
+                    let clip_to_below = args.get("clipToBelow").and_then(Value::as_bool).unwrap_or(false);
+                    let mut adj_args = json!({ "kind": kind, "clipToBelow": clip_to_below });
+                    if let Some(name) = args.get("name").and_then(Value::as_str) {
+                        adj_args["name"] = json!(name);
+                    }
+                    if let Some(after) = args.get("afterLayer").or_else(|| args.get("afterLayerId")).and_then(Value::as_str) {
+                        adj_args["afterLayerId"] = json!(after);
+                    } else if clip_to_below && args.get("parentGroup").is_none() && args.get("parentId").is_none() {
+                        adj_args["afterLayerId"] = json!("active");
+                    }
+                    if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                        if !pg.is_null() {
+                            adj_args["parentId"] = pg.clone();
+                        }
+                    }
+                    if let Some(pos) = args.get("position").and_then(Value::as_i64) {
+                        adj_args["position"] = json!(pos);
+                    }
+
+                    let step1 = vec![json!({ "command": "layer.addAdjustment", "label": format!("Add Adjustment ({kind})"), "arguments": adj_args })];
+                    let out1 = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &step1, "external-agent", true)?;
+                    let new_lid = out1.pointer("/results/0/data/layerId").and_then(Value::as_str).unwrap_or("").to_string();
+                    let new_fid = out1.pointer("/results/0/data/filterId").and_then(Value::as_str).unwrap_or("").to_string();
+
+                    let mut follow_steps: Vec<Value> = Vec::new();
+                    if let Some(props) = args.get("properties").and_then(Value::as_object) {
+                        if !props.is_empty() && !new_lid.is_empty() && !new_fid.is_empty() {
+                            follow_steps.push(json!({
+                                "command": "filter.revise",
+                                "label": format!("Configure {kind} Adjustment"),
+                                "arguments": { "layerId": new_lid, "filterId": new_fid, "properties": Value::Object(props.clone()) }
+                            }));
+                        }
+                    }
+                    if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                        if !new_lid.is_empty() {
+                            follow_steps.push(json!({ "command": "opacity.commit", "label": "Adjustment Opacity", "arguments": { "layerId": new_lid, "opacity": op.clamp(0.0, 1.0) } }));
+                        }
+                    }
+                    if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                        if !new_lid.is_empty() {
+                            follow_steps.push(json!({ "command": "layer.setMode", "label": format!("Adjustment Blend Mode: {mode}"), "arguments": { "layerId": new_lid, "mode": mode } }));
+                        }
+                    }
+                    let final_out = if !follow_steps.is_empty() {
+                        execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &follow_steps, "external-agent", true)?
+                    } else {
+                        out1
+                    };
+                    let compact = json!({
+                        "ok": true,
+                        "layerId": new_lid,
+                        "filterId": new_fid,
+                        "kind": kind,
+                        "sceneGraph": final_out.get("sceneGraph")
+                    });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_draw_path" => resolve_doc().and_then(|(doc, inc)| {
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or("Vector Path");
+                    let closed = args.get("closed").and_then(Value::as_bool).unwrap_or(false);
+                    let points = args.get("points").and_then(Value::as_array);
+                    let svg_path = args.get("svgPath").and_then(Value::as_str);
+                    if points.is_none() && svg_path.is_none() {
+                        return Err("Provide either 'points' (Bezier anchor array) or 'svgPath' (SVG d-string).".into());
+                    }
+                    let stroke_opt = args.get("stroke").and_then(Value::as_object);
+                    let fill_opt = args.get("fill").and_then(Value::as_object);
+                    let to_sel = args.get("toSelection").and_then(Value::as_str);
+                    let mask_layer = args.get("applyAsMaskOnLayer").and_then(Value::as_str);
+                    let invert_mask = args.get("invertMask").and_then(Value::as_bool).unwrap_or(false);
+
+                    let mut steps: Vec<Value> = Vec::new();
+                    let mut has_native_path = false;
+                    let mut created_layer_var: Option<String> = None;
+
+                    if let Some(pts) = points {
+                        has_native_path = true;
+                        steps.push(json!({
+                            "command": "path.create",
+                            "label": format!("Create Path: {name}"),
+                            "arguments": { "name": name, "closed": closed, "points": pts }
+                        }));
+                        if let Some(fobj) = fill_opt {
+                            let create_l = fobj.get("createLayer").and_then(Value::as_bool).unwrap_or(fobj.get("layer").is_none());
+                            let target_l = if create_l {
+                                let lname = fobj.get("name").and_then(Value::as_str).unwrap_or(name);
+                                let mut cargs = json!({ "kind": "layer", "name": lname, "fill": "transparent" });
+                                if let Some(pg) = fobj.get("parentGroup") {
+                                    cargs["parentId"] = pg.clone();
+                                    cargs["position"] = json!(0);
+                                }
+                                steps.push(json!({ "command": "layer.create", "saveAs": "$pathFillLayer", "label": format!("Create Fill Layer: {lname}"), "arguments": cargs }));
+                                created_layer_var = Some("$pathFillLayer".to_string());
+                                "$pathFillLayer".to_string()
+                            } else {
+                                fobj.get("layer").and_then(Value::as_str).unwrap_or("active").to_string()
+                            };
+                            steps.push(json!({ "command": "path.toSelection", "label": "Path to Selection (Fill)", "arguments": { "pathId": "$lastPath", "mode": "replace" } }));
+                            steps.push(json!({
+                                "command": "layer.fill",
+                                "label": "Fill Path",
+                                "arguments": {
+                                    "layerId": target_l,
+                                    "colorHex": fobj.get("fillHex").and_then(Value::as_str).unwrap_or("#5ea3ff"),
+                                    "opacity": fobj.get("opacity").and_then(Value::as_f64).unwrap_or(1.0)
+                                }
+                            }));
+                            if to_sel.is_none() && mask_layer.is_none() {
+                                steps.push(json!({ "command": "select.clear", "label": "Clear Path Selection", "arguments": {} }));
+                            }
+                        }
+                        if let Some(sobj) = stroke_opt {
+                            let create_l = sobj.get("createLayer").and_then(Value::as_bool).unwrap_or(sobj.get("layer").is_none() && created_layer_var.is_none());
+                            let target_l = if let Some(l) = sobj.get("layer").and_then(Value::as_str) {
+                                l.to_string()
+                            } else if create_l {
+                                let lname = sobj.get("name").and_then(Value::as_str).unwrap_or(name);
+                                let mut cargs = json!({ "kind": "layer", "name": lname, "fill": "transparent" });
+                                if let Some(pg) = sobj.get("parentGroup") {
+                                    cargs["parentId"] = pg.clone();
+                                    cargs["position"] = json!(0);
+                                }
+                                steps.push(json!({ "command": "layer.create", "saveAs": "$pathStrokeLayer", "label": format!("Create Stroke Layer: {lname}"), "arguments": cargs }));
+                                "$pathStrokeLayer".to_string()
+                            } else {
+                                created_layer_var.clone().unwrap_or_else(|| "active".to_string())
+                            };
+                            steps.push(json!({
+                                "command": "path.stroke",
+                                "label": format!("Stroke Path: {name}"),
+                                "arguments": {
+                                    "pathId": "$lastPath",
+                                    "layerId": target_l,
+                                    "colorHex": sobj.get("colorHex").and_then(Value::as_str).unwrap_or("#ffffff"),
+                                    "lineWidth": sobj.get("lineWidth").and_then(Value::as_f64).unwrap_or(2.5)
+                                }
+                            }));
+                        }
+                        if let Some(ml) = mask_layer {
+                            steps.push(json!({ "command": "path.toSelection", "label": "Path to Selection (Mask)", "arguments": { "pathId": "$lastPath", "mode": "replace" } }));
+                            steps.push(json!({
+                                "command": "mask.add",
+                                "label": "Apply Path as Mask",
+                                "arguments": { "layerId": ml, "init": if invert_mask { "selection-inverted" } else { "selection" }, "replace": true }
+                            }));
+                            if to_sel.is_none() {
+                                steps.push(json!({ "command": "select.clear", "label": "Clear Mask Selection", "arguments": {} }));
+                            }
+                        }
+                        if let Some(sel_mode) = to_sel {
+                            steps.push(json!({ "command": "path.toSelection", "label": "Path to Selection", "arguments": { "pathId": "$lastPath", "mode": sel_mode } }));
+                        }
+                    } else if let Some(d_str) = svg_path {
+                        if stroke_opt.is_some() || fill_opt.is_some() {
+                            let mut sargs = json!({
+                                "kind": "path",
+                                "svgPath": d_str,
+                                "name": name,
+                                "fillEnabled": fill_opt.is_some(),
+                                "strokeEnabled": stroke_opt.is_some()
+                            });
+                            if let Some(fobj) = fill_opt {
+                                if let Some(h) = fobj.get("fillHex").and_then(Value::as_str) { sargs["fillHex"] = json!(h); }
+                                if let Some(op) = fobj.get("opacity").and_then(Value::as_f64) { sargs["fillOpacity"] = json!(op); }
+                                if let Some(fg) = fobj.get("fillGradient") { sargs["fillGradient"] = fg.clone(); }
+                                if let Some(pg) = fobj.get("parentGroup") { sargs["parentId"] = pg.clone(); sargs["position"] = json!(0); }
+                            }
+                            if let Some(sobj) = stroke_opt {
+                                if let Some(h) = sobj.get("colorHex").and_then(Value::as_str) { sargs["strokeHex"] = json!(h); }
+                                if let Some(lw) = sobj.get("lineWidth").and_then(Value::as_f64) { sargs["strokeWidth"] = json!(lw); }
+                                if let Some(da) = sobj.get("dashArray") { sargs["dashArray"] = da.clone(); }
+                                if let Some(lc) = sobj.get("lineCap") { sargs["lineCap"] = lc.clone(); }
+                                if let Some(lj) = sobj.get("lineJoin") { sargs["lineJoin"] = lj.clone(); }
+                                if let Some(pg) = sobj.get("parentGroup") { sargs["parentId"] = pg.clone(); sargs["position"] = json!(0); }
+                            }
+                            steps.push(json!({ "command": "shape.create", "saveAs": "$svgPathLayer", "label": format!("Draw SVG Path: {name}"), "arguments": sargs }));
+                        }
+                        if to_sel.is_some() || mask_layer.is_some() {
+                            steps.push(json!({
+                                "command": "shape.create",
+                                "saveAs": "$tmpPathSel",
+                                "label": "Rasterize SVG Path Silhouette",
+                                "arguments": { "kind": "path", "svgPath": d_str, "name": "__tmp_path_sel", "fillEnabled": true, "fillHex": "#ffffff", "strokeEnabled": false }
+                            }));
+                            steps.push(json!({
+                                "command": "select.fromLayerAlpha",
+                                "label": "Path Silhouette to Selection",
+                                "arguments": { "layerId": "$tmpPathSel", "mode": to_sel.unwrap_or("replace") }
+                            }));
+                            steps.push(json!({ "command": "layer.delete", "label": "Cleanup Temp Silhouette", "arguments": { "layerId": "$tmpPathSel" } }));
+                            if let Some(ml) = mask_layer {
+                                steps.push(json!({
+                                    "command": "mask.add",
+                                    "label": "Apply SVG Path as Mask",
+                                    "arguments": { "layerId": ml, "init": if invert_mask { "selection-inverted" } else { "selection" }, "replace": true }
+                                }));
+                                if to_sel.is_none() {
+                                    steps.push(json!({ "command": "select.clear", "label": "Clear Mask Selection", "arguments": {} }));
+                                }
+                            }
+                        }
+                    }
+
+                    if steps.is_empty() {
+                        return Err("Specify at least one path action ('stroke', 'fill', 'toSelection', or 'applyAsMaskOnLayer') when using 'svgPath'.".into());
+                    }
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let path_id = if has_native_path {
+                        out.pointer("/results/0/data/pathId").cloned().unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    let compact = json!({
+                        "ok": true,
+                        "pathId": path_id,
+                        "executed": out.get("executed"),
+                        "sceneGraph": out.get("sceneGraph")
+                    });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_mask_from_selection" => resolve_doc().and_then(|(doc, inc)| {
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let lid = resolve_layer_for_tool(&snap, &args)?;
+                    let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+                    let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0);
+                    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(true);
+                    let clear_sel = args.get("clearSelection").and_then(Value::as_bool).unwrap_or(false);
+                    let mut steps: Vec<Value> = Vec::new();
+                    if feather > 0.0 {
+                        steps.push(json!({
+                            "command": "select.refine",
+                            "label": format!("Feather Selection ({feather}px)"),
+                            "arguments": { "operation": "feather", "radius": feather }
+                        }));
+                    }
+                    steps.push(json!({
+                        "command": "mask.add",
+                        "label": "Mask from Selection",
+                        "arguments": {
+                            "layerId": lid,
+                            "init": if invert { "selection-inverted" } else { "selection" },
+                            "replace": replace
+                        }
+                    }));
+                    if clear_sel {
+                        steps.push(json!({ "command": "select.clear", "label": "Clear Selection", "arguments": {} }));
+                    }
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let compact = json!({ "ok": true, "layerId": lid, "inverted": invert, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_group_layers" => resolve_doc().and_then(|(doc, inc)| {
+                    let raw_layers = args
+                        .get("layers")
+                        .or_else(|| args.get("layerIds"))
+                        .and_then(Value::as_array)
+                        .ok_or("Missing required array 'layers'")?;
+                    if raw_layers.is_empty() {
+                        return Err("'layers' must contain at least one layer name or layerId.".into());
+                    }
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or("Group");
+                    let mut steps = vec![json!({
+                        "command": "layer.groupSelected",
+                        "saveAs": "$newGroup",
+                        "label": format!("Group Layers: {name}"),
+                        "arguments": { "layerIds": raw_layers, "name": name }
+                    })];
+                    if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                        if !pg.is_null() {
+                            steps.push(json!({
+                                "command": "layer.reorder",
+                                "label": "Nest Group inside Parent",
+                                "arguments": { "layerId": "$newGroup", "parentId": pg, "position": 0 }
+                            }));
+                        }
+                    }
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
+                    let group_id = out.pointer("/results/0/data/layerId").cloned().unwrap_or(Value::Null);
+                    let compact = json!({ "ok": true, "groupId": group_id, "name": name, "sceneGraph": out.get("sceneGraph") });
+                    let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
+                    Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
+                }),
+                "neuralchroma_import_svg_as_layers" => resolve_doc().and_then(|(doc, inc)| {
+                    let svg_text = if let Some(s) = args.get("svg").and_then(Value::as_str) {
+                        s.to_string()
+                    } else if let Some(b64) = args.get("svgBase64").and_then(Value::as_str) {
+                        let bytes = agent_server::decode_base64_str(b64)?;
+                        String::from_utf8(bytes).map_err(|e| format!("svgBase64 is not valid UTF-8: {e}"))?
+                    } else {
+                        return Err("Provide either 'svg' (XML string) or 'svgBase64'.".into());
+                    };
+                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                    let cw = snap.get("width").and_then(Value::as_f64).unwrap_or(1024.0);
+                    let ch = snap.get("height").and_then(Value::as_f64).unwrap_or(1024.0);
+                    let compiled = svg_import::compile_svg_to_layer_steps(
+                        &svg_text,
+                        &svg_import::SvgImportOptions {
+                            canvas_width: cw,
+                            canvas_height: ch,
+                            parent_group: args.get("parentGroup").or_else(|| args.get("parentId")).and_then(Value::as_str).map(String::from),
+                            root_group_name: args.get("rootGroupName").and_then(Value::as_str).map(String::from),
+                            offset_x: args.get("offsetX").and_then(Value::as_f64).unwrap_or(0.0),
+                            offset_y: args.get("offsetY").and_then(Value::as_f64).unwrap_or(0.0),
+                            scale: args.get("scale").and_then(Value::as_f64),
+                            fit_to_canvas: args.get("fitToCanvas").and_then(Value::as_bool).unwrap_or(false),
+                        },
+                    )?;
+                    let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &compiled.steps, "external-agent", true)?;
+                    let compact = json!({
+                        "ok": true,
+                        "groupsCreated": compiled.group_count,
+                        "shapesCreated": compiled.shape_count,
+                        "textLayersCreated": compiled.text_count,
+                        "gradientsParsed": compiled.gradient_count,
+                        "viewBox": compiled.view_box,
+                        "executedSteps": out.get("executed"),
+                        "sceneGraph": out.get("sceneGraph")
+                    });
                     let base = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
                 }),
@@ -6116,6 +6958,14 @@ fn handle_neuralchroma_mcp_rpc(
                     if let Some(y) = args.get("y").and_then(Value::as_i64) {
                         paste_args["y"] = json!(y);
                     }
+                    if let Some(pg) = args.get("parentGroup").or_else(|| args.get("parentId")).and_then(Value::as_str) {
+                        let snap_before = fetch_document_snapshot(worker, &doc, inc)?;
+                        let resolved_pg = agent_server::resolve_target_layer_id(&snap_before, Some(pg), agent.active_layer().as_deref())?;
+                        paste_args["parentId"] = json!(resolved_pg);
+                    }
+                    if let Some(pos) = args.get("position").and_then(Value::as_i64) {
+                        paste_args["position"] = json!(pos);
+                    }
                     let paste_res = {
                         let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
                         host.request("layer.pastePng", Some(&doc), Some(inc), None, paste_args)
@@ -6127,12 +6977,34 @@ fn handle_neuralchroma_mcp_rpc(
                     if env.get("ok").and_then(Value::as_bool) != Some(true) {
                         return Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed pasting image layer").to_string());
                     }
-                    let snap = env
-                        .pointer("/data/snapshot")
-                        .cloned()
-                        .or_else(|| fetch_document_snapshot(worker, &doc, inc).ok())
-                        .unwrap_or(Value::Null);
                     let new_lid = env.pointer("/data/layerId").and_then(Value::as_str).map(String::from);
+                    let mut follow_steps: Vec<Value> = Vec::new();
+                    if let Some(ref lid) = new_lid {
+                        if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                            follow_steps.push(json!({ "command": "opacity.commit", "label": "Image Layer Opacity", "arguments": { "layerId": lid, "opacity": op.clamp(0.0, 1.0) } }));
+                        }
+                        if let Some(mode) = args.get("blendMode").and_then(Value::as_str) {
+                            follow_steps.push(json!({ "command": "layer.setMode", "label": format!("Image Blend Mode: {mode}"), "arguments": { "layerId": lid, "mode": mode } }));
+                        }
+                        if let Some(clip) = args.get("clipToBelow").and_then(Value::as_bool) {
+                            follow_steps.push(json!({ "command": "layer.setClipping", "label": "Image Clipping Mask", "arguments": { "layerId": lid, "clipped": clip } }));
+                        }
+                    }
+                    let snap = if !follow_steps.is_empty() {
+                        let fout = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &follow_steps, "external-agent", true)?;
+                        fout.get("snapshot").cloned().unwrap_or(Value::Null)
+                    } else {
+                        let s = env
+                            .pointer("/data/snapshot")
+                            .cloned()
+                            .or_else(|| fetch_document_snapshot(worker, &doc, inc).ok())
+                            .unwrap_or(Value::Null);
+                        let _ = app.emit(
+                            "agent-doc-updated",
+                            json!({ "document": doc, "incarnation": inc, "snapshot": s, "actor": "external-agent", "stepCount": 1 }),
+                        );
+                        s
+                    };
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
@@ -6141,10 +7013,6 @@ fn handle_neuralchroma_mcp_rpc(
                         detail: format!("Pasted {iw}x{ih} base64 image as '{name}'"),
                         layer_id: new_lid.clone(),
                     });
-                    let _ = app.emit(
-                        "agent-doc-updated",
-                        json!({ "document": doc, "incarnation": inc, "snapshot": snap, "actor": "external-agent", "stepCount": 1 }),
-                    );
                     let compact = json!({
                         "ok": true,
                         "layerId": new_lid,
@@ -6188,7 +7056,7 @@ fn handle_neuralchroma_mcp_rpc(
                     if let Some(vis) = args.get("visible").and_then(Value::as_bool) {
                         steps.push(json!({ "command": "layer.setVisibility", "label": "Set Visibility", "arguments": { "layerId": lid, "visible": vis } }));
                     }
-                    if let Some(clipped) = args.get("clipped").and_then(Value::as_bool) {
+                    if let Some(clipped) = args.get("clipped").or_else(|| args.get("clipToBelow")).and_then(Value::as_bool) {
                         steps.push(json!({ "command": "layer.setClipping", "label": "Set Clipping Mask", "arguments": { "layerId": lid, "clipped": clipped } }));
                     }
                     let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
@@ -6198,6 +7066,45 @@ fn handle_neuralchroma_mcp_rpc(
                     }
                     if args.get("alignCenter").and_then(Value::as_bool) == Some(true) {
                         steps.push(json!({ "command": "layer.alignCenter", "label": "Center Layer", "arguments": { "layerId": lid } }));
+                    }
+                    if let Some(align_mode) = args.get("align").and_then(Value::as_str) {
+                        let mut aargs = json!({ "layerId": lid, "alignment": align_mode });
+                        if let Some(rel) = args.get("relativeTo").and_then(Value::as_str) {
+                            aargs["relativeTo"] = json!(rel);
+                        }
+                        steps.push(json!({ "command": "layer.align", "label": format!("Align ({align_mode})"), "arguments": aargs }));
+                    }
+                    if let Some(deg) = args.get("rotateDeg").and_then(Value::as_f64) {
+                        steps.push(json!({ "command": "layer.rotate", "label": format!("Rotate {deg}°"), "arguments": { "layerId": lid, "angleDeg": deg } }));
+                    }
+                    if args.get("scaleX").is_some() || args.get("scaleY").is_some() {
+                        let sx = args.get("scaleX").and_then(Value::as_f64).unwrap_or(1.0);
+                        let sy = args.get("scaleY").and_then(Value::as_f64).unwrap_or(sx);
+                        steps.push(json!({ "command": "layer.setTransform", "label": format!("Scale ({sx}x, {sy}x)"), "arguments": { "layerId": lid, "scaleX": sx, "scaleY": sy, "allowResample": true } }));
+                    }
+                    if let Some(target_above) = args.get("moveAbove").and_then(Value::as_str) {
+                        let ref_id = agent_server::resolve_target_layer_id(&snap, Some(target_above), agent.active_layer().as_deref())?;
+                        if let Some((parent, idx)) = find_layer_position(&snap, &ref_id) {
+                            steps.push(json!({ "command": "layer.reorder", "label": format!("Move Above {target_above}"), "arguments": { "layerId": lid, "parentId": parent, "position": idx } }));
+                        }
+                    } else if let Some(target_below) = args.get("moveBelow").and_then(Value::as_str) {
+                        let ref_id = agent_server::resolve_target_layer_id(&snap, Some(target_below), agent.active_layer().as_deref())?;
+                        if let Some((parent, idx)) = find_layer_position(&snap, &ref_id) {
+                            steps.push(json!({ "command": "layer.reorder", "label": format!("Move Below {target_below}"), "arguments": { "layerId": lid, "parentId": parent, "position": idx + 1 } }));
+                        }
+                    } else if args.get("parentGroup").is_some() || args.get("parentId").is_some() || args.get("moveToIndex").is_some() {
+                        let (cur_parent, cur_idx) = find_layer_position(&snap, &lid).unwrap_or((None, 0));
+                        let target_parent = if let Some(pg_val) = args.get("parentGroup").or_else(|| args.get("parentId")) {
+                            pg_val.clone()
+                        } else {
+                            cur_parent.map(Value::String).unwrap_or(Value::Null)
+                        };
+                        let target_pos = args.get("moveToIndex").and_then(Value::as_u64).unwrap_or(cur_idx as u64);
+                        steps.push(json!({
+                            "command": "layer.reorder",
+                            "label": "Reorder Layer",
+                            "arguments": { "layerId": lid, "parentId": target_parent, "position": target_pos }
+                        }));
                     }
                     if let Some(new_name) = args.get("rename").and_then(Value::as_str) {
                         steps.push(json!({ "command": "layer.rename", "label": format!("Rename to {new_name}"), "arguments": { "layerId": lid, "name": new_name } }));
@@ -6212,7 +7119,7 @@ fn handle_neuralchroma_mcp_rpc(
                         steps.push(json!({ "command": "layer.delete", "label": "Delete Layer", "arguments": { "layerId": lid } }));
                     }
                     if steps.is_empty() {
-                        return Err("Specify at least one adjustment (opacity, blendMode, visible, clipped, dx/dy, alignCenter, rename, duplicate, mergeDown, delete).".into());
+                        return Err("Specify at least one adjustment (opacity, blendMode, visible, clipped, dx/dy, align, alignCenter, rotateDeg, scaleX/scaleY, parentGroup, moveAbove, moveBelow, moveToIndex, rename, duplicate, mergeDown, delete).".into());
                     }
                     let out = execute_agent_steps_opts(app, worker, agent, &work_dir, &doc, inc, &steps, "external-agent", true)?;
                     let compact = json!({ "ok": true, "layerId": lid, "executed": out.get("executed"), "sceneGraph": out.get("sceneGraph") });
@@ -6246,6 +7153,23 @@ fn handle_neuralchroma_mcp_rpc(
                                 "feather": feather
                             }
                         })],
+                        "lasso" => {
+                            let pts = args.get("points").and_then(Value::as_array).ok_or("lasso mode requires 'points' array")?;
+                            vec![json!({
+                                "command": "select.lasso",
+                                "label": "Lasso Selection",
+                                "arguments": { "points": pts, "feather": feather }
+                            })]
+                        }
+                        "from-layer-alpha" => {
+                            let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                            let lid = resolve_layer_for_tool(&snap, &args)?;
+                            vec![json!({
+                                "command": "select.fromLayerAlpha",
+                                "label": "Select Layer Alpha",
+                                "arguments": { "layerId": lid, "mode": "replace" }
+                            })]
+                        }
                         "all" => vec![json!({ "command": "select.all", "label": "Select All", "arguments": {} })],
                         "clear" => vec![json!({ "command": "select.clear", "label": "Deselect", "arguments": {} })],
                         "invert" => vec![json!({ "command": "select.invert", "label": "Invert Selection", "arguments": {} })],
@@ -6346,11 +7270,31 @@ fn handle_neuralchroma_mcp_rpc(
                     ])
                 }),
                 // --- Core Inspection, Batch, Visual Diff & Vision Power Tools ---
-                "neuralchroma_scene_graph" | "aimp_scene_graph" => resolve_doc().and_then(|(doc, inc)| {
-                    let snap = fetch_document_snapshot(worker, &doc, inc)?;
-                    let graph = agent_server::compact_scene_graph(&snap);
-                    Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&graph).unwrap_or_default() })])
-                }),
+                "neuralchroma_scene_graph" | "aimp_scene_graph" => {
+                    let target_doc = if let Some(req_doc) = args.get("document").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        list_worker_documents(worker).and_then(|docs| {
+                            docs.into_iter()
+                                .find(|d| {
+                                    d.get("document").and_then(Value::as_str) == Some(req_doc)
+                                        || d.get("name").and_then(Value::as_str).map(|n| n.eq_ignore_ascii_case(req_doc)).unwrap_or(false)
+                                })
+                                .and_then(|d| {
+                                    Some((
+                                        d.get("document")?.as_str()?.to_string(),
+                                        d.get("incarnation")?.as_u64().unwrap_or(1),
+                                    ))
+                                })
+                                .ok_or_else(|| format!("Document '{req_doc}' not found. Call `neuralchroma_list_documents` to inspect open documents."))
+                        })
+                    } else {
+                        resolve_doc()
+                    };
+                    target_doc.and_then(|(doc, inc)| {
+                        let snap = fetch_document_snapshot(worker, &doc, inc)?;
+                        let graph = agent_server::compact_scene_graph(&snap);
+                        Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&graph).unwrap_or_default() })])
+                    })
+                }
                 "neuralchroma_render_annotated" | "aimp_render_annotated" => resolve_doc().and_then(|(doc, inc)| {
                     let max_edge = args.get("maxEdge").and_then(Value::as_u64).unwrap_or(1024) as u32;
                     let annotate = args.get("annotateLayers").and_then(Value::as_bool).unwrap_or(true);
@@ -6706,7 +7650,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.3.1 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.4.0 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -9136,5 +10080,314 @@ mod m3_recovery_rehearsal {
         assert!(res3.is_err());
         assert!(res3.unwrap_err().contains("layer:write"));
         assert!(agent.list_skills().is_empty(), "Running a plugin pipeline must NEVER create saved skills");
+    }
+
+    #[test]
+    fn v140_local_mcp_vector_gradients_styles_paths_masks_text_multidoc_and_svg_e2e() {
+        if locate_worker_binary().is_err() {
+            return;
+        }
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker for v1.4.0 e2e test");
+
+        // 1. Multi-document tracking + close auto-fallback
+        let (doc_a, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "Primary Diagram", "width": 640, "height": 480, "background": "#0f172a" }),
+            )
+            .expect("create doc A");
+        let doc_a_id = doc_a["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let doc_a_inc = doc_a["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+
+        let (doc_b, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "Scratch Temp", "width": 128, "height": 128, "background": "white" }),
+            )
+            .expect("create doc B");
+        let doc_b_id = doc_b["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let doc_b_inc = doc_b["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+
+        let worker_arc = Arc::new(Mutex::new(host));
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        agent.set_active_doc(Some(doc_b_id.clone()), Some(doc_b_inc), None);
+        let work_dir = std::env::temp_dir().join("nc-v140-e2e-test");
+
+        let docs_before = list_worker_documents(&worker_arc).expect("list docs");
+        assert_eq!(docs_before.len(), 2);
+
+        // Close Scratch Temp via batch_execute -> active_doc MUST auto-fallback to Primary Diagram!
+        let close_out = execute_agent_steps_core(
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_b_id,
+            doc_b_inc,
+            &[json!({ "command": "document.close", "arguments": {} })],
+            "external-agent",
+            false,
+            None,
+            |_, _, _| {},
+        )
+        .expect("close scratch doc");
+        assert_eq!(close_out["results"][0]["ok"], json!(true));
+        let fallback = refresh_active_doc_fallback(&worker_arc, &agent).expect("fallback to Doc A");
+        assert_eq!(fallback, (doc_a_id.clone(), doc_a_inc));
+
+        // 2. batch_execute MUST return query payloads (text.listFonts returns non-empty fonts array!)
+        let font_out = execute_agent_steps_core(
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_a_id,
+            doc_a_inc,
+            &[json!({ "command": "text.listFonts", "arguments": {} })],
+            "external-agent",
+            true,
+            None,
+            |_, _, _| {},
+        )
+        .expect("list fonts in batch_execute");
+        let fonts = font_out["results"][0]["data"]["fonts"].as_array().expect("fonts array preserved");
+        assert!(!fonts.is_empty(), "text.listFonts returned empty fonts list");
+
+        // 3. Vector shapes (polygon + rotation + linear gradient + dashed stroke; SVG path + hatch pattern; reversed arrow x1/y1/x2/y2),
+        //    multi-stop paint.gradient + mask gradient, layer.applyStyle, layer.addAdjustment + filter.revise,
+        //    path.create + path.stroke + path.toSelection + mask.add(selection), layer.groupSelected, text.create(anchor/rotation/spacing), layer.align(relativeTo)!
+        let rich_steps = vec![
+            json!({
+                "command": "shape.create",
+                "saveAs": "$valve",
+                "arguments": {
+                    "kind": "polygon",
+                    "name": "Intake Valve",
+                    "points": [[120, 80], [220, 80], [200, 180], [140, 180]],
+                    "rotation": 21.0,
+                    "fillGradient": {
+                        "type": "linear",
+                        "angle": 135,
+                        "stops": [
+                            { "offset": 0.0, "color": "#f8fafc", "opacity": 1.0 },
+                            { "offset": 0.5, "color": "#94a3b8", "opacity": 1.0 },
+                            { "offset": 1.0, "color": "#334155", "opacity": 1.0 }
+                        ]
+                    },
+                    "strokeEnabled": true,
+                    "strokeHex": "#38bdf8",
+                    "strokeWidth": 2.5,
+                    "dashArray": [10.0, 5.0],
+                    "lineCap": "square",
+                    "lineJoin": "bevel"
+                }
+            }),
+            json!({
+                "command": "shape.create",
+                "saveAs": "$cam",
+                "arguments": {
+                    "kind": "path",
+                    "name": "Cam Lobe",
+                    "svgPath": "M 340 120 C 400 120 430 180 410 240 A 45 45 0 0 1 320 240 Z",
+                    "fillOpacity": 0.85,
+                    "fillPattern": {
+                        "kind": "hatch",
+                        "color": "#e2e8f0",
+                        "backgroundHex": "#1e293b",
+                        "spacing": 8.0,
+                        "lineWidth": 1.5,
+                        "angle": 45.0,
+                        "opacity": 0.9
+                    },
+                    "strokeEnabled": true,
+                    "strokeHex": "#facc15",
+                    "strokeOpacity": 0.9,
+                    "strokeWidth": 2.0
+                }
+            }),
+            json!({
+                "command": "shape.create",
+                "saveAs": "$arrow",
+                "arguments": {
+                    "kind": "arrow",
+                    "name": "Flow Arrow",
+                    "x1": 520, "y1": 260, "x2": 360, "y2": 90,
+                    "strokeEnabled": true,
+                    "strokeHex": "#22c55e",
+                    "strokeWidth": 3.0
+                }
+            }),
+            json!({
+                "command": "layer.applyStyle",
+                "arguments": {
+                    "layerId": "$valve",
+                    "styles": {
+                        "globalLightAngle": 120,
+                        "dropShadow": { "enabled": true, "color": "#000000", "blur": 8, "distance": 4, "opacity": 0.5 },
+                        "bevel": { "enabled": true, "size": 4, "opacity": 0.6 }
+                    }
+                }
+            }),
+            json!({
+                "command": "layer.create",
+                "saveAs": "$shade",
+                "arguments": { "kind": "layer", "name": "Metallic Shading", "fill": "transparent" }
+            }),
+            json!({
+                "command": "paint.gradient",
+                "arguments": {
+                    "layerId": "$shade",
+                    "startX": 0, "startY": 0, "endX": 640, "endY": 480,
+                    "shape": "linear",
+                    "stops": [
+                        { "offset": 0.0, "color": "#ffffff", "opacity": 0.8 },
+                        { "offset": 0.5, "color": "#64748b", "opacity": 0.4 },
+                        { "offset": 1.0, "color": "#020617", "opacity": 0.9 }
+                    ]
+                }
+            }),
+            json!({
+                "command": "paint.gradient",
+                "arguments": {
+                    "layerId": "$shade",
+                    "target": "mask",
+                    "startX": 0, "startY": 0, "endX": 640, "endY": 0,
+                    "fgHex": "#ffffff",
+                    "bgHex": "#000000"
+                }
+            }),
+            json!({
+                "command": "layer.addAdjustment",
+                "saveAs": "$adj",
+                "arguments": { "kind": "exposure", "name": "Highlight Lift", "clipToBelow": true, "afterLayerId": "$shade" }
+            }),
+            json!({
+                "command": "path.create",
+                "arguments": {
+                    "name": "Runner Curve",
+                    "closed": true,
+                    "points": [
+                        { "x": 60, "y": 300, "handleOutX": 140, "handleOutY": 260 },
+                        { "x": 240, "y": 340, "handleInX": 180, "handleInY": 380 },
+                        { "x": 120, "y": 420 }
+                    ]
+                }
+            }),
+            json!({
+                "command": "path.stroke",
+                "arguments": { "pathId": "$lastPath", "layerId": "$shade", "colorHex": "#f43f5e", "lineWidth": 3.0 }
+            }),
+            json!({
+                "command": "path.toSelection",
+                "arguments": { "pathId": "$lastPath", "mode": "replace" }
+            }),
+            json!({
+                "command": "mask.add",
+                "arguments": { "layerId": "$valve", "init": "selection", "replace": true }
+            }),
+            json!({
+                "command": "select.clear",
+                "arguments": {}
+            }),
+            json!({
+                "command": "layer.groupSelected",
+                "saveAs": "$partsGroup",
+                "arguments": { "layerIds": ["Intake Valve", "Cam Lobe"], "name": "Technical Parts" }
+            }),
+            json!({
+                "command": "text.create",
+                "saveAs": "$axisLabel",
+                "arguments": {
+                    "content": "PRESSURE (BAR)",
+                    "name": "Axis Label",
+                    "x": 40, "y": 240,
+                    "fontSize": 22,
+                    "colorHex": "#f8fafc",
+                    "anchorX": "center",
+                    "anchorY": "middle",
+                    "letterSpacing": 2.5,
+                    "lineSpacing": 2.0,
+                    "rotation": -90.0,
+                    "parentId": "Technical Parts"
+                }
+            }),
+            json!({
+                "command": "layer.align",
+                "arguments": { "layerId": "$arrow", "alignment": "centerH", "relativeTo": "Cam Lobe" }
+            }),
+        ];
+
+        let rich_out = execute_agent_steps_core(
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_a_id,
+            doc_a_inc,
+            &rich_steps,
+            "external-agent",
+            true,
+            None,
+            |_, _, _| {},
+        )
+        .expect("v1.4.0 native Photoshop/vector batch should succeed cleanly");
+        assert_eq!(rich_out["executed"], json!(rich_steps.len()));
+        assert!(rich_out["results"][3]["data"]["fxLayerId"].as_str().is_some());
+        assert!(rich_out["results"][7]["data"]["filterId"].as_str().is_some());
+        assert!(rich_out["results"][8]["data"]["pathId"].as_str().is_some());
+        assert!(rich_out["results"][13]["data"]["layerId"].as_str().is_some());
+
+        // 4. Native SVG-to-Layers end-to-end execution into real GIMP layers!
+        let diagram_svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240">
+          <defs>
+            <linearGradient id="metal" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#e2e8f0"/>
+              <stop offset="100%" stop-color="#475569"/>
+            </linearGradient>
+          </defs>
+          <g id="SVG Engine Block" transform="translate(20, 20)">
+            <rect id="Cylinder Wall" x="0" y="0" width="160" height="120" rx="10" fill="url(#metal)" stroke="#0f172a" stroke-width="2"/>
+            <circle id="Piston Pin" cx="80" cy="60" r="22" fill="#38bdf8" stroke="#ffffff" stroke-width="2"/>
+            <text id="Engine Callout" x="80" y="150" text-anchor="middle" font-size="18" fill="#f8fafc">BORE 86mm</text>
+          </g>
+        </svg>
+        "##;
+        let compiled = svg_import::compile_svg_to_layer_steps(
+            diagram_svg,
+            &svg_import::SvgImportOptions {
+                canvas_width: 640.0,
+                canvas_height: 480.0,
+                parent_group: None,
+                root_group_name: None,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale: None,
+                fit_to_canvas: true,
+            },
+        )
+        .expect("compile svg");
+        let svg_out = execute_agent_steps_core(
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_a_id,
+            doc_a_inc,
+            &compiled.steps,
+            "external-agent",
+            true,
+            None,
+            |_, _, _| {},
+        )
+        .expect("execute compiled SVG into native GIMP layers");
+        let sg_str = svg_out["sceneGraph"].to_string();
+        assert!(sg_str.contains("SVG Engine Block"), "Missing SVG group in sceneGraph: {sg_str}");
+        assert!(sg_str.contains("Cylinder Wall"), "Missing SVG rect in sceneGraph: {sg_str}");
+        assert!(sg_str.contains("Piston Pin"), "Missing SVG circle in sceneGraph: {sg_str}");
+        assert!(sg_str.contains("BORE 86mm"), "Missing live SVG text in sceneGraph: {sg_str}");
     }
 }

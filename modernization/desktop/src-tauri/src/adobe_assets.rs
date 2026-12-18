@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NeuralChroma v1.3.1 — Pure-Rust Adobe Ecosystem & Migration Parsers:
+// NeuralChroma v1.4.0 — Pure-Rust Adobe Ecosystem & Migration Parsers:
 //   - Swatches: .aco (v1/v2 read+write), .ase (read+write), .gpl (read+write)
 //   - Lightroom / Camera Raw Presets: .xmp (read+write mapped to Develop Studio)
 //   - Shared Adobe Binary Action Descriptor (desc / Objc) engine
@@ -1067,7 +1067,7 @@ pub fn encode_xmp_preset(p: &ImportedXmpPreset) -> String {
     }
 
     format!(
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"NeuralChroma 1.3.1\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{attrs}>\n   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></crs:Name>\n{curve_xml}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"NeuralChroma 1.4.0\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{attrs}>\n   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></crs:Name>\n{curve_xml}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
         esc(&p.name)
     )
 }

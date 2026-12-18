@@ -1,8 +1,8 @@
-# NeuralChroma — The Complete Manual (v1.3.1)
+# NeuralChroma — The Complete Manual (v1.4.0)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **18 Chapters · 27 Real High-Resolution Screenshots · 204 A–Z Master Index Entries**  
+> **18 Chapters · 27 Real High-Resolution Screenshots · 205 A–Z Master Index Entries**  
 > Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.
 
 ## Table of Contents
@@ -49,7 +49,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (v1.4.0 · 29 Native Tools · 120 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -75,7 +75,7 @@
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-19. **[A–Z Master Index (204 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (205 Entries)](#a-z-master-index)**
 
 ---
 
@@ -650,31 +650,31 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (v1.4.0 · 29 Native Tools · 120 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
-**Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio or persistent Keychain HTTP, with 19 semantic tools, live Resources, and Prompts.**
+**Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.**
 
 Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your 256-bit Bearer token is persisted securely in your OS Keychain (and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.
 
-Zero-Token `--mcp-stdio` Bridge & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag automatically discovers your active port and persisted OS Keychain token, forwarding MCP JSON-RPC 2.0 over stdio without pasting secrets into config files.
+Zero-Token `--mcp-stdio` Bridge & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag (exposed cleanly via `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio` and on PATH via Homebrew) automatically discovers your active port and persisted OS Keychain token, forwarding MCP JSON-RPC 2.0 over stdio without pasting secrets into config files.
 
-19 Semantic & Power Tools + Resources & Prompts: Agents receive an automatic `initialize.instructions` quickstart cheat sheet, 11 high-level typed tools (`neuralchroma_create_document`, `neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_describe_command`, `neuralchroma_export_preview`), 8 inspection/batch/vision power tools (`neuralchroma_scene_graph`, `neuralchroma_render_annotated`, `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_vision_action`, `neuralchroma_semantic_mask`, `neuralchroma_list_commands`, `neuralchroma_provenance_report`), 4 live MCP Resources (`neuralchroma://canvas/scene-graph.json`, `preview.png`, `reference/commands.json`, `provenance.json`), and 5 workflow Prompts.
+29 High-Level Native Authoring & Power Tools + 100% Command Schema Coverage: Agents author genuine non-destructive layered PSD/XCF artwork instead of flat PNG cutouts using vector shapes (`neuralchroma_add_shape`: rect, ellipse, explicit `(x1,y1,x2,y2)` line/arrow, polygon, polyline, arbitrary SVG Bezier `path`, rotation, linear/radial `fillGradient`, CAD `fillPattern`, dashed strokes), one-shot native SVG-to-Layers import (`neuralchroma_import_svg_as_layers`: `<g>` → Layer Groups, `<path>/<rect>/<circle>` → vector shapes/gradients, `<text>` → live text), Photoshop workflows (`neuralchroma_fill_gradient` onto layers or masks, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_group_layers`), typography & multi-document controls (`neuralchroma_add_text` with anchor/rotation/letterSpacing/boxWidth, `neuralchroma_list_fonts`, `neuralchroma_list_documents`, `neuralchroma_activate_document`), plus 4 live MCP Resources and 5 workflow Prompts.
 
-Human-Friendly Layer Targeting, Single-Turn Previews & Atomic Rollback: Every layer tool accepts exact `layerId`, case-insensitive layer names (e.g. `"Background"`), `"active"`, `"top"`, or `"bottom"`. Pass `"returnPreview": true` on any edit tool to inspect the resulting PNG in the same turn, or `"atomic": true` on `neuralchroma_batch_execute` to automatically roll back earlier steps if a later step fails. Arbitrary host filesystem read/write paths remain strictly sandboxed (images transfer safely via base64).
+120/120 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 120 native GIMP commands (including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.
 
 Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
 
 ![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub (Agent DX 2.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, 19 semantic & power MCP tools, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+*Agent Hub (v1.4.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, 29 native MCP tools, 120 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
 
 **Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
 {
   "mcpServers": {
     "neuralchroma": {
-      "command": "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop",
+      "command": "/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma",
       "args": ["--mcp-stdio"]
     }
   }
@@ -990,9 +990,9 @@ macOS users can also install or upgrade via the bundled Homebrew Tap & Cask defi
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.3.1 && git push origin v1.3.1
+git tag v1.4.0 && git push origin v1.4.0
 
-# Install on macOS via Homebrew Tap & Cask
+# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
 brew install --cask themarco/neuralchroma/neuralchroma
 ```
@@ -1070,7 +1070,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (204 Entries)
+## A–Z Master Index (205 Entries)
 
 ### #
 
@@ -1230,7 +1230,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
 - **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
-- **[Local MCP Server — Agent DX 2.0 (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, 19 semantic tools, Resources & Prompts
+- **[Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, 29 tools, 120/120 documented commands, SVG-to-layers, Resources & Prompts
 - **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive NeuralChroma
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
@@ -1295,6 +1295,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Stabilizer (Brush Ink Smoothing)](#krita-engine-symmetry-and-abr)** — 0%–92% weighted stroke smoothing for clean linework
 - **[Super Resolution (2× / 4× Upscale)](#portrait-retouch-and-cross-platform-matrix)** — Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen
 - **[SVG True Vector Export](#bezier-vector-pathfinder-svg)** — Download clean standalone .svg vector paths from Boolean Pathfinder
+- **[SVG-to-Layers Native Importer (MCP)](#built-in-local-mcp-server)** — Convert SVG <g>, <path>/<rect>/<circle>, gradients & <text> into native GIMP layer groups, vector shapes & live text
 - **[Swatches (.aco / .ase / .gpl Read & Write)](#adobe-creative-assets-migration-hub)** — Import and export Photoshop/Adobe/GIMP color swatch palettes
 ### T
 

@@ -337,9 +337,7 @@ impl AgentServerManager {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.document.clone()));
         let active_layer_id = self.active_layer();
-        let binary_path = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "NeuralChroma".to_string());
+        let binary_path = resolve_preferred_binary_path();
         AgentServerStatus {
             running: self.running.load(Ordering::SeqCst),
             endpoint: format!("http://127.0.0.1:{port}/mcp"),
@@ -353,6 +351,25 @@ impl AgentServerManager {
             active_layer_id,
         }
     }
+}
+
+/// Resolves the cleanest CLI binary path for `--mcp-stdio` snippets and 1-click MCP installs.
+/// On macOS `.app` bundles, prefers the `Contents/MacOS/neuralchroma` symlink over `gimp-next-desktop` when present.
+pub fn resolve_preferred_binary_path() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let alias = if cfg!(windows) {
+                dir.join("neuralchroma.exe")
+            } else {
+                dir.join("neuralchroma")
+            };
+            if alias.exists() {
+                return alias.display().to_string();
+            }
+        }
+        return exe.display().to_string();
+    }
+    "NeuralChroma".to_string()
 }
 
 // --- Compact Scene Graph & Set-of-Mark Annotated Preview Renderer (Pure Rust!) ---
@@ -842,11 +859,15 @@ pub fn resolve_target_layer_id(
 pub fn mcp_server_instructions() -> &'static str {
     "NeuralChroma Local MCP Server controls the live NeuralChroma image editor (GNU GIMP 3.2.8 engine, live GUI sync, full undo).\n\
      QUICKSTART FOR AGENTS:\n\
-     1. Start with `neuralchroma_scene_graph` (fast JSON) or `neuralchroma_render_annotated` (Set-of-Mark PNG with layer numbers), OR call `neuralchroma_create_document` if no canvas is open.\n\
-     2. Prefer the high-level semantic tools (`neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_export_preview`).\n\
-     3. Every layer tool accepts `layer` as an exact layerId, a case-insensitive layer name (e.g. \"Background\"), \"active\", \"top\", \"bottom\", or omitted (targets the active layer).\n\
+     1. Start with `neuralchroma_scene_graph` (fast JSON), `neuralchroma_list_documents` / `neuralchroma_activate_document`, or `neuralchroma_render_annotated` (Set-of-Mark PNG), OR call `neuralchroma_create_document` if no canvas is open.\n\
+     2. Build native layered PSD/XCF artwork (NOT flat PNG cutouts!) using the full Photoshop/Illustrator toolset:\n\
+        - Vector shapes (`neuralchroma_add_shape`: rect, rounded-rect, ellipse, line/arrow with x1/y1/x2/y2, polygon, polyline, arbitrary SVG Bezier `path`, rotation, linear/radial `fillGradient`, CAD `fillPattern`, dashed strokes)\n\
+        - Native SVG-to-layers import (`neuralchroma_import_svg_as_layers`: converts `<g>` -> Layer Groups, `<path>/<rect>/<circle>` -> native vector shapes with gradients, `<text>` -> live editable text layers in one shot!)\n\
+        - Non-destructive gradients, styles, paths, masks & adjustments (`neuralchroma_fill_gradient`, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_apply_filter`, `neuralchroma_select_and_mask`)\n\
+        - Hierarchy & typography (`neuralchroma_group_layers`, `neuralchroma_adjust_layer` with reorder/align/relativeTo/rotate/scale, `neuralchroma_add_text` with anchorX/anchorY/letterSpacing/lineSpacing/boxWidth/rotation, `neuralchroma_list_fonts`).\n\
+     3. Every layer tool accepts `layer` / `parentGroup` / `relativeTo` as an exact layerId, a case-insensitive layer name (e.g. \"Background\"), \"active\", \"$activeLayer\", \"$lastLayer\", \"top\", or \"bottom\".\n\
      4. Pass `\"returnPreview\": true` on any editing tool to receive the updated scene graph AND an inline PNG preview in the same turn.\n\
-     5. For advanced multi-step engine ops, call `neuralchroma_describe_command` to inspect exact parameters, then use `neuralchroma_batch_execute` with `\"atomic\": true` (auto-rolls back on error).\n\
+     5. Call `neuralchroma_describe_command` to inspect exact schemas for all 120 native GIMP commands, then use `neuralchroma_batch_execute` with `\"atomic\": true` (every step returns its native `data` payload, e.g. fonts, layerId, pathId, documents).\n\
      6. Security sandbox: direct host filesystem paths are blocked for external agents; transfer images cleanly via base64 (`neuralchroma_add_image_layer` / `neuralchroma_export_preview`)."
 }
 
@@ -867,7 +888,7 @@ pub fn build_mcp_resources_list() -> Vec<Value> {
         json!({
             "uri": "neuralchroma://reference/commands.json",
             "name": "NeuralChroma Protocol v1 Command Reference",
-            "description": "Complete categorized parameter reference and JSON examples for all 118 native GIMP 3.2.8 engine commands.",
+            "description": "Complete categorized parameter reference and JSON examples for all 120 native GIMP 3.2.8 engine commands + 4 Vision shortcuts.",
             "mimeType": "application/json"
         }),
         json!({
@@ -1031,242 +1052,12 @@ pub fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
 }
 
 pub fn describe_protocol_commands(query: Option<&str>) -> Value {
-    let catalog = vec![
-        json!({
-            "command": "document.create",
-            "category": "document",
-            "summary": "Create a new empty canvas document",
-            "arguments": { "name": "string?", "width": "int (1..32768)", "height": "int (1..32768)", "background": "'transparent'|'white'|'black'|'#rrggbb'", "precision": "'u8-non-linear'|'u16-non-linear'|'u16-linear'|'half-linear'|'float-linear'" },
-            "example": { "command": "document.create", "arguments": { "name": "Poster", "width": 1920, "height": 1080, "background": "#0f172a" } }
-        }),
-        json!({
-            "command": "text.create",
-            "category": "text",
-            "summary": "Create a live editable vector text layer",
-            "arguments": { "content": "string (required)", "x": "int?", "y": "int?", "font": "string?", "fontSize": "number (4..1000)", "colorHex": "'#rrggbb'", "justify": "'left'|'center'|'right'|'fill'", "lineSpacing": "number?", "letterSpacing": "number?", "name": "string?" },
-            "example": { "command": "text.create", "arguments": { "content": "NEURALCHROMA", "x": 120, "y": 140, "fontSize": 96, "colorHex": "#ffffff" } }
-        }),
-        json!({
-            "command": "text.update",
-            "category": "text",
-            "summary": "Edit an existing text layer without losing editability",
-            "arguments": { "layerId": "string (required)", "content": "string?", "font": "string?", "fontSize": "number?", "colorHex": "'#rrggbb'?", "justify": "string?" },
-            "example": { "command": "text.update", "arguments": { "layerId": "$activeLayer", "content": "Updated Title", "colorHex": "#38bdf8" } }
-        }),
-        json!({
-            "command": "shape.create",
-            "category": "shape",
-            "summary": "Create a crisp parametric vector shape layer",
-            "arguments": { "kind": "'rect'|'rounded-rect'|'ellipse'|'line'|'arrow'", "x": "number", "y": "number", "width": "number", "height": "number", "fillHex": "'#rrggbb'", "strokeHex": "'#rrggbb'", "fillEnabled": "bool?", "strokeEnabled": "bool?", "strokeWidth": "number?", "cornerRadius": "number?", "name": "string?" },
-            "example": { "command": "shape.create", "arguments": { "kind": "rounded-rect", "x": 80, "y": 80, "width": 420, "height": 120, "cornerRadius": 24, "fillHex": "#6366f1" } }
-        }),
-        json!({
-            "command": "filter.commitLive",
-            "category": "filter",
-            "summary": "Attach a non-destructive GEGL/GIMP live filter directly onto a layer",
-            "arguments": { "layerId": "string", "operation": "'gegl:gaussian-blur'|'gegl:exposure'|'gegl:levels'|'gegl:hue-chroma'|'gegl:unsharp-mask'|'gegl:dropshadow'|'gegl:vignette'|'gegl:brightness-contrast'|'gegl:saturation'|'gimp:color-balance'|'gimp:curves'", "name": "string?", "properties": "object" },
-            "example": { "command": "filter.commitLive", "arguments": { "layerId": "$activeLayer", "operation": "gegl:exposure", "name": "Exposure Lift", "properties": { "exposure": 0.45, "black-level": 0.0 } } }
-        }),
-        json!({
-            "command": "opacity.commit",
-            "category": "layer",
-            "summary": "Set layer opacity in one atomic step (0.0..1.0)",
-            "arguments": { "layerId": "string", "opacity": "number (0.0..1.0)" },
-            "example": { "command": "opacity.commit", "arguments": { "layerId": "$activeLayer", "opacity": 0.75 } }
-        }),
-        json!({
-            "command": "layer.setMode",
-            "category": "layer",
-            "summary": "Change layer blend mode",
-            "arguments": { "layerId": "string", "mode": "'normal'|'multiply'|'screen'|'overlay'|'softlight'|'hardlight'|'addition'|'difference'|'darken-only'|'lighten-only'|'hsl-color'|'lch-hue'" },
-            "example": { "command": "layer.setMode", "arguments": { "layerId": "$activeLayer", "mode": "multiply" } }
-        }),
-        json!({
-            "command": "layer.setVisibility",
-            "category": "layer",
-            "summary": "Show or hide a layer",
-            "arguments": { "layerId": "string", "visible": "bool" },
-            "example": { "command": "layer.setVisibility", "arguments": { "layerId": "$activeLayer", "visible": false } }
-        }),
-        json!({
-            "command": "layer.setClipping",
-            "category": "layer",
-            "summary": "Clip a layer to the alpha of the layer beneath it",
-            "arguments": { "layerId": "string", "clipped": "bool" },
-            "example": { "command": "layer.setClipping", "arguments": { "layerId": "$activeLayer", "clipped": true } }
-        }),
-        json!({
-            "command": "layer.translate",
-            "category": "layer",
-            "summary": "Move a layer by delta pixels (dx, dy)",
-            "arguments": { "layerId": "string", "dx": "int", "dy": "int" },
-            "example": { "command": "layer.translate", "arguments": { "layerId": "$activeLayer", "dx": 40, "dy": -20 } }
-        }),
-        json!({
-            "command": "layer.rename",
-            "category": "layer",
-            "summary": "Rename a layer",
-            "arguments": { "layerId": "string", "name": "string" },
-            "example": { "command": "layer.rename", "arguments": { "layerId": "$activeLayer", "name": "Hero Subject" } }
-        }),
-        json!({
-            "command": "layer.duplicate",
-            "category": "layer",
-            "summary": "Duplicate a layer",
-            "arguments": { "layerId": "string" },
-            "example": { "command": "layer.duplicate", "arguments": { "layerId": "$activeLayer" } }
-        }),
-        json!({
-            "command": "layer.mergeDown",
-            "category": "layer",
-            "summary": "Merge a layer down into the visible layer directly below it",
-            "arguments": { "layerId": "string" },
-            "example": { "command": "layer.mergeDown", "arguments": { "layerId": "$activeLayer" } }
-        }),
-        json!({
-            "command": "layer.delete",
-            "category": "layer",
-            "summary": "Delete a layer (undoable)",
-            "arguments": { "layerId": "string" },
-            "example": { "command": "layer.delete", "arguments": { "layerId": "$activeLayer" } }
-        }),
-        json!({
-            "command": "layer.alignCenter",
-            "category": "layer",
-            "summary": "Center a layer horizontally and vertically inside the canvas",
-            "arguments": { "layerId": "string" },
-            "example": { "command": "layer.alignCenter", "arguments": { "layerId": "$activeLayer" } }
-        }),
-        json!({
-            "command": "layer.addAdjustment",
-            "category": "filter",
-            "summary": "Attach a named adjustment layer (color-balance, curves, levels, hue-saturation, exposure, vibrance)",
-            "arguments": { "layerId": "string", "kind": "string", "name": "string?", "properties": "object?" },
-            "example": { "command": "layer.addAdjustment", "arguments": { "layerId": "$activeLayer", "kind": "color-balance", "properties": { "midtones-cyan-red": 0.15 } } }
-        }),
-        json!({
-            "command": "select.rect",
-            "category": "selection",
-            "summary": "Create a rectangular selection (optional feather)",
-            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" },
-            "example": { "command": "select.rect", "arguments": { "x": 100, "y": 100, "width": 500, "height": 300, "feather": 8 } }
-        }),
-        json!({
-            "command": "select.ellipse",
-            "category": "selection",
-            "summary": "Create an elliptical selection",
-            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" },
-            "example": { "command": "select.ellipse", "arguments": { "x": 200, "y": 150, "width": 400, "height": 400 } }
-        }),
-        json!({
-            "command": "select.all",
-            "category": "selection",
-            "summary": "Select the entire canvas",
-            "arguments": {},
-            "example": { "command": "select.all", "arguments": {} }
-        }),
-        json!({
-            "command": "select.clear",
-            "category": "selection",
-            "summary": "Clear / deselect the current selection",
-            "arguments": {},
-            "example": { "command": "select.clear", "arguments": {} }
-        }),
-        json!({
-            "command": "select.invert",
-            "category": "selection",
-            "summary": "Invert the active selection",
-            "arguments": {},
-            "example": { "command": "select.invert", "arguments": {} }
-        }),
-        json!({
-            "command": "mask.add",
-            "category": "mask",
-            "summary": "Add a layer mask initialized to white, black, or alpha",
-            "arguments": { "layerId": "string", "init": "'white'|'black'|'alpha'" },
-            "example": { "command": "mask.add", "arguments": { "layerId": "$activeLayer", "init": "white" } }
-        }),
-        json!({
-            "command": "mask.invert",
-            "category": "mask",
-            "summary": "Invert a layer's mask",
-            "arguments": { "layerId": "string" },
-            "example": { "command": "mask.invert", "arguments": { "layerId": "$activeLayer" } }
-        }),
-        json!({
-            "command": "image.crop",
-            "category": "image",
-            "summary": "Crop the entire canvas to a rectangle",
-            "arguments": { "x": "int", "y": "int", "width": "int", "height": "int" },
-            "example": { "command": "image.crop", "arguments": { "x": 0, "y": 0, "width": 1080, "height": 1080 } }
-        }),
-        json!({
-            "command": "image.scale",
-            "category": "image",
-            "summary": "Resize the entire image",
-            "arguments": { "width": "int", "height": "int" },
-            "example": { "command": "image.scale", "arguments": { "width": 1280, "height": 720 } }
-        }),
-        json!({
-            "command": "image.histogram",
-            "category": "query",
-            "summary": "Compute RGB + Value luminance histogram",
-            "arguments": { "scope": "'merged'|'layer'", "layerId": "string?", "bins": "int (16..256)" },
-            "example": { "command": "image.histogram", "arguments": { "scope": "merged", "bins": 64 } }
-        }),
-        json!({
-            "command": "color.sample",
-            "category": "query",
-            "summary": "Sample pixel color (RGBA + hex) at (x, y)",
-            "arguments": { "x": "int", "y": "int", "radius": "int?", "scope": "'merged'|'layer'" },
-            "example": { "command": "color.sample", "arguments": { "x": 320, "y": 240, "radius": 3 } }
-        }),
-        json!({
-            "command": "history.undo",
-            "category": "history",
-            "summary": "Undo the most recent step",
-            "arguments": {},
-            "example": { "command": "history.undo", "arguments": {} }
-        }),
-        json!({
-            "command": "history.redo",
-            "category": "history",
-            "summary": "Redo the most recently undone step",
-            "arguments": {},
-            "example": { "command": "history.redo", "arguments": {} }
-        }),
-    ];
-
-    let q = query.map(str::trim).unwrap_or("").to_ascii_lowercase();
-    let matches: Vec<Value> = if q.is_empty() {
-        catalog
-    } else {
-        catalog
-            .into_iter()
-            .filter(|entry| {
-                let hay = format!(
-                    "{} {} {}",
-                    entry.get("command").and_then(Value::as_str).unwrap_or(""),
-                    entry.get("category").and_then(Value::as_str).unwrap_or(""),
-                    entry.get("summary").and_then(Value::as_str).unwrap_or("")
-                )
-                .to_ascii_lowercase();
-                hay.contains(&q)
-            })
-            .collect()
-    };
-
-    json!({
-        "query": query.unwrap_or(""),
-        "matchCount": matches.len(),
-        "tip": "You can pass layer names, 'active', '$activeLayer', 'top', or 'bottom' in layerId fields inside neuralchroma_batch_execute!",
-        "commands": matches
-    })
+    crate::command_schemas::describe_protocol_commands(query)
 }
 
 pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
     let mut tools = vec![
-        // --- High-Level Typed Semantic Tools (Agent DX 2.0) ---
+        // --- Document Management Tools ---
         json!({
             "name": "neuralchroma_create_document",
             "description": "Creates a new canvas document in NeuralChroma and opens it live in the desktop UI (no pre-existing open document needed).",
@@ -1284,50 +1075,333 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "neuralchroma_list_documents",
+            "description": "Lists all open documents in the NeuralChroma session (document ID, incarnation, name, dimensions, layerCount, and which document is currently active).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "neuralchroma_activate_document",
+            "description": "Switches the active document targeted by MCP tools and focuses its tab in the NeuralChroma UI. Accepts an exact document ID (e.g. 'doc-1') or case-insensitive document name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Document ID (e.g. 'doc-1') or document name" },
+                    "name": { "type": "string", "description": "Alias for matching a document by name" }
+                }
+            }
+        }),
+        // --- Native Vector, Typography & SVG-to-Layers Authoring Tools ---
+        json!({
             "name": "neuralchroma_add_text",
-            "description": "Adds a live, editable vector text layer to the active canvas.",
+            "description": "Adds a live, editable vector text layer with full typography controls (font, size, letterSpacing, lineSpacing, boxWidth wrapping, anchorX/anchorY alignment, rotation, parentGroup, opacity, blendMode).",
             "inputSchema": {
                 "type": "object",
                 "required": ["text"],
                 "properties": {
                     "text": { "type": "string", "description": "Text string to render" },
-                    "x": { "type": "integer", "default": 64 },
-                    "y": { "type": "integer", "default": 64 },
-                    "font": { "type": "string", "description": "Font family (e.g. 'Sans-serif Bold', 'Helvetica Neue')" },
+                    "x": { "type": "integer", "default": 64, "description": "Anchor X coordinate in canvas pixels" },
+                    "y": { "type": "integer", "default": 64, "description": "Anchor Y coordinate in canvas pixels" },
+                    "anchorX": { "type": "string", "enum": ["left", "center", "right"], "default": "left", "description": "Horizontal alignment of text box relative to x" },
+                    "anchorY": { "type": "string", "enum": ["top", "middle", "bottom", "baseline"], "default": "top", "description": "Vertical alignment of text box relative to y" },
+                    "font": { "type": "string", "description": "Font family (call neuralchroma_list_fonts to inspect installed fonts)" },
                     "fontSize": { "type": "number", "default": 64 },
                     "colorHex": { "type": "string", "default": "#ffffff" },
                     "justify": { "type": "string", "enum": ["left", "center", "right", "fill"], "default": "left" },
+                    "letterSpacing": { "type": "number", "description": "Tracking / letter spacing adjustment in pixels" },
+                    "lineSpacing": { "type": "number", "description": "Leading / line spacing adjustment in pixels" },
+                    "boxWidth": { "type": "number", "description": "Fixed text wrapping width in pixels (auto-enables fixed box mode)" },
+                    "boxHeight": { "type": "number", "description": "Optional fixed text box height in pixels" },
+                    "rotation": { "type": "number", "minimum": -360, "maximum": 360, "description": "Clockwise rotation in degrees (e.g. -90 for vertical diagram axis labels)" },
                     "name": { "type": "string" },
+                    "parentGroup": { "type": "string", "description": "Optional parent Layer Group name or layerId" },
+                    "position": { "type": "integer", "description": "Optional stack index inside parent (0 = top)" },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "blendMode": { "type": "string" },
                     "returnPreview": { "type": "boolean", "default": false }
                 }
             }
         }),
         json!({
-            "name": "neuralchroma_add_shape",
-            "description": "Draws a crisp parametric vector shape layer (rect, rounded-rect, ellipse, line, arrow) with fill and/or stroke.",
+            "name": "neuralchroma_list_fonts",
+            "description": "Lists installed system/Pango font families usable in neuralchroma_add_text (optionally filtered by substring).",
             "inputSchema": {
                 "type": "object",
-                "required": ["kind", "x", "y", "width", "height"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["rect", "rounded-rect", "ellipse", "line", "arrow"] },
-                    "x": { "type": "number" },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter (e.g. 'helv', 'mono', 'inter', 'sans')" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 120 }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_add_shape",
+            "description": "Draws a crisp parametric vector shape layer: rect, rounded-rect, ellipse, line/arrow (supports explicit x1/y1/x2/y2), polygon, polyline, or arbitrary SVG Bezier/arc path (`svgPath`), with rotation, multi-stop linear/radial `fillGradient`, CAD hatch/grid `fillPattern`, dashed strokes, lineCap/lineJoin, independent fillOpacity/strokeOpacity, and parentGroup.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["rect", "rounded-rect", "ellipse", "line", "arrow", "polygon", "polyline", "path"] },
+                    "x": { "type": "number", "description": "Left X (required for rect, rounded-rect, ellipse; optional for line/arrow when x1/y1/x2/y2 provided)" },
                     "y": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
+                    "x1": { "type": "number", "description": "Explicit start X for line or arrow" },
+                    "y1": { "type": "number", "description": "Explicit start Y for line or arrow" },
+                    "x2": { "type": "number", "description": "Explicit end X for line or arrow" },
+                    "y2": { "type": "number", "description": "Explicit end Y for line or arrow" },
+                    "points": { "type": "array", "description": "Vertex array [[x,y], ...] or [{x,y}, ...] for polygon or polyline" },
+                    "closed": { "type": "boolean", "description": "Close polygon/polyline path (default true for polygon, false for polyline)" },
+                    "svgPath": { "type": "string", "description": "Full SVG 1.1 path d-string (M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/A/a/Z) for kind='path'" },
+                    "fillRule": { "type": "string", "enum": ["nonzero", "evenodd"], "default": "nonzero" },
+                    "rotation": { "type": "number", "minimum": -360, "maximum": 360, "description": "Clockwise rotation in degrees" },
+                    "pivotX": { "type": "number", "description": "Optional rotation pivot X (defaults to shape center)" },
+                    "pivotY": { "type": "number", "description": "Optional rotation pivot Y (defaults to shape center)" },
                     "fillHex": { "type": "string", "default": "#5ea3ff" },
-                    "strokeHex": { "type": "string", "default": "#ffffff" },
+                    "fillOpacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
                     "fillEnabled": { "type": "boolean" },
+                    "fillGradient": {
+                        "type": "object",
+                        "description": "Linear or radial multi-stop gradient fill",
+                        "properties": {
+                            "type": { "type": "string", "enum": ["linear", "radial"], "default": "linear" },
+                            "angle": { "type": "number", "description": "CSS linear gradient angle in degrees (0=up, 90=right, 135=diag)" },
+                            "x1": { "type": "number" }, "y1": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" },
+                            "cx": { "type": "number" }, "cy": { "type": "number" }, "r": { "type": "number" }, "fx": { "type": "number" }, "fy": { "type": "number" },
+                            "units": { "type": "string", "enum": ["objectBoundingBox", "userSpaceOnUse"], "default": "objectBoundingBox" },
+                            "stops": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["offset", "color"],
+                                    "properties": {
+                                        "offset": { "type": "number", "minimum": 0, "maximum": 1 },
+                                        "color": { "type": "string" },
+                                        "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "fillPattern": {
+                        "type": "object",
+                        "description": "Technical/CAD hatching or dot/grid fill pattern",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["hatch", "crosshatch", "dots", "grid"], "default": "hatch" },
+                            "color": { "type": "string", "default": "#334155" },
+                            "backgroundHex": { "type": "string", "description": "Optional solid base color under pattern" },
+                            "spacing": { "type": "number", "default": 10 },
+                            "lineWidth": { "type": "number", "default": 1.5 },
+                            "angle": { "type": "number", "default": 45 },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.8 }
+                        }
+                    },
+                    "strokeHex": { "type": "string", "default": "#ffffff" },
+                    "strokeOpacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
                     "strokeEnabled": { "type": "boolean" },
                     "strokeWidth": { "type": "number", "default": 4 },
+                    "dashArray": { "type": "array", "items": { "type": "number" }, "description": "Dash pattern in px, e.g. [12, 6, 3, 6] for centerlines or [6, 4] for hidden lines" },
+                    "dashOffset": { "type": "number", "default": 0 },
+                    "lineCap": { "type": "string", "enum": ["butt", "round", "square"], "default": "round" },
+                    "lineJoin": { "type": "string", "enum": ["miter", "round", "bevel"], "default": "round" },
+                    "miterLimit": { "type": "number", "default": 10 },
                     "cornerRadius": { "type": "number", "default": 18 },
                     "name": { "type": "string" },
+                    "parentGroup": { "type": "string", "description": "Optional parent Layer Group name or layerId" },
+                    "position": { "type": "integer" },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "blendMode": { "type": "string" },
+                    "clipToBelow": { "type": "boolean" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_fill_gradient",
+            "description": "Paints a smooth linear, radial, bilinear, or conical multi-stop gradient onto an existing raster layer, directly onto a layer mask (`target: 'mask'`), or onto a brand-new (optionally clipped) shading/lighting layer (`createLayer: true`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active' (used when createLayer=false, or as clip/position anchor when createLayer=true)" },
+                    "createLayer": { "type": "boolean", "default": false, "description": "If true, creates a new transparent raster layer and paints the gradient onto it" },
+                    "name": { "type": "string", "default": "Gradient Fill", "description": "Name of the new layer when createLayer=true" },
+                    "parentGroup": { "type": "string", "description": "Optional parent group when createLayer=true" },
+                    "clipToBelow": { "type": "boolean", "default": false, "description": "If true (with createLayer=true), clips the gradient layer to the base shape below it" },
+                    "blendMode": { "type": "string", "description": "Optional blend mode for the new/target layer (e.g. 'multiply', 'screen', 'overlay', 'softlight')" },
+                    "target": { "type": "string", "enum": ["layer", "mask"], "default": "layer", "description": "'mask' draws the gradient onto the layer's mask (auto-creating a white mask if absent)" },
+                    "shape": { "type": "string", "enum": ["linear", "radial", "bilinear", "conical"], "default": "linear" },
+                    "startX": { "type": "number" },
+                    "startY": { "type": "number" },
+                    "endX": { "type": "number" },
+                    "endY": { "type": "number" },
+                    "angle": { "type": "number", "description": "Optional gradient angle in degrees (used automatically when startX/endX are omitted)" },
+                    "fgHex": { "type": "string", "default": "#ffffff", "description": "Start color when stops[] is omitted" },
+                    "bgHex": { "type": "string", "default": "#000000", "description": "End color when stops[] is omitted" },
+                    "mode": { "type": "string", "enum": ["fg-bg", "fg-transparent"], "default": "fg-bg" },
+                    "stops": {
+                        "type": "array",
+                        "description": "2+ multi-stop color entries [{ offset: 0..1, color: '#rrggbb', opacity?: 0..1 }]",
+                        "items": {
+                            "type": "object",
+                            "required": ["offset", "color"],
+                            "properties": {
+                                "offset": { "type": "number", "minimum": 0, "maximum": 1 },
+                                "color": { "type": "string" },
+                                "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+                            }
+                        }
+                    },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
+                    "reverse": { "type": "boolean", "default": false },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_apply_layer_style",
+            "description": "Applies Photoshop-grade non-destructive Layer Styles (dropShadow, innerShadow, outerGlow, innerGlow, bevel, stroke, colorOverlay, gradientOverlay) to any raster, text, or vector shape layer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active'" },
+                    "globalLightAngle": { "type": "number", "default": 135 },
+                    "dropShadow": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "opacity": { "type": "number" }, "blur": { "type": "number" }, "distance": { "type": "number" }, "angle": { "type": "number" } } },
+                    "innerShadow": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "opacity": { "type": "number" }, "blur": { "type": "number" }, "distance": { "type": "number" }, "angle": { "type": "number" } } },
+                    "outerGlow": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "opacity": { "type": "number" }, "radius": { "type": "number" } } },
+                    "innerGlow": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "opacity": { "type": "number" }, "radius": { "type": "number" } } },
+                    "bevel": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "size": { "type": "number" }, "opacity": { "type": "number" }, "angle": { "type": "number" } } },
+                    "stroke": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "size": { "type": "number" }, "opacity": { "type": "number" }, "position": { "type": "string", "enum": ["outside", "inside", "center"] } } },
+                    "colorOverlay": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "color": { "type": "string" }, "opacity": { "type": "number" } } },
+                    "gradientOverlay": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "startColor": { "type": "string" }, "endColor": { "type": "string" }, "opacity": { "type": "number" }, "angle": { "type": "number" } } },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_add_adjustment_layer",
+            "description": "Creates an independent, non-destructive, clippable Adjustment Layer (curves, levels, exposure, hue-saturation, color-balance, brightness-contrast, bw-mono, vibrance, invert, color-temperature) with built-in white mask and optional initial filter properties.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["curves", "levels", "hue-saturation", "color-balance", "brightness-contrast", "exposure", "bw-mono", "vibrance", "invert", "color-temperature"] },
+                    "name": { "type": "string" },
+                    "clipToBelow": { "type": "boolean", "default": false },
+                    "afterLayer": { "type": "string", "description": "Insert directly above this layer name or layerId (defaults to top or active when clipToBelow=true)" },
+                    "parentGroup": { "type": "string", "description": "Optional parent Layer Group name or layerId" },
+                    "position": { "type": "integer" },
+                    "properties": { "type": "object", "description": "Optional initial GEGL/GIMP adjustment parameters applied immediately (e.g. { \"exposure\": 0.35 } or { \"hue\": 15, \"chroma\": 12 })" },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "blendMode": { "type": "string" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_draw_path",
+            "description": "Creates a native cubic Bezier vector path (`points[]` with optional handleIn/handleOut) or SVG path (`svgPath`), and optionally strokes it, fills it, converts it to a selection, or applies it as a crisp vector-derived layer mask.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "default": "Vector Path" },
+                    "closed": { "type": "boolean", "default": false },
+                    "points": {
+                        "type": "array",
+                        "description": "Cubic Bezier anchor points [{ x, y, handleInX?, handleInY?, handleOutX?, handleOutY? }]",
+                        "items": {
+                            "type": "object",
+                            "required": ["x", "y"],
+                            "properties": {
+                                "x": { "type": "number" }, "y": { "type": "number" },
+                                "handleInX": { "type": "number" }, "handleInY": { "type": "number" },
+                                "handleOutX": { "type": "number" }, "handleOutY": { "type": "number" }
+                            }
+                        }
+                    },
+                    "svgPath": { "type": "string", "description": "Alternative SVG 1.1 path d-string (renders natively as vector shape or converts to selection/mask)" },
+                    "stroke": {
+                        "type": "object",
+                        "description": "Optional stroke action on a target or newly created layer",
+                        "properties": {
+                            "layer": { "type": "string" },
+                            "createLayer": { "type": "boolean", "default": false },
+                            "name": { "type": "string" },
+                            "parentGroup": { "type": "string" },
+                            "colorHex": { "type": "string", "default": "#ffffff" },
+                            "lineWidth": { "type": "number", "default": 2.5 },
+                            "dashArray": { "type": "array", "items": { "type": "number" } },
+                            "lineCap": { "type": "string", "enum": ["butt", "round", "square"] },
+                            "lineJoin": { "type": "string", "enum": ["miter", "round", "bevel"] }
+                        }
+                    },
+                    "fill": {
+                        "type": "object",
+                        "description": "Optional fill action on a target or newly created layer",
+                        "properties": {
+                            "layer": { "type": "string" },
+                            "createLayer": { "type": "boolean", "default": false },
+                            "name": { "type": "string" },
+                            "parentGroup": { "type": "string" },
+                            "fillHex": { "type": "string", "default": "#5ea3ff" },
+                            "fillGradient": { "type": "object" },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 }
+                        }
+                    },
+                    "toSelection": { "type": "string", "enum": ["replace", "add", "subtract", "intersect"], "description": "Convert path to canvas selection" },
+                    "applyAsMaskOnLayer": { "type": "string", "description": "Apply path silhouette as a layer mask on this layer name or layerId" },
+                    "invertMask": { "type": "boolean", "default": false },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_mask_from_selection",
+            "description": "Applies the current canvas selection as a non-destructive layer mask on the target layer (with optional feather, invert, replace existing mask, and clearSelection).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active'" },
+                    "invert": { "type": "boolean", "default": false, "description": "If true, masks out the selection instead of keeping it" },
+                    "feather": { "type": "number", "minimum": 0, "default": 0, "description": "Optional selection feather radius in px before creating the mask" },
+                    "replace": { "type": "boolean", "default": true, "description": "Replace existing layer mask if present" },
+                    "clearSelection": { "type": "boolean", "default": false, "description": "Deselect after applying the mask" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_group_layers",
+            "description": "Groups one or more existing layers into a named Layer Group (Photoshop Cmd+G). Accepts friendly layer names or layerIds.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["layers"],
+                "properties": {
+                    "layers": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Layer names or layerIds to group" },
+                    "name": { "type": "string", "default": "Group", "description": "Name for the new Layer Group" },
+                    "parentGroup": { "type": "string", "description": "Optional parent group to nest this new group inside" },
+                    "returnPreview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "neuralchroma_import_svg_as_layers",
+            "description": "Parses an SVG document natively into editable NeuralChroma/GIMP layers in one atomic call: `<g>` -> native Layer Groups, `<path>/<rect>/<circle>/<ellipse>/<line>/<polygon>/<polyline>` -> native vector shape layers (preserving `<linearGradient>`/`<radialGradient>`, dashes, opacity, and transforms), and `<text>` -> live editable GIMP text layers! Ideal for technical diagrams, UI comps, logos, and complex multi-part artwork without PNG cutouts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "svg": { "type": "string", "description": "Raw SVG XML markup string (<svg ...>...</svg>)" },
+                    "svgBase64": { "type": "string", "description": "Optional base64-encoded SVG XML alternative" },
+                    "parentGroup": { "type": "string", "description": "Optional existing Layer Group to place imported layers into" },
+                    "rootGroupName": { "type": "string", "description": "Optional wrapper Layer Group name for the imported SVG tree" },
+                    "offsetX": { "type": "number", "default": 0 },
+                    "offsetY": { "type": "number", "default": 0 },
+                    "scale": { "type": "number", "description": "Uniform scale factor (ignored if fitToCanvas=true)" },
+                    "fitToCanvas": { "type": "boolean", "default": false, "description": "Automatically scale & center the SVG viewBox to fit inside the active canvas" },
                     "returnPreview": { "type": "boolean", "default": false }
                 }
             }
         }),
         json!({
             "name": "neuralchroma_add_image_layer",
-            "description": "Adds a new image layer from a base64-encoded PNG/JPEG/WebP payload (sandboxed — zero arbitrary host filesystem reads).",
+            "description": "Adds a new raster image layer from a base64-encoded PNG/JPEG/WebP payload (sandboxed — zero arbitrary host filesystem reads). Supports parentGroup, position, opacity, blendMode, and clipToBelow.",
             "inputSchema": {
                 "type": "object",
                 "required": ["imageBase64"],
@@ -1336,6 +1410,11 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
                     "name": { "type": "string", "default": "Agent Image Layer" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
+                    "parentGroup": { "type": "string", "description": "Optional parent Layer Group name or layerId" },
+                    "position": { "type": "integer" },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "blendMode": { "type": "string" },
+                    "clipToBelow": { "type": "boolean" },
                     "returnPreview": { "type": "boolean", "default": false }
                 }
             }
@@ -1372,7 +1451,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_adjust_layer",
-            "description": "Modifies a layer in one call: opacity, blendMode, visible, clipped, move (dx/dy), alignCenter, rename, duplicate, mergeDown, or delete. Accepts layer name, ID, or 'active'.",
+            "description": "Modifies a layer in one call: opacity, blendMode, visible, clipped/clipToBelow, move (dx/dy), align (relative to canvas or another layer via relativeTo), alignCenter, rotateDeg, scaleX/scaleY, hierarchy reorder (parentGroup, moveAbove, moveBelow, moveToIndex), rename, duplicate, mergeDown, or delete.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1381,9 +1460,19 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
                     "blendMode": { "type": "string", "description": "e.g. 'normal', 'multiply', 'screen', 'overlay', 'softlight', 'hardlight'" },
                     "visible": { "type": "boolean" },
                     "clipped": { "type": "boolean" },
+                    "clipToBelow": { "type": "boolean", "description": "Alias for 'clipped'" },
                     "dx": { "type": "integer" },
                     "dy": { "type": "integer" },
                     "alignCenter": { "type": "boolean" },
+                    "align": { "type": "string", "enum": ["left", "centerH", "right", "top", "centerV", "bottom", "distributeH", "distributeV"], "description": "Align relative to canvas or relativeTo layer" },
+                    "relativeTo": { "type": "string", "description": "Reference layer name or layerId for 'align'" },
+                    "rotateDeg": { "type": "number", "minimum": -360, "maximum": 360 },
+                    "scaleX": { "type": "number", "minimum": 0.05, "maximum": 10 },
+                    "scaleY": { "type": "number", "minimum": 0.05, "maximum": 10 },
+                    "parentGroup": { "type": ["string", "null"], "description": "Move layer into this group (name or layerId), or null for document root" },
+                    "moveToIndex": { "type": "integer", "minimum": 0, "description": "Target stack index inside parent (0 = top)" },
+                    "moveAbove": { "type": "string", "description": "Move layer directly above this layer name or layerId" },
+                    "moveBelow": { "type": "string", "description": "Move layer directly below this layer name or layerId" },
                     "rename": { "type": "string" },
                     "duplicate": { "type": "boolean" },
                     "mergeDown": { "type": "boolean" },
@@ -1394,17 +1483,18 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_select_and_mask",
-            "description": "Creates selections (rect, ellipse, all, clear, invert) or AI neural masks (subject, sky, background) in one ergonomic call.",
+            "description": "Creates selections (rect, ellipse, lasso, from-layer-alpha, all, clear, invert) or AI neural masks (subject, sky, background) in one ergonomic call.",
             "inputSchema": {
                 "type": "object",
                 "required": ["mode"],
                 "properties": {
-                    "mode": { "type": "string", "enum": ["rect", "ellipse", "all", "clear", "invert", "subject", "sky", "background"] },
-                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active' (for subject/sky/background masks)" },
+                    "mode": { "type": "string", "enum": ["rect", "ellipse", "lasso", "from-layer-alpha", "all", "clear", "invert", "subject", "sky", "background"] },
+                    "layer": { "type": "string", "description": "Target layer name, layerId, or 'active' (for from-layer-alpha/subject/sky/background)" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
+                    "points": { "type": "array", "description": "Polygon vertices [{x,y}] or [[x,y]] for mode='lasso'" },
                     "feather": { "type": "number", "default": 0 },
                     "invertMask": { "type": "boolean", "default": false },
                     "returnPreview": { "type": "boolean", "default": false }
@@ -1440,11 +1530,11 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_describe_command",
-            "description": "Returns exact parameter schemas, types, defaults, and copy-paste JSON examples for NeuralChroma's native GIMP 3.2.8 commands (filterable by keyword).",
+            "description": "Returns exact parameter schemas, types, defaults, return fields, and copy-paste JSON examples for ALL 120 native GIMP 3.2.8 commands + 4 Vision shortcuts (filterable by keyword such as 'path', 'paint', 'style', 'gradient', 'shape', 'group', 'adjustment', 'select').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional search filter (e.g. 'text', 'filter', 'layer', 'select', 'crop')" }
+                    "query": { "type": "string", "description": "Optional search filter (matches command name, category, summary, and argument names)" }
                 }
             }
         }),
@@ -1479,7 +1569,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_batch_execute",
-            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, syncing the GUI immediately and preserving full undo. Supports layer names/'active' in layerId, atomic rollback, and optional single-turn preview.",
+            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, returning each step's native `data` payload (fonts, layerId, pathId, color, histogram, etc.), syncing the GUI immediately, and preserving full undo. Supports layer names/'active'/'$lastLayer'/'$lastPath', atomic rollback, and optional single-turn preview.",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -1512,7 +1602,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_list_commands",
-            "description": "Returns the complete schema inventory of all 118 native GIMP 3.2.8 C worker commands supported by neuralchroma_batch_execute.",
+            "description": "Returns the complete schema inventory of all 120 native GIMP 3.2.8 C worker commands supported by neuralchroma_batch_execute.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -1796,7 +1886,7 @@ where
             &mut stream,
             401,
             "application/json",
-            r#"{"error":"Unauthorized — provide Authorization: Bearer <token> from NeuralChroma Agent Hub"}"#,
+            r#"{"error":"Unauthorized — provide 'Authorization: Bearer <token>' from NeuralChroma Agent Hub, or connect without manual tokens via the native stdio bridge (`--mcp-stdio`, e.g. `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio`), which reads your OS Keychain token automatically.","hint":"Use `--mcp-stdio` for zero-token Keychain-backed MCP connections"}"#,
             "WWW-Authenticate: Bearer realm=\"NeuralChroma\"\r\n",
         );
     }
@@ -2268,13 +2358,14 @@ mod tests {
 
         let payload = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
 
-        // 1. Missing Authorization header MUST return 401 Unauthorized
+        // 1. Missing Authorization header MUST return 401 Unauthorized and hint --mcp-stdio
         let unauth = send_raw(&format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             payload.len(),
             payload
         ));
         assert!(unauth.starts_with("HTTP/1.1 401"), "unauth={unauth}");
+        assert!(unauth.contains("--mcp-stdio"), "401 must mention --mcp-stdio bridge: {unauth}");
         assert!(!unauth.contains("Access-Control-Allow-Origin: *"));
 
         // 2. Wrong Bearer token MUST return 401 Unauthorized
@@ -2616,5 +2707,63 @@ mod tests {
         let parsed3: Value = serde_json::from_str(&line3).expect("parse transport err");
         assert_eq!(parsed3["error"]["code"], json!(-32001));
         assert!(parsed3["error"]["message"].as_str().unwrap().contains("not reachable"));
+    }
+
+    #[test]
+    fn describe_command_covers_100_percent_of_all_120_worker_commands_and_29_mcp_tools() {
+        let all = describe_protocol_commands(None);
+        let cmds = all["commands"].as_array().expect("commands array");
+        let documented: std::collections::HashSet<&str> = cmds
+            .iter()
+            .filter_map(|c| c.get("command").and_then(Value::as_str))
+            .collect();
+
+        // Every single command in worker::allowed_json_commands() + 2 binary commands MUST be documented!
+        let mut missing = Vec::new();
+        for &cmd in crate::worker::allowed_json_commands() {
+            if !documented.contains(cmd) {
+                missing.push(cmd);
+            }
+        }
+        for bin_cmd in ["projection.readRect", "layer.thumbnail"] {
+            if !documented.contains(bin_cmd) {
+                missing.push(bin_cmd);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "Undocumented native GIMP commands in describe_protocol_commands: {missing:?}"
+        );
+        assert!(
+            cmds.len() >= 120,
+            "Expected >=120 documented commands, got {}",
+            cmds.len()
+        );
+
+        // Searching previously-broken keywords MUST return rich matches
+        for kw in ["path", "paint", "style", "gradient", "adjustment", "group", "font", "dashArray", "bevel", "lasso", "svgPath"] {
+            let q = describe_protocol_commands(Some(kw));
+            let count = q["matchCount"].as_u64().unwrap_or(0);
+            assert!(count >= 1, "describe_protocol_commands('{kw}') returned 0 matches!");
+        }
+
+        // Verify all 29 native MCP tools are registered
+        let tools = build_mcp_tools_list(&[]);
+        assert_eq!(tools.len(), 29, "expected 29 built-in MCP tools");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for required_tool in [
+            "neuralchroma_list_documents",
+            "neuralchroma_activate_document",
+            "neuralchroma_list_fonts",
+            "neuralchroma_fill_gradient",
+            "neuralchroma_apply_layer_style",
+            "neuralchroma_add_adjustment_layer",
+            "neuralchroma_draw_path",
+            "neuralchroma_mask_from_selection",
+            "neuralchroma_group_layers",
+            "neuralchroma_import_svg_as_layers",
+        ] {
+            assert!(names.contains(&required_tool), "Missing MCP tool {required_tool}");
+        }
     }
 }

@@ -95,16 +95,33 @@ describe("v1.3.0 Adobe Creative Ecosystem & Migration Hub wiring", () => {
   });
 });
 
-describe("v1.3.0 Local MCP Server Agent DX 2.0 UI wiring", () => {
-  it("exposes 1-click client installers, --mcp-stdio, token rotation, auto-start, and all 19 MCP tools", () => {
+describe("v1.4.0 Local MCP Server Agent DX & Native Vector/Photoshop Workflow UI wiring", () => {
+  it("exposes 1-click client installers, --mcp-stdio, neuralchroma alias, token rotation, auto-start, and all 29 MCP tools", () => {
     expect(agentHubSrc).toContain("--mcp-stdio");
+    expect(agentHubSrc).toContain("Contents/MacOS/neuralchroma");
     expect(agentHubSrc).toContain("agentInstallMcpClient");
     expect(agentHubSrc).toContain("agentServerRotateToken");
     expect(agentHubSrc).toContain("autoStartMcp");
-    expect(agentHubSrc).toContain("neuralchroma_create_document");
-    expect(agentHubSrc).toContain("neuralchroma_add_image_layer");
-    expect(agentHubSrc).toContain("neuralchroma_describe_command");
-    expect(agentHubSrc).toContain("neuralchroma_export_preview");
+    for (const tool of [
+      "neuralchroma_create_document",
+      "neuralchroma_list_documents",
+      "neuralchroma_activate_document",
+      "neuralchroma_list_fonts",
+      "neuralchroma_add_text",
+      "neuralchroma_add_shape",
+      "neuralchroma_fill_gradient",
+      "neuralchroma_apply_layer_style",
+      "neuralchroma_add_adjustment_layer",
+      "neuralchroma_draw_path",
+      "neuralchroma_mask_from_selection",
+      "neuralchroma_group_layers",
+      "neuralchroma_import_svg_as_layers",
+      "neuralchroma_add_image_layer",
+      "neuralchroma_describe_command",
+      "neuralchroma_export_preview",
+    ]) {
+      expect(agentHubSrc).toContain(tool);
+    }
     expect(agentHubSrc).toContain("neuralchroma://canvas/scene-graph.json");
     expect(agentHubSrc).toContain("design_youtube_thumbnail");
   });
