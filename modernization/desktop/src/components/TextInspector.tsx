@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   MagnifyingGlass,
   Sparkle,
@@ -56,6 +57,63 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
   const [font, setFont] = useState(t?.font ?? "");
   const [fontQuery, setFontQuery] = useState("");
   const [fontListOpen, setFontListOpen] = useState(false);
+  const [fontDropdownStyle, setFontDropdownStyle] = useState<React.CSSProperties>({});
+  const fontTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const fontDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!fontListOpen || !fontTriggerRef.current) return;
+    const rect = fontTriggerRef.current.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const width = Math.max(rect.width, 220);
+    const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+    if (spaceBelow >= 200 || spaceBelow >= spaceAbove) {
+      setFontDropdownStyle({
+        position: "fixed",
+        top: rect.bottom + 4,
+        left,
+        width,
+        maxHeight: Math.min(280, Math.max(150, spaceBelow)),
+        zIndex: 85,
+      });
+    } else {
+      setFontDropdownStyle({
+        position: "fixed",
+        bottom: vh - rect.top + 4,
+        left,
+        width,
+        maxHeight: Math.min(280, Math.max(150, spaceAbove)),
+        zIndex: 85,
+      });
+    }
+  }, [fontListOpen]);
+
+  useEffect(() => {
+    if (!fontListOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (fontTriggerRef.current?.contains(target) || fontDropdownRef.current?.contains(target)) {
+        return;
+      }
+      setFontListOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setFontListOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [fontListOpen]);
   const [fontSize, setFontSize] = useState(t?.fontSize ?? 48);
   const [lineSpacing, setLineSpacing] = useState(t?.lineSpacing ?? 0);
   const [letterSpacing, setLetterSpacing] = useState(t?.letterSpacing ?? 0);
@@ -180,6 +238,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
       {/* Searchable Font Picker with live preview */}
       <div className="typo-font-picker">
         <button
+          ref={fontTriggerRef}
           type="button"
           className="typo-font-trigger"
           disabled={busy}
@@ -196,45 +255,51 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
           <span className="meta-dim">{fontListOpen ? "▲" : "▼"}</span>
         </button>
 
-        {fontListOpen && (
-          <div className="typo-font-dropdown">
-            <div className="typo-font-search">
-              <MagnifyingGlass size={12} aria-hidden="true" />
-              <input
-                type="text"
-                placeholder="Search installed fonts…"
-                value={fontQuery}
-                autoFocus
-                onChange={(e) => setFontQuery(e.target.value)}
-              />
-            </div>
-            <div className="typo-font-list scroller" role="listbox" aria-label="Fonts">
-              {fontPool.length === 0 ? (
-                <div className="empty-hint">No matching fonts</div>
-              ) : (
-                fontPool.map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    role="option"
-                    aria-selected={name === font}
-                    className={`typo-font-option ${name === font ? "is-active" : ""}`}
-                    style={{ fontFamily: `"${name}", sans-serif` }}
-                    onClick={() => {
-                      setFont(name);
-                      setFontListOpen(false);
-                      setFontQuery("");
-                      applyAll({ font: name });
-                    }}
-                  >
-                    <span>{name}</span>
-                    <span className="typo-font-sample">Aa</span>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-        )}
+        {fontListOpen &&
+          createPortal(
+            <div
+              ref={fontDropdownRef}
+              className="typo-font-dropdown"
+              style={fontDropdownStyle}
+            >
+              <div className="typo-font-search">
+                <MagnifyingGlass size={12} aria-hidden="true" />
+                <input
+                  type="text"
+                  placeholder="Search installed fonts…"
+                  value={fontQuery}
+                  autoFocus
+                  onChange={(e) => setFontQuery(e.target.value)}
+                />
+              </div>
+              <div className="typo-font-list scroller" role="listbox" aria-label="Fonts">
+                {fontPool.length === 0 ? (
+                  <div className="empty-hint">No matching fonts</div>
+                ) : (
+                  fontPool.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      role="option"
+                      aria-selected={name === font}
+                      className={`typo-font-option ${name === font ? "is-active" : ""}`}
+                      style={{ fontFamily: `"${name}", sans-serif` }}
+                      onClick={() => {
+                        setFont(name);
+                        setFontListOpen(false);
+                        setFontQuery("");
+                        applyAll({ font: name });
+                      }}
+                    >
+                      <span>{name}</span>
+                      <span className="typo-font-sample">Aa</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>,
+            document.body
+          )}
       </div>
 
       {/* Size, Line Height, Tracking (all click-to-type AND drag-to-scrub!) */}

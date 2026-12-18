@@ -98,14 +98,15 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   onCreate,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const lockedAspectRef = useRef<number>(defaults.width / Math.max(1, defaults.height));
   const [name, setName] = useState("Untitled.xcf");
   const [unit, setUnit] = useState<"px" | "in" | "mm" | "cm">(defaults.unit);
-  const [resolution, setResolution] = useState(defaults.resolution);
-  const [widthVal, setWidthVal] = useState(
-    pxToUnit(defaults.width, defaults.unit, defaults.resolution)
+  const [resDraft, setResDraft] = useState(String(defaults.resolution));
+  const [widthDraft, setWidthDraft] = useState(
+    String(pxToUnit(defaults.width, defaults.unit, defaults.resolution))
   );
-  const [heightVal, setHeightVal] = useState(
-    pxToUnit(defaults.height, defaults.unit, defaults.resolution)
+  const [heightDraft, setHeightDraft] = useState(
+    String(pxToUnit(defaults.height, defaults.unit, defaults.resolution))
   );
   const [linkAspect, setLinkAspect] = useState(false);
   const [precision, setPrecision] = useState(defaults.precision);
@@ -118,12 +119,17 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
+      const w = pxToUnit(defaults.width, defaults.unit, defaults.resolution);
+      const h = pxToUnit(defaults.height, defaults.unit, defaults.resolution);
       setName("Untitled.xcf");
       setUnit(defaults.unit);
-      setResolution(defaults.resolution);
-      setWidthVal(pxToUnit(defaults.width, defaults.unit, defaults.resolution));
-      setHeightVal(pxToUnit(defaults.height, defaults.unit, defaults.resolution));
+      setResDraft(String(defaults.resolution));
+      setWidthDraft(String(w));
+      setHeightDraft(String(h));
+      setLinkAspect(false);
+      lockedAspectRef.current = w / Math.max(0.0001, h);
       setPrecision(defaults.precision);
+      setColorSpace("srgb");
       setBackground(defaults.background);
       dialog.showModal();
     } else if (!open && dialog.open) {
@@ -131,8 +137,17 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     }
   }, [defaults, open]);
 
-  const resolvedPxW = unitToPx(widthVal, unit, resolution);
-  const resolvedPxH = unitToPx(heightVal, unit, resolution);
+  const widthVal = parseFloat(widthDraft);
+  const heightVal = parseFloat(heightDraft);
+  const resolution = parseFloat(resDraft);
+  const resolvedPxW =
+    Number.isFinite(widthVal) && Number.isFinite(resolution) && resolution > 0
+      ? unitToPx(widthVal, unit, resolution)
+      : NaN;
+  const resolvedPxH =
+    Number.isFinite(heightVal) && Number.isFinite(resolution) && resolution > 0
+      ? unitToPx(heightVal, unit, resolution)
+      : NaN;
   const validDims =
     Number.isFinite(resolvedPxW) &&
     Number.isFinite(resolvedPxH) &&
@@ -144,33 +159,45 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     Number.isFinite(resolution) && resolution >= 1 && resolution <= 2400;
 
   const handleUnitChange = (nextUnit: "px" | "in" | "mm" | "cm") => {
-    const curW = unitToPx(widthVal, unit, resolution);
-    const curH = unitToPx(heightVal, unit, resolution);
+    const safeRes = validRes ? resolution : 300;
+    const curW = Number.isFinite(resolvedPxW) && resolvedPxW > 0 ? resolvedPxW : defaults.width;
+    const curH = Number.isFinite(resolvedPxH) && resolvedPxH > 0 ? resolvedPxH : defaults.height;
     setUnit(nextUnit);
-    setWidthVal(pxToUnit(curW, nextUnit, resolution));
-    setHeightVal(pxToUnit(curH, nextUnit, resolution));
+    setWidthDraft(String(pxToUnit(curW, nextUnit, safeRes)));
+    setHeightDraft(String(pxToUnit(curH, nextUnit, safeRes)));
   };
 
-  const handleWidthInput = (raw: number) => {
-    if (linkAspect && widthVal > 0 && raw > 0) {
-      const ratio = heightVal / widthVal;
-      setHeightVal(Math.round(raw * ratio * 100) / 100);
+  const handleWidthInput = (rawText: string) => {
+    setWidthDraft(rawText);
+    const raw = parseFloat(rawText);
+    if (linkAspect && Number.isFinite(raw) && raw > 0 && lockedAspectRef.current > 0) {
+      const nextH =
+        unit === "px"
+          ? Math.max(1, Math.round(raw / lockedAspectRef.current))
+          : Math.round((raw / lockedAspectRef.current) * 100) / 100;
+      setHeightDraft(String(nextH));
     }
-    setWidthVal(raw);
   };
 
-  const handleHeightInput = (raw: number) => {
-    if (linkAspect && heightVal > 0 && raw > 0) {
-      const ratio = widthVal / heightVal;
-      setWidthVal(Math.round(raw * ratio * 100) / 100);
+  const handleHeightInput = (rawText: string) => {
+    setHeightDraft(rawText);
+    const raw = parseFloat(rawText);
+    if (linkAspect && Number.isFinite(raw) && raw > 0 && lockedAspectRef.current > 0) {
+      const nextW =
+        unit === "px"
+          ? Math.max(1, Math.round(raw * lockedAspectRef.current))
+          : Math.round(raw * lockedAspectRef.current * 100) / 100;
+      setWidthDraft(String(nextW));
     }
-    setHeightVal(raw);
   };
 
   const applyPreset = (p: (typeof PRESETS)[number]) => {
-    setResolution(p.resolution);
-    setWidthVal(pxToUnit(p.width, unit, p.resolution));
-    setHeightVal(pxToUnit(p.height, unit, p.resolution));
+    const w = pxToUnit(p.width, unit, p.resolution);
+    const h = pxToUnit(p.height, unit, p.resolution);
+    setResDraft(String(p.resolution));
+    setWidthDraft(String(w));
+    setHeightDraft(String(h));
+    lockedAspectRef.current = p.width / Math.max(1, p.height);
     setPrecision(p.precision);
     setColorSpace(p.colorSpace);
     setBackground(p.background);
@@ -243,10 +270,10 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
               id="nd-width"
               type="number"
               className="text-input tabular"
-              step={unit === "px" ? 1 : 0.1}
+              step={unit === "px" ? 1 : "any"}
               min={unit === "px" ? 1 : 0.01}
-              value={widthVal}
-              onChange={(e) => handleWidthInput(parseFloat(e.target.value) || 0)}
+              value={widthDraft}
+              onChange={(e) => handleWidthInput(e.target.value)}
             />
 
             <label htmlFor="nd-height" className="field-label">
@@ -256,10 +283,10 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
               id="nd-height"
               type="number"
               className="text-input tabular"
-              step={unit === "px" ? 1 : 0.1}
+              step={unit === "px" ? 1 : "any"}
               min={unit === "px" ? 1 : 0.01}
-              value={heightVal}
-              onChange={(e) => handleHeightInput(parseFloat(e.target.value) || 0)}
+              value={heightDraft}
+              onChange={(e) => handleHeightInput(e.target.value)}
             />
 
             <label htmlFor="nd-unit" className="field-label">
@@ -283,7 +310,13 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
                 <input
                   type="checkbox"
                   checked={linkAspect}
-                  onChange={(e) => setLinkAspect(e.target.checked)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    if (next && Number.isFinite(widthVal) && Number.isFinite(heightVal) && widthVal > 0 && heightVal > 0) {
+                      lockedAspectRef.current = widthVal / heightVal;
+                    }
+                    setLinkAspect(next);
+                  }}
                 />
                 Link aspect
               </label>
@@ -299,8 +332,8 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
                 className="text-input tabular"
                 min={1}
                 max={2400}
-                value={resolution}
-                onChange={(e) => setResolution(parseFloat(e.target.value) || 72)}
+                value={resDraft}
+                onChange={(e) => setResDraft(e.target.value)}
               />
               <span className="meta-dim">ppi (1–2400)</span>
             </div>

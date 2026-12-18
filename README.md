@@ -33,8 +33,8 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 ### 1. Redesigned Modern UX (Fixing GIMP's Top 12 Pain Points)
 - **Universal Select & Direct Transform**: Visible bounding boxes, rotation & resize handles, live Figma/Photoshop **Smart Guides** with magenta alignment hairlines and sibling spacing distance pills, animated Photoshop-style **marching ants**, and single-click deselect.
 - **Zero Silent Failures ("Never Get Stuck")**: Actionable canvas banners explain *why* an action couldn't run (locked layer, active selection, missing alpha, mask mode) with 1-click fixes (`Unlock`, `Deselect`, `Enable Transparency`).
-- **Photoshop-Familiar Workflows**: `⌘E` Merge Down/Selected, `⇧⌘E` Merge Visible, `⌥⇧⌘E` Stamp Visible, `⌘J` Layer via Copy, `⇧⌘J` Layer via Cut, Clipping Masks, Live Adjustment Layers, Layer Styles (`fx`), History Timeline, `⌘K` Natural-Language Command Palette, and Drag-and-Drop ("Place as New Layer" vs "Open as New Tab").
-- **Curated Pro Workspaces**: Essentials, Photography, Graphic Design, Illustration, Retouching, Compact Pro Mode, and Focus Mode.
+- **Photoshop-Familiar Workflows**: `⌘E` Merge Down/Selected, `⇧⌘E` Merge Visible, `⌥⇧⌘E` Stamp Visible, `⌘J` Layer via Copy, `⇧⌘J` Layer via Cut, Shift/Option marquee Add/Subtract/Intersect with multi-contour marching ants, full 28-mode Blend Picker, monotone cubic Curves & live Levels histograms, eyeball drag-scrub visibility, 9-point Canvas Size anchor grid, Clipping Masks, Live Adjustment Layers, Layer Styles (`fx`), History Timeline, `⌘K` Natural-Language Command Palette, and Drag-and-Drop ("Place as New Layer" vs "Open as New Tab").
+- **Curated Pro Workspaces & GPU Safe Mode**: Essentials, Photography, Graphic Design, Illustration, Retouching, Compact Pro Mode, Focus Mode, plus a persisted **GPU Safe Mode (Solid Panels)** toggle and hardened WebGL2 swapchain (`desynchronized: false`, `preserveDrawingBuffer: true`, context-loss recovery) engineered for Windows 10/11 & NVIDIA RTX drivers.
 
 ### 2. AI-First & Agent-Native Architecture
 - **Universal External MCP Studio 2.0**:
@@ -154,7 +154,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.4.1-macos-arm64.dmg`, `NeuralChroma-1.4.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.4.2-macos-arm64.dmg`, `NeuralChroma-1.4.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 > **Automatic Update Check Privacy Note:** On launch (3 seconds after startup), NeuralChroma performs a single read-only HTTPS request to GitHub Releases (`api.github.com/repos/TheMarco/NeuralChroma/releases/latest`) with zero telemetry or unique identifiers to check for newer versions. You can disable automatic checks anytime under **Help → Check for Updates…**.
 

@@ -1309,6 +1309,25 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
                               const GimpCoords          *first_coords,
                               GError                   **error)
 {
+  return gimp_next_paint_begin_ex (session, image, drawable, tool, source,
+                                   brush_size, hardness, pressure_to_opacity,
+                                   color_hex, first_coords, NULL, error);
+}
+
+GimpNextPaint *
+gimp_next_paint_begin_ex     (GimpNextSession           *session,
+                              GimpImage                 *image,
+                              GimpDrawable              *drawable,
+                              GimpNextPaintTool          tool,
+                              const GimpNextPaintSource *source,
+                              gdouble                    brush_size,
+                              gdouble                    hardness,
+                              gboolean                   pressure_to_opacity,
+                              const gchar               *color_hex,
+                              const GimpCoords          *first_coords,
+                              const GimpNextPaintExtra  *extra,
+                              GError                   **error)
+{
   GimpNextPaint *tx;
   GimpPaintInfo *info;
   GimpCoords     start;
@@ -1318,6 +1337,28 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
   GimpData      *brush;
   GimpDynamics  *dynamics;
   GeglColor     *color;
+  gdouble        stroke_opacity = 1.0;
+  GimpTransferMode dodge_mode = GIMP_TRANSFER_MIDTONES;
+  gdouble        dodge_exposure = 50.0;
+  gdouble        smudge_rate = 50.0;
+
+  if (extra)
+    {
+      if (extra->explicit_opacity)
+        stroke_opacity = CLAMP (extra->opacity, 0.0, 1.0);
+      else if (extra->opacity > 0.0)
+        stroke_opacity = CLAMP (extra->opacity, 0.0, 1.0);
+      if (extra->dodge_range == 0)
+        dodge_mode = GIMP_TRANSFER_SHADOWS;
+      else if (extra->dodge_range == 2)
+        dodge_mode = GIMP_TRANSFER_HIGHLIGHTS;
+      else
+        dodge_mode = GIMP_TRANSFER_MIDTONES;
+      if (extra->exposure > 0.0)
+        dodge_exposure = CLAMP (extra->exposure, 1.0, 100.0);
+      if (extra->rate >= 0.0)
+        smudge_rate = CLAMP (extra->rate, 0.0, 100.0);
+    }
 
   /* GimpLayerMask's virtual check delegates to its owner. Also honor a
    * lock set directly on the mask, before allocating any stroke state.
@@ -1418,7 +1459,7 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
       color = gegl_color_new (color_hex);
       gimp_context_set_foreground (context, color);
     }
-  gimp_context_set_opacity (context, 1.0);
+  gimp_context_set_opacity (context, stroke_opacity);
   gimp_context_set_paint_mode (context, GIMP_LAYER_MODE_NORMAL);
   gimp_context_set_brush (context, GIMP_BRUSH (brush));
   gimp_context_set_dynamics (context, dynamics);
@@ -1440,14 +1481,14 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
     {
       g_object_set (tx->options,
                     "type",     tool == GIMP_NEXT_DODGE ? GIMP_DODGE_BURN_TYPE_DODGE : GIMP_DODGE_BURN_TYPE_BURN,
-                    "mode",     GIMP_TRANSFER_MIDTONES,
-                    "exposure", 50.0,
+                    "mode",     dodge_mode,
+                    "exposure", dodge_exposure,
                     NULL);
     }
   else if (GIMP_IS_SMUDGE (tx->core))
     {
       g_object_set (tx->options,
-                    "rate", 50.0,
+                    "rate", smudge_rate,
                     "flow", 0.0,
                     NULL);
     }

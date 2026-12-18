@@ -85,6 +85,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const invokerRef = useRef<HTMLElement | null>(null);
 
   const [query, setQuery] = useState("");
@@ -119,7 +120,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       requestAnimationFrame(() => inputRef.current?.focus());
     } else if (!open && dialog.open) {
       dialog.close();
-      invokerRef.current?.focus();
+      const target =
+        invokerRef.current &&
+        invokerRef.current.isConnected &&
+        invokerRef.current !== document.body
+          ? invokerRef.current
+          : document.querySelector<HTMLElement>(".canvas-stage");
+      target?.focus({ preventScroll: true });
     }
   }, [open]);
 
@@ -212,8 +219,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   );
 
   useEffect(() => {
-    setSelectedIdx(0);
-  }, [query]);
+    const firstEnabled = flatItems.findIndex((c) => c.enabled);
+    setSelectedIdx(firstEnabled >= 0 ? firstEnabled : 0);
+  }, [query, open]);
+
+  useEffect(() => {
+    if (!open || isScriptMode) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>(".palette-row.is-active");
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [selectedIdx, open, isScriptMode]);
+
+  const moveSelection = (dir: 1 | -1) => {
+    if (flatItems.length === 0) return;
+    setSelectedIdx((cur) => {
+      for (let step = 1; step <= flatItems.length; step++) {
+        const idx = (cur + dir * step + flatItems.length) % flatItems.length;
+        if (flatItems[idx]?.enabled) return idx;
+      }
+      return Math.max(0, Math.min(flatItems.length - 1, cur + dir));
+    });
+  };
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd || !cmd.enabled) return;
@@ -275,10 +300,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             }
             if (e.key === "ArrowDown") {
               e.preventDefault();
-              setSelectedIdx((i) => Math.min(Math.max(0, flatItems.length - 1), i + 1));
+              moveSelection(1);
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setSelectedIdx((i) => Math.max(0, i - 1));
+              moveSelection(-1);
             } else if (e.key === "Enter") {
               e.preventDefault();
               execute(flatItems[selectedIdx]);
@@ -288,7 +313,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         <kbd className="kbd-chip">Esc</kbd>
       </div>
 
-      <div className="palette-list scroller" role="listbox" aria-label="Matching commands">
+      <div ref={listRef} className="palette-list scroller" role="listbox" aria-label="Matching commands">
         {isScriptMode ? (
           <div className="palette-cli-panel">
             <div className="palette-cli-head">

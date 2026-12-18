@@ -44,7 +44,7 @@ use prefs::{
 };
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
-    discard_doc, list_recoverable, next_checkpoint_path, record_checkpoint, RecoveryEntry,
+    discard_doc, list_recoverable, next_checkpoint_path_avoiding, record_checkpoint, RecoveryEntry,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -2534,6 +2534,7 @@ async fn recovery_checkpoint(
     doc_key: String,
     display_name: String,
     source_path: String,
+    current_path: Option<String>,
     revision: u64,
     width: u32,
     height: u32,
@@ -2547,7 +2548,12 @@ async fn recovery_checkpoint(
             .find(|e| e.doc_key == doc_key)
             .map(|e| e.generation)
             .unwrap_or(0);
-        let cp_path = next_checkpoint_path(&config_dir, &doc_key, next_gen)?;
+        let cur_p = current_path.unwrap_or_default();
+        let avoid: Vec<&str> = [cur_p.as_str(), source_path.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cp_path = next_checkpoint_path_avoiding(&config_dir, &doc_key, next_gen, &avoid)?;
 
         let mut host = worker
             .lock()
@@ -6047,7 +6053,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.4.1",
+                "version": "1.4.2",
                 "activeDocument": st.active_document,
                 "activeLayerId": st.active_layer_id,
                 "skillCount": st.skill_count
@@ -6096,7 +6102,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.4.1" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.4.2" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -7650,7 +7656,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.4.1 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.4.2 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -8666,7 +8672,7 @@ mod m3_recovery_rehearsal {
         let rev = renamed["data"]["snapshot"]["revision"].as_u64().unwrap();
 
         // 2. Write verified recovery checkpoint into private recovery storage
-        let cp_path = next_checkpoint_path(&cfg_dir, "f0-rehearsal", 0).expect("cp path");
+        let cp_path = recovery::next_checkpoint_path(&cfg_dir, "f0-rehearsal", 0).expect("cp path");
         let (saved, _, _) = host
             .request(
                 "document.saveCopy",
@@ -10389,5 +10395,120 @@ mod m3_recovery_rehearsal {
         assert!(sg_str.contains("Cylinder Wall"), "Missing SVG rect in sceneGraph: {sg_str}");
         assert!(sg_str.contains("Piston Pin"), "Missing SVG circle in sceneGraph: {sg_str}");
         assert!(sg_str.contains("BORE 86mm"), "Missing live SVG text in sceneGraph: {sg_str}");
+    }
+
+    #[test]
+    fn selection_booleans_emit_exact_multi_loop_contours_for_add_subtract_holes_and_islands() {
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker for selection contour test");
+
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "Selection Contours", "width": 400, "height": 400 }),
+            )
+            .expect("create doc");
+        let doc_id = created["data"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+
+        // 1. Base rectangle (40, 40, 200, 200) -> 1 loop with 4 vertices (8 ints)
+        let (r1, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 40, "y": 40, "width": 200, "height": 200, "mode": "replace" }),
+            )
+            .expect("rect replace");
+        let c1 = r1["data"]["snapshot"]["selection"]["contours"]
+            .as_array()
+            .expect("contours array");
+        assert_eq!(c1.len(), 1, "single rect should have 1 loop");
+        assert_eq!(c1[0].as_array().unwrap().len(), 8, "rect loop should have 4 vertices");
+
+        // 2. Option-Subtract an interior hole (90, 90, 100, 100) -> outer bbox unchanged,
+        //    but contours MUST have 2 closed loops (outer boundary + inner hole)!
+        let (r2, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 90, "y": 90, "width": 100, "height": 100, "mode": "subtract" }),
+            )
+            .expect("rect subtract hole");
+        let sel2 = &r2["data"]["snapshot"]["selection"];
+        assert_eq!(sel2["x"], json!(40));
+        assert_eq!(sel2["width"], json!(200));
+        let c2 = sel2["contours"].as_array().expect("contours array");
+        assert_eq!(
+            c2.len(),
+            2,
+            "subtracting an interior hole must produce 2 contour loops (outer + hole), got {c2:?}"
+        );
+
+        // 3. Shift-Add an overlapping rectangle forming an L-shape -> 1 loop with 6 vertices (12 ints)
+        let _ = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 40, "y": 40, "width": 120, "height": 120, "mode": "replace" }),
+            )
+            .expect("reset rect");
+        let (r3, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 40, "y": 100, "width": 220, "height": 100, "mode": "add" }),
+            )
+            .expect("rect add L-shape");
+        let c3 = r3["data"]["snapshot"]["selection"]["contours"]
+            .as_array()
+            .expect("contours array");
+        assert_eq!(c3.len(), 1, "overlapping L-shape union should be 1 loop");
+        assert_eq!(
+            c3[0].as_array().unwrap().len(),
+            12,
+            "L-shape contour must have exactly 6 vertices (12 coords), got {:?}",
+            c3[0]
+        );
+
+        // 4. Shift-Add a separate disjoint island -> 2 contour loops
+        let (r4, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 300, "y": 300, "width": 60, "height": 60, "mode": "add" }),
+            )
+            .expect("rect add island");
+        let c4 = r4["data"]["snapshot"]["selection"]["contours"]
+            .as_array()
+            .expect("contours array");
+        assert_eq!(c4.len(), 2, "adding a disjoint island must produce 2 contour loops");
+
+        // 5. Shift+Option Intersect with a box overlapping only the island -> 1 loop
+        let (r5, _, _) = host
+            .request(
+                "select.rect",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "x": 280, "y": 280, "width": 100, "height": 100, "mode": "intersect" }),
+            )
+            .expect("rect intersect");
+        let sel5 = &r5["data"]["snapshot"]["selection"];
+        assert_eq!(sel5["x"], json!(300));
+        assert_eq!(sel5["width"], json!(60));
+        assert_eq!(sel5["contours"].as_array().unwrap().len(), 1);
     }
 }

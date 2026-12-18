@@ -35,6 +35,8 @@ interface ColorPickerPopoverProps {
   secondaryColor: string;
   isMaskTarget: boolean;
   recentColors: string[];
+  triggerRef?: React.RefObject<HTMLElement | null>;
+  onPreview?: (hex: string) => void;
   onChange: (hex: string) => void;
   onSwap: () => void;
   onResetBW: () => void;
@@ -96,6 +98,8 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   secondaryColor,
   isMaskTarget,
   recentColors,
+  triggerRef,
+  onPreview,
   onChange,
   onSwap,
   onResetBW,
@@ -176,12 +180,48 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
     rgbToHsv(...hexToRgb(color))
   );
   const [hexDraft, setHexDraft] = useState(color);
+  const hexFocusedRef = useRef(false);
+  const lastHexRef = useRef(color);
+  const oklchMemoRef = useRef<[number, number, number]>(rgbToOklch(...hexToRgb(color)));
+  const hslHueMemoRef = useRef<number>(rgbToHsl(...hexToRgb(color))[0]);
+  const cmykMemoRef = useRef<[number, number, number, number]>(rgbToCmyk(...hexToRgb(color)));
+  const draggingChromaRef = useRef<number | null>(null);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const svRef = useRef<HTMLDivElement | null>(null);
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const draggingSv = useRef(false);
   const draggingWheel = useRef(false);
+
+  const sanitizeForTarget = useCallback(
+    (r: number, g: number, b: number): [number, number, number] => {
+      if (!isMaskTarget) {
+        return [
+          clamp(Math.round(r), 0, 255),
+          clamp(Math.round(g), 0, 255),
+          clamp(Math.round(b), 0, 255),
+        ];
+      }
+      const luma = clamp(Math.round(0.299 * r + 0.587 * g + 0.114 * b), 0, 255);
+      return [luma, luma, luma];
+    },
+    [isMaskTarget]
+  );
+
+  const emitColor = useCallback(
+    (hex: string, commit: boolean) => {
+      const clean = isMaskTarget
+        ? rgbToHex(...sanitizeForTarget(...hexToRgb(hex)))
+        : hex.toLowerCase();
+      lastHexRef.current = clean;
+      if (commit || !onPreview) {
+        onChange(clean);
+      } else {
+        onPreview(clean);
+      }
+    },
+    [isMaskTarget, onChange, onPreview, sanitizeForTarget]
+  );
 
   useEffect(() => {
     if (open) {
@@ -195,11 +235,35 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   useEffect(() => {
     const nextRgb = hexToRgb(color);
     setRgb(nextRgb);
-    setHexDraft(color.toLowerCase());
+    lastHexRef.current = color.toLowerCase();
+    if (!hexFocusedRef.current) {
+      setHexDraft(color.toLowerCase());
+    }
     setHsv((prev) => {
       const [h, s, v] = rgbToHsv(nextRgb[0], nextRgb[1], nextRgb[2]);
       return [s < 0.005 || v < 0.005 ? prev[0] : h, s, v];
     });
+    const nextOk = rgbToOklch(nextRgb[0], nextRgb[1], nextRgb[2]);
+    oklchMemoRef.current = [
+      nextOk[0],
+      nextOk[1] < 0.002 && (nextOk[0] < 0.02 || nextOk[0] > 0.98)
+        ? oklchMemoRef.current[1]
+        : nextOk[1],
+      nextOk[1] < 0.004 ? oklchMemoRef.current[2] : nextOk[2],
+    ];
+    const nextHsl = rgbToHsl(nextRgb[0], nextRgb[1], nextRgb[2]);
+    if (nextHsl[1] >= 0.005) hslHueMemoRef.current = nextHsl[0];
+    const nextCmyk = rgbToCmyk(nextRgb[0], nextRgb[1], nextRgb[2]);
+    if (nextCmyk[3] < 99) {
+      cmykMemoRef.current = nextCmyk;
+    } else {
+      cmykMemoRef.current = [
+        cmykMemoRef.current[0],
+        cmykMemoRef.current[1],
+        cmykMemoRef.current[2],
+        nextCmyk[3],
+      ];
+    }
   }, [color]);
 
   useEffect(() => {
@@ -212,61 +276,58 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
       }
     };
     const onOutside = (e: PointerEvent) => {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
-        onClose();
-      }
+      const target = e.target as Node | null;
+      if (panelRef.current?.contains(target)) return;
+      if (triggerRef?.current?.contains(target)) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    window.addEventListener("pointerdown", onOutside);
+    window.addEventListener("pointerdown", onOutside, true);
     return () => {
       window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("pointerdown", onOutside, true);
     };
-  }, [open, onClose]);
+  }, [open, onClose, triggerRef]);
 
   const applyHsv = useCallback(
-    (h: number, s: number, v: number) => {
+    (h: number, s: number, v: number, commit = false) => {
       const nh = ((h % 360) + 360) % 360;
-      const ns = clamp(s, 0, 1);
+      const ns = isMaskTarget ? 0 : clamp(s, 0, 1);
       const nv = clamp(v, 0, 1);
       setHsv([nh, ns, nv]);
-      const nextRgb = hsvToRgb(nh, ns, nv);
+      const nextRgb = sanitizeForTarget(...hsvToRgb(nh, ns, nv));
       setRgb(nextRgb);
       const hex = rgbToHex(...nextRgb);
-      setHexDraft(hex);
-      onChange(hex);
+      if (!hexFocusedRef.current) setHexDraft(hex);
+      emitColor(hex, commit);
     },
-    [onChange]
+    [emitColor, isMaskTarget, sanitizeForTarget]
   );
 
   const applyRgb = useCallback(
-    (r: number, g: number, b: number) => {
-      const nextRgb: [number, number, number] = [
-        clamp(Math.round(r), 0, 255),
-        clamp(Math.round(g), 0, 255),
-        clamp(Math.round(b), 0, 255),
-      ];
+    (r: number, g: number, b: number, commit = false) => {
+      const nextRgb = sanitizeForTarget(r, g, b);
       setRgb(nextRgb);
       const hex = rgbToHex(...nextRgb);
-      setHexDraft(hex);
-      onChange(hex);
+      if (!hexFocusedRef.current) setHexDraft(hex);
+      emitColor(hex, commit);
     },
-    [onChange]
+    [emitColor, sanitizeForTarget]
   );
 
   const updateSvFromPointer = useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, commit = false) => {
       const rect = svRef.current?.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
       const s = clamp((clientX - rect.left) / rect.width, 0, 1);
       const v = clamp(1 - (clientY - rect.top) / rect.height, 0, 1);
-      applyHsv(hsv[0], s, v);
+      applyHsv(hsv[0], s, v, commit);
     },
     [applyHsv, hsv]
   );
 
   const updateWheelFromPointer = useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, commit = false) => {
       const rect = wheelRef.current?.getBoundingClientRect();
       if (!rect) return;
       const cx = rect.left + rect.width * 0.5;
@@ -275,7 +336,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
       const rad = Math.atan2(clientY - cy, clientX - cx);
       let deg = (rad * 180) / Math.PI + 90;
       if (deg < 0) deg += 360;
-      applyHsv(deg, hsv[1], hsv[2]);
+      applyHsv(deg, hsv[1], hsv[2], commit);
     },
     [applyHsv, hsv]
   );
@@ -283,7 +344,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   const saveCurrentSwatch = useCallback(() => {
     const clean = color.toLowerCase();
     setSavedSwatches((prev) => {
-      const next = [clean, ...prev.filter((c) => c !== clean)].slice(0, 18);
+      const next = [clean, ...prev.filter((c) => c !== clean)].slice(0, 64);
       try {
         localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(next));
       } catch {
@@ -306,9 +367,45 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
     });
   }, []);
 
-  const hsl = useMemo(() => rgbToHsl(rgb[0], rgb[1], rgb[2]), [rgb]);
-  const oklch = useMemo(() => rgbToOklch(rgb[0], rgb[1], rgb[2]), [rgb]);
-  const cmyk = useMemo(() => rgbToCmyk(rgb[0], rgb[1], rgb[2]), [rgb]);
+  const hsl = useMemo(() => {
+    const raw = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+    return [raw[1] < 0.005 ? hslHueMemoRef.current : raw[0], raw[1], raw[2]] as [
+      number,
+      number,
+      number,
+    ];
+  }, [rgb]);
+  const oklch = useMemo(() => {
+    const raw = rgbToOklch(rgb[0], rgb[1], rgb[2]);
+    return [
+      raw[0],
+      draggingChromaRef.current !== null
+        ? draggingChromaRef.current
+        : raw[1] < 0.002 && (raw[0] < 0.02 || raw[0] > 0.98)
+        ? oklchMemoRef.current[1]
+        : raw[1],
+      raw[1] < 0.004 ? oklchMemoRef.current[2] : raw[2],
+    ] as [number, number, number];
+  }, [rgb]);
+  const cmyk = useMemo(() => {
+    const raw = rgbToCmyk(rgb[0], rgb[1], rgb[2]);
+    return raw[3] >= 99
+      ? ([cmykMemoRef.current[0], cmykMemoRef.current[1], cmykMemoRef.current[2], raw[3]] as [
+          number,
+          number,
+          number,
+          number,
+        ])
+      : raw;
+  }, [rgb]);
+  const gradOkH = useMemo(() => {
+    const stops: string[] = [];
+    for (let deg = 0; deg <= 360; deg += 30) {
+      const hex = rgbToHex(...oklchToRgb(0.68, 0.16, deg).rgb);
+      stops.push(`${hex} ${Math.round((deg / 360) * 100)}%`);
+    }
+    return `linear-gradient(90deg, ${stops.join(", ")})`;
+  }, []);
   const wcagRatio = useMemo(
     () => contrastRatio(color, secondaryColor),
     [color, secondaryColor]
@@ -448,14 +545,32 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             className="color-hue-wheel"
             onPointerDown={(e) => {
               if (svRef.current?.contains(e.target as Node)) return;
+              // Radial hit-test so clicks in the inner gap near the SV box don't jump hue
+              const rect = wheelRef.current?.getBoundingClientRect();
+              if (rect) {
+                const r = Math.hypot(
+                  e.clientX - (rect.left + rect.width * 0.5),
+                  e.clientY - (rect.top + rect.height * 0.5)
+                );
+                if (r < rect.width * 0.34) return;
+              }
               draggingWheel.current = true;
               e.currentTarget.setPointerCapture(e.pointerId);
-              updateWheelFromPointer(e.clientX, e.clientY);
+              updateWheelFromPointer(e.clientX, e.clientY, false);
             }}
             onPointerMove={(e) => {
-              if (draggingWheel.current) updateWheelFromPointer(e.clientX, e.clientY);
+              if (draggingWheel.current) updateWheelFromPointer(e.clientX, e.clientY, false);
             }}
             onPointerUp={(e) => {
+              if (draggingWheel.current) {
+                draggingWheel.current = false;
+                updateWheelFromPointer(e.clientX, e.clientY, true);
+              }
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onPointerCancel={(e) => {
               draggingWheel.current = false;
               if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                 e.currentTarget.releasePointerCapture(e.pointerId);
@@ -509,15 +624,24 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
                 e.stopPropagation();
                 draggingSv.current = true;
                 e.currentTarget.setPointerCapture(e.pointerId);
-                updateSvFromPointer(e.clientX, e.clientY);
+                updateSvFromPointer(e.clientX, e.clientY, false);
               }}
               onPointerMove={(e) => {
                 if (draggingSv.current) {
                   e.stopPropagation();
-                  updateSvFromPointer(e.clientX, e.clientY);
+                  updateSvFromPointer(e.clientX, e.clientY, false);
                 }
               }}
               onPointerUp={(e) => {
+                if (draggingSv.current) {
+                  draggingSv.current = false;
+                  updateSvFromPointer(e.clientX, e.clientY, true);
+                }
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+              onPointerCancel={(e) => {
                 draggingSv.current = false;
                 if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                   e.currentTarget.releasePointerCapture(e.pointerId);
@@ -550,12 +674,21 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             onPointerDown={(e) => {
               draggingSv.current = true;
               e.currentTarget.setPointerCapture(e.pointerId);
-              updateSvFromPointer(e.clientX, e.clientY);
+              updateSvFromPointer(e.clientX, e.clientY, false);
             }}
             onPointerMove={(e) => {
-              if (draggingSv.current) updateSvFromPointer(e.clientX, e.clientY);
+              if (draggingSv.current) updateSvFromPointer(e.clientX, e.clientY, false);
             }}
             onPointerUp={(e) => {
+              if (draggingSv.current) {
+                draggingSv.current = false;
+                updateSvFromPointer(e.clientX, e.clientY, true);
+              }
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onPointerCancel={(e) => {
               draggingSv.current = false;
               if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                 e.currentTarget.releasePointerCapture(e.pointerId);
@@ -583,7 +716,10 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             step={1}
             aria-label="Hue angle"
             value={Math.round(hsv[0])}
-            onChange={(e) => applyHsv(parseFloat(e.target.value), hsv[1], hsv[2])}
+            onChange={(e) => applyHsv(parseFloat(e.target.value), hsv[1], hsv[2], false)}
+            onPointerUp={(e) =>
+              applyHsv(parseFloat((e.target as HTMLInputElement).value), hsv[1], hsv[2], true)
+            }
           />
         </>
       )}
@@ -627,7 +763,11 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
                 value={Number((oklch[0] * 100).toFixed(1))}
                 onChange={(v) => {
                   const res = oklchToRgb(v / 100, oklch[1], oklch[2]);
-                  applyRgb(...res.rgb);
+                  applyRgb(...res.rgb, false);
+                }}
+                onEnd={(v) => {
+                  const res = oklchToRgb(v / 100, oklch[1], oklch[2]);
+                  applyRgb(...res.rgb, true);
                 }}
               />
               <StudioSlider
@@ -640,8 +780,15 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
                 value={Number(oklch[1].toFixed(3))}
                 formatValue={(v) => v.toFixed(3)}
                 onChange={(v) => {
+                  draggingChromaRef.current = v;
+                  oklchMemoRef.current = [oklch[0], v, oklch[2]];
                   const res = oklchToRgb(oklch[0], v, oklch[2]);
-                  applyRgb(...res.rgb);
+                  applyRgb(...res.rgb, false);
+                }}
+                onEnd={(v) => {
+                  draggingChromaRef.current = null;
+                  const res = oklchToRgb(oklch[0], v, oklch[2]);
+                  applyRgb(...res.rgb, true);
                 }}
               />
               <StudioSlider
@@ -651,11 +798,16 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
                 step={1}
                 unit="°"
                 compact
-                trackGradient={gradHue}
+                trackGradient={gradOkH}
                 value={Math.round(oklch[2])}
                 onChange={(v) => {
+                  oklchMemoRef.current = [oklch[0], oklch[1], v];
                   const res = oklchToRgb(oklch[0], oklch[1], v);
-                  applyRgb(...res.rgb);
+                  applyRgb(...res.rgb, false);
+                }}
+                onEnd={(v) => {
+                  const res = oklchToRgb(oklch[0], oklch[1], v);
+                  applyRgb(...res.rgb, true);
                 }}
               />
             </div>
@@ -851,16 +1003,66 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
           <input
             type="text"
             className="color-hex-inline tabular"
-            value={hexDraft.toUpperCase()}
+            style={{ textTransform: "uppercase" }}
+            value={hexDraft}
             aria-label="Hex color"
+            onFocus={(e) => {
+              hexFocusedRef.current = true;
+              e.currentTarget.select();
+            }}
             onChange={(e) => {
-              const v = e.target.value;
-              setHexDraft(v);
-              if (/^#[0-9a-fA-F]{6}$/.test(v.trim())) {
-                onChange(v.trim().toLowerCase());
+              const raw = e.target.value;
+              setHexDraft(raw);
+              const cleaned = raw.trim().replace(/^#/, "");
+              if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+                emitColor(`#${cleaned.toLowerCase()}`, false);
               }
             }}
-            onBlur={() => setHexDraft(color.toLowerCase())}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                const cleaned = hexDraft.trim().replace(/^#/, "");
+                if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+                  const full = cleaned
+                    .split("")
+                    .map((c) => c + c)
+                    .join("")
+                    .toLowerCase();
+                  emitColor(`#${full}`, true);
+                  setHexDraft(`#${full}`);
+                } else if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+                  emitColor(`#${cleaned.toLowerCase()}`, true);
+                  setHexDraft(`#${cleaned.toLowerCase()}`);
+                } else {
+                  setHexDraft(color.toLowerCase());
+                }
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setHexDraft(color.toLowerCase());
+                e.currentTarget.blur();
+              }
+            }}
+            onBlur={() => {
+              hexFocusedRef.current = false;
+              const cleaned = hexDraft.trim().replace(/^#/, "");
+              if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+                const full = cleaned
+                  .split("")
+                  .map((c) => c + c)
+                  .join("")
+                  .toLowerCase();
+                emitColor(`#${full}`, true);
+                setHexDraft(`#${full}`);
+              } else if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+                emitColor(`#${cleaned.toLowerCase()}`, true);
+                setHexDraft(`#${cleaned.toLowerCase()}`);
+              } else {
+                setHexDraft(lastHexRef.current);
+              }
+            }}
           />
           <button
             type="button"
@@ -948,7 +1150,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
 
       {/* Curated Studio Palettes + Saved Swatches */}
       <div className="color-palette-block">
-        <div className="color-harmony-head">
+        <div className="color-palette-toolbar">
           <div className="color-harmony-chips" role="tablist" aria-label="Swatch libraries">
             {(
               [
@@ -971,7 +1173,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
               </button>
             ))}
           </div>
-          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+          <div className="color-palette-io-row">
             <button
               type="button"
               className="color-save-swatch-btn"

@@ -246,7 +246,7 @@ export function computeHarmonies(
       offsets = [0, 180];
       break;
     case "analogous":
-      offsets = [-30, 0, 30];
+      offsets = [0, -30, 30];
       break;
     case "triadic":
       offsets = [0, 120, 240];

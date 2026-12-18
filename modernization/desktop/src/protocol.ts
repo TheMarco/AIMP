@@ -76,6 +76,37 @@ export type SupportedFilterOp =
   | "gimp:curves"
   | "gimp:color-balance";
 
+export const SUPPORTED_FILTER_OPS: readonly SupportedFilterOp[] = [
+  "gegl:gaussian-blur",
+  "gegl:exposure",
+  "gegl:levels",
+  "gegl:unsharp-mask",
+  "gegl:dropshadow",
+  "gegl:hue-chroma",
+  "gegl:color-temperature",
+  "gegl:shadows-highlights",
+  "gegl:vignette",
+  "gegl:brightness-contrast",
+  "gegl:invert-gamma",
+  "gegl:saturation",
+  "gegl:mono-mixer",
+  "gimp:posterize",
+  "gimp:threshold",
+  "gegl:motion-blur-linear",
+  "gegl:noise-rgb",
+  "gegl:median-blur",
+  "gegl:high-pass",
+  "gegl:pixelize",
+  "gegl:lens-distortion",
+  "gegl:bloom",
+  "gegl:noise-reduction",
+  "gegl:focus-blur",
+  "gimp:curves",
+  "gimp:color-balance",
+] as const;
+
+export const SUPPORTED_FILTER_OP_SET = new Set<string>(SUPPORTED_FILTER_OPS);
+
 export interface LayerShapeInfo {
   kind: ShapeKind;
   x: number;
@@ -410,6 +441,8 @@ export interface SelectionSummary {
   y: number;
   width: number;
   height: number;
+  /** Exact GIMP boundary contour loops `[x0, y0, x1, y1, ...]` (outer edges, islands, and holes). */
+  contours?: number[][];
 }
 
 export interface HistorySummary {
@@ -662,24 +695,50 @@ export interface BlendModeOption {
   nick: string;
   label: string;
   groupOnly?: boolean;
+  group?: "normal" | "darken" | "lighten" | "contrast" | "invert" | "component";
 }
 
 export const BLEND_MODES: BlendModeOption[] = [
-  { nick: "pass-through", label: "Pass Through", groupOnly: true },
-  { nick: "normal", label: "Normal" },
-  { nick: "multiply", label: "Multiply" },
-  { nick: "screen", label: "Screen" },
-  { nick: "overlay", label: "Overlay" },
-  { nick: "softlight", label: "Soft Light" },
-  { nick: "hardlight", label: "Hard Light" },
-  { nick: "darken-only", label: "Darken Only" },
-  { nick: "lighten-only", label: "Lighten Only" },
-  { nick: "addition", label: "Addition" },
-  { nick: "subtract", label: "Subtract" },
-  { nick: "difference", label: "Difference" },
+  { nick: "pass-through", label: "Pass Through", groupOnly: true, group: "normal" },
+  { nick: "normal", label: "Normal", group: "normal" },
+  { nick: "dissolve", label: "Dissolve", group: "normal" },
+
+  { nick: "darken-only", label: "Darken", group: "darken" },
+  { nick: "multiply", label: "Multiply", group: "darken" },
+  { nick: "burn", label: "Color Burn", group: "darken" },
+  { nick: "linear-burn", label: "Linear Burn", group: "darken" },
+
+  { nick: "lighten-only", label: "Lighten", group: "lighten" },
+  { nick: "screen", label: "Screen", group: "lighten" },
+  { nick: "dodge", label: "Color Dodge", group: "lighten" },
+  { nick: "addition", label: "Linear Dodge (Add)", group: "lighten" },
+
+  { nick: "overlay", label: "Overlay", group: "contrast" },
+  { nick: "softlight", label: "Soft Light", group: "contrast" },
+  { nick: "hardlight", label: "Hard Light", group: "contrast" },
+  { nick: "vivid-light", label: "Vivid Light", group: "contrast" },
+  { nick: "linear-light", label: "Linear Light", group: "contrast" },
+  { nick: "pin-light", label: "Pin Light", group: "contrast" },
+  { nick: "hard-mix", label: "Hard Mix", group: "contrast" },
+
+  { nick: "difference", label: "Difference", group: "invert" },
+  { nick: "exclusion", label: "Exclusion", group: "invert" },
+  { nick: "subtract", label: "Subtract", group: "invert" },
+  { nick: "divide", label: "Divide", group: "invert" },
+  { nick: "grain-extract", label: "Grain Extract", group: "invert" },
+  { nick: "grain-merge", label: "Grain Merge", group: "invert" },
+
+  { nick: "hsv-hue", label: "Hue", group: "component" },
+  { nick: "hsv-saturation", label: "Saturation", group: "component" },
+  { nick: "hsl-color", label: "Color", group: "component" },
+  { nick: "luminance", label: "Luminosity", group: "component" },
 ];
 
+const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
 export async function setDirtyDocsCount(count: number): Promise<void> {
+  if (!isTauriRuntime()) return;
   try {
     await invoke<void>("set_dirty_docs_count", { count });
   } catch {
@@ -688,6 +747,7 @@ export async function setDirtyDocsCount(count: number): Promise<void> {
 }
 
 export async function confirmAppExit(): Promise<void> {
+  if (!isTauriRuntime()) return;
   try {
     await invoke<void>("confirm_app_exit");
   } catch {
@@ -714,6 +774,7 @@ export async function getWorkspacePrefs(): Promise<WorkspacePrefs> {
 export async function saveWorkspacePrefs(
   prefs: WorkspacePrefs
 ): Promise<WorkspacePrefs> {
+  if (!isTauriRuntime()) return prefs;
   return invoke<WorkspacePrefs>("save_workspace_prefs", { prefs });
 }
 
@@ -749,6 +810,7 @@ export async function saveRecoveryCheckpoint(params: {
   docKey: string;
   displayName: string;
   sourcePath: string;
+  currentPath?: string;
   revision: number;
   width: number;
   height: number;

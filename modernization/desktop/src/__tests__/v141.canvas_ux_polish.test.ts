@@ -12,6 +12,10 @@ import {
   isZoomOutShortcut,
   matchLetterShortcut,
 } from "../canvas/shortcuts";
+import {
+  computeMarqueeBox,
+  pointInSelectionContours,
+} from "../canvas/selectionGeometry";
 import appSrc from "../App.tsx?raw";
 import controllerSrc from "../canvas/TileCanvasController.ts?raw";
 import inlineAiSrc from "../components/InlineAiBar.tsx?raw";
@@ -189,5 +193,50 @@ describe("App & canvas wiring invariants for UX polish pass", () => {
     expect(controllerSrc).toContain("ev.altKey ||");
     expect(controllerSrc).toContain("this.zoomScrubbed");
     expect(controllerSrc).toContain("supportsAltQuickEyedropper");
+    expect(controllerSrc).toContain("this.selectionContours");
+    expect(appSrc).toContain("isInternalRecoveryPath");
+    expect(appSrc).toContain("currentPath: s.path");
+  });
+
+  it("computes Photoshop Shift/Option marquee boxes and exact even-odd contour hit tests (L-shapes, holes, islands)", () => {
+    // Shift 1:1 square constraint
+    expect(computeMarqueeBox(100, 100, 180, 130, true, false)).toEqual({
+      x: 100,
+      y: 100,
+      width: 80,
+      height: 80,
+    });
+    // Option draw from center
+    expect(computeMarqueeBox(100, 100, 140, 120, false, true)).toEqual({
+      x: 60,
+      y: 80,
+      width: 80,
+      height: 40,
+    });
+    // Shift+Option centered square
+    expect(computeMarqueeBox(100, 100, 150, 120, true, true)).toEqual({
+      x: 50,
+      y: 50,
+      width: 100,
+      height: 100,
+    });
+
+    // Rectangle (0,0)-(100,100) with subtracted interior hole (30,30)-(70,70)
+    const donutContours = [
+      [0, 0, 100, 0, 100, 100, 0, 100],
+      [30, 30, 70, 30, 70, 70, 30, 70],
+    ];
+    expect(pointInSelectionContours(15, 50, donutContours)).toBe(true);
+    expect(pointInSelectionContours(50, 50, donutContours)).toBe(false);
+    expect(pointInSelectionContours(120, 50, donutContours)).toBe(false);
+
+    // Two disjoint islands
+    const islands = [
+      [0, 0, 40, 0, 40, 40, 0, 40],
+      [80, 0, 120, 0, 120, 40, 80, 40],
+    ];
+    expect(pointInSelectionContours(20, 20, islands)).toBe(true);
+    expect(pointInSelectionContours(60, 20, islands)).toBe(false);
+    expect(pointInSelectionContours(100, 20, islands)).toBe(true);
   });
 });

@@ -11,7 +11,12 @@
 
   --ink-primary: light-dark(#14171c, #f2f4f7);
   --ink-secondary: light-dark(#525b68, #9ea6b3);
+  --ink-tertiary: light-dark(#6c7686, #7a8394);
+  --text-primary: var(--ink-primary);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --border-default: light-dark(rgba(15, 20, 28, 0.14), rgba(255, 255, 255, 0.12));
   --accent-focus: light-dark(#1b62d8, #5ea3ff);
+  --accent-primary: var(--accent-focus);
   --accent-fill: light-dark(#1b62d8, #3d84e8);
   --surface-selected: light-dark(#deecff, rgba(94, 163, 255, 0.17));
   --ink-warning: light-dark(#804200, #ffd086);
@@ -3188,7 +3193,7 @@ dialog::backdrop {
   justify-content: space-between;
   gap: 12px;
   pointer-events: none;
-  z-index: 32;
+  z-index: 42;
 }
 
 .island-tl {
@@ -3491,9 +3496,12 @@ dialog::backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before,
+  *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }
 
@@ -3519,7 +3527,7 @@ dialog::backdrop {
   top: 62px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 32;
+  z-index: 29;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -5063,12 +5071,15 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   color: #ffffff;
 }
 
-.blend-option.is-selected {
+.blend-option.is-selected,
+.blend-option.is-active {
   font-weight: 600;
   color: var(--accent-focus);
 }
 
-.blend-option.is-selected:hover {
+.blend-option.is-selected:hover,
+.blend-option.is-active:hover,
+.blend-option.is-active.is-hovered {
   color: #ffffff;
 }
 
@@ -10284,4 +10295,572 @@ textarea.text-input {
   border-radius: 3px;
   background: rgba(7, 10, 18, 0.85);
   color: #f8fafc;
+}
+
+/* ============================================================================
+ * Pass 3 UX Polish: GPU-Safe Solid Mode, Bounded Responsive Docks, Overlays,
+ * Light Mode Parity, Focus Rings & New Widget Styles
+ * ============================================================================ */
+
+/* Prevent black swapchain flashes beneath WebGL2 canvas on Windows/D3D11 */
+.gl-canvas {
+  background-color: var(--surface-window);
+}
+
+.canvas-stage:focus {
+  outline: none;
+}
+
+/* GPU Safe Mode (Reduce Glass Blur) — eliminates Chromium D3D11/NVIDIA MPO hover blinking */
+html[data-reduced-glass="1"] .glass-island,
+html[data-reduced-glass="1"] .floating-tool-island,
+html[data-reduced-glass="1"] .floating-inspector-island,
+html[data-reduced-glass="1"] .canvas-zoom-hud,
+html[data-reduced-glass="1"] .color-popover,
+html[data-reduced-glass="1"] .workspace-popover,
+html[data-reduced-glass="1"] .canvas-context-menu,
+html[data-reduced-glass="1"] .tool-rich-tooltip,
+html[data-reduced-glass="1"] .canvas-unstuck-card,
+html[data-reduced-glass="1"] .floating-pill-banner,
+html[data-reduced-glass="1"] .histogram-hud,
+html[data-reduced-glass="1"] .radial-palette-hud,
+html[data-reduced-glass="1"] .inline-ai-bar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--surface-panel) !important;
+}
+
+/* Safari / WebKit backdrop-filter parity */
+.glass-island,
+.floating-tool-island,
+.floating-inspector-island,
+.floating-pill-banner,
+.canvas-zoom-hud,
+.color-popover,
+.workspace-popover,
+.canvas-context-menu,
+.tool-rich-tooltip,
+.histogram-hud {
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+
+/* Modifier-override active segment highlight (wins cascade over .is-active!) */
+.segmented-mini button.is-mod-override,
+.segmented-mini button.is-active.is-mod-override {
+  background: color-mix(in srgb, var(--accent-focus) 26%, var(--surface-raised)) !important;
+  color: var(--ink-primary) !important;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent-focus) 76%, transparent),
+    0 1px 6px color-mix(in srgb, var(--accent-focus) 28%, transparent) !important;
+}
+
+/* Active zoom/mirror/split chip state */
+.zoom-hud-fit.is-active-chip,
+.btn.is-active-chip {
+  background: var(--surface-selected);
+  border-color: color-mix(in srgb, var(--accent-focus) 48%, transparent);
+  color: var(--accent-focus);
+}
+
+/* Bounded Floating Left Tool Dock — fits all 19 tools + FG/BG cleanly at 1440×900 & 1280×800 */
+.floating-tool-island {
+  top: 60px !important;
+  bottom: 56px;
+  transform: none !important;
+  height: fit-content;
+  max-height: calc(100% - 116px);
+  padding: 5px 0 6px !important;
+  gap: 1px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.floating-tool-island .tool-btn {
+  min-inline-size: 33px;
+  min-block-size: 27px;
+  border-radius: 8px;
+}
+
+.floating-tool-island .rail-divider {
+  margin: 2px auto;
+}
+
+.floating-tool-island::-webkit-scrollbar {
+  display: none;
+}
+
+.has-rulers .floating-tool-island {
+  top: 80px !important;
+  left: 34px;
+  max-height: calc(100% - 136px);
+}
+
+.has-rulers .floating-inspector-shell {
+  top: 82px;
+}
+
+.has-rulers .viewport-badge-stack {
+  top: 82px;
+  left: 96px;
+}
+
+.has-rulers .floating-alert-stack,
+.has-rulers .mask-mode-hud,
+.has-rulers .voice-studio-pill {
+  top: 82px;
+}
+
+@media (max-height: 760px) {
+  .floating-tool-island {
+    padding: 4px 0 5px !important;
+  }
+  .floating-tool-island .tool-btn {
+    min-inline-size: 31px;
+    min-block-size: 24px;
+  }
+  .floating-tool-island .rail-divider {
+    margin: 1px auto;
+  }
+}
+
+/* Top Chrome Responsive Containment (zero overflow at 1440, 1280, and 960px!) */
+.floating-top-chrome {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.ai-mcp-trigger {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.island-tl {
+  min-width: 96px;
+  flex: 0 1 auto;
+  max-width: min(44vw, 500px);
+  overflow: hidden;
+}
+
+.island-tr {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+}
+
+@media (max-width: 1380px) {
+  .island-tr {
+    gap: 3px;
+    padding: 3px 6px;
+  }
+  .island-tl .brand-mark,
+  .ws-trigger-label,
+  .search-pill-btn kbd {
+    display: none;
+  }
+  .island-tl {
+    max-width: min(34vw, 340px);
+  }
+}
+
+@media (max-width: 1140px) {
+  .floating-top-chrome {
+    left: 8px;
+    right: 8px;
+    gap: 6px;
+  }
+  .island-tl {
+    max-width: min(28vw, 240px);
+  }
+  .island-tr {
+    gap: 2px;
+    padding: 3px 5px;
+  }
+  .island-tr .header-icon-btn {
+    min-inline-size: 26px;
+    min-block-size: 26px;
+    padding: 0;
+  }
+  .island-tr .studio-pill-btn {
+    padding: 0 7px;
+    gap: 3px;
+  }
+  .search-pill-btn {
+    padding: 0 7px;
+    gap: 3px;
+  }
+  .search-pill-btn span,
+  .ai-mcp-trigger > span:not(.mcp-count) {
+    display: none;
+  }
+  .island-sep {
+    display: none;
+  }
+}
+
+/* Keep Zoom HUD compact below 1540px so Bottom Tool HUD has an unobstructed corridor */
+@media (max-width: 1540px) {
+  .zoom-hud-meta,
+  .canvas-zoom-hud .zoom-hud-sep:last-of-type {
+    display: none;
+  }
+}
+
+/* Corridor-Aware Bottom Tool HUD + Inline AI Dock (zero Zoom HUD or Inspector overlap!) */
+.bottom-tool-hud {
+  left: 204px;
+  right: 18px;
+  transform: none;
+  max-width: none;
+  justify-content: center;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.bottom-tool-hud.with-inspector,
+.bottom-tool-hud.has-inline-ai.with-inspector {
+  left: 204px;
+  right: 344px;
+  transform: none;
+  max-width: none;
+  justify-content: center;
+}
+
+@media (max-width: 1160px) {
+  /* Below 1160px, stack Tool HUD cleanly above the Zoom HUD so both have full breathing room */
+  .bottom-tool-hud {
+    bottom: 58px;
+    left: 72px;
+    right: 16px;
+  }
+  .bottom-tool-hud.with-inspector,
+  .bottom-tool-hud.has-inline-ai.with-inspector {
+    bottom: 58px;
+    left: 72px;
+    right: 340px;
+  }
+  .bottom-tool-hud .context-pill {
+    padding: 0 8px;
+    gap: 5px;
+    height: 38px;
+  }
+  .bottom-tool-hud .context-slider-slot {
+    width: 78px;
+    min-width: 70px;
+  }
+}
+
+.bottom-tool-hud .context-pill {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.bottom-tool-hud .context-pill::-webkit-scrollbar {
+  display: none;
+}
+
+.inline-ai-dock {
+  width: min(620px, 100%);
+  min-width: min(260px, 100%);
+  max-width: 100%;
+}
+
+/* Non-overlapping Popovers, HDR EV HUD, Brand Lock Pill, Histogram HUD & Skill Recorder */
+.workspace-popover {
+  z-index: 75;
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+}
+
+.hdr-ev-hud {
+  position: fixed;
+  bottom: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 34;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  pointer-events: auto;
+}
+
+.hdr-ev-label {
+  font-weight: 700;
+  color: light-dark(#b45309, #fbbf24);
+}
+
+.brand-lock-pill {
+  position: fixed;
+  bottom: 66px;
+  right: 344px;
+  z-index: 34;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: light-dark(#92400e, #fbbf24);
+  border: 1px solid light-dark(rgba(180, 83, 9, 0.35), rgba(251, 191, 36, 0.4));
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.histogram-hud {
+  left: auto;
+  right: 344px;
+  top: 108px;
+  z-index: 34;
+}
+
+.studio-stage-root.has-rulers ~ .histogram-hud,
+.has-rulers .histogram-hud {
+  left: auto;
+  right: 344px;
+  top: 126px;
+}
+
+.skill-rec-pill {
+  right: 344px;
+  top: 62px;
+}
+
+/* Floating vertical splitter clean styling */
+.floating-splitter-v {
+  flex: none;
+  border-left: none;
+}
+
+/* Context menus & popovers: viewport-bounded scrolling */
+.canvas-context-menu {
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+}
+
+.adj-layer-popover {
+  max-height: min(440px, calc(100vh - 120px));
+  overflow-y: auto;
+}
+
+/* Color Studio Popover Palette Toolbar — 2 clean rows so Export / + Save never clip */
+.color-palette-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.color-palette-io-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* Welcome Studio: centered cleanly without left-dock gap since dock is hidden when !doc */
+.welcome-studio {
+  align-items: safe center;
+  padding: 76px 32px 32px 32px;
+}
+
+.welcome-footer-link {
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.welcome-footer {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .welcome-footer {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+}
+
+/* Layer Thumbnail Transparency Checkerboard + Disabled Mask Red X */
+.thumb-btn.layer-thumb {
+  background-image:
+    linear-gradient(45deg, rgba(128, 134, 148, 0.25) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 134, 148, 0.25) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 134, 148, 0.25) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 134, 148, 0.25) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+.thumb-mask-disabled-x {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+  color: #ef4444;
+  text-shadow: 0 0 3px rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+}
+
+/* Levels mini-histogram */
+.levels-hist-svg {
+  width: 100%;
+  height: 48px;
+  border-radius: 7px;
+  background: light-dark(rgba(15, 23, 42, 0.06), rgba(10, 12, 16, 0.68));
+  border: 1px solid var(--border-subtle);
+  display: block;
+}
+
+/* Canvas Size 9-Point Anchor Grid */
+.anchor-grid-9 {
+  display: grid;
+  grid-template-columns: repeat(3, 18px);
+  grid-template-rows: repeat(3, 18px);
+  gap: 3px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--surface-well);
+  border: 1px solid var(--border-subtle);
+}
+
+.anchor-cell {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  cursor: pointer;
+  padding: 0;
+  position: relative;
+}
+
+.anchor-cell:hover {
+  border-color: var(--accent-focus);
+}
+
+.anchor-cell.is-active {
+  background: var(--accent-fill);
+  border-color: var(--accent-focus);
+}
+
+.anchor-cell.is-active::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 999px;
+  background: #ffffff;
+}
+
+/* Layer Styles keyboard-accessible row tab button */
+.fx-list-tab-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  flex: 1;
+  padding: 0;
+  cursor: pointer;
+}
+
+/* Selectable error text in banners & alerts */
+.floating-pill-banner,
+.alert-banner,
+.toast-msg,
+.palette-cli-error {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Light Mode Contrast Parity across Histogram, Radial HUD, Manual, Variants, Badges & AI Cards */
+.histogram-svg-wrap {
+  background: light-dark(rgba(15, 23, 42, 0.07), rgba(10, 12, 16, 0.72));
+}
+
+.radial-brush-node {
+  background: light-dark(rgba(255, 255, 255, 0.94), rgba(24, 27, 35, 0.92));
+  color: var(--ink-primary);
+}
+
+.radial-brush-node.is-active {
+  background: light-dark(rgba(27, 98, 216, 0.16), rgba(59, 130, 246, 0.25));
+  color: light-dark(#1b62d8, #ffffff);
+}
+
+.radial-center-core {
+  background: light-dark(rgba(248, 250, 252, 0.96), rgba(16, 19, 26, 0.92));
+}
+
+.manual-topbar {
+  background: light-dark(rgba(241, 245, 249, 0.94), rgba(12, 15, 22, 0.72));
+}
+
+.manual-sidebar {
+  background: light-dark(rgba(248, 250, 252, 0.92), rgba(9, 11, 17, 0.55));
+}
+
+.manual-search-wrap {
+  background: light-dark(rgba(15, 23, 42, 0.05), rgba(255, 255, 255, 0.055));
+}
+
+.manual-inline-code {
+  background: light-dark(rgba(15, 23, 42, 0.08), rgba(255, 255, 255, 0.08));
+  border-color: light-dark(rgba(15, 23, 42, 0.14), rgba(255, 255, 255, 0.12));
+  color: light-dark(#1e293b, #e2e8f0);
+}
+
+.variant-card {
+  background: light-dark(var(--surface-raised), rgba(12, 15, 22, 0.8));
+}
+
+.thumb-lock {
+  background: light-dark(#d97706, var(--ink-warning));
+  color: light-dark(#ffffff, #18191b);
+}
+
+.pill-warn {
+  background: var(--surface-warning);
+  color: var(--ink-warning);
+}
+
+.fx-list-row:hover {
+  background: light-dark(rgba(15, 23, 42, 0.06), rgba(255, 255, 255, 0.06));
+}
+
+.ai-recipe-card,
+.ai-recipe-seed-input {
+  background: light-dark(var(--surface-well), rgba(10, 13, 22, 0.82));
+  color: var(--ink-primary);
+  border-color: var(--border-subtle);
+}
+
+.ai-recipe-seed-field,
+.ai-recipe-var-head {
+  color: var(--ink-secondary);
+}
+
+.ai-recipe-var-btn {
+  background: light-dark(var(--surface-raised), rgba(15, 23, 42, 0.8));
+  border-color: var(--border-subtle);
+}
+
+/* Ensure focused inputs inside custom wrappers always show clear focus ring */
+.layer-search-input-wrap:focus-within,
+.typo-font-search:focus-within,
+.inline-ai-bar:focus-within {
+  border-color: var(--accent-focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-focus) 24%, transparent);
 }

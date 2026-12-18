@@ -51,14 +51,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           ? 16
           : 8
       );
-      if (doc.colorProfile?.isCmykProof) {
-        setFormat("cmyk-tiff");
-      }
+      setFormat(doc.colorProfile?.isCmykProof ? "cmyk-tiff" : "png");
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [doc.precision, doc.colorProfile?.isCmykProof, open]);
+  }, [doc.document, doc.precision, doc.colorProfile?.isCmykProof, open]);
 
   useEffect(() => {
     if (
@@ -102,7 +100,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const resY = doc.resolutionY ?? 300;
   const inchesW = (doc.width / resX).toFixed(2);
   const inchesH = (doc.height / resY).toFixed(2);
-  const canOverwriteSource = Boolean(doc.imported && doc.path && onOverwriteOriginal);
+  const canOverwriteSource = Boolean(
+    doc.imported &&
+      doc.path &&
+      /\.(png|jpe?g|webp|tiff?)$/i.test(doc.path) &&
+      onOverwriteOriginal
+  );
 
   return (
     <dialog

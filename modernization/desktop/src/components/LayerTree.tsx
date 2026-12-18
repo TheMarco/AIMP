@@ -23,6 +23,7 @@ import {
   ActiveTarget,
   FilterNode,
   LayerNode,
+  SUPPORTED_FILTER_OP_SET,
   flattenLayers,
 } from "../protocol";
 import { LayerThumbnailCanvas } from "./LayerThumbnailCanvas";
@@ -59,11 +60,13 @@ interface LayerTreeProps {
   ) => void;
   onToggleShowMask?: (layerId: string, show: boolean) => void;
   onToggleDisableMask?: (layerId: string, disabled: boolean) => void;
+  onDeleteMask?: (layerId: string) => void;
   onSoloLayer?: (layerId: string) => void;
   onToggleClipping?: (layerId: string, clipped: boolean) => void;
   onOpenLayerStyles?: (layerId: string) => void;
   renameRequest?: { layerId: string; seq: number } | null;
   aiLayerIds?: Set<string>;
+  hasSelection?: boolean;
 }
 
 export const LayerTree: React.FC<LayerTreeProps> = ({
@@ -92,11 +95,13 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onSelectLayerAlpha,
   onToggleShowMask,
   onToggleDisableMask,
+  onDeleteMask,
   onSoloLayer,
   onToggleClipping,
   onOpenLayerStyles,
   renameRequest,
   aiLayerIds,
+  hasSelection = false,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -109,10 +114,29 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     position: "before" | "inside" | "after";
   } | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const lastHandledRenameSeqRef = useRef<number>(0);
+  const eyeScrubTargetRef = useRef<boolean | null>(null);
 
   useEffect(() => {
-    if (!renameRequest) return;
-    const found = flattenLayers(layers).find((n) => n.layer.id === renameRequest.layerId);
+    const clearEyeScrub = () => {
+      eyeScrubTargetRef.current = null;
+    };
+    window.addEventListener("pointerup", clearEyeScrub);
+    window.addEventListener("pointercancel", clearEyeScrub);
+    return () => {
+      window.removeEventListener("pointerup", clearEyeScrub);
+      window.removeEventListener("pointercancel", clearEyeScrub);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!renameRequest || renameRequest.seq === lastHandledRenameSeqRef.current) return;
+    lastHandledRenameSeqRef.current = renameRequest.seq;
+    const found = flattenLayers(layersRef.current).find(
+      (n) => n.layer.id === renameRequest.layerId
+    );
     if (found) {
       setRenamingId(found.layer.id);
       setRenameDraft(found.layer.name);
@@ -121,7 +145,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         renameInputRef.current?.select();
       });
     }
-  }, [layers, renameRequest]);
+  }, [renameRequest]);
 
   const isDescendant = useCallback(
     (ancestorId: string, candidateId: string): boolean => {
@@ -192,23 +216,39 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     [onRenameLayer, renameDraft]
   );
 
-  const flat = flattenLayers(layers);
+  const isFiltered = Boolean(searchQuery.trim()) || kindFilter !== "all";
+  const flat = useMemo(() => flattenLayers(layers), [layers]);
+
+  const visibleFlat = useMemo(() => {
+    const out: LayerNode[] = [];
+    const walk = (nodes: LayerNode[]) => {
+      for (const n of nodes) {
+        if (isFiltered && !matchesNode(n)) continue;
+        out.push(n);
+        if (n.kind === "group" && !collapsed[n.id] && n.children.length > 0) {
+          walk(n.children);
+        }
+      }
+    };
+    walk(layers);
+    return out;
+  }, [collapsed, isFiltered, layers, matchesNode]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (renamingId) return;
-      if (!target || flat.length === 0) return;
-      const idx = flat.findIndex((item) => item.layer.id === target.layerId);
+      if (!target || visibleFlat.length === 0) return;
+      const idx = visibleFlat.findIndex((item) => item.id === target.layerId);
       if (idx < 0) return;
-      const current = flat[idx].layer;
+      const current = visibleFlat[idx];
 
-      if (e.key === "ArrowDown" && idx < flat.length - 1) {
+      if (e.key === "ArrowDown" && idx < visibleFlat.length - 1) {
         e.preventDefault();
         if (e.altKey) {
           onReorderLayer(current.id, "down");
         } else {
           onSelectTarget(
-            { layerId: flat[idx + 1].layer.id, component: "layer" },
+            { layerId: visibleFlat[idx + 1].id, component: "layer" },
             { shift: e.shiftKey }
           );
         }
@@ -218,7 +258,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           onReorderLayer(current.id, "up");
         } else {
           onSelectTarget(
-            { layerId: flat[idx - 1].layer.id, component: "layer" },
+            { layerId: visibleFlat[idx - 1].id, component: "layer" },
             { shift: e.shiftKey }
           );
         }
@@ -238,28 +278,37 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           e.preventDefault();
           toggleGroup(current.id);
         }
-      } else if (e.key === " ") {
-        e.preventDefault();
-        onToggleVisibility(current.id, !current.visible);
       } else if (e.key === "F2") {
         e.preventDefault();
         startRename(current);
-      } else if (e.key === "Delete" || e.key === "Backspace") {
+      } else if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !hasSelection
+      ) {
         e.preventDefault();
-        onDeleteLayer(current.id);
+        if (target.component === "mask" && current.hasMask && onDeleteMask) {
+          onDeleteMask(current.id);
+        } else {
+          onDeleteLayer(current.id);
+        }
       }
     },
     [
       collapsed,
-      flat,
+      hasSelection,
       onDeleteLayer,
+      onDeleteMask,
       onReorderLayer,
       onSelectTarget,
-      onToggleVisibility,
       renamingId,
       startRename,
       target,
       toggleGroup,
+      visibleFlat,
     ]
   );
 
@@ -313,9 +362,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             node.clipped ? "is-clipped" : ""
           } ${dropPos ? `drop-${dropPos}` : ""}`}
           style={{ paddingLeft: `${8 + depth * 16 + (node.clipped ? 14 : 0)}px` }}
-          draggable={!disabled && !isRenaming && Boolean(onMoveLayerTo)}
+          draggable={!disabled && !isRenaming && !isFiltered && Boolean(onMoveLayerTo)}
           onDragStart={(ev) => {
-            if (disabled || isRenaming || !onMoveLayerTo) return;
+            if (disabled || isRenaming || isFiltered || !onMoveLayerTo) return;
             setDraggedId(node.id);
             ev.dataTransfer.effectAllowed = "move";
             ev.dataTransfer.setData("text/plain", node.id);
@@ -388,10 +437,6 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               { shift: ev.shiftKey, toggle: ev.metaKey || ev.ctrlKey }
             );
           }}
-          onDoubleClick={(ev) => {
-            ev.stopPropagation();
-            if (!disabled) startRename(node);
-          }}
           onContextMenu={(ev) => {
             if (!onOpenContextMenu) return;
             ev.preventDefault();
@@ -406,15 +451,32 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             type="button"
             className={`icon-btn vis-btn ${node.visible ? "is-on" : ""}`}
             aria-label={`${node.visible ? "Hide" : "Show"} layer ${node.name}`}
-            title={`${node.visible ? "Hide" : "Show"} layer (⌥Click to Solo)`}
+            title={`${node.visible ? "Hide" : "Show"} layer (drag across eyes to sweep · ⌥Click to Solo)`}
             aria-pressed={node.visible}
             disabled={disabled}
-            onClick={(ev) => {
+            onPointerDown={(ev) => {
+              if (disabled || ev.button !== 0) return;
               ev.stopPropagation();
               if (ev.altKey && onSoloLayer) {
                 onSoloLayer(node.id);
-              } else {
-                onToggleVisibility(node.id, !node.visible);
+                return;
+              }
+              const nextVis = !node.visible;
+              eyeScrubTargetRef.current = nextVis;
+              onToggleVisibility(node.id, nextVis);
+            }}
+            onPointerEnter={(ev) => {
+              if (disabled || eyeScrubTargetRef.current === null || (ev.buttons & 1) === 0) return;
+              if (node.visible !== eyeScrubTargetRef.current) {
+                onToggleVisibility(node.id, eyeScrubTargetRef.current);
+              }
+            }}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              // Keyboard activation (detail === 0) still toggles normally
+              if (ev.detail === 0) {
+                if (ev.altKey && onSoloLayer) onSoloLayer(node.id);
+                else onToggleVisibility(node.id, !node.visible);
               }
             }}
           >
@@ -539,6 +601,11 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               ) : (
                 <span className="mask-swatch" aria-hidden="true" />
               )}
+              {node.maskApplied === false && (
+                <span className="thumb-mask-disabled-x" aria-hidden="true">
+                  ×
+                </span>
+              )}
               {node.maskLockContent && (
                 <span className="thumb-lock" title="Mask content locked">
                   <LockSimple size={9} weight="bold" aria-hidden="true" />
@@ -595,7 +662,16 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                       <ImageIcon size={10} aria-hidden="true" />
                     )}
                   </span>
-                  <span className="layer-name">{node.name}</span>
+                  <span
+                    className="layer-name"
+                    title="Double-click to rename"
+                    onDoubleClick={(ev) => {
+                      ev.stopPropagation();
+                      if (!disabled) startRename(node);
+                    }}
+                  >
+                    {node.name}
+                  </span>
                   {isMaskActive && (
                     <span className="layer-state-tag is-mask">Mask</span>
                   )}
@@ -725,18 +801,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           >
             {node.filters.map((fx) => {
               const isFxSelected = selectedFilterId === fx.id;
-              const supported =
-                fx.operation === "gegl:gaussian-blur" ||
-                fx.operation === "gegl:exposure" ||
-                fx.operation === "gegl:levels" ||
-                fx.operation === "gegl:unsharp-mask" ||
-                fx.operation === "gegl:dropshadow" ||
-                fx.operation === "gegl:hue-chroma" ||
-                fx.operation === "gegl:color-temperature" ||
-                fx.operation === "gegl:shadows-highlights" ||
-                fx.operation === "gegl:vignette" ||
-                fx.operation === "gimp:curves" ||
-                fx.operation === "gimp:color-balance";
+              const supported = SUPPORTED_FILTER_OP_SET.has(fx.operation);
               let summary = "";
               if (fx.operation === "gegl:gaussian-blur" && fx.properties.stdDevX !== undefined) {
                 summary = `${Number(fx.properties.stdDevX).toFixed(1)} px`;
@@ -758,7 +823,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 const c = Math.round(Number(fx.properties.chroma ?? 0));
                 summary = `H ${h >= 0 ? "+" : ""}${h}° · C ${c >= 0 ? "+" : ""}${c}`;
               } else if (fx.operation === "gegl:color-temperature") {
-                summary = `${Math.round(Number(fx.properties.intendedTemp ?? 6500))}K`;
+                summary = `${Math.round(
+                  Number(fx.properties.intendedTemperature ?? fx.properties.intendedTemp ?? 6500)
+                )}K`;
               } else if (fx.operation === "gegl:shadows-highlights") {
                 const sh = Math.round(Number(fx.properties.shadows ?? 0));
                 const hi = Math.round(Number(fx.properties.highlights ?? 0));
@@ -847,7 +914,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
 
   return (
     <div className="layer-tree-wrap">
-      {layers.length > 1 && (
+      {flat.length >= 2 && (
         <div className="layer-search-bar">
           <div className="layer-search-input-wrap">
             <MagnifyingGlass size={12} aria-hidden="true" />

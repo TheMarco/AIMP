@@ -351,6 +351,126 @@ def main() -> None:
                     f"32-bit float TIFF must preserve HDR values > 1.0, got {hdr_px}"
                 )
 
+                # v1.4.2-A: Non-undoable blend mode hover preview + baselineMode commit (preserves Redo & Undo!)
+                ux_doc = client.call(
+                    "document.create",
+                    name="UxParityV142",
+                    width=64,
+                    height=64,
+                    background="white",
+                )
+                ux_layer = ux_doc["snapshot"]["layers"][0]["id"]
+                client.call("layer.fill", layerId=ux_layer, colorHex="#808080")
+                client.call("layer.rename", layerId=ux_layer, name="RenamedBeforeUndo")
+                client.call("history.undo")  # puts "Rename layer" on Redo stack
+                hist_before = client.call("history.list")
+                assert len(hist_before["redo"]) >= 1, f"Expected redo entry before blend preview: {hist_before}"
+                undo_depth_before = len(hist_before["undo"])
+
+                # Hover preview 3 blend modes with preview=True: must NOT alter undo/redo stack!
+                for m in ("multiply", "screen", "overlay"):
+                    prev_snap = client.call("layer.setMode", layerId=ux_layer, mode=m, preview=True)["snapshot"]
+                    assert prev_snap["layers"][0]["mode"] == m
+                hist_during = client.call("history.list")
+                assert len(hist_during["undo"]) == undo_depth_before, f"preview=True polluted undo: {hist_during}"
+                assert len(hist_during["redo"]) == len(hist_before["redo"]), f"preview=True cleared redo: {hist_during}"
+
+                # Commit blend mode with baselineMode="normal": ONE undo step reverts straight to "normal"
+                client.call("layer.setMode", layerId=ux_layer, mode="difference", baselineMode="normal")
+                after_undo_blend = client.call("history.undo")["snapshot"]
+                assert after_undo_blend["layers"][0]["mode"] == "normal", (
+                    f"Single undo after baselineMode commit must restore normal, got {after_undo_blend['layers'][0]['mode']}"
+                )
+
+                # v1.4.2-B: paint.begin opacity + paint.commit replicas (Symmetry/Wrap) = 1 single Undo step!
+                undo_before_sym = len(client.call("history.list")["undo"])
+                beg = client.call(
+                    "paint.begin",
+                    layerId=ux_layer,
+                    component="layer",
+                    tool="brush",
+                    brushSize=8.0,
+                    hardness=1.0,
+                    pressureToOpacity=False,
+                    opacity=0.5,
+                    colorHex="#ff0000",
+                    coords={"x": 12.0, "y": 12.0, "pressure": 1.0},
+                )
+                sid = beg["strokeId"]
+                client.call("paint.append", strokeId=sid, points=[{"x": 14.0, "y": 12.0, "pressure": 1.0, "timeMs": 10}])
+                client.call(
+                    "paint.commit",
+                    strokeId=sid,
+                    replicas=[
+                        [{"x": 52.0, "y": 12.0, "pressure": 1.0, "timeMs": 0}, {"x": 50.0, "y": 12.0, "pressure": 1.0, "timeMs": 10}],
+                        [{"x": 12.0, "y": 52.0, "pressure": 1.0, "timeMs": 0}, {"x": 14.0, "y": 52.0, "pressure": 1.0, "timeMs": 10}],
+                    ],
+                )
+                # Both primary and mirrored replica pixels must have been painted!
+                p_main = client.call("color.sample", x=12, y=12)["srgb8"]
+                p_rep = client.call("color.sample", x=52, y=12)["srgb8"]
+                assert p_main[0] > p_main[2] + 30 and p_rep[0] > p_rep[2] + 30, (
+                    f"Symmetry replica stroke did not paint both points: main={p_main}, rep={p_rep}"
+                )
+                undo_after_sym = len(client.call("history.list")["undo"])
+                assert undo_after_sym == undo_before_sym + 1, (
+                    f"Symmetry stroke with replicas must consume 1 undo step, got {undo_after_sym - undo_before_sym}"
+                )
+                client.call("history.undo")
+                p_rep_undone = client.call("color.sample", x=52, y=12)["srgb8"]
+                assert abs(p_rep_undone[0] - p_rep_undone[2]) < 5, (
+                    f"Single undo must revert replica pixels too, got {p_rep_undone}"
+                )
+
+                # v1.4.2-C: layer.fill & paint.bucketFill & paint.gradient targeting mask component!
+                client.call("mask.add", layerId=ux_layer, init="white")
+                client.call("layer.fill", layerId=ux_layer, component="mask", colorHex="#000000")
+                mask_raw2 = tmp_dir / "mask_filled.gray"
+                client.call("layer.exportPng", layerId=ux_layer, path=str(mask_raw2), raw=True, mask=True, bitDepth=8)
+                assert mask_raw2.read_bytes()[32 * 64 + 32] < 5, "layer.fill on mask failed to fill black"
+                client.call("paint.bucketFill", layerId=ux_layer, component="mask", x=32, y=32, colorHex="#ffffff", threshold=20.0)
+                client.call("layer.exportPng", layerId=ux_layer, path=str(mask_raw2), raw=True, mask=True, bitDepth=8)
+                assert mask_raw2.read_bytes()[32 * 64 + 32] > 250, "paint.bucketFill on mask failed to fill white"
+                client.call(
+                    "paint.gradient",
+                    layerId=ux_layer,
+                    component="mask",
+                    startX=0.0,
+                    startY=32.0,
+                    endX=63.0,
+                    endY=32.0,
+                    fgHex="#000000",
+                    bgHex="#ffffff",
+                    shape="linear",
+                )
+                client.call("layer.exportPng", layerId=ux_layer, path=str(mask_raw2), raw=True, mask=True, bitDepth=8)
+                grad_bytes = mask_raw2.read_bytes()
+                assert grad_bytes[32 * 64 + 2] < 40 and grad_bytes[32 * 64 + 61] > 215, (
+                    f"paint.gradient on mask failed: left={grad_bytes[32 * 64 + 2]}, right={grad_bytes[32 * 64 + 61]}"
+                )
+
+                # v1.4.2-D: layer.duplicate with dx/dy & layer.setTransform with offsetX/offsetY = 1 Undo step each!
+                undo_before_dup = len(client.call("history.list")["undo"])
+                dup_res = client.call("layer.duplicate", layerId=ux_layer, dx=10, dy=15)
+                dup_id = dup_res["layerId"]
+                dup_node = next(l for l in dup_res["snapshot"]["layers"] if l["id"] == dup_id)
+                assert dup_node["offsetX"] == 10 and dup_node["offsetY"] == 15, f"Duplicate offset wrong: {dup_node}"
+                assert len(client.call("history.list")["undo"]) == undo_before_dup + 1
+
+                undo_before_xf = len(client.call("history.list")["undo"])
+                xf_res = client.call(
+                    "layer.setTransform",
+                    layerId=dup_id,
+                    scaleX=0.5,
+                    scaleY=0.5,
+                    offsetX=4,
+                    offsetY=6,
+                    allowResample=True,
+                )
+                xf_node = next(l for l in xf_res["snapshot"]["layers"] if l["id"] == dup_id)
+                assert xf_node["offsetX"] == 4 and xf_node["offsetY"] == 6, f"setTransform offset wrong: {xf_node}"
+                assert len(client.call("history.list")["undo"]) == undo_before_xf + 1
+
                 proc.stdin.close()
                 assert proc.wait(timeout=60) == 0, proc.returncode
             finally:

@@ -91,19 +91,25 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
 
   useEffect(() => {
     if (!pos) return;
-    const onDown = (e: MouseEvent) => {
+    const onPointerDownCapture = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
-    window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointerDownCapture, true);
+    window.addEventListener("keydown", onKeyCapture, true);
     return () => {
-      window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDownCapture, true);
+      window.removeEventListener("keydown", onKeyCapture, true);
     };
   }, [pos, onClose]);
 
@@ -205,7 +211,7 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
         <div className="radial-sliders-row">
           <label>
             <span>Size {brushSize}px</span>
-            <input type="range" min={2} max={200} value={brushSize} onChange={(e) => onChangeSize(Number(e.target.value))} />
+            <input type="range" min={1} max={500} value={brushSize} onChange={(e) => onChangeSize(Number(e.target.value))} />
           </label>
           <label>
             <span>Flow {Math.round(brushOpacity * 100)}%</span>

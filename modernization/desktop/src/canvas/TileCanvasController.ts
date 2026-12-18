@@ -13,6 +13,10 @@ import {
   resolveEffectiveZoomMode,
   supportsAltQuickEyedropper,
 } from "./cursors";
+import {
+  computeMarqueeBox,
+  pointInSelectionContours,
+} from "./selectionGeometry";
 
 export type { ZoomToolMode };
 
@@ -107,17 +111,38 @@ export interface TileTelemetryUpdate {
   activeScale: number;
 }
 
+export interface DraftPathPoint {
+  x: number;
+  y: number;
+  handleInX?: number;
+  handleInY?: number;
+  handleOutX?: number;
+  handleOutY?: number;
+}
+
+export interface ViewportSnapshot {
+  zoom: number;
+  panX: number;
+  panY: number;
+  viewRotationDeg: number;
+  viewMirroredX: boolean;
+}
+
 export interface CanvasCallbacks {
   onViewportChange: (vp: ViewportState) => void;
   onTileMetrics: (metrics: TileTelemetryUpdate) => void;
   onFrameInterval: (ms: number) => void;
   onInvalidated: (dirtyRects: number, invalidatedTiles: number) => void;
-  onStrokeBegin: (coord: PaintCoord) => Promise<boolean>;
+  onStrokeBegin: (
+    coord: PaintCoord,
+    opts?: { altInverted?: boolean; brushSize?: number }
+  ) => Promise<boolean>;
   onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
   onStrokeCommit: (recordedPoints?: PaintCoord[]) => Promise<void>;
   onStrokeCancel: () => Promise<void>;
   onMoveCommit: (dx: number, dy: number) => Promise<void>;
   onDuplicateMoveCommit?: (dx: number, dy: number) => Promise<void>;
+  onBlockedLockedLayer?: (layerName: string) => void;
   onSelectLayerByHit?: (
     layerId: string,
     modifiers?: { shift?: boolean; toggle?: boolean }
@@ -184,12 +209,20 @@ export interface CanvasCallbacks {
   onWandSelect: (x: number, y: number, mode?: SelectionMode) => Promise<void>;
   onClearSelection?: () => Promise<void>;
   onPlaceText: (x: number, y: number) => Promise<void>;
-  onSampleColor: (x: number, y: number) => Promise<void>;
+  onSampleColor: (
+    x: number,
+    y: number,
+    opts?: { background?: boolean; previewOnly?: boolean }
+  ) => Promise<string | void>;
   onCropRectChange: (rect: CropRect | null) => void;
+  onCommitCrop?: () => void;
   onSetCloneSource: (pt: { x: number; y: number }) => void;
-  onAddPathPoint: (pt: { x: number; y: number }) => void;
+  onAddPathPoint: (pt: DraftPathPoint) => void;
+  onUpdateLastPathPoint?: (pt: DraftPathPoint) => void;
+  onClosePath?: () => void;
   onDirectHandleMove?: (kind: "shadow" | "focus", docX: number, docY: number) => void;
   onOpenRadialPalette?: (clientX: number, clientY: number) => void;
+  onBrushScrubChange?: (size: number, hardness: number) => void;
 }
 
 interface CachedTile {
@@ -216,10 +249,20 @@ precision highp float;
 layout(location = 0) in vec2 a_pos;
 uniform vec4 u_rect;
 uniform vec2 u_viewport;
+uniform vec2 u_viewCenter;
+uniform vec2 u_viewCosSin;
+uniform float u_viewMirrorX;
 out vec2 v_uv;
 void main() {
   vec2 px = u_rect.xy + a_pos * u_rect.zw;
-  vec2 ndc = (px / u_viewport) * 2.0 - 1.0;
+  vec2 rel = px - u_viewCenter;
+  vec2 rot = vec2(
+    rel.x * u_viewCosSin.x - rel.y * u_viewCosSin.y,
+    rel.x * u_viewCosSin.y + rel.y * u_viewCosSin.x
+  );
+  rot.x *= u_viewMirrorX;
+  vec2 finalPx = rot + u_viewCenter;
+  vec2 ndc = (finalPx / u_viewport) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_uv = a_pos;
@@ -393,6 +436,9 @@ export class TileCanvasController {
   private shapeCurDocX = 0;
   private shapeCurDocY = 0;
   private shapeConstrained = false;
+  private shapeFromCenter = false;
+  private dragLastDocX = 0;
+  private dragLastDocY = 0;
 
   private isResizingLayer = false;
   private resizePointerId: number | null = null;
@@ -445,16 +491,57 @@ export class TileCanvasController {
   private zoomAnchorCssX = 0;
   private zoomAnchorCssY = 0;
   private zoomStartScale = 1.0;
+  private zoomOriginPanX = 0;
+  private zoomOriginPanY = 0;
   private zoomStartDocX = 0;
   private zoomStartDocY = 0;
   private zoomScrubbed = false;
   private zoomDownAlt = false;
+  private tempZoomMode: ZoomToolMode | null = null;
   private moveDuplicateMode = false;
   private lastHoverSplitDivider = false;
   private lastHoverSelectionInterior = false;
   private lastHoverMoveLayer: boolean | undefined = undefined;
   private lastHoverTransformHandle: "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | null = null;
   private lastHoverCropHandle: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null = null;
+  private lastHoverGuideAxis: "h" | "v" | null = null;
+  private lastHoverRulerAxis: "h" | "v" | null = null;
+  private lastHoverDirectHandle = false;
+  private lastCloseLoopReady = false;
+  private paintBlocked = false;
+  private capsLockPrecision = false;
+  private brushHardness = 0.72;
+  private hardnessHudUntil = 0;
+  private hardnessHudTimer: number | null = null;
+  private isScrubbingBrush = false;
+  private brushScrubPointerId: number | null = null;
+  private brushScrubStartClientX = 0;
+  private brushScrubStartClientY = 0;
+  private brushScrubOriginSize = 24;
+  private brushScrubOriginHardness = 0.72;
+  private brushScrubAnchorDocX = 0;
+  private brushScrubAnchorDocY = 0;
+  private isSamplingColor = false;
+  private samplePointerId: number | null = null;
+  private sampleBackground = false;
+  private samplePrevColor = "#ffffff";
+  private sampleLiveColor: string | null = null;
+  private sampleThrottleTs = 0;
+  private isDraggingPenHandle = false;
+  private penPointerId: number | null = null;
+  private penAnchorDoc: { x: number; y: number } | null = null;
+  private penBrokeCusp = false;
+  private cloneAligned = true;
+  private cloneStrokeStartDoc: { x: number; y: number } | null = null;
+  private cloneAlignedOffset: { x: number; y: number } | null = null;
+  private lastPaintDoc: { x: number; y: number; layerId: string | null; tool: ActiveTool } | null = null;
+  private paintAxisStartDoc: { x: number; y: number } | null = null;
+  private paintAxisLocked: "x" | "y" | null = null;
+  private lastStabTimeMs = 0;
+  private paintCommitting = false;
+  private cropPendingCreateOrigin: CropRect | null = null;
+  private cropCreateDragged = false;
+  private glContextLost = false;
   private directHandle: {
     kind: "shadow" | "focus";
     originX: number;
@@ -490,6 +577,7 @@ export class TileCanvasController {
   private brushSize = 24;
   private spaceHeld = false;
   private selectionRect: { x: number; y: number; width: number; height: number } | null = null;
+  private selectionContours: number[][] | null = null;
   private selectionShape:
     | { kind: "rect" }
     | { kind: "ellipse"; x: number; y: number; width: number; height: number }
@@ -503,6 +591,10 @@ export class TileCanvasController {
   private rectStartDocY = 0;
   private rectCurDocX = 0;
   private rectCurDocY = 0;
+  private rectAllowShiftConstrain = true;
+  private rectAllowAltCenter = true;
+  private rectConstrained = false;
+  private rectFromCenter = false;
 
   private isCropping = false;
   private cropPointerId: number | null = null;
@@ -515,7 +607,7 @@ export class TileCanvasController {
   private snapGuideX: number | null = null;
   private snapGuideY: number | null = null;
   private cloneSource: { x: number; y: number } | null = null;
-  private draftPathPoints: Array<{ x: number; y: number }> = [];
+  private draftPathPoints: DraftPathPoint[] = [];
 
   private zoom = 1.0;
   private panX = 0;
@@ -581,12 +673,19 @@ export class TileCanvasController {
     this.overlayCanvas = overlayCanvas;
     this.callbacks = callbacks;
 
+    // Critical cross-platform stability: NEVER use `desynchronized: true` or
+    // `preserveDrawingBuffer: false` on a demand-rendered WebGL2 viewport sitting
+    // underneath floating DOM/glass GUI chrome. `desynchronized: true` causes
+    // severe black-screen blinking on Windows (WebView2/DirectComposition), Linux
+    // (WebKitGTK/Wayland), and some macOS GPUs whenever the mouse hovers over GUI
+    // overlays, and `preserveDrawingBuffer: false` clears the swapchain to solid
+    // black when the compositor repaints without a fresh WebGL draw call.
     const gl = glCanvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
-      desynchronized: true,
+      desynchronized: false,
       premultipliedAlpha: false,
-      preserveDrawingBuffer: false,
+      preserveDrawingBuffer: true,
     });
     if (!gl) {
       throw new Error("WebGL2 is unavailable in this WebView");
@@ -599,14 +698,32 @@ export class TileCanvasController {
     }
     this.overlayCtx = ctx2d;
 
-    this.checkerProg = linkProgram(gl, QUAD_VERT, CHECKER_FRAG);
-    this.tileProg = linkProgram(gl, QUAD_VERT, TILE_FRAG);
+    const glRes = this.initWebGLResources();
+    this.checkerProg = glRes.checkerProg;
+    this.tileProg = glRes.tileProg;
+    this.quadVao = glRes.quadVao;
+    this.quadVbo = glRes.quadVbo;
+
+    this.bindEvents();
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+    this.handleResize();
+    this.scheduleDraw();
+  }
+
+  private initWebGLResources(): {
+    checkerProg: WebGLProgram;
+    tileProg: WebGLProgram;
+    quadVao: WebGLVertexArrayObject;
+    quadVbo: WebGLBuffer;
+  } {
+    const gl = this.gl;
+    const checkerProg = linkProgram(gl, QUAD_VERT, CHECKER_FRAG);
+    const tileProg = linkProgram(gl, QUAD_VERT, TILE_FRAG);
 
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
     if (!vao || !vbo) throw new Error("Failed to allocate WebGL quad");
-    this.quadVao = vao;
-    this.quadVbo = vbo;
 
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -618,15 +735,69 @@ export class TileCanvasController {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
-
-    this.bindEvents();
-    this.resizeObserver = new ResizeObserver(() => this.handleResize());
-    this.resizeObserver.observe(this.container);
-    this.handleResize();
-    this.scheduleDraw();
+    return { checkerProg, tileProg, quadVao: vao, quadVbo: vbo };
   }
 
+  private onContextLost = (ev: Event): void => {
+    ev.preventDefault();
+    this.glContextLost = true;
+  };
+
+  private onContextRestored = (): void => {
+    this.glContextLost = false;
+    try {
+      const glRes = this.initWebGLResources();
+      this.checkerProg = glRes.checkerProg;
+      this.tileProg = glRes.tileProg;
+      this.quadVao = glRes.quadVao;
+      this.quadVbo = glRes.quadVbo;
+      // Re-upload any tiles still buffered in CPU RAM; mark others dirty.
+      const gl = this.gl;
+      for (const entry of this.tiles.values()) {
+        const tex = gl.createTexture();
+        if (!tex) continue;
+        entry.texture = tex;
+        if (entry.pixels) {
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA,
+            entry.width,
+            entry.height,
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            entry.pixels
+          );
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        } else {
+          entry.dirty = true;
+        }
+      }
+      this.beforeTiles.clear();
+      this.requestVisibleTiles();
+      this.drawWebGL();
+      this.drawOverlay();
+    } catch {
+      // ignore
+    }
+  };
+
+  private onWindowVisibilityOrFocus = (): void => {
+    if (!this.destroyed && !this.glContextLost && !document.hidden) {
+      this.scheduleDraw();
+    }
+  };
+
   private bindEvents(): void {
+    window.addEventListener("focus", this.onWindowVisibilityOrFocus);
+    document.addEventListener("visibilitychange", this.onWindowVisibilityOrFocus);
+    this.glCanvas.addEventListener("webglcontextlost", this.onContextLost);
+    this.glCanvas.addEventListener("webglcontextrestored", this.onContextRestored);
     this.glCanvas.addEventListener("pointerdown", this.onPointerDown);
     this.glCanvas.addEventListener("pointermove", this.onPointerMove);
     this.glCanvas.addEventListener("pointerup", this.onPointerUp);
@@ -644,11 +815,19 @@ export class TileCanvasController {
       window.clearInterval(this.antsTimer);
       this.antsTimer = null;
     }
+    if (this.hardnessHudTimer !== null) {
+      window.clearTimeout(this.hardnessHudTimer);
+      this.hardnessHudTimer = null;
+    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     this.resizeObserver.disconnect();
+    window.removeEventListener("focus", this.onWindowVisibilityOrFocus);
+    document.removeEventListener("visibilitychange", this.onWindowVisibilityOrFocus);
+    this.glCanvas.removeEventListener("webglcontextlost", this.onContextLost);
+    this.glCanvas.removeEventListener("webglcontextrestored", this.onContextRestored);
     this.glCanvas.removeEventListener("pointerdown", this.onPointerDown);
     this.glCanvas.removeEventListener("pointermove", this.onPointerMove);
     this.glCanvas.removeEventListener("pointerup", this.onPointerUp);
@@ -668,13 +847,68 @@ export class TileCanvasController {
     this.gl.deleteProgram(this.tileProg);
   }
 
+  public isGestureActive(): boolean {
+    return (
+      this.isPanning ||
+      this.isMoving ||
+      this.isResizingLayer ||
+      this.isRotatingLayer ||
+      this.isMovingSelection ||
+      this.isRectSelecting ||
+      this.isLassoSelecting ||
+      this.isDrawingShape ||
+      this.isDraggingGradient ||
+      this.isCropping ||
+      this.isZoomPressing ||
+      this.isDraggingSplit ||
+      this.draggingDirectHandle ||
+      this.draggingGuideId !== null ||
+      this.isPainting ||
+      this.paintStarting ||
+      this.isScrubbingBrush ||
+      this.isSamplingColor ||
+      this.isDraggingPenHandle
+    );
+  }
+
   public setTool(tool: ActiveTool): void {
+    const prevTool = this.tool;
+    if (prevTool !== tool) {
+      // Cancel any in-flight drag or stroke cleanly on tool switch
+      this.cancelActiveGesture();
+      if (this.isPainting || this.paintStarting) {
+        void this.cancelActiveStroke();
+      }
+      if (prevTool === "poly-lasso" && this.polyLassoPoints.length > 0) {
+        this.polyLassoPoints = [];
+        this.polyLassoCursor = null;
+        this.syncAntsTimer();
+      }
+      if (prevTool === "crop" && this.cropRect) {
+        this.cropRect = null;
+        this.callbacks.onCropRectChange(null);
+      }
+    }
     this.tool = tool;
+    // Entering Crop tool with a loaded document shows initial full-canvas L-bracket frame (Photoshop parity)
+    if (tool === "crop" && !this.cropRect && this.doc) {
+      this.cropRect = {
+        x: 0,
+        y: 0,
+        width: this.doc.width,
+        height: this.doc.height,
+      };
+      this.callbacks.onCropRectChange(this.cropRect);
+    }
     this.lastHoverSplitDivider = false;
     this.lastHoverSelectionInterior = false;
     this.lastHoverMoveLayer = undefined;
     this.lastHoverTransformHandle = null;
     this.lastHoverCropHandle = null;
+    this.lastHoverGuideAxis = null;
+    this.lastHoverRulerAxis = null;
+    this.lastHoverDirectHandle = false;
+    this.lastCloseLoopReady = false;
     this.hoveredRotateCorner = false;
     this.updateCursorStyle();
     this.scheduleDraw();
@@ -687,43 +921,64 @@ export class TileCanvasController {
   }
 
   public setSelectionRect(
-    rect: { x: number; y: number; width: number; height: number } | null
+    rect: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      contours?: number[][];
+    } | null
   ): void {
-    this.selectionRect = rect;
     if (!rect || rect.width <= 0 || rect.height <= 0) {
+      this.selectionRect = null;
+      this.selectionContours = null;
       this.selectionShape = null;
-    } else if (this.selectionShape?.kind === "ellipse") {
-      const sh = this.selectionShape;
-      if (
-        Math.abs(sh.x - rect.x) > 4 ||
-        Math.abs(sh.y - rect.y) > 4 ||
-        Math.abs(sh.width - rect.width) > 4 ||
-        Math.abs(sh.height - rect.height) > 4
-      ) {
-        this.selectionShape = { kind: "rect" };
-      }
-    } else if (this.selectionShape?.kind === "polygon") {
-      const pts = this.selectionShape.points;
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const p of pts) {
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
-      }
-      if (
-        Math.abs(minX - rect.x) > 6 ||
-        Math.abs(minY - rect.y) > 6 ||
-        Math.abs(maxX - minX - rect.width) > 6 ||
-        Math.abs(maxY - minY - rect.height) > 6
-      ) {
-        this.selectionShape = { kind: "rect" };
-      }
     } else {
-      this.selectionShape = { kind: "rect" };
+      this.selectionRect = {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      };
+      this.selectionContours =
+        Array.isArray(rect.contours) && rect.contours.length > 0
+          ? rect.contours
+          : null;
+      if (this.selectionContours) {
+        this.selectionShape = null;
+      } else if (this.selectionShape?.kind === "ellipse") {
+        const sh = this.selectionShape;
+        if (
+          Math.abs(sh.x - rect.x) > 4 ||
+          Math.abs(sh.y - rect.y) > 4 ||
+          Math.abs(sh.width - rect.width) > 4 ||
+          Math.abs(sh.height - rect.height) > 4
+        ) {
+          this.selectionShape = { kind: "rect" };
+        }
+      } else if (this.selectionShape?.kind === "polygon") {
+        const pts = this.selectionShape.points;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const p of pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        if (
+          Math.abs(minX - rect.x) > 6 ||
+          Math.abs(minY - rect.y) > 6 ||
+          Math.abs(maxX - minX - rect.width) > 6 ||
+          Math.abs(maxY - minY - rect.height) > 6
+        ) {
+          this.selectionShape = { kind: "rect" };
+        }
+      } else {
+        this.selectionShape = { kind: "rect" };
+      }
     }
     this.syncAntsTimer();
     this.scheduleDraw();
@@ -750,6 +1005,7 @@ export class TileCanvasController {
   private clearActiveSelection(): void {
     if (!this.selectionRect) return;
     this.selectionRect = null;
+    this.selectionContours = null;
     this.selectionShape = null;
     this.syncAntsTimer();
     this.scheduleDraw();
@@ -757,7 +1013,72 @@ export class TileCanvasController {
   }
 
   public setBrushSize(size: number): void {
-    this.brushSize = size;
+    this.brushSize = Math.max(1, size);
+    this.scheduleDraw();
+  }
+
+  public setBrushHardness(hardness: number, showHud = false): void {
+    this.brushHardness = Math.max(0, Math.min(1, hardness));
+    if (showHud) {
+      this.hardnessHudUntil = performance.now() + 750;
+      if (this.hardnessHudTimer !== null) {
+        window.clearTimeout(this.hardnessHudTimer);
+      }
+      this.hardnessHudTimer = window.setTimeout(() => {
+        this.hardnessHudTimer = null;
+        this.scheduleDraw();
+      }, 780);
+    }
+    this.scheduleDraw();
+  }
+
+  public setPaintBlocked(blocked: boolean): void {
+    if (this.paintBlocked === blocked) return;
+    this.paintBlocked = blocked;
+    this.updateCursorStyle();
+    this.scheduleDraw();
+  }
+
+  public setCapsLockPrecision(enabled: boolean): void {
+    if (this.capsLockPrecision === enabled) return;
+    this.capsLockPrecision = enabled;
+    this.updateCursorStyle();
+    this.scheduleDraw();
+  }
+
+  public setTempZoomMode(mode: ZoomToolMode | null): void {
+    if (this.tempZoomMode === mode) return;
+    this.tempZoomMode = mode;
+    this.updateCursorStyle();
+  }
+
+  public setCloneAligned(aligned: boolean): void {
+    this.cloneAligned = aligned;
+    if (!aligned) this.cloneAlignedOffset = null;
+  }
+
+  public setSamplePrevColor(hex: string): void {
+    this.samplePrevColor = hex;
+  }
+
+  public getViewportSnapshot(): ViewportSnapshot {
+    return {
+      zoom: this.zoom,
+      panX: this.panX,
+      panY: this.panY,
+      viewRotationDeg: this.viewRotationDeg,
+      viewMirroredX: this.viewMirroredX,
+    };
+  }
+
+  public setViewportSnapshot(vp: ViewportSnapshot): void {
+    this.zoom = Math.max(0.05, Math.min(16.0, vp.zoom || 1));
+    this.panX = Number.isFinite(vp.panX) ? vp.panX : 0;
+    this.panY = Number.isFinite(vp.panY) ? vp.panY : 0;
+    this.viewRotationDeg = ((vp.viewRotationDeg % 360) + 540) % 360 - 180;
+    this.viewMirroredX = Boolean(vp.viewMirroredX);
+    this.emitViewport();
+    this.requestVisibleTiles();
     this.scheduleDraw();
   }
 
@@ -839,14 +1160,13 @@ export class TileCanvasController {
   public setViewTransform(rotationDeg: number, mirroredX: boolean): void {
     this.viewRotationDeg = ((rotationDeg % 360) + 540) % 360 - 180;
     this.viewMirroredX = mirroredX;
-    const xform =
-      this.viewRotationDeg === 0 && !this.viewMirroredX
-        ? ""
-        : `${this.viewMirroredX ? "scaleX(-1) " : ""}rotate(${this.viewRotationDeg}deg)`;
-    this.glCanvas.style.transformOrigin = "center center";
-    this.overlayCanvas.style.transformOrigin = "center center";
-    this.glCanvas.style.transform = xform;
-    this.overlayCanvas.style.transform = xform;
+    // View rotation and mirror are applied cleanly inside the WebGL vertex shader
+    // and overlay artwork transform — NEVER via CSS transform on <canvas>, so
+    // hit-tests, rulers, split labels, tooltips, and tile culling remain exact.
+    this.glCanvas.style.transform = "";
+    this.overlayCanvas.style.transform = "";
+    this.updateCursorStyle();
+    this.requestVisibleTiles();
     this.scheduleDraw();
   }
 
@@ -875,8 +1195,19 @@ export class TileCanvasController {
   }
 
   public setAltMeasureHeld(held: boolean): void {
+    if (this.isPainting || this.paintStarting) return;
     if (this.altMeasureHeld === held) return;
     this.altMeasureHeld = held;
+    if (this.isRectSelecting) {
+      if (!held) this.rectAllowAltCenter = true;
+      this.rectFromCenter = this.rectAllowAltCenter && held;
+    }
+    if (this.isDrawingShape) {
+      this.shapeFromCenter = held;
+    }
+    if (this.isMoving && Boolean(this.callbacks.onDuplicateMoveCommit)) {
+      this.moveDuplicateMode = held;
+    }
     this.updateCursorStyle();
     this.scheduleDraw();
   }
@@ -886,6 +1217,10 @@ export class TileCanvasController {
     this.shiftHeld = held;
     if (this.isDrawingShape) {
       this.shapeConstrained = held;
+    }
+    if (this.isRectSelecting) {
+      if (!held) this.rectAllowShiftConstrain = true;
+      this.rectConstrained = this.rectAllowShiftConstrain && held;
     }
     this.updateCursorStyle();
     this.scheduleDraw();
@@ -938,8 +1273,12 @@ export class TileCanvasController {
     const mode = this.activeSelectionOp;
     this.polyLassoPoints = [];
     this.polyLassoCursor = null;
-    this.selectionShape = mode === "replace" ? { kind: "polygon", points: pts } : { kind: "rect" };
+    this.lastCloseLoopReady = false;
+    if (mode === "replace") {
+      this.selectionShape = { kind: "polygon", points: pts };
+    }
     this.syncAntsTimer();
+    this.updateCursorStyle();
     this.scheduleDraw();
     void this.callbacks.onLassoSelect?.(pts, mode);
     return true;
@@ -948,17 +1287,87 @@ export class TileCanvasController {
   public popPolyLassoPoint(): boolean {
     if (this.polyLassoPoints.length === 0) return false;
     this.polyLassoPoints.pop();
+    if (this.polyLassoPoints.length === 0) {
+      this.polyLassoCursor = null;
+      this.lastCloseLoopReady = false;
+      this.syncAntsTimer();
+      this.updateCursorStyle();
+    }
     this.scheduleDraw();
     return true;
   }
 
   private resolveSelectionOp(ev: PointerEvent): SelectionMode {
-    return resolveEffectiveSelectionOp(this.selectionMode, ev.shiftKey, ev.altKey);
+    const hasSel = Boolean(this.selectionRect && this.selectionRect.width > 0 && this.selectionRect.height > 0);
+    return resolveEffectiveSelectionOp(this.selectionMode, ev.shiftKey, ev.altKey, hasSel);
   }
 
   public setShapeConfig(cfg: ShapeDraftConfig): void {
     this.shapeConfig = cfg;
     this.scheduleDraw();
+  }
+
+  private clientToCss(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.container.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  }
+
+  private docToCss(docX: number, docY: number): { x: number; y: number } {
+    const lx = this.panX + docX * this.zoom;
+    const ly = this.panY + docY * this.zoom;
+    if (this.viewRotationDeg === 0 && !this.viewMirroredX) {
+      return { x: lx, y: ly };
+    }
+    const cx = this.cssWidth * 0.5;
+    const cy = this.cssHeight * 0.5;
+    const rx = lx - cx;
+    const ry = ly - cy;
+    const rad = (this.viewRotationDeg * Math.PI) / 180;
+    const ca = Math.cos(rad);
+    const sa = Math.sin(rad);
+    let tx = rx * ca - ry * sa;
+    const ty = rx * sa + ry * ca;
+    if (this.viewMirroredX) tx = -tx;
+    return { x: tx + cx, y: ty + cy };
+  }
+
+  private cssToDoc(cssX: number, cssY: number): { x: number; y: number } {
+    if (this.viewRotationDeg === 0 && !this.viewMirroredX) {
+      return {
+        x: (cssX - this.panX) / this.zoom,
+        y: (cssY - this.panY) / this.zoom,
+      };
+    }
+    const cx = this.cssWidth * 0.5;
+    const cy = this.cssHeight * 0.5;
+    const m = this.viewMirroredX ? -1 : 1;
+    const sx = (cssX - cx) * m;
+    const sy = cssY - cy;
+    const rad = (-this.viewRotationDeg * Math.PI) / 180;
+    const ca = Math.cos(rad);
+    const sa = Math.sin(rad);
+    const lx = sx * ca - sy * sa + cx;
+    const ly = sx * sa + sy * ca + cy;
+    return {
+      x: (lx - this.panX) / this.zoom,
+      y: (ly - this.panY) / this.zoom,
+    };
+  }
+
+  private screenDeltaToViewDelta(dx: number, dy: number): { dx: number; dy: number } {
+    if (this.viewRotationDeg === 0 && !this.viewMirroredX) {
+      return { dx, dy };
+    }
+    const m = this.viewMirroredX ? -1 : 1;
+    const sx = dx * m;
+    const sy = dy;
+    const rad = (-this.viewRotationDeg * Math.PI) / 180;
+    const ca = Math.cos(rad);
+    const sa = Math.sin(rad);
+    return {
+      dx: sx * ca - sy * sa,
+      dy: sx * sa + sy * ca,
+    };
   }
 
   public docToScreenRect(rect: {
@@ -967,11 +1376,19 @@ export class TileCanvasController {
     width: number;
     height: number;
   }): { left: number; top: number; width: number; height: number } {
+    const c1 = this.docToCss(rect.x, rect.y);
+    const c2 = this.docToCss(rect.x + rect.width, rect.y);
+    const c3 = this.docToCss(rect.x, rect.y + rect.height);
+    const c4 = this.docToCss(rect.x + rect.width, rect.y + rect.height);
+    const minX = Math.min(c1.x, c2.x, c3.x, c4.x);
+    const maxX = Math.max(c1.x, c2.x, c3.x, c4.x);
+    const minY = Math.min(c1.y, c2.y, c3.y, c4.y);
+    const maxY = Math.max(c1.y, c2.y, c3.y, c4.y);
     return {
-      left: this.panX + rect.x * this.zoom,
-      top: this.panY + rect.y * this.zoom,
-      width: rect.width * this.zoom,
-      height: rect.height * this.zoom,
+      left: minX,
+      top: minY,
+      width: maxX - minX,
+      height: maxY - minY,
     };
   }
 
@@ -1026,15 +1443,88 @@ export class TileCanvasController {
     this.beforeTiles.clear();
   }
 
+  private releaseCaptureSafe(pointerId: number | null): void {
+    if (pointerId === null) return;
+    try {
+      this.glCanvas.releasePointerCapture(pointerId);
+    } catch {
+      // already released
+    }
+  }
+
   public cancelActiveGesture(): boolean {
     let canceled = false;
+    if (this.isRectSelecting) {
+      this.releaseCaptureSafe(this.rectSelectPointerId);
+      this.isRectSelecting = false;
+      this.isEllipseSelect = false;
+      this.rectSelectPointerId = null;
+      this.rectConstrained = false;
+      this.rectFromCenter = false;
+      canceled = true;
+    }
+    if (this.isCropping) {
+      this.releaseCaptureSafe(this.cropPointerId);
+      this.isCropping = false;
+      this.cropPointerId = null;
+      if (this.cropOriginRect) {
+        this.cropRect = { ...this.cropOriginRect };
+      } else if (this.cropPendingCreateOrigin) {
+        this.cropRect = { ...this.cropPendingCreateOrigin };
+      } else {
+        this.cropRect = null;
+      }
+      this.cropOriginRect = null;
+      this.cropPendingCreateOrigin = null;
+      this.cropCreateDragged = false;
+      this.callbacks.onCropRectChange(this.cropRect);
+      canceled = true;
+    }
+    if (this.draggingGuideId !== null) {
+      this.releaseCaptureSafe(this.guidePointerId);
+      this.draggingGuideId = null;
+      this.draggingGuideAxis = null;
+      this.guidePointerId = null;
+      canceled = true;
+    }
+    if (this.draggingDirectHandle) {
+      this.releaseCaptureSafe(this.directHandlePointerId);
+      this.draggingDirectHandle = false;
+      this.directHandlePointerId = null;
+      canceled = true;
+    }
+    if (this.isScrubbingBrush) {
+      this.releaseCaptureSafe(this.brushScrubPointerId);
+      this.isScrubbingBrush = false;
+      this.brushScrubPointerId = null;
+      this.brushSize = this.brushScrubOriginSize;
+      this.brushHardness = this.brushScrubOriginHardness;
+      this.callbacks.onBrushScrubChange?.(this.brushSize, this.brushHardness);
+      canceled = true;
+    }
+    if (this.isSamplingColor) {
+      this.releaseCaptureSafe(this.samplePointerId);
+      this.isSamplingColor = false;
+      this.samplePointerId = null;
+      this.sampleLiveColor = null;
+      canceled = true;
+    }
+    if (this.isDraggingPenHandle) {
+      this.releaseCaptureSafe(this.penPointerId);
+      this.isDraggingPenHandle = false;
+      this.penPointerId = null;
+      this.penAnchorDoc = null;
+      canceled = true;
+    }
     if (this.isRotatingLayer) {
+      this.releaseCaptureSafe(this.rotatePointerId);
       this.isRotatingLayer = false;
       this.rotatePointerId = null;
       this.rotateDeltaDeg = 0;
       canceled = true;
     }
     if (this.isLassoSelecting) {
+      this.releaseCaptureSafe(this.lassoPointerId);
       this.isLassoSelecting = false;
       this.lassoPointerId = null;
       this.lassoPoints = [];
@@ -1043,9 +1533,11 @@ export class TileCanvasController {
     if (this.polyLassoPoints.length > 0) {
       this.polyLassoPoints = [];
       this.polyLassoCursor = null;
+      this.lastCloseLoopReady = false;
       canceled = true;
     }
     if (this.isDraggingGradient) {
+      this.releaseCaptureSafe(this.gradientPointerId);
       this.isDraggingGradient = false;
       this.gradientPointerId = null;
       this.gradientStart = null;
@@ -1053,11 +1545,13 @@ export class TileCanvasController {
       canceled = true;
     }
     if (this.isDraggingSplit) {
+      this.releaseCaptureSafe(this.splitPointerId);
       this.isDraggingSplit = false;
       this.splitPointerId = null;
       canceled = true;
     }
     if (this.isResizingLayer) {
+      this.releaseCaptureSafe(this.resizePointerId);
       this.isResizingLayer = false;
       this.resizePointerId = null;
       this.resizeHandle = null;
@@ -1066,6 +1560,7 @@ export class TileCanvasController {
       canceled = true;
     }
     if (this.isMovingSelection) {
+      this.releaseCaptureSafe(this.moveSelectionPointerId);
       this.isMovingSelection = false;
       this.moveSelectionPointerId = null;
       this.moveSelectionDeltaX = 0;
@@ -1073,17 +1568,29 @@ export class TileCanvasController {
       canceled = true;
     }
     if (this.isDrawingShape) {
+      this.releaseCaptureSafe(this.shapePointerId);
       this.isDrawingShape = false;
       this.shapePointerId = null;
+      this.shapeFromCenter = false;
       canceled = true;
     }
     if (this.isZoomPressing) {
+      this.releaseCaptureSafe(this.zoomPointerId);
+      const wasScrub = this.zoomScrubbed;
       this.isZoomPressing = false;
       this.zoomPointerId = null;
       this.zoomScrubbed = false;
+      if (wasScrub) {
+        this.zoom = this.zoomStartScale;
+        this.panX = this.zoomOriginPanX;
+        this.panY = this.zoomOriginPanY;
+        this.emitViewport();
+        this.requestVisibleTiles();
+      }
       canceled = true;
     }
     if (this.isMoving) {
+      this.releaseCaptureSafe(this.movePointerId);
       this.isMoving = false;
       this.moveDuplicateMode = false;
       this.movePointerId = null;
@@ -1106,6 +1613,17 @@ export class TileCanvasController {
     if (!this.selectionRect || this.selectionRect.width <= 0 || this.selectionRect.height <= 0) {
       return false;
     }
+    if (
+      docX < this.selectionRect.x ||
+      docX > this.selectionRect.x + this.selectionRect.width ||
+      docY < this.selectionRect.y ||
+      docY > this.selectionRect.y + this.selectionRect.height
+    ) {
+      return false;
+    }
+    if (this.selectionContours && this.selectionContours.length > 0) {
+      return pointInSelectionContours(docX, docY, this.selectionContours);
+    }
     if (this.selectionShape?.kind === "ellipse") {
       const sh = this.selectionShape;
       const rx = Math.max(0.5, sh.width * 0.5);
@@ -1116,12 +1634,14 @@ export class TileCanvasController {
       const ny = (docY - cy) / ry;
       return nx * nx + ny * ny <= 1.0;
     }
-    return (
-      docX >= this.selectionRect.x &&
-      docX <= this.selectionRect.x + this.selectionRect.width &&
-      docY >= this.selectionRect.y &&
-      docY <= this.selectionRect.y + this.selectionRect.height
-    );
+    if (this.selectionShape?.kind === "polygon" && this.selectionShape.points.length >= 3) {
+      const flat: number[] = [];
+      for (const p of this.selectionShape.points) {
+        flat.push(p.x, p.y);
+      }
+      return pointInSelectionContours(docX, docY, [flat]);
+    }
+    return true;
   }
 
   private hitTestLayerAt(docX: number, docY: number): CanvasLayerBox | null {
@@ -1145,35 +1665,29 @@ export class TileCanvasController {
     if (!this.activeLayerBounds || !this.activeLayerResizable || this.tool !== "move") {
       return false;
     }
-    const rect = this.glCanvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const bx = this.panX + this.activeLayerBounds.x * this.zoom;
-    const by = this.panY + this.activeLayerBounds.y * this.zoom;
-    const bw = this.activeLayerBounds.width * this.zoom;
-    const bh = this.activeLayerBounds.height * this.zoom;
-    const corners: Array<[number, number]> = [
-      [bx, by],
-      [bx + bw, by],
-      [bx, by + bh],
-      [bx + bw, by + bh],
+    const css = this.clientToCss(clientX, clientY);
+    const b = this.activeLayerBounds;
+    const pt = this.cssToDoc(css.x, css.y);
+    const outside = pt.x < b.x || pt.x > b.x + b.width || pt.y < b.y || pt.y > b.y + b.height;
+    if (!outside) return false;
+    const corners = [
+      this.docToCss(b.x, b.y),
+      this.docToCss(b.x + b.width, b.y),
+      this.docToCss(b.x, b.y + b.height),
+      this.docToCss(b.x + b.width, b.y + b.height),
     ];
-    for (const [cx, cy] of corners) {
-      const d = Math.hypot(sx - cx, sy - cy);
-      if (d > 9 && d <= 24) {
-        const outside = sx < bx || sx > bx + bw || sy < by || sy > by + bh;
-        if (outside) return true;
-      }
+    for (const c of corners) {
+      const d = Math.hypot(css.x - c.x, css.y - c.y);
+      if (d > 9 && d <= 24) return true;
     }
     return false;
   }
 
   private hitTestSplitDivider(clientX: number): boolean {
     if (!this.splitCompareActive) return false;
-    const rect = this.glCanvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
+    const css = this.clientToCss(clientX, 0);
     const splitX = this.splitRatio * this.cssWidth;
-    return Math.abs(sx - splitX) <= 14;
+    return Math.abs(css.x - splitX) <= 14;
   }
 
   private hitTestTransformHandle(
@@ -1183,25 +1697,32 @@ export class TileCanvasController {
     if (!this.activeLayerBounds || !this.activeLayerResizable || this.tool !== "move") {
       return null;
     }
-    const rect = this.glCanvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const bx = this.panX + this.activeLayerBounds.x * this.zoom;
-    const by = this.panY + this.activeLayerBounds.y * this.zoom;
-    const bw = this.activeLayerBounds.width * this.zoom;
-    const bh = this.activeLayerBounds.height * this.zoom;
+    const css = this.clientToCss(clientX, clientY);
+    const b = this.activeLayerBounds;
+    const bw = b.width * this.zoom;
+    const bh = b.height * this.zoom;
     const tol = 9;
-    const midX = bx + bw * 0.5;
-    const midY = by + bh * 0.5;
 
-    if (Math.hypot(sx - bx, sy - by) <= tol) return "nw";
-    if (Math.hypot(sx - (bx + bw), sy - by) <= tol) return "ne";
-    if (Math.hypot(sx - bx, sy - (by + bh)) <= tol) return "sw";
-    if (Math.hypot(sx - (bx + bw), sy - (by + bh)) <= tol) return "se";
-    if (bw > 28 && Math.hypot(sx - midX, sy - by) <= tol) return "n";
-    if (bw > 28 && Math.hypot(sx - midX, sy - (by + bh)) <= tol) return "s";
-    if (bh > 28 && Math.hypot(sx - bx, sy - midY) <= tol) return "w";
-    if (bh > 28 && Math.hypot(sx - (bx + bw), sy - midY) <= tol) return "e";
+    const nw = this.docToCss(b.x, b.y);
+    const ne = this.docToCss(b.x + b.width, b.y);
+    const sw = this.docToCss(b.x, b.y + b.height);
+    const se = this.docToCss(b.x + b.width, b.y + b.height);
+    if (Math.hypot(css.x - nw.x, css.y - nw.y) <= tol) return "nw";
+    if (Math.hypot(css.x - ne.x, css.y - ne.y) <= tol) return "ne";
+    if (Math.hypot(css.x - sw.x, css.y - sw.y) <= tol) return "sw";
+    if (Math.hypot(css.x - se.x, css.y - se.y) <= tol) return "se";
+    if (bw > 28) {
+      const n = this.docToCss(b.x + b.width * 0.5, b.y);
+      const s = this.docToCss(b.x + b.width * 0.5, b.y + b.height);
+      if (Math.hypot(css.x - n.x, css.y - n.y) <= tol) return "n";
+      if (Math.hypot(css.x - s.x, css.y - s.y) <= tol) return "s";
+    }
+    if (bh > 28) {
+      const w = this.docToCss(b.x, b.y + b.height * 0.5);
+      const e = this.docToCss(b.x + b.width, b.y + b.height * 0.5);
+      if (Math.hypot(css.x - w.x, css.y - w.y) <= tol) return "w";
+      if (Math.hypot(css.x - e.x, css.y - e.y) <= tol) return "e";
+    }
     return null;
   }
 
@@ -1212,11 +1733,34 @@ export class TileCanvasController {
 
   public setCloneSource(pt: { x: number; y: number } | null): void {
     this.cloneSource = pt;
+    this.cloneAlignedOffset = null;
     this.scheduleDraw();
   }
 
   public setCropAspect(ratio: number | null): void {
     this.cropAspect = ratio;
+    if (ratio && this.cropRect && this.doc) {
+      const r = this.cropRect;
+      const cx = r.x + r.width * 0.5;
+      const cy = r.y + r.height * 0.5;
+      let nextW = r.width;
+      let nextH = Math.round(nextW / ratio);
+      if (nextH > r.height) {
+        nextH = r.height;
+        nextW = Math.round(nextH * ratio);
+      }
+      nextW = Math.max(4, nextW);
+      nextH = Math.max(4, nextH);
+      const next: CropRect = {
+        x: Math.round(cx - nextW * 0.5),
+        y: Math.round(cy - nextH * 0.5),
+        width: nextW,
+        height: nextH,
+      };
+      this.cropRect = next;
+      this.callbacks.onCropRectChange(next);
+      this.scheduleDraw();
+    }
   }
 
   private hitTestCropHandle(
@@ -1224,21 +1768,17 @@ export class TileCanvasController {
     clientY: number
   ): "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null {
     if (!this.cropRect) return null;
-    const rect = this.glCanvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const cx = this.panX + this.cropRect.x * this.zoom;
-    const cy = this.panY + this.cropRect.y * this.zoom;
-    const cw = this.cropRect.width * this.zoom;
-    const ch = this.cropRect.height * this.zoom;
-    const tol = 12;
+    const css = this.clientToCss(clientX, clientY);
+    const pt = this.cssToDoc(css.x, css.y);
+    const r = this.cropRect;
+    const tolDoc = 12 / Math.max(this.zoom, 0.05);
 
-    const nearL = Math.abs(sx - cx) <= tol;
-    const nearR = Math.abs(sx - (cx + cw)) <= tol;
-    const nearT = Math.abs(sy - cy) <= tol;
-    const nearB = Math.abs(sy - (cy + ch)) <= tol;
-    const inX = sx >= cx - tol && sx <= cx + cw + tol;
-    const inY = sy >= cy - tol && sy <= cy + ch + tol;
+    const nearL = Math.abs(pt.x - r.x) <= tolDoc;
+    const nearR = Math.abs(pt.x - (r.x + r.width)) <= tolDoc;
+    const nearT = Math.abs(pt.y - r.y) <= tolDoc;
+    const nearB = Math.abs(pt.y - (r.y + r.height)) <= tolDoc;
+    const inX = pt.x >= r.x - tolDoc && pt.x <= r.x + r.width + tolDoc;
+    const inY = pt.y >= r.y - tolDoc && pt.y <= r.y + r.height + tolDoc;
 
     if (nearL && nearT) return "nw";
     if (nearR && nearT) return "ne";
@@ -1248,11 +1788,11 @@ export class TileCanvasController {
     if (nearB && inX) return "s";
     if (nearL && inY) return "w";
     if (nearR && inY) return "e";
-    if (sx > cx && sx < cx + cw && sy > cy && sy < cy + ch) return "move";
+    if (pt.x > r.x && pt.x < r.x + r.width && pt.y > r.y && pt.y < r.y + r.height) return "move";
     return null;
   }
 
-  public setDraftPathPoints(pts: Array<{ x: number; y: number }>): void {
+  public setDraftPathPoints(pts: DraftPathPoint[]): void {
     this.draftPathPoints = pts;
     this.scheduleDraw();
   }
@@ -1387,14 +1927,20 @@ export class TileCanvasController {
   }
 
   public zoomByFactor(factor: number, anchorCssX?: number, anchorCssY?: number): void {
-    const cx = anchorCssX ?? this.cssWidth * 0.5;
-    const cy = anchorCssY ?? this.cssHeight * 0.5;
-    const docX = (cx - this.panX) / this.zoom;
-    const docY = (cy - this.panY) / this.zoom;
+    const { left, right, top, bottom } = this.viewportInsets;
+    const defaultCx = left + Math.max(80, this.cssWidth - left - right) * 0.5;
+    const defaultCy = top + Math.max(80, this.cssHeight - top - bottom) * 0.5;
+    const cx = anchorCssX ?? defaultCx;
+    const cy = anchorCssY ?? defaultCy;
+    const docPt = this.cssToDoc(cx, cy);
     const nextZoom = Math.max(0.05, Math.min(16.0, this.zoom * factor));
+    // Re-anchor so docPt remains under (cx, cy) even under rotated/mirrored view transforms
+    const prevCss = this.docToCss(docPt.x, docPt.y);
     this.zoom = nextZoom;
-    this.panX = cx - docX * nextZoom;
-    this.panY = cy - docY * nextZoom;
+    const newCss = this.docToCss(docPt.x, docPt.y);
+    const delta = this.screenDeltaToViewDelta(prevCss.x - newCss.x, prevCss.y - newCss.y);
+    this.panX += delta.dx;
+    this.panY += delta.dy;
     this.emitViewport();
     this.requestVisibleTiles();
     this.scheduleDraw();
@@ -1428,9 +1974,11 @@ export class TileCanvasController {
     const physW = Math.max(1, Math.round(this.cssWidth * this.dpr));
     const physH = Math.max(1, Math.round(this.cssHeight * this.dpr));
 
+    let resized = false;
     if (this.glCanvas.width !== physW || this.glCanvas.height !== physH) {
       this.glCanvas.width = physW;
       this.glCanvas.height = physH;
+      resized = true;
     }
     if (
       this.overlayCanvas.width !== physW ||
@@ -1438,12 +1986,30 @@ export class TileCanvasController {
     ) {
       this.overlayCanvas.width = physW;
       this.overlayCanvas.height = physH;
+      resized = true;
     }
     this.requestVisibleTiles();
-    this.scheduleDraw();
+    // Synchronously repaint after canvas backing-store resize so WebGL never flashes
+    // a 1-frame cleared black buffer between resize and the next animation frame.
+    if (resized && !this.destroyed && !this.glContextLost) {
+      this.needsDraw = false;
+      this.drawWebGL();
+      this.drawOverlay();
+    } else {
+      this.scheduleDraw();
+    }
   }
 
   private updateCursorStyle(): void {
+    const hasSelection = Boolean(
+      this.selectionRect && this.selectionRect.width > 0 && this.selectionRect.height > 0
+    );
+    const overRuler = this.lastHoverRulerAxis !== null;
+    const useCanvasBrushReticle =
+      !overRuler &&
+      this.cursorDocX !== null &&
+      this.cursorDocY !== null &&
+      !this.isScrubbingBrush;
     this.glCanvas.style.cursor = resolveCanvasCursor({
       tool: this.tool,
       spaceHeld: this.spaceHeld,
@@ -1452,42 +2018,34 @@ export class TileCanvasController {
       shiftHeld: this.shiftHeld,
       zoomMode: this.zoomMode,
       selectionMode: this.selectionMode,
+      hasSelection,
+      paintBlocked: this.paintBlocked,
       overSplitDivider: this.lastHoverSplitDivider,
+      isDraggingSplit: this.isDraggingSplit,
+      overGuideAxis: this.lastHoverGuideAxis,
+      draggingGuideAxis: this.draggingGuideAxis,
+      overRulerAxis: this.lastHoverRulerAxis,
+      overDirectHandle: this.lastHoverDirectHandle,
+      draggingDirectHandle: this.draggingDirectHandle,
       overSelectionInterior: this.lastHoverSelectionInterior,
       overMoveLayer: this.lastHoverMoveLayer,
       overTransformHandle: this.lastHoverTransformHandle,
       overRotateCorner: this.hoveredRotateCorner,
+      isRotatingLayer: this.isRotatingLayer,
       overCropHandle: this.lastHoverCropHandle,
       isScrubbingZoom: this.isZoomPressing && this.zoomScrubbed,
+      tempZoomMode: this.tempZoomMode,
+      closeLoopReady: this.lastCloseLoopReady,
+      capsLockPrecision: this.capsLockPrecision,
+      useCanvasBrushReticle,
+      viewRotationDeg: this.viewRotationDeg,
+      viewMirroredX: this.viewMirroredX,
     });
   }
 
   private screenToDoc(clientX: number, clientY: number): { x: number; y: number } {
-    if (this.viewRotationDeg === 0 && !this.viewMirroredX) {
-      const rect = this.glCanvas.getBoundingClientRect();
-      const cssX = clientX - rect.left;
-      const cssY = clientY - rect.top;
-      return {
-        x: (cssX - this.panX) / this.zoom,
-        y: (cssY - this.panY) / this.zoom,
-      };
-    }
-    const parent = this.glCanvas.parentElement ?? this.glCanvas;
-    const rect = parent.getBoundingClientRect();
-    const cx = rect.left + this.cssWidth * 0.5;
-    const cy = rect.top + this.cssHeight * 0.5;
-    const m = this.viewMirroredX ? -1 : 1;
-    const sx = (clientX - cx) * m;
-    const sy = clientY - cy;
-    const rad = (-this.viewRotationDeg * Math.PI) / 180;
-    const ca = Math.cos(rad);
-    const sa = Math.sin(rad);
-    const lx = sx * ca - sy * sa + this.cssWidth * 0.5;
-    const ly = sx * sa + sy * ca + this.cssHeight * 0.5;
-    return {
-      x: (lx - this.panX) / this.zoom,
-      y: (ly - this.panY) / this.zoom,
-    };
+    const css = this.clientToCss(clientX, clientY);
+    return this.cssToDoc(css.x, css.y);
   }
 
   private extractPressure(ev: PointerEvent): number {
@@ -1505,16 +2063,125 @@ export class TileCanvasController {
     return raw;
   }
 
+  private wrapDocPoint(pt: { x: number; y: number }): { x: number; y: number } {
+    if (!this.wrapAroundMode || !this.doc) return pt;
+    const w = this.doc.width;
+    const h = this.doc.height;
+    return {
+      x: ((pt.x % w) + w) % w,
+      y: ((pt.y % h) + h) % h,
+    };
+  }
+
+  private snapAngle45(origin: { x: number; y: number }, target: { x: number; y: number }): { x: number; y: number } {
+    const dx = target.x - origin.x;
+    const dy = target.y - origin.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) return target;
+    const snapped = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    return {
+      x: origin.x + Math.cos(snapped) * dist,
+      y: origin.y + Math.sin(snapped) * dist,
+    };
+  }
+
+  private isPaintTool(tool: ActiveTool = this.tool): boolean {
+    return (
+      tool === "brush" ||
+      tool === "eraser" ||
+      tool === "pencil" ||
+      tool === "clone" ||
+      tool === "heal" ||
+      tool === "dodge" ||
+      tool === "burn" ||
+      tool === "smudge"
+    );
+  }
+
   private onPointerDown = (ev: PointerEvent): void => {
     if (!this.doc) return;
+
+    // Reclaim canvas DOM focus so Spacebar pan & single-key tool shortcuts always
+    // work immediately after clicking the canvas (even if a toolbar button had focus).
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== this.container
+    ) {
+      document.activeElement.blur();
+    }
+    this.container.focus({ preventScroll: true });
+
+    const css = this.clientToCss(ev.clientX, ev.clientY);
+
+    // 0. Temporary Space+Cmd zoom OR Spacebar/Hand/Middle-click pan ALWAYS take highest priority
+    if (this.tempZoomMode && ev.button === 0) {
+      ev.preventDefault();
+      this.isZoomPressing = true;
+      this.zoomPointerId = ev.pointerId;
+      this.zoomStartClientX = ev.clientX;
+      this.zoomAnchorCssX = css.x;
+      this.zoomAnchorCssY = css.y;
+      this.zoomStartScale = this.zoom;
+      this.zoomOriginPanX = this.panX;
+      this.zoomOriginPanY = this.panY;
+      const docPt = this.cssToDoc(css.x, css.y);
+      this.zoomStartDocX = docPt.x;
+      this.zoomStartDocY = docPt.y;
+      this.zoomScrubbed = false;
+      this.zoomDownAlt = this.tempZoomMode === "out" || ev.altKey;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (ev.button === 1 || this.spaceHeld || this.tool === "hand") {
+      ev.preventDefault();
+      this.isPanning = true;
+      this.panPointerId = ev.pointerId;
+      this.panStartX = ev.clientX;
+      this.panStartY = ev.clientY;
+      this.panOriginX = this.panX;
+      this.panOriginY = this.panY;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
+      return;
+    }
+
+    // 0b. macOS Photoshop Ctrl+Option+Drag live Brush Size (horizontal) & Hardness (vertical) HUD scrub
+    if (ev.button === 0 && ev.ctrlKey && ev.altKey && this.isPaintTool()) {
+      ev.preventDefault();
+      const pt = this.cssToDoc(css.x, css.y);
+      this.isScrubbingBrush = true;
+      this.brushScrubPointerId = ev.pointerId;
+      this.brushScrubStartClientX = ev.clientX;
+      this.brushScrubStartClientY = ev.clientY;
+      this.brushScrubOriginSize = this.brushSize;
+      this.brushScrubOriginHardness = this.brushHardness;
+      this.brushScrubAnchorDocX = pt.x;
+      this.brushScrubAnchorDocY = pt.y;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.updateCursorStyle();
+      this.scheduleDraw();
+      return;
+    }
+
+    // 1. Rulers (drag out new guide) & existing guides (draggable even when rulers are hidden!)
     if (ev.button === 0 && this.showRulers) {
-      const rect = this.glCanvas.getBoundingClientRect();
-      const lx = ev.clientX - rect.left;
-      const ly = ev.clientY - rect.top;
       const R = 22;
-      if (ly <= R && lx > R) {
+      if (css.y <= R && css.x > R) {
         ev.preventDefault();
-        const pt = this.screenToDoc(ev.clientX, ev.clientY);
+        const pt = this.cssToDoc(css.x, css.y);
         const id = `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         this.guides.push({ id, axis: "h", pos: Math.round(pt.y) });
         this.draggingGuideId = id;
@@ -1525,13 +2192,13 @@ export class TileCanvasController {
         } catch {
           // ignore
         }
-        this.glCanvas.style.cursor = "ns-resize";
+        this.updateCursorStyle();
         this.scheduleDraw();
         return;
       }
-      if (lx <= R && ly > R) {
+      if (css.x <= R && css.y > R) {
         ev.preventDefault();
-        const pt = this.screenToDoc(ev.clientX, ev.clientY);
+        const pt = this.cssToDoc(css.x, css.y);
         const id = `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         this.guides.push({ id, axis: "v", pos: Math.round(pt.x) });
         this.draggingGuideId = id;
@@ -1542,40 +2209,40 @@ export class TileCanvasController {
         } catch {
           // ignore
         }
-        this.glCanvas.style.cursor = "ew-resize";
+        this.updateCursorStyle();
         this.scheduleDraw();
         return;
       }
-      // Allow Move tool to drag existing guides
-      if (this.tool === "move") {
-        for (const g of this.guides) {
-          const gScr = g.axis === "h" ? this.panY + g.pos * this.zoom : this.panX + g.pos * this.zoom;
-          if ((g.axis === "h" && Math.abs(ly - gScr) <= 5) || (g.axis === "v" && Math.abs(lx - gScr) <= 5)) {
-            ev.preventDefault();
-            this.draggingGuideId = g.id;
-            this.draggingGuideAxis = g.axis;
-            this.guidePointerId = ev.pointerId;
-            try {
-              this.glCanvas.setPointerCapture(ev.pointerId);
-            } catch {
-              // ignore
-            }
-            this.glCanvas.style.cursor = g.axis === "h" ? "ns-resize" : "ew-resize";
-            this.scheduleDraw();
-            return;
+    }
+
+    if (ev.button === 0 && this.tool === "move" && this.guides.length > 0) {
+      const pt = this.cssToDoc(css.x, css.y);
+      const tolDoc = 5 / Math.max(this.zoom, 0.05);
+      for (const g of this.guides) {
+        if (
+          (g.axis === "h" && Math.abs(pt.y - g.pos) <= tolDoc) ||
+          (g.axis === "v" && Math.abs(pt.x - g.pos) <= tolDoc)
+        ) {
+          ev.preventDefault();
+          this.draggingGuideId = g.id;
+          this.draggingGuideAxis = g.axis;
+          this.guidePointerId = ev.pointerId;
+          try {
+            this.glCanvas.setPointerCapture(ev.pointerId);
+          } catch {
+            // ignore
           }
+          this.updateCursorStyle();
+          this.scheduleDraw();
+          return;
         }
       }
     }
 
     // Pillar 2: Direct-manipulation handle hit-test (Drop Shadow / Focus Blur on-canvas drag)
     if (ev.button === 0 && this.directHandle) {
-      const rect = this.glCanvas.getBoundingClientRect();
-      const lx = ev.clientX - rect.left;
-      const ly = ev.clientY - rect.top;
-      const hx = this.panX + this.directHandle.x * this.zoom;
-      const hy = this.panY + this.directHandle.y * this.zoom;
-      if (Math.hypot(lx - hx, ly - hy) <= 14) {
+      const hCss = this.docToCss(this.directHandle.x, this.directHandle.y);
+      if (Math.hypot(css.x - hCss.x, css.y - hCss.y) <= 14) {
         ev.preventDefault();
         this.draggingDirectHandle = true;
         this.directHandlePointerId = ev.pointerId;
@@ -1584,7 +2251,7 @@ export class TileCanvasController {
         } catch {
           // ignore
         }
-        this.glCanvas.style.cursor = "grabbing";
+        this.updateCursorStyle();
         return;
       }
     }
@@ -1598,34 +2265,23 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
-      this.glCanvas.style.cursor = "ew-resize";
-      return;
-    }
-
-    if (ev.button === 1 || this.spaceHeld || this.tool === "hand") {
-      ev.preventDefault();
-      this.isPanning = true;
-      this.panPointerId = ev.pointerId;
-      this.panStartX = ev.clientX;
-      this.panStartY = ev.clientY;
-      this.panOriginX = this.panX;
-      this.panOriginY = this.panY;
-      this.glCanvas.setPointerCapture(ev.pointerId);
       this.updateCursorStyle();
       return;
     }
 
     if (this.tool === "zoom" && ev.button === 0) {
       ev.preventDefault();
-      const rect = this.glCanvas.getBoundingClientRect();
       this.isZoomPressing = true;
       this.zoomPointerId = ev.pointerId;
       this.zoomStartClientX = ev.clientX;
-      this.zoomAnchorCssX = ev.clientX - rect.left;
-      this.zoomAnchorCssY = ev.clientY - rect.top;
+      this.zoomAnchorCssX = css.x;
+      this.zoomAnchorCssY = css.y;
       this.zoomStartScale = this.zoom;
-      this.zoomStartDocX = (this.zoomAnchorCssX - this.panX) / this.zoom;
-      this.zoomStartDocY = (this.zoomAnchorCssY - this.panY) / this.zoom;
+      this.zoomOriginPanX = this.panX;
+      this.zoomOriginPanY = this.panY;
+      const docPt = this.cssToDoc(css.x, css.y);
+      this.zoomStartDocX = docPt.x;
+      this.zoomStartDocY = docPt.y;
       this.zoomScrubbed = false;
       this.zoomDownAlt = ev.altKey;
       try {
@@ -1638,11 +2294,19 @@ export class TileCanvasController {
 
     if (this.tool === "move" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
+
+      const activeBox = this.activeLayerId
+        ? this.layerBoxes.find((b) => b.id === this.activeLayerId) ?? null
+        : null;
 
       // 1. Transform resize handle takes priority when active layer is resizable
       const handle = this.hitTestTransformHandle(ev.clientX, ev.clientY);
       if (handle && this.activeLayerBounds && this.activeLayerId) {
+        if (activeBox?.locked) {
+          this.callbacks.onBlockedLockedLayer?.(activeBox.name);
+          return;
+        }
         this.isResizingLayer = true;
         this.resizePointerId = ev.pointerId;
         this.resizeHandle = handle;
@@ -1661,6 +2325,10 @@ export class TileCanvasController {
 
       // 1b. Corner rotation zone (just outside the 4 corners)
       if (this.hitTestRotateCorner(ev.clientX, ev.clientY) && this.activeLayerBounds && this.activeLayerId) {
+        if (activeBox?.locked) {
+          this.callbacks.onBlockedLockedLayer?.(activeBox.name);
+          return;
+        }
         const cx = this.activeLayerBounds.x + this.activeLayerBounds.width * 0.5;
         const cy = this.activeLayerBounds.y + this.activeLayerBounds.height * 0.5;
         this.isRotatingLayer = true;
@@ -1672,7 +2340,7 @@ export class TileCanvasController {
         } catch {
           // ignore
         }
-        this.glCanvas.style.cursor = "grabbing";
+        this.updateCursorStyle();
         this.scheduleDraw();
         return;
       }
@@ -1684,8 +2352,7 @@ export class TileCanvasController {
         this.moveTargetMode !== "active-layer"
       ) {
         this.isMovingSelection = true;
-        this.moveSelectionOutlineOnly =
-          this.moveTargetMode === "selection-outline" || ev.altKey;
+        this.moveSelectionOutlineOnly = this.moveTargetMode === "selection-outline";
         this.moveSelectionPointerId = ev.pointerId;
         this.moveSelectionStartDocX = pt.x;
         this.moveSelectionStartDocY = pt.y;
@@ -1700,7 +2367,8 @@ export class TileCanvasController {
         return;
       }
 
-      // 3. Clicking the dark studio surround outside the canvas always deselects everything (Figma-style)
+      // 3. Clicking the dark studio surround outside the canvas clears active layer focus
+      //    (but preserves any active pixel selection — Photoshop parity).
       const outsideCanvas =
         pt.x < 0 || pt.y < 0 || pt.x > this.doc.width || pt.y > this.doc.height;
 
@@ -1726,9 +2394,6 @@ export class TileCanvasController {
           this.activeLayerBounds = null;
           this.hoveredLayer = null;
           this.callbacks.onClearLayerSelection?.();
-          if (this.selectionRect) {
-            this.clearActiveSelection();
-          }
           this.scheduleDraw();
           return;
         }
@@ -1737,14 +2402,16 @@ export class TileCanvasController {
         this.activeLayerBounds = null;
         this.hoveredLayer = null;
         this.callbacks.onClearLayerSelection?.();
-        if (this.selectionRect) {
-          this.clearActiveSelection();
-        }
         this.scheduleDraw();
         return;
       }
 
       if (!this.activeLayerId) return;
+      const targetBox = this.layerBoxes.find((b) => b.id === this.activeLayerId) ?? null;
+      if (targetBox?.locked) {
+        this.callbacks.onBlockedLockedLayer?.(targetBox.name);
+        return;
+      }
 
       this.isMoving = true;
       this.moveDuplicateMode = ev.altKey && Boolean(this.callbacks.onDuplicateMoveCommit);
@@ -1756,6 +2423,7 @@ export class TileCanvasController {
       this.moveDeltaY = 0;
       this.snapGuideX = null;
       this.snapGuideY = null;
+      this.snapBadges = [];
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -1767,14 +2435,17 @@ export class TileCanvasController {
 
     if (this.tool === "shape" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       this.isDrawingShape = true;
       this.shapePointerId = ev.pointerId;
       this.shapeStartDocX = pt.x;
       this.shapeStartDocY = pt.y;
       this.shapeCurDocX = pt.x;
       this.shapeCurDocY = pt.y;
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
       this.shapeConstrained = ev.shiftKey;
+      this.shapeFromCenter = ev.altKey;
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -1786,18 +2457,23 @@ export class TileCanvasController {
 
     if ((this.tool === "rect-select" || this.tool === "ellipse-select") && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
-      const selOp = this.resolveSelectionOp(ev);
-      // Clicking inside an active marquee drags the selected pixels directly (only in replace mode without Shift/Alt)
+      const pt = this.cssToDoc(css.x, css.y);
+      const hasExistingSelection = Boolean(this.selectionRect);
+      const selOp =
+        !hasExistingSelection && this.selectionMode === "replace"
+          ? "replace"
+          : this.resolveSelectionOp(ev);
+      // Photoshop & GIMP parity: dragging inside an active selection with a Marquee
+      // tool repositions the selection outline only (⌘/Ctrl+Drag moves pixels).
       if (
-        this.selectionRect &&
+        hasExistingSelection &&
         selOp === "replace" &&
         !ev.shiftKey &&
         !ev.altKey &&
         this.pointInSelection(pt.x, pt.y)
       ) {
         this.isMovingSelection = true;
-        this.moveSelectionOutlineOnly = false;
+        this.moveSelectionOutlineOnly = !(ev.metaKey || ev.ctrlKey);
         this.moveSelectionPointerId = ev.pointerId;
         this.moveSelectionStartDocX = pt.x;
         this.moveSelectionStartDocY = pt.y;
@@ -1812,6 +2488,10 @@ export class TileCanvasController {
         return;
       }
       this.activeSelectionOp = selOp;
+      this.rectAllowShiftConstrain = selOp === "replace" || !ev.shiftKey;
+      this.rectAllowAltCenter = selOp === "replace" || !ev.altKey;
+      this.rectConstrained = this.rectAllowShiftConstrain && ev.shiftKey;
+      this.rectFromCenter = this.rectAllowAltCenter && ev.altKey;
       this.isEllipseSelect = this.tool === "ellipse-select";
       this.isRectSelecting = true;
       this.rectSelectPointerId = ev.pointerId;
@@ -1819,6 +2499,8 @@ export class TileCanvasController {
       this.rectStartDocY = pt.y;
       this.rectCurDocX = pt.x;
       this.rectCurDocY = pt.y;
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -1831,8 +2513,31 @@ export class TileCanvasController {
 
     if (this.tool === "lasso" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
-      this.activeSelectionOp = this.resolveSelectionOp(ev);
+      const pt = this.cssToDoc(css.x, css.y);
+      const selOp = this.resolveSelectionOp(ev);
+      if (
+        this.selectionRect &&
+        selOp === "replace" &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        this.pointInSelection(pt.x, pt.y)
+      ) {
+        this.isMovingSelection = true;
+        this.moveSelectionOutlineOnly = !(ev.metaKey || ev.ctrlKey);
+        this.moveSelectionPointerId = ev.pointerId;
+        this.moveSelectionStartDocX = pt.x;
+        this.moveSelectionStartDocY = pt.y;
+        this.moveSelectionDeltaX = 0;
+        this.moveSelectionDeltaY = 0;
+        try {
+          this.glCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        this.scheduleDraw();
+        return;
+      }
+      this.activeSelectionOp = selOp;
       this.isLassoSelecting = true;
       this.lassoPointerId = ev.pointerId;
       this.lassoPoints = [{ x: pt.x, y: pt.y }];
@@ -1848,14 +2553,17 @@ export class TileCanvasController {
 
     if (this.tool === "poly-lasso" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      let pt = this.cssToDoc(css.x, css.y);
       if (this.polyLassoPoints.length === 0) {
         this.activeSelectionOp = this.resolveSelectionOp(ev);
+      } else if (ev.shiftKey) {
+        pt = this.snapAngle45(this.polyLassoPoints[this.polyLassoPoints.length - 1], pt);
       }
       // Double-clicking with an active selection and fewer than 3 vertices cancels & deselects (Photoshop-style)
       if (ev.detail >= 2 && this.polyLassoPoints.length < 3) {
         this.polyLassoPoints = [];
         this.polyLassoCursor = null;
+        this.lastCloseLoopReady = false;
         if (this.selectionRect && this.activeSelectionOp === "replace") {
           this.clearActiveSelection();
         } else {
@@ -1866,11 +2574,8 @@ export class TileCanvasController {
       }
       // Double-click or clicking back on the starting vertex closes and commits the polygon!
       if (this.polyLassoPoints.length >= 3) {
-        const first = this.polyLassoPoints[0];
-        const screenDist = Math.hypot(
-          (pt.x - first.x) * this.zoom,
-          (pt.y - first.y) * this.zoom
-        );
+        const firstCss = this.docToCss(this.polyLassoPoints[0].x, this.polyLassoPoints[0].y);
+        const screenDist = Math.hypot(css.x - firstCss.x, css.y - firstCss.y);
         if (ev.detail >= 2 || screenDist <= 10) {
           this.commitPolyLasso();
           return;
@@ -1885,7 +2590,7 @@ export class TileCanvasController {
 
     if (this.tool === "wand" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       const selOp = this.resolveSelectionOp(ev);
       if (
         selOp === "replace" &&
@@ -1896,7 +2601,6 @@ export class TileCanvasController {
         }
         return;
       }
-      this.selectionShape = { kind: "rect" };
       void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y), selOp);
       return;
     }
@@ -1907,23 +2611,37 @@ export class TileCanvasController {
       supportsAltQuickEyedropper(this.tool)
     ) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
       const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
-      void this.callbacks.onSampleColor(ix, iy);
+      this.isSamplingColor = true;
+      this.samplePointerId = ev.pointerId;
+      this.sampleBackground = false;
+      this.sampleThrottleTs = performance.now();
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      void Promise.resolve(this.callbacks.onSampleColor(ix, iy, { background: false })).then((hex) => {
+        if (typeof hex === "string" && this.isSamplingColor) {
+          this.sampleLiveColor = hex;
+          this.scheduleDraw();
+        }
+      });
       return;
     }
 
     if (this.tool === "bucket" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       void this.callbacks.onBucketFill?.(Math.round(pt.x), Math.round(pt.y));
       return;
     }
 
     if (this.tool === "gradient" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       this.isDraggingGradient = true;
       this.gradientPointerId = ev.pointerId;
       this.gradientStart = { x: pt.x, y: pt.y };
@@ -1939,7 +2657,7 @@ export class TileCanvasController {
 
     if (this.tool === "crop" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       const sx = Math.max(0, Math.min(this.doc.width, Math.round(pt.x)));
       const sy = Math.max(0, Math.min(this.doc.height, Math.round(pt.y)));
       const hit = this.hitTestCropHandle(ev.clientX, ev.clientY);
@@ -1947,90 +2665,183 @@ export class TileCanvasController {
       this.cropPointerId = ev.pointerId;
       this.cropStartDocX = sx;
       this.cropStartDocY = sy;
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
       if (hit && this.cropRect) {
         this.cropMode = hit;
         this.cropOriginRect = { ...this.cropRect };
+        this.cropPendingCreateOrigin = null;
+        this.cropCreateDragged = true;
       } else {
+        // Require >= 4px drag before replacing an existing crop box so accidental outside clicks never wipe it
         this.cropMode = "create";
         this.cropOriginRect = null;
-        this.cropRect = { x: sx, y: sy, width: 1, height: 1 };
+        this.cropPendingCreateOrigin = this.cropRect ? { ...this.cropRect } : null;
+        this.cropCreateDragged = false;
       }
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
         // ignore
       }
-      this.callbacks.onCropRectChange(this.cropRect);
       this.scheduleDraw();
       return;
     }
 
     if (this.tool === "eyedropper" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
       const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
-      void this.callbacks.onSampleColor(ix, iy);
+      this.isSamplingColor = true;
+      this.samplePointerId = ev.pointerId;
+      this.sampleBackground = ev.altKey;
+      this.sampleThrottleTs = performance.now();
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      void Promise.resolve(this.callbacks.onSampleColor(ix, iy, { background: ev.altKey })).then((hex) => {
+        if (typeof hex === "string" && this.isSamplingColor) {
+          this.sampleLiveColor = hex;
+          this.scheduleDraw();
+        }
+      });
       return;
     }
 
     if (this.tool === "text" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
+      // Photoshop parity: clicking an existing visible text layer with Type (T) enters live edit
+      // instead of spawning a stacked duplicate "New Title" on top of it!
+      const hitText = this.layerBoxes.find(
+        (b) =>
+          b.visible &&
+          b.kind === "text" &&
+          pt.x >= b.x &&
+          pt.x <= b.x + b.width &&
+          pt.y >= b.y &&
+          pt.y <= b.y + b.height
+      );
+      if (hitText) {
+        this.callbacks.onDoubleClickLayer?.(hitText.id);
+        return;
+      }
       void this.callbacks.onPlaceText(Math.round(pt.x), Math.round(pt.y));
       return;
     }
 
     if (this.tool === "pen" && ev.button === 0) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
-      this.callbacks.onAddPathPoint({
-        x: Math.round(pt.x),
-        y: Math.round(pt.y),
-      });
+      let pt = this.cssToDoc(css.x, css.y);
+      // Close loop when clicking back on the starting anchor (>= 3 anchors)
+      if (this.draftPathPoints.length >= 3) {
+        const firstCss = this.docToCss(this.draftPathPoints[0].x, this.draftPathPoints[0].y);
+        if (Math.hypot(css.x - firstCss.x, css.y - firstCss.y) <= 10) {
+          this.lastCloseLoopReady = false;
+          this.callbacks.onClosePath?.();
+          this.updateCursorStyle();
+          return;
+        }
+      }
+      if (ev.shiftKey && this.draftPathPoints.length > 0) {
+        const prev = this.draftPathPoints[this.draftPathPoints.length - 1];
+        pt = this.snapAngle45(prev, pt);
+      }
+      const anchor = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      this.callbacks.onAddPathPoint(anchor);
+      this.isDraggingPenHandle = true;
+      this.penPointerId = ev.pointerId;
+      this.penAnchorDoc = anchor;
+      this.penBrokeCusp = ev.altKey;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      this.scheduleDraw();
       return;
     }
 
     if ((this.tool === "clone" || this.tool === "heal") && ev.button === 0 && ev.altKey) {
       ev.preventDefault();
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const pt = this.cssToDoc(css.x, css.y);
       const src = { x: Math.round(pt.x), y: Math.round(pt.y) };
       this.cloneSource = src;
+      this.cloneAlignedOffset = null;
       this.callbacks.onSetCloneSource(src);
       this.scheduleDraw();
       return;
     }
 
-    if (
-      (this.tool === "brush" ||
-        this.tool === "eraser" ||
-        this.tool === "pencil" ||
-        this.tool === "clone" ||
-        this.tool === "heal" ||
-        this.tool === "dodge" ||
-        this.tool === "burn" ||
-        this.tool === "smudge") &&
-      ev.button === 0
-    ) {
+    if (this.isPaintTool() && ev.button === 0) {
       ev.preventDefault();
-      if (this.isPainting || this.paintStarting) return;
-      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      if (this.isPainting || this.paintStarting || this.paintCommitting) return;
+      const rawPt = this.cssToDoc(css.x, css.y);
+      const pt = this.wrapDocPoint(rawPt);
+      const pressure = this.extractPressure(ev);
+      const timeMs = Math.round(ev.timeStamp);
+
+      // Photoshop / GIMP Shift+Click straight-line stroke from previous stroke endpoint
+      const isShiftLine =
+        ev.shiftKey &&
+        this.lastPaintDoc !== null &&
+        this.lastPaintDoc.tool === this.tool &&
+        this.lastPaintDoc.layerId === this.activeLayerId;
+
+      const startPt = isShiftLine ? { x: this.lastPaintDoc!.x, y: this.lastPaintDoc!.y } : pt;
       const coord: PaintCoord = {
-        x: pt.x,
-        y: pt.y,
-        pressure: this.extractPressure(ev),
+        x: startPt.x,
+        y: startPt.y,
+        pressure,
         xtilt: (ev.tiltX || 0) / 90,
         ytilt: (ev.tiltY || 0) / 90,
-        timeMs: Math.round(ev.timeStamp),
+        timeMs,
       };
+
+      // Clone/Heal live offset crosshair tracking
+      if (this.tool === "clone" || this.tool === "heal") {
+        this.cloneStrokeStartDoc = { x: startPt.x, y: startPt.y };
+        if (this.cloneSource && (!this.cloneAligned || !this.cloneAlignedOffset)) {
+          this.cloneAlignedOffset = {
+            x: this.cloneSource.x - startPt.x,
+            y: this.cloneSource.y - startPt.y,
+          };
+        }
+      }
 
       this.paintStarting = true;
       this.paintPointerId = ev.pointerId;
       this.pendingPaintPoints = [];
       this.stabX = pt.x;
       this.stabY = pt.y;
+      this.lastStabTimeMs = ev.timeStamp;
+      this.paintAxisStartDoc = { x: pt.x, y: pt.y };
+      this.paintAxisLocked = null;
       this.recordedStrokePoints = [coord];
-      this.provisionalStroke = [{ x: pt.x, y: pt.y }];
+      this.provisionalStroke = [{ x: startPt.x, y: startPt.y }];
+
+      if (isShiftLine) {
+        const dist = Math.hypot(pt.x - startPt.x, pt.y - startPt.y);
+        const steps = Math.max(2, Math.min(240, Math.ceil(dist / Math.max(1, this.brushSize * 0.25))));
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          const interp: PaintCoord = {
+            x: startPt.x + (pt.x - startPt.x) * t,
+            y: startPt.y + (pt.y - startPt.y) * t,
+            pressure,
+            xtilt: coord.xtilt,
+            ytilt: coord.ytilt,
+            timeMs: timeMs + s,
+          };
+          this.pendingPaintPoints.push(interp);
+          this.recordedStrokePoints.push(interp);
+          this.provisionalStroke.push({ x: interp.x, y: interp.y });
+        }
+      }
+
       try {
         this.glCanvas.setPointerCapture(ev.pointerId);
       } catch {
@@ -2038,52 +2849,126 @@ export class TileCanvasController {
       }
       this.scheduleDraw();
 
-      this.paintBeginPromise = this.callbacks.onStrokeBegin(coord).then((accepted) => {
-        this.paintBeginPromise = null;
-        if (!this.paintStarting) {
-          // Stroke was explicitly canceled while beginning (Escape / pointercancel)
-          if (accepted) {
-            void this.callbacks.onStrokeCancel();
-          }
-          return false;
-        }
-        this.paintStarting = false;
-        if (!accepted) {
-          this.isPainting = false;
-          this.provisionalStroke = [];
-          this.pendingPaintPoints = [];
-          if (this.paintPointerId !== null) {
-            try {
-              this.glCanvas.releasePointerCapture(this.paintPointerId);
-            } catch {
-              // ignore
+      const altInverted =
+        (this.tool === "dodge" || this.tool === "burn") && ev.altKey;
+      this.paintBeginPromise = this.callbacks
+        .onStrokeBegin(coord, { altInverted, brushSize: this.brushSize })
+        .then((accepted) => {
+          this.paintBeginPromise = null;
+          if (!this.paintStarting) {
+            if (accepted) {
+              void this.callbacks.onStrokeCancel();
             }
-            this.paintPointerId = null;
+            return false;
           }
-          this.scheduleDraw();
-          return false;
-        }
-        this.isPainting = true;
-        if (this.pendingPaintPoints.length > 0) {
-          void this.flushPaintQueue();
-        }
-        return true;
-      });
+          this.paintStarting = false;
+          if (!accepted) {
+            this.isPainting = false;
+            this.provisionalStroke = [];
+            this.pendingPaintPoints = [];
+            this.releaseCaptureSafe(this.paintPointerId);
+            this.paintPointerId = null;
+            this.scheduleDraw();
+            return false;
+          }
+          this.isPainting = true;
+          if (this.pendingPaintPoints.length > 0) {
+            void this.flushPaintQueue();
+          }
+          return true;
+        });
     }
   };
 
   private onPointerMove = (ev: PointerEvent): void => {
-    const pt = this.screenToDoc(ev.clientX, ev.clientY);
+    const css = this.clientToCss(ev.clientX, ev.clientY);
+    const pt = this.cssToDoc(css.x, css.y);
     this.cursorDocX = pt.x;
     this.cursorDocY = pt.y;
     let modifiersChanged = false;
-    if (this.altMeasureHeld !== ev.altKey && !this.isMoving && !this.isPainting) {
+    if (this.altMeasureHeld !== ev.altKey && !this.isMoving && !this.isPainting && !this.paintStarting) {
       this.altMeasureHeld = ev.altKey;
       modifiersChanged = true;
     }
     if (this.shiftHeld !== ev.shiftKey) {
       this.shiftHeld = ev.shiftKey;
       modifiersChanged = true;
+    }
+
+    // Live Ctrl+Option+Drag Brush Size & Hardness Scrub HUD
+    if (this.isScrubbingBrush && ev.pointerId === this.brushScrubPointerId) {
+      const dx = ev.clientX - this.brushScrubStartClientX;
+      const dy = this.brushScrubStartClientY - ev.clientY; // up = harder, down = softer
+      const nextSize = Math.max(
+        1,
+        Math.min(500, Math.round(this.brushScrubOriginSize * Math.exp(dx * 0.009)))
+      );
+      const nextHardness = Math.max(
+        0,
+        Math.min(1, Math.round((this.brushScrubOriginHardness + dy * 0.005) * 100) / 100)
+      );
+      this.brushSize = nextSize;
+      this.brushHardness = nextHardness;
+      this.callbacks.onBrushScrubChange?.(nextSize, nextHardness);
+      this.scheduleDraw();
+      return;
+    }
+
+    // Live Eyedropper / Quick-Eyedropper drag-scrub sampling with loupe
+    if (this.isSamplingColor && ev.pointerId === this.samplePointerId && this.doc) {
+      const now = performance.now();
+      if (now - this.sampleThrottleTs >= 32) {
+        this.sampleThrottleTs = now;
+        const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
+        const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
+        void Promise.resolve(
+          this.callbacks.onSampleColor(ix, iy, {
+            background: this.sampleBackground,
+            previewOnly: true,
+          })
+        ).then((hex) => {
+          if (typeof hex === "string" && this.isSamplingColor) {
+            this.sampleLiveColor = hex;
+            this.scheduleDraw();
+          }
+        });
+      }
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
+    }
+
+    // Pen tool Bezier handle pull on pointerdown + drag
+    if (this.isDraggingPenHandle && ev.pointerId === this.penPointerId && this.penAnchorDoc) {
+      const anchor = this.penAnchorDoc;
+      const dx = pt.x - anchor.x;
+      const dy = pt.y - anchor.y;
+      if (Math.hypot(dx, dy) * this.zoom >= 4) {
+        if (ev.altKey) this.penBrokeCusp = true;
+        const outX = Math.round(pt.x);
+        const outY = Math.round(pt.y);
+        const updated: DraftPathPoint = this.penBrokeCusp
+          ? {
+              x: anchor.x,
+              y: anchor.y,
+              handleInX: anchor.x,
+              handleInY: anchor.y,
+              handleOutX: outX,
+              handleOutY: outY,
+            }
+          : {
+              x: anchor.x,
+              y: anchor.y,
+              handleInX: Math.round(anchor.x - dx),
+              handleInY: Math.round(anchor.y - dy),
+              handleOutX: outX,
+              handleOutY: outY,
+            };
+        this.callbacks.onUpdateLastPathPoint?.(updated);
+      }
+      this.emitViewport();
+      this.scheduleDraw();
+      return;
     }
 
     if (this.isZoomPressing && ev.pointerId === this.zoomPointerId) {
@@ -2094,9 +2979,12 @@ export class TileCanvasController {
           0.05,
           Math.min(16.0, this.zoomStartScale * Math.exp(dx * 0.0085))
         );
+        const prevCss = this.docToCss(this.zoomStartDocX, this.zoomStartDocY);
         this.zoom = nextZoom;
-        this.panX = this.zoomAnchorCssX - this.zoomStartDocX * nextZoom;
-        this.panY = this.zoomAnchorCssY - this.zoomStartDocY * nextZoom;
+        const newCss = this.docToCss(this.zoomStartDocX, this.zoomStartDocY);
+        const delta = this.screenDeltaToViewDelta(prevCss.x - newCss.x, prevCss.y - newCss.y);
+        this.panX += delta.dx;
+        this.panY += delta.dy;
         this.updateCursorStyle();
         this.emitViewport();
         this.requestVisibleTiles();
@@ -2113,10 +3001,9 @@ export class TileCanvasController {
     }
 
     if (this.isDraggingSplit && ev.pointerId === this.splitPointerId) {
-      const rect = this.glCanvas.getBoundingClientRect();
       this.splitRatio = Math.max(
         0.04,
-        Math.min(0.96, (ev.clientX - rect.left) / Math.max(1, this.cssWidth))
+        Math.min(0.96, css.x / Math.max(1, this.cssWidth))
       );
       this.scheduleDraw();
       return;
@@ -2152,8 +3039,12 @@ export class TileCanvasController {
     }
 
     if (this.isPanning && ev.pointerId === this.panPointerId) {
-      this.panX = this.panOriginX + (ev.clientX - this.panStartX);
-      this.panY = this.panOriginY + (ev.clientY - this.panStartY);
+      const delta = this.screenDeltaToViewDelta(
+        ev.clientX - this.panStartX,
+        ev.clientY - this.panStartY
+      );
+      this.panX = this.panOriginX + delta.dx;
+      this.panY = this.panOriginY + delta.dy;
       this.emitViewport();
       this.requestVisibleTiles();
       this.scheduleDraw();
@@ -2169,16 +3060,50 @@ export class TileCanvasController {
       let x2 = o.x + o.width;
       let y2 = o.y + o.height;
       const h = this.resizeHandle;
-      if (h.includes("w")) x1 = Math.min(x2 - 4, o.x + ddx);
-      if (h.includes("e")) x2 = Math.max(x1 + 4, o.x + o.width + ddx);
-      if (h.includes("n")) y1 = Math.min(y2 - 4, o.y + ddy);
-      if (h.includes("s")) y2 = Math.max(y1 + 4, o.y + o.height + ddy);
-      if (ev.shiftKey && h.length === 2 && o.height > 0) {
-        const aspect = o.width / o.height;
-        const nextW = Math.max(4, x2 - x1);
-        const nextH = Math.max(4, nextW / aspect);
-        if (h.includes("n")) y1 = y2 - nextH;
-        else y2 = y1 + nextH;
+      if (ev.altKey) {
+        // Option scales symmetrically from layer center!
+        const cx = o.x + o.width * 0.5;
+        const cy = o.y + o.height * 0.5;
+        const halfW = h.includes("w")
+          ? Math.max(2, o.width * 0.5 - ddx)
+          : h.includes("e")
+          ? Math.max(2, o.width * 0.5 + ddx)
+          : o.width * 0.5;
+        const halfH = h.includes("n")
+          ? Math.max(2, o.height * 0.5 - ddy)
+          : h.includes("s")
+          ? Math.max(2, o.height * 0.5 + ddy)
+          : o.height * 0.5;
+        x1 = cx - halfW;
+        x2 = cx + halfW;
+        y1 = cy - halfH;
+        y2 = cy + halfH;
+      } else {
+        if (h.includes("w")) x1 = Math.min(x2 - 4, o.x + ddx);
+        if (h.includes("e")) x2 = Math.max(x1 + 4, o.x + o.width + ddx);
+        if (h.includes("n")) y1 = Math.min(y2 - 4, o.y + ddy);
+        if (h.includes("s")) y2 = Math.max(y1 + 4, o.y + o.height + ddy);
+      }
+      if (ev.shiftKey && h.length === 2 && o.width > 0 && o.height > 0) {
+        // Respond smoothly to BOTH horizontal AND vertical corner drag!
+        const rawW = Math.max(4, x2 - x1);
+        const rawH = Math.max(4, y2 - y1);
+        const scale = Math.max(rawW / o.width, rawH / o.height);
+        const nextW = Math.max(4, o.width * scale);
+        const nextH = Math.max(4, o.height * scale);
+        if (ev.altKey) {
+          const cx = o.x + o.width * 0.5;
+          const cy = o.y + o.height * 0.5;
+          x1 = cx - nextW * 0.5;
+          x2 = cx + nextW * 0.5;
+          y1 = cy - nextH * 0.5;
+          y2 = cy + nextH * 0.5;
+        } else {
+          if (h.includes("w")) x1 = x2 - nextW;
+          else x2 = x1 + nextW;
+          if (h.includes("n")) y1 = y2 - nextH;
+          else y2 = y1 + nextH;
+        }
       }
       this.resizePreviewBounds = {
         x: Math.round(x1),
@@ -2206,20 +3131,41 @@ export class TileCanvasController {
     }
 
     if (this.isDrawingShape && ev.pointerId === this.shapePointerId) {
-      this.shapeCurDocX = pt.x;
-      this.shapeCurDocY = pt.y;
+      if (this.spaceHeld) {
+        const sdx = pt.x - this.dragLastDocX;
+        const sdy = pt.y - this.dragLastDocY;
+        this.shapeStartDocX += sdx;
+        this.shapeStartDocY += sdy;
+        this.shapeCurDocX += sdx;
+        this.shapeCurDocY += sdy;
+      } else {
+        this.shapeCurDocX = pt.x;
+        this.shapeCurDocY = pt.y;
+      }
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
       this.shapeConstrained = ev.shiftKey;
+      this.shapeFromCenter = ev.altKey;
       this.emitViewport();
       this.scheduleDraw();
       return;
     }
 
     if (this.isMoving && ev.pointerId === this.movePointerId) {
+      if (Boolean(this.callbacks.onDuplicateMoveCommit)) {
+        this.moveDuplicateMode = ev.altKey;
+      }
       let dx = Math.round(pt.x - this.moveStartDocX);
       let dy = Math.round(pt.y - this.moveStartDocY);
+      let shiftLockAxis: "x" | "y" | null = null;
       if (ev.shiftKey) {
-        if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
-        else dx = 0;
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          dy = 0;
+          shiftLockAxis = "y";
+        } else {
+          dx = 0;
+          shiftLockAxis = "x";
+        }
       }
       this.snapGuideX = null;
       this.snapGuideY = null;
@@ -2240,39 +3186,43 @@ export class TileCanvasController {
           candX.push(other.x, other.x + other.width * 0.5, other.x + other.width);
           candY.push(other.y, other.y + other.height * 0.5, other.y + other.height);
         }
-        const curLeft = b.x + dx;
-        const curMidX = b.x + dx + b.width * 0.5;
-        const curRight = b.x + dx + b.width;
-        let bestXDist = snapDoc + 1;
-        for (const target of candX) {
-          for (const [edge, offset] of [
-            [curMidX, b.width * 0.5],
-            [curLeft, 0],
-            [curRight, b.width],
-          ] as const) {
-            const dist = Math.abs(edge - target);
-            if (dist <= snapDoc && dist < bestXDist) {
-              bestXDist = dist;
-              dx = Math.round(target - offset - b.x);
-              this.snapGuideX = target;
+        if (shiftLockAxis !== "x") {
+          const curLeft = b.x + dx;
+          const curMidX = b.x + dx + b.width * 0.5;
+          const curRight = b.x + dx + b.width;
+          let bestXDist = snapDoc + 1;
+          for (const target of candX) {
+            for (const [edge, offset] of [
+              [curMidX, b.width * 0.5],
+              [curLeft, 0],
+              [curRight, b.width],
+            ] as const) {
+              const dist = Math.abs(edge - target);
+              if (dist <= snapDoc && dist < bestXDist) {
+                bestXDist = dist;
+                dx = Math.round(target - offset - b.x);
+                this.snapGuideX = target;
+              }
             }
           }
         }
-        const curTop = b.y + dy;
-        const curMidY = b.y + dy + b.height * 0.5;
-        const curBottom = b.y + dy + b.height;
-        let bestYDist = snapDoc + 1;
-        for (const target of candY) {
-          for (const [edge, offset] of [
-            [curMidY, b.height * 0.5],
-            [curTop, 0],
-            [curBottom, b.height],
-          ] as const) {
-            const dist = Math.abs(edge - target);
-            if (dist <= snapDoc && dist < bestYDist) {
-              bestYDist = dist;
-              dy = Math.round(target - offset - b.y);
-              this.snapGuideY = target;
+        if (shiftLockAxis !== "y") {
+          const curTop = b.y + dy;
+          const curMidY = b.y + dy + b.height * 0.5;
+          const curBottom = b.y + dy + b.height;
+          let bestYDist = snapDoc + 1;
+          for (const target of candY) {
+            for (const [edge, offset] of [
+              [curMidY, b.height * 0.5],
+              [curTop, 0],
+              [curBottom, b.height],
+            ] as const) {
+              const dist = Math.abs(edge - target);
+              if (dist <= snapDoc && dist < bestYDist) {
+                bestYDist = dist;
+                dy = Math.round(target - offset - b.y);
+                this.snapGuideY = target;
+              }
             }
           }
         }
@@ -2288,7 +3238,6 @@ export class TileCanvasController {
           const oR = other.x + other.width;
           const oT = other.y;
           const oB = other.y + other.height;
-          // Vertically overlapping -> horizontal spacing pill
           const overlapYTop = Math.max(finalT, oT);
           const overlapYBot = Math.min(finalB, oB);
           if (overlapYBot > overlapYTop) {
@@ -2305,7 +3254,6 @@ export class TileCanvasController {
               }
             }
           }
-          // Horizontally overlapping -> vertical spacing pill
           const overlapXLeft = Math.max(finalL, oL);
           const overlapXRight = Math.min(finalR, oR);
           if (overlapXRight > overlapXLeft) {
@@ -2347,12 +3295,9 @@ export class TileCanvasController {
       let gx = pt.x;
       let gy = pt.y;
       if (ev.shiftKey) {
-        const dx = gx - this.gradientStart.x;
-        const dy = gy - this.gradientStart.y;
-        const dist = Math.hypot(dx, dy);
-        const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
-        gx = this.gradientStart.x + Math.cos(angle) * dist;
-        gy = this.gradientStart.y + Math.sin(angle) * dist;
+        const snapped = this.snapAngle45(this.gradientStart, { x: gx, y: gy });
+        gx = snapped.x;
+        gy = snapped.y;
       }
       this.gradientEnd = { x: gx, y: gy };
       this.emitViewport();
@@ -2361,45 +3306,123 @@ export class TileCanvasController {
     }
 
     if (this.tool === "poly-lasso" && this.polyLassoPoints.length > 0) {
-      this.polyLassoCursor = { x: pt.x, y: pt.y };
+      const nextPt = ev.shiftKey
+        ? this.snapAngle45(this.polyLassoPoints[this.polyLassoPoints.length - 1], pt)
+        : pt;
+      this.polyLassoCursor = { x: nextPt.x, y: nextPt.y };
+      const firstCss = this.docToCss(this.polyLassoPoints[0].x, this.polyLassoPoints[0].y);
+      this.lastCloseLoopReady =
+        this.polyLassoPoints.length >= 3 && Math.hypot(css.x - firstCss.x, css.y - firstCss.y) <= 10;
+      this.updateCursorStyle();
       this.emitViewport();
       this.scheduleDraw();
       return;
     }
 
     if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
-      let cx = pt.x;
-      let cy = pt.y;
-      if (ev.shiftKey && this.activeSelectionOp === "replace") {
-        const dx = cx - this.rectStartDocX;
-        const dy = cy - this.rectStartDocY;
-        const side = Math.max(Math.abs(dx), Math.abs(dy));
-        cx = this.rectStartDocX + Math.sign(dx || 1) * side;
-        cy = this.rectStartDocY + Math.sign(dy || 1) * side;
+      if (this.spaceHeld) {
+        // Photoshop parity: hold Space mid-drag to reposition marquee smoothly!
+        const sdx = pt.x - this.dragLastDocX;
+        const sdy = pt.y - this.dragLastDocY;
+        this.rectStartDocX += sdx;
+        this.rectStartDocY += sdy;
+        this.rectCurDocX += sdx;
+        this.rectCurDocY += sdy;
+      } else {
+        if (!ev.shiftKey) this.rectAllowShiftConstrain = true;
+        if (!ev.altKey) this.rectAllowAltCenter = true;
+        this.rectConstrained = this.rectAllowShiftConstrain && ev.shiftKey;
+        this.rectFromCenter = this.rectAllowAltCenter && ev.altKey;
+        this.rectCurDocX = pt.x;
+        this.rectCurDocY = pt.y;
       }
-      this.rectCurDocX = cx;
-      this.rectCurDocY = cy;
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
       this.emitViewport();
       this.scheduleDraw();
       return;
     }
 
     if (this.isCropping && ev.pointerId === this.cropPointerId && this.doc) {
-      // Pillar 6: Allow dragging Crop handles up to ±50% outside canvas bounds for Generative Expand!
       const padX = Math.round(this.doc.width * 0.5);
       const padY = Math.round(this.doc.height * 0.5);
-      const cx = Math.max(-padX, Math.min(this.doc.width + padX, Math.round(pt.x)));
-      const cy = Math.max(-padY, Math.min(this.doc.height + padY, Math.round(pt.y)));
-      if (this.cropMode === "create" || !this.cropOriginRect) {
-        let x = Math.min(this.cropStartDocX, cx);
-        let y = Math.min(this.cropStartDocY, cy);
-        let width = Math.max(1, Math.abs(cx - this.cropStartDocX));
-        let height = Math.max(1, Math.abs(cy - this.cropStartDocY));
-        if (this.cropAspect && width > 2 && height > 2) {
-          height = Math.max(1, Math.round(width / this.cropAspect));
-          if (cy < this.cropStartDocY) y = this.cropStartDocY - height;
+      const minX = -padX;
+      const maxX = this.doc.width + padX;
+      const minY = -padY;
+      const maxY = this.doc.height + padY;
+
+      if (this.spaceHeld && this.cropRect) {
+        const sdx = Math.round(pt.x - this.dragLastDocX);
+        const sdy = Math.round(pt.y - this.dragLastDocY);
+        this.cropStartDocX += sdx;
+        this.cropStartDocY += sdy;
+        if (this.cropOriginRect) {
+          this.cropOriginRect = {
+            ...this.cropOriginRect,
+            x: Math.max(minX, Math.min(maxX - this.cropOriginRect.width, this.cropOriginRect.x + sdx)),
+            y: Math.max(minY, Math.min(maxY - this.cropOriginRect.height, this.cropOriginRect.y + sdy)),
+          };
         }
-        this.cropRect = { x, y, width, height };
+        this.cropRect = {
+          ...this.cropRect,
+          x: Math.max(minX, Math.min(maxX - this.cropRect.width, this.cropRect.x + sdx)),
+          y: Math.max(minY, Math.min(maxY - this.cropRect.height, this.cropRect.y + sdy)),
+        };
+        this.dragLastDocX = pt.x;
+        this.dragLastDocY = pt.y;
+        this.callbacks.onCropRectChange(this.cropRect);
+        this.emitViewport();
+        this.scheduleDraw();
+        return;
+      }
+      this.dragLastDocX = pt.x;
+      this.dragLastDocY = pt.y;
+
+      const cx = Math.max(minX, Math.min(maxX, Math.round(pt.x)));
+      const cy = Math.max(minY, Math.min(maxY, Math.round(pt.y)));
+      if (this.cropMode === "create" || !this.cropOriginRect) {
+        if (!this.cropCreateDragged) {
+          if (Math.hypot(cx - this.cropStartDocX, cy - this.cropStartDocY) * this.zoom < 4) {
+            return;
+          }
+          this.cropCreateDragged = true;
+          this.cropPendingCreateOrigin = null;
+        }
+        const effectiveAspect = this.cropAspect ?? (ev.shiftKey ? 1 : null);
+        let x: number;
+        let y: number;
+        let width: number;
+        let height: number;
+        if (ev.altKey) {
+          const halfW = Math.max(2, Math.abs(cx - this.cropStartDocX));
+          const halfH = effectiveAspect
+            ? Math.max(2, Math.round(halfW / effectiveAspect))
+            : Math.max(2, Math.abs(cy - this.cropStartDocY));
+          x = Math.max(minX, this.cropStartDocX - halfW);
+          y = Math.max(minY, this.cropStartDocY - halfH);
+          width = Math.min(maxX - x, halfW * 2);
+          height = Math.min(maxY - y, halfH * 2);
+        } else {
+          x = Math.min(this.cropStartDocX, cx);
+          y = Math.min(this.cropStartDocY, cy);
+          width = Math.max(1, Math.abs(cx - this.cropStartDocX));
+          height = Math.max(1, Math.abs(cy - this.cropStartDocY));
+          if (effectiveAspect && (width > 2 || height > 2)) {
+            if (width / Math.max(1, height) >= effectiveAspect) {
+              height = Math.max(1, Math.round(width / effectiveAspect));
+            } else {
+              width = Math.max(1, Math.round(height * effectiveAspect));
+            }
+            if (cx < this.cropStartDocX) x = this.cropStartDocX - width;
+            if (cy < this.cropStartDocY) y = this.cropStartDocY - height;
+          }
+        }
+        this.cropRect = {
+          x: Math.max(minX, x),
+          y: Math.max(minY, y),
+          width: Math.max(1, Math.min(maxX - Math.max(minX, x), width)),
+          height: Math.max(1, Math.min(maxY - Math.max(minY, y), height)),
+        };
       } else {
         const o = this.cropOriginRect;
         const ddx = Math.round(pt.x) - this.cropStartDocX;
@@ -2408,26 +3431,117 @@ export class TileCanvasController {
         let y1 = o.y;
         let x2 = o.x + o.width;
         let y2 = o.y + o.height;
+        const effectiveAspect =
+          this.cropAspect ?? (ev.shiftKey && o.height > 0 ? o.width / o.height : null);
+
         if (this.cropMode === "move") {
-          const mx = Math.max(-padX - o.x, Math.min(this.doc.width + padX - (o.x + o.width), ddx));
-          const my = Math.max(-padY - o.y, Math.min(this.doc.height + padY - (o.y + o.height), ddy));
+          const mx = Math.max(minX - o.x, Math.min(maxX - (o.x + o.width), ddx));
+          const my = Math.max(minY - o.y, Math.min(maxY - (o.y + o.height), ddy));
           x1 = o.x + mx;
           y1 = o.y + my;
           x2 = x1 + o.width;
           y2 = y1 + o.height;
         } else {
-          if (this.cropMode.includes("w")) x1 = Math.max(-padX, Math.min(x2 - 4, o.x + ddx));
-          if (this.cropMode.includes("e")) x2 = Math.min(this.doc.width + padX, Math.max(x1 + 4, o.x + o.width + ddx));
-          if (this.cropMode.includes("n")) y1 = Math.max(-padY, Math.min(y2 - 4, o.y + ddy));
-          if (this.cropMode.includes("s")) y2 = Math.min(this.doc.height + padY, Math.max(y1 + 4, o.y + o.height + ddy));
-          if (this.cropAspect && (this.cropMode.length === 2)) {
-            const w = Math.max(4, x2 - x1);
-            const h = Math.max(4, Math.round(w / this.cropAspect));
-            if (this.cropMode.includes("n")) y1 = y2 - h;
-            else y2 = y1 + h;
+          if (ev.altKey) {
+            const centerX = o.x + o.width * 0.5;
+            const centerY = o.y + o.height * 0.5;
+            const hw = this.cropMode.includes("w")
+              ? Math.max(2, o.width * 0.5 - ddx)
+              : this.cropMode.includes("e")
+              ? Math.max(2, o.width * 0.5 + ddx)
+              : o.width * 0.5;
+            const hh = this.cropMode.includes("n")
+              ? Math.max(2, o.height * 0.5 - ddy)
+              : this.cropMode.includes("s")
+              ? Math.max(2, o.height * 0.5 + ddy)
+              : o.height * 0.5;
+            x1 = centerX - hw;
+            x2 = centerX + hw;
+            y1 = centerY - hh;
+            y2 = centerY + hh;
+          } else {
+            if (this.cropMode.includes("w")) x1 = Math.max(minX, Math.min(x2 - 4, o.x + ddx));
+            if (this.cropMode.includes("e")) x2 = Math.min(maxX, Math.max(x1 + 4, o.x + o.width + ddx));
+            if (this.cropMode.includes("n")) y1 = Math.max(minY, Math.min(y2 - 4, o.y + ddy));
+            if (this.cropMode.includes("s")) y2 = Math.min(maxY, Math.max(y1 + 4, o.y + o.height + ddy));
+          }
+          // Enforce locked aspect ratio across ALL 8 handles (corners AND edges!) + clamp bounds
+          if (effectiveAspect) {
+            const isEdgeH = this.cropMode === "n" || this.cropMode === "s";
+            const isEdgeW = this.cropMode === "e" || this.cropMode === "w";
+            if (isEdgeH) {
+              const h = Math.max(4, y2 - y1);
+              const w = Math.max(4, Math.round(h * effectiveAspect));
+              const cxMid = o.x + o.width * 0.5;
+              x1 = cxMid - w * 0.5;
+              x2 = cxMid + w * 0.5;
+            } else if (isEdgeW) {
+              const w = Math.max(4, x2 - x1);
+              const h = Math.max(4, Math.round(w / effectiveAspect));
+              const cyMid = o.y + o.height * 0.5;
+              y1 = cyMid - h * 0.5;
+              y2 = cyMid + h * 0.5;
+            } else {
+              // Corner handle: respond to whichever axis moved further
+              const rawW = Math.max(4, x2 - x1);
+              const rawH = Math.max(4, y2 - y1);
+              let w = rawW;
+              let h = Math.max(4, Math.round(w / effectiveAspect));
+              if (Math.abs(rawH - o.height) > Math.abs(rawW - o.width)) {
+                h = rawH;
+                w = Math.max(4, Math.round(h * effectiveAspect));
+              }
+              if (ev.altKey) {
+                const cxMid = o.x + o.width * 0.5;
+                const cyMid = o.y + o.height * 0.5;
+                x1 = cxMid - w * 0.5;
+                x2 = cxMid + w * 0.5;
+                y1 = cyMid - h * 0.5;
+                y2 = cyMid + h * 0.5;
+              } else {
+                if (this.cropMode.includes("w")) x1 = x2 - w;
+                else x2 = x1 + w;
+                if (this.cropMode.includes("n")) y1 = y2 - h;
+                else y2 = y1 + h;
+              }
+            }
+            // Clamp to expand bounds while preserving aspect ratio
+            if (x1 < minX) {
+              x1 = minX;
+              const w = Math.max(4, x2 - x1);
+              const h = Math.max(4, Math.round(w / effectiveAspect));
+              if (this.cropMode.includes("n")) y1 = y2 - h;
+              else y2 = y1 + h;
+            }
+            if (x2 > maxX) {
+              x2 = maxX;
+              const w = Math.max(4, x2 - x1);
+              const h = Math.max(4, Math.round(w / effectiveAspect));
+              if (this.cropMode.includes("n")) y1 = y2 - h;
+              else y2 = y1 + h;
+            }
+            if (y1 < minY) {
+              y1 = minY;
+              const h = Math.max(4, y2 - y1);
+              const w = Math.max(4, Math.round(h * effectiveAspect));
+              if (this.cropMode.includes("w")) x1 = x2 - w;
+              else x2 = x1 + w;
+            }
+            if (y2 > maxY) {
+              y2 = maxY;
+              const h = Math.max(4, y2 - y1);
+              const w = Math.max(4, Math.round(h * effectiveAspect));
+              if (this.cropMode.includes("w")) x1 = x2 - w;
+              else x2 = x1 + w;
+            }
           }
         }
-        this.cropRect = { x: x1, y: y1, width: Math.max(4, x2 - x1), height: Math.max(4, y2 - y1) };
+        this.cropRect = {
+          x: Math.round(x1),
+          y: Math.round(y1),
+          width: Math.max(4, Math.round(x2 - x1)),
+          height: Math.max(4, Math.round(y2 - y1)),
+        };
       }
       this.callbacks.onCropRectChange(this.cropRect);
       this.emitViewport();
@@ -2440,47 +3554,89 @@ export class TileCanvasController {
     this.lastHoverMoveLayer = undefined;
     this.lastHoverTransformHandle = null;
     this.lastHoverCropHandle = null;
+    this.lastHoverGuideAxis = null;
+    this.lastHoverRulerAxis = null;
+    this.lastHoverDirectHandle = false;
+    this.lastCloseLoopReady = false;
 
-    if (this.splitCompareActive && this.hitTestSplitDivider(ev.clientX) && !this.isPanning) {
+    if (this.showRulers && (css.y <= 22 || css.x <= 22)) {
+      if (css.y <= 22 && css.x > 22) this.lastHoverRulerAxis = "h";
+      else if (css.x <= 22 && css.y > 22) this.lastHoverRulerAxis = "v";
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
-      this.lastHoverSplitDivider = true;
-    } else if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
-      const handleHit = this.hitTestTransformHandle(ev.clientX, ev.clientY);
-      if (handleHit) {
+    } else if (this.directHandle) {
+      const hCss = this.docToCss(this.directHandle.x, this.directHandle.y);
+      if (Math.hypot(css.x - hCss.x, css.y - hCss.y) <= 14) {
+        this.lastHoverDirectHandle = true;
+      }
+    }
+
+    if (this.lastHoverRulerAxis === null && !this.lastHoverDirectHandle) {
+      if (this.splitCompareActive && this.hitTestSplitDivider(ev.clientX) && !this.isPanning) {
         this.hoveredLayer = null;
         this.hoveredRotateCorner = false;
-        this.lastHoverTransformHandle = handleHit;
-      } else if (this.hitTestRotateCorner(ev.clientX, ev.clientY)) {
-        this.hoveredLayer = null;
-        this.hoveredRotateCorner = true;
+        this.lastHoverSplitDivider = true;
+      } else if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
+        // Check existing guide hover first
+        const tolDoc = 5 / Math.max(this.zoom, 0.05);
+        for (const g of this.guides) {
+          if (
+            (g.axis === "h" && Math.abs(pt.y - g.pos) <= tolDoc) ||
+            (g.axis === "v" && Math.abs(pt.x - g.pos) <= tolDoc)
+          ) {
+            this.lastHoverGuideAxis = g.axis;
+            break;
+          }
+        }
+        if (this.lastHoverGuideAxis) {
+          this.hoveredLayer = null;
+          this.hoveredRotateCorner = false;
+        } else {
+          const handleHit = this.hitTestTransformHandle(ev.clientX, ev.clientY);
+          if (handleHit) {
+            this.hoveredLayer = null;
+            this.hoveredRotateCorner = false;
+            this.lastHoverTransformHandle = handleHit;
+          } else if (this.hitTestRotateCorner(ev.clientX, ev.clientY)) {
+            this.hoveredLayer = null;
+            this.hoveredRotateCorner = true;
+          } else if (
+            this.selectionRect &&
+            this.pointInSelection(pt.x, pt.y) &&
+            this.moveTargetMode !== "active-layer"
+          ) {
+            this.hoveredLayer = null;
+            this.hoveredRotateCorner = false;
+            this.lastHoverSelectionInterior = true;
+          } else {
+            this.hoveredRotateCorner = false;
+            const hit = this.hitTestLayerAt(pt.x, pt.y);
+            this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
+            this.lastHoverMoveLayer = Boolean(hit);
+          }
+        }
       } else if (
-        this.selectionRect &&
-        this.pointInSelection(pt.x, pt.y) &&
-        this.moveTargetMode !== "active-layer"
+        (this.tool === "rect-select" ||
+          this.tool === "ellipse-select" ||
+          this.tool === "lasso" ||
+          this.tool === "wand") &&
+        !this.spaceHeld &&
+        !this.isPanning
       ) {
         this.hoveredLayer = null;
         this.hoveredRotateCorner = false;
-        this.lastHoverSelectionInterior = true;
-      } else {
+        this.lastHoverSelectionInterior = Boolean(
+          this.selectionRect && this.pointInSelection(pt.x, pt.y)
+        );
+      } else if (this.tool === "pen" && this.draftPathPoints.length >= 3 && !this.spaceHeld) {
+        const firstCss = this.docToCss(this.draftPathPoints[0].x, this.draftPathPoints[0].y);
+        this.lastCloseLoopReady = Math.hypot(css.x - firstCss.x, css.y - firstCss.y) <= 10;
+        this.hoveredLayer = null;
         this.hoveredRotateCorner = false;
-        const hit = this.hitTestLayerAt(pt.x, pt.y);
-        this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
-        this.lastHoverMoveLayer = Boolean(hit);
+      } else {
+        this.hoveredLayer = null;
+        this.hoveredRotateCorner = false;
       }
-    } else if (
-      (this.tool === "rect-select" || this.tool === "ellipse-select") &&
-      !this.spaceHeld &&
-      !this.isPanning
-    ) {
-      this.hoveredLayer = null;
-      this.hoveredRotateCorner = false;
-      this.lastHoverSelectionInterior = Boolean(
-        this.selectionRect && this.pointInSelection(pt.x, pt.y)
-      );
-    } else {
-      this.hoveredLayer = null;
-      this.hoveredRotateCorner = false;
     }
 
     if (this.tool === "crop" && this.cropRect && !this.spaceHeld && !this.isPanning) {
@@ -2502,10 +3658,32 @@ export class TileCanvasController {
           : [ev];
       const list = events.length > 0 ? events : [ev];
       for (const sample of list) {
-        const spt = this.screenToDoc(sample.clientX, sample.clientY);
-        const alpha = 1 - this.stabilizer;
-        this.stabX += (spt.x - this.stabX) * alpha;
-        this.stabY += (spt.y - this.stabY) * alpha;
+        let spt = this.wrapDocPoint(this.screenToDoc(sample.clientX, sample.clientY));
+        // Shift+Drag locks brush movement to dominant H/V axis once drag exceeds 4px
+        if (sample.shiftKey && this.paintAxisStartDoc) {
+          const adx = spt.x - this.paintAxisStartDoc.x;
+          const ady = spt.y - this.paintAxisStartDoc.y;
+          if (!this.paintAxisLocked && Math.hypot(adx, ady) >= 4) {
+            this.paintAxisLocked = Math.abs(adx) >= Math.abs(ady) ? "x" : "y";
+          }
+          if (this.paintAxisLocked === "x") {
+            spt = { x: spt.x, y: this.paintAxisStartDoc.y };
+          } else if (this.paintAxisLocked === "y") {
+            spt = { x: this.paintAxisStartDoc.x, y: spt.y };
+          }
+        }
+        // Time-normalized stabilizer so 240Hz stylus and 60Hz mouse feel identical!
+        const dt = Math.max(1, Math.min(60, sample.timeStamp - this.lastStabTimeMs));
+        this.lastStabTimeMs = sample.timeStamp;
+        if (this.stabilizer > 0.005) {
+          const tau = 10 + this.stabilizer * 165;
+          const alpha = 1 - Math.exp(-dt / tau);
+          this.stabX += (spt.x - this.stabX) * alpha;
+          this.stabY += (spt.y - this.stabY) * alpha;
+        } else {
+          this.stabX = spt.x;
+          this.stabY = spt.y;
+        }
         const coord: PaintCoord = {
           x: this.stabX,
           y: this.stabY,
@@ -2550,14 +3728,45 @@ export class TileCanvasController {
   }
 
   private onPointerUp = (ev: PointerEvent): void => {
+    if (this.isScrubbingBrush && ev.pointerId === this.brushScrubPointerId) {
+      this.isScrubbingBrush = false;
+      this.brushScrubPointerId = null;
+      this.releaseCaptureSafe(ev.pointerId);
+      this.updateCursorStyle();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isSamplingColor && ev.pointerId === this.samplePointerId) {
+      const bg = this.sampleBackground;
+      this.isSamplingColor = false;
+      this.samplePointerId = null;
+      this.sampleLiveColor = null;
+      this.releaseCaptureSafe(ev.pointerId);
+      if (this.doc) {
+        const pt = this.screenToDoc(ev.clientX, ev.clientY);
+        const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
+        const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
+        void this.callbacks.onSampleColor(ix, iy, { background: bg, previewOnly: false });
+      }
+      this.scheduleDraw();
+      return;
+    }
+
+    if (this.isDraggingPenHandle && ev.pointerId === this.penPointerId) {
+      this.isDraggingPenHandle = false;
+      this.penPointerId = null;
+      this.penAnchorDoc = null;
+      this.penBrokeCusp = false;
+      this.releaseCaptureSafe(ev.pointerId);
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.isDraggingSplit && ev.pointerId === this.splitPointerId) {
       this.isDraggingSplit = false;
       this.splitPointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.updateCursorStyle();
       return;
     }
@@ -2568,11 +3777,7 @@ export class TileCanvasController {
       this.isRotatingLayer = false;
       this.rotatePointerId = null;
       this.rotateDeltaDeg = 0;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.updateCursorStyle();
       this.scheduleDraw();
       if (layerId && Math.abs(deg) >= 0.25) {
@@ -2584,31 +3789,24 @@ export class TileCanvasController {
     if (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) {
       this.draggingDirectHandle = false;
       this.directHandlePointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.updateCursorStyle();
       return;
     }
 
     if (this.draggingGuideId && ev.pointerId === this.guidePointerId) {
-      const rect = this.glCanvas.getBoundingClientRect();
-      const lx = ev.clientX - rect.left;
-      const ly = ev.clientY - rect.top;
+      const css = this.clientToCss(ev.clientX, ev.clientY);
       const gid = this.draggingGuideId;
       const axis = this.draggingGuideAxis;
       this.draggingGuideId = null;
       this.draggingGuideAxis = null;
       this.guidePointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
-      // Dropping back onto the ruler bar deletes the guide cleanly!
-      if ((axis === "h" && ly <= 22) || (axis === "v" && lx <= 22)) {
+      this.releaseCaptureSafe(ev.pointerId);
+      // Dropping onto the ruler bar OR off any viewport edge deletes the guide cleanly!
+      if (
+        (axis === "h" && (css.y <= 22 || css.y >= this.cssHeight - 4)) ||
+        (axis === "v" && (css.x <= 22 || css.x >= this.cssWidth - 4))
+      ) {
         this.guides = this.guides.filter((g) => g.id !== gid);
       }
       this.updateCursorStyle();
@@ -2623,11 +3821,7 @@ export class TileCanvasController {
       this.gradientPointerId = null;
       this.gradientStart = null;
       this.gradientEnd = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.scheduleDraw();
       if (start && end && Math.hypot(end.x - start.x, end.y - start.y) >= 2) {
         void this.callbacks.onGradientCommit?.(
@@ -2646,11 +3840,7 @@ export class TileCanvasController {
       this.isLassoSelecting = false;
       this.lassoPointerId = null;
       this.lassoPoints = [];
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       let minX = Infinity;
       let minY = Infinity;
       let maxX = -Infinity;
@@ -2664,12 +3854,13 @@ export class TileCanvasController {
       const draggedEnough = pts.length >= 3 && (maxX - minX >= 2 || maxY - minY >= 2);
       if (draggedEnough) {
         const rounded = pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
-        this.selectionShape = mode === "replace" ? { kind: "polygon", points: rounded } : { kind: "rect" };
+        if (mode === "replace") {
+          this.selectionShape = { kind: "polygon", points: rounded };
+        }
         this.syncAntsTimer();
         this.scheduleDraw();
         void this.callbacks.onLassoSelect?.(rounded, mode);
       } else if (this.selectionRect && mode === "replace") {
-        // Photoshop-style click without drag deselects active selection
         this.clearActiveSelection();
       } else {
         this.syncAntsTimer();
@@ -2689,11 +3880,7 @@ export class TileCanvasController {
       this.isZoomPressing = false;
       this.zoomPointerId = null;
       this.zoomScrubbed = false;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       if (!wasScrub) {
         const factor = effectiveMode === "out" ? 1 / 1.35 : 1.35;
         this.zoomByFactor(factor, anchorX, anchorY);
@@ -2705,11 +3892,7 @@ export class TileCanvasController {
     if (this.isPanning && ev.pointerId === this.panPointerId) {
       this.isPanning = false;
       this.panPointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.updateCursorStyle();
       return;
     }
@@ -2723,11 +3906,7 @@ export class TileCanvasController {
       this.resizeHandle = null;
       this.resizeOriginBounds = null;
       this.resizePreviewBounds = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.scheduleDraw();
       if (origin && preview && layerId && origin.width > 0 && origin.height > 0) {
         const sx = Math.max(0.05, Math.min(10, preview.width / origin.width));
@@ -2749,12 +3928,13 @@ export class TileCanvasController {
       this.moveSelectionPointerId = null;
       this.moveSelectionDeltaX = 0;
       this.moveSelectionDeltaY = 0;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       if (dx !== 0 || dy !== 0) {
+        if (this.selectionContours) {
+          this.selectionContours = this.selectionContours.map((loop) =>
+            loop.map((v, idx) => v + (idx % 2 === 0 ? dx : dy))
+          );
+        }
         if (this.selectionShape?.kind === "ellipse") {
           this.selectionShape = {
             ...this.selectionShape,
@@ -2774,9 +3954,10 @@ export class TileCanvasController {
         (this.tool === "rect-select" ||
           this.tool === "ellipse-select" ||
           this.tool === "lasso" ||
-          this.tool === "move")
+          this.tool === "wand")
       ) {
-        // Photoshop-style: single click without dragging when something is selected deselects it!
+        // Photoshop-style: single click without dragging in a SELECTION tool deselects;
+        // clicking inside a selection with Move (V) NEVER destroys the selection!
         this.clearActiveSelection();
       } else {
         this.scheduleDraw();
@@ -2787,12 +3968,9 @@ export class TileCanvasController {
     if (this.isDrawingShape && ev.pointerId === this.shapePointerId) {
       const geom = this.computeShapeGeometry();
       this.isDrawingShape = false;
+      this.shapeFromCenter = false;
       this.shapePointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.scheduleDraw();
       const isLine = this.shapeConfig.kind === "line" || this.shapeConfig.kind === "arrow";
       const dist = Math.hypot(geom.x2 - geom.x1, geom.y2 - geom.y1);
@@ -2817,11 +3995,7 @@ export class TileCanvasController {
       this.snapGuideX = null;
       this.snapGuideY = null;
       this.snapBadges = [];
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.releaseCaptureSafe(ev.pointerId);
       this.updateCursorStyle();
       this.scheduleDraw();
       if (dx !== 0 || dy !== 0) {
@@ -2850,23 +4024,30 @@ export class TileCanvasController {
     if (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) {
       const isEllipse = this.isEllipseSelect;
       const mode = this.activeSelectionOp;
+      const box = computeMarqueeBox(
+        this.rectStartDocX,
+        this.rectStartDocY,
+        this.rectCurDocX,
+        this.rectCurDocY,
+        this.rectConstrained,
+        this.rectFromCenter
+      );
       this.isRectSelecting = false;
       this.isEllipseSelect = false;
       this.rectSelectPointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
-      const x = Math.round(Math.min(this.rectStartDocX, this.rectCurDocX));
-      const y = Math.round(Math.min(this.rectStartDocY, this.rectCurDocY));
-      const w = Math.round(Math.abs(this.rectCurDocX - this.rectStartDocX));
-      const h = Math.round(Math.abs(this.rectCurDocY - this.rectStartDocY));
+      this.rectConstrained = false;
+      this.rectFromCenter = false;
+      this.releaseCaptureSafe(ev.pointerId);
+      const x = Math.round(box.x);
+      const y = Math.round(box.y);
+      const w = Math.round(box.width);
+      const h = Math.round(box.height);
       if (w >= 2 && h >= 2) {
-        this.selectionShape =
-          isEllipse && mode === "replace"
+        if (mode === "replace") {
+          this.selectionShape = isEllipse
             ? { kind: "ellipse", x, y, width: w, height: h }
             : { kind: "rect" };
+        }
         this.syncAntsTimer();
         this.scheduleDraw();
         if (isEllipse) {
@@ -2875,7 +4056,6 @@ export class TileCanvasController {
           void this.callbacks.onRectSelect(x, y, w, h, mode);
         }
       } else if (this.selectionRect && mode === "replace") {
-        // Photoshop-style: clicking anywhere when a selection is active deselects it!
         this.clearActiveSelection();
       } else {
         this.syncAntsTimer();
@@ -2885,14 +4065,18 @@ export class TileCanvasController {
     }
 
     if (this.isCropping && ev.pointerId === this.cropPointerId) {
+      const didDrag = this.cropCreateDragged;
+      const preserved = this.cropPendingCreateOrigin;
       this.isCropping = false;
       this.cropPointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
-      if (this.cropRect && (this.cropRect.width < 2 || this.cropRect.height < 2)) {
+      this.cropOriginRect = null;
+      this.cropPendingCreateOrigin = null;
+      this.cropCreateDragged = false;
+      this.releaseCaptureSafe(ev.pointerId);
+      if (!didDrag && preserved) {
+        // Accidental outside click keeps existing crop frame intact
+        this.cropRect = preserved;
+      } else if (this.cropRect && (this.cropRect.width < 2 || this.cropRect.height < 2)) {
         this.cropRect = null;
         this.callbacks.onCropRectChange(null);
       }
@@ -2904,44 +4088,84 @@ export class TileCanvasController {
       (this.isPainting || this.paintStarting) &&
       ev.pointerId === this.paintPointerId
     ) {
-      void this.finishStroke(ev.pointerId);
+      void this.finishStroke(ev.pointerId, ev);
     }
   };
 
-  private async finishStroke(pointerId: number): Promise<void> {
-    try {
-      this.glCanvas.releasePointerCapture(pointerId);
-    } catch {
-      // ignore
-    }
+  private async finishStroke(pointerId: number, upEv?: PointerEvent): Promise<void> {
+    this.releaseCaptureSafe(pointerId);
     this.paintPointerId = null;
+    this.paintCommitting = true;
 
-    // Wait for in-flight paint.begin so quick brush taps/dabs commit cleanly instead of being canceled!
-    if (this.paintBeginPromise) {
-      const accepted = await this.paintBeginPromise;
-      if (!accepted) {
-        this.provisionalStroke = [];
-        this.pendingPaintPoints = [];
-        this.isPainting = false;
-        this.scheduleDraw();
-        return;
+    try {
+      // Wait for in-flight paint.begin so quick brush taps/dabs commit cleanly!
+      if (this.paintBeginPromise) {
+        const accepted = await this.paintBeginPromise;
+        if (!accepted) {
+          this.provisionalStroke = [];
+          this.pendingPaintPoints = [];
+          this.isPainting = false;
+          this.scheduleDraw();
+          return;
+        }
       }
-    }
 
-    if (!this.isPainting) return;
-    while (this.paintFlushPromise || this.pendingPaintPoints.length > 0) {
-      if (this.paintFlushPromise) {
-        await this.paintFlushPromise;
-      } else {
-        await this.flushPaintQueue();
+      if (!this.isPainting) return;
+
+      // Stabilizer smooth tail catch-up so strokes don't stop short of the cursor on pointerup
+      if (this.stabilizer > 0.05 && upEv) {
+        const target = this.wrapDocPoint(this.screenToDoc(upEv.clientX, upEv.clientY));
+        const rem = Math.hypot(target.x - this.stabX, target.y - this.stabY);
+        if (rem >= 1.5 && rem < 240) {
+          const tailSteps = Math.min(8, Math.max(2, Math.ceil(rem / 6)));
+          const baseT = Math.round(upEv.timeStamp);
+          for (let s = 1; s <= tailSteps; s++) {
+            const frac = s / tailSteps;
+            const c: PaintCoord = {
+              x: this.stabX + (target.x - this.stabX) * frac,
+              y: this.stabY + (target.y - this.stabY) * frac,
+              pressure: Math.max(0.15, this.extractPressure(upEv) * (1 - frac * 0.35)),
+              xtilt: (upEv.tiltX || 0) / 90,
+              ytilt: (upEv.tiltY || 0) / 90,
+              timeMs: baseT + s * 4,
+            };
+            this.pendingPaintPoints.push(c);
+            this.recordedStrokePoints.push(c);
+          }
+          this.stabX = target.x;
+          this.stabY = target.y;
+        }
       }
+
+      while (this.paintFlushPromise || this.pendingPaintPoints.length > 0) {
+        if (this.paintFlushPromise) {
+          await this.paintFlushPromise;
+        } else {
+          await this.flushPaintQueue();
+        }
+      }
+
+      const recorded = this.recordedStrokePoints.slice();
+      if (recorded.length > 0) {
+        const tail = recorded[recorded.length - 1];
+        this.lastPaintDoc = {
+          x: tail.x,
+          y: tail.y,
+          layerId: this.activeLayerId,
+          tool: this.tool,
+        };
+      }
+      this.recordedStrokePoints = [];
+      this.cloneStrokeStartDoc = null;
+      this.paintAxisStartDoc = null;
+      this.paintAxisLocked = null;
+      this.isPainting = false;
+      this.provisionalStroke = [];
+      await this.callbacks.onStrokeCommit(recorded);
+    } finally {
+      this.paintCommitting = false;
+      this.scheduleDraw();
     }
-    const recorded = this.recordedStrokePoints.slice();
-    this.recordedStrokePoints = [];
-    this.isPainting = false;
-    this.provisionalStroke = [];
-    await this.callbacks.onStrokeCommit(recorded);
-    this.scheduleDraw();
   }
 
   private onPointerCancel = (ev: PointerEvent): void => {
@@ -2956,6 +4180,14 @@ export class TileCanvasController {
       (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
       (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
       (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
+      (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) ||
+      (this.isDraggingGradient && ev.pointerId === this.gradientPointerId) ||
+      (this.isCropping && ev.pointerId === this.cropPointerId) ||
+      (this.draggingGuideId !== null && ev.pointerId === this.guidePointerId) ||
+      (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) ||
+      (this.isScrubbingBrush && ev.pointerId === this.brushScrubPointerId) ||
+      (this.isSamplingColor && ev.pointerId === this.samplePointerId) ||
+      (this.isDraggingPenHandle && ev.pointerId === this.penPointerId) ||
       (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
       (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
       (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
@@ -2980,6 +4212,14 @@ export class TileCanvasController {
       (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
       (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
       (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
+      (this.isRectSelecting && ev.pointerId === this.rectSelectPointerId) ||
+      (this.isDraggingGradient && ev.pointerId === this.gradientPointerId) ||
+      (this.isCropping && ev.pointerId === this.cropPointerId) ||
+      (this.draggingGuideId !== null && ev.pointerId === this.guidePointerId) ||
+      (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) ||
+      (this.isScrubbingBrush && ev.pointerId === this.brushScrubPointerId) ||
+      (this.isSamplingColor && ev.pointerId === this.samplePointerId) ||
+      (this.isDraggingPenHandle && ev.pointerId === this.penPointerId) ||
       (this.isResizingLayer && ev.pointerId === this.resizePointerId) ||
       (this.isMovingSelection && ev.pointerId === this.moveSelectionPointerId) ||
       (this.isDrawingShape && ev.pointerId === this.shapePointerId) ||
@@ -3005,8 +4245,8 @@ export class TileCanvasController {
     x2: number;
     y2: number;
   } {
-    const sx = this.shapeStartDocX;
-    const sy = this.shapeStartDocY;
+    let sx = this.shapeStartDocX;
+    let sy = this.shapeStartDocY;
     let ex = this.shapeCurDocX;
     let ey = this.shapeCurDocY;
     const isLine = this.shapeConfig.kind === "line" || this.shapeConfig.kind === "arrow";
@@ -3023,6 +4263,13 @@ export class TileCanvasController {
         ex = sx + Math.sign(ex - sx || 1) * size;
         ey = sy + Math.sign(ey - sy || 1) * size;
       }
+    }
+
+    if (this.shapeFromCenter) {
+      const dx = ex - sx;
+      const dy = ey - sy;
+      sx = sx - dx;
+      sy = sy - dy;
     }
 
     const x = Math.round(Math.min(sx, ex));
@@ -3042,7 +4289,16 @@ export class TileCanvasController {
   }
 
   private onDoubleClick = (ev: MouseEvent): void => {
-    if (!this.doc || this.tool !== "move") return;
+    if (!this.doc) return;
+    if (this.tool === "crop" && this.cropRect) {
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const r = this.cropRect;
+      if (pt.x >= r.x && pt.x <= r.x + r.width && pt.y >= r.y && pt.y <= r.y + r.height) {
+        this.callbacks.onCommitCrop?.();
+      }
+      return;
+    }
+    if (this.tool !== "move" && this.tool !== "text") return;
     const pt = this.screenToDoc(ev.clientX, ev.clientY);
     const hit = this.hitTestLayerAt(pt.x, pt.y);
     if (hit) {
@@ -3053,15 +4309,7 @@ export class TileCanvasController {
   private onContextMenu = (ev: MouseEvent): void => {
     if (!this.doc) return;
     ev.preventDefault();
-    if (
-      (this.tool === "brush" ||
-        this.tool === "pencil" ||
-        this.tool === "eraser" ||
-        this.tool === "smudge" ||
-        this.tool === "dodge" ||
-        this.tool === "burn") &&
-      this.callbacks.onOpenRadialPalette
-    ) {
+    if (this.isPaintTool() && this.callbacks.onOpenRadialPalette) {
       this.callbacks.onOpenRadialPalette(ev.clientX, ev.clientY);
       return;
     }
@@ -3085,6 +4333,10 @@ export class TileCanvasController {
     this.lastHoverMoveLayer = undefined;
     this.lastHoverTransformHandle = null;
     this.lastHoverCropHandle = null;
+    this.lastHoverGuideAxis = null;
+    this.lastHoverRulerAxis = null;
+    this.lastHoverDirectHandle = false;
+    this.lastCloseLoopReady = false;
     this.hoveredRotateCorner = false;
     this.updateCursorStyle();
     this.emitViewport();
@@ -3094,23 +4346,28 @@ export class TileCanvasController {
   private onWheel = (ev: WheelEvent): void => {
     if (!this.doc) return;
     ev.preventDefault();
-    const rect = this.glCanvas.getBoundingClientRect();
-    const cssX = ev.clientX - rect.left;
-    const cssY = ev.clientY - rect.top;
+    const css = this.clientToCss(ev.clientX, ev.clientY);
 
-    // Pinch-to-zoom (ctrlKey), Cmd/Ctrl+scroll, Option/Alt+scroll, or discrete stepped mouse wheel zooms;
-    // two-finger trackpad scroll (both vertical & horizontal) pans smoothly.
+    // Normalize line/page wheel deltas across Windows/Linux mice & macOS trackpads
+    const modeScale = ev.deltaMode === 1 ? 32 : ev.deltaMode === 2 ? 320 : 1;
+    const rawDy = ev.deltaY * modeScale;
+    const rawDx = ev.deltaX * modeScale;
+
     if (
       ev.ctrlKey ||
       ev.metaKey ||
       ev.altKey ||
       (ev.deltaMode !== 0 && Math.abs(ev.deltaX) < 0.01)
     ) {
-      const factor = Math.exp(-ev.deltaY * 0.0022);
-      this.zoomByFactor(factor, cssX, cssY);
+      const clampedDy = Math.max(-240, Math.min(240, rawDy));
+      // Pinch-to-zoom (ctrlKey on trackpad) sends smaller deltas; scale smoothly
+      const gain = ev.ctrlKey && ev.deltaMode === 0 ? 0.0085 : 0.0024;
+      const factor = Math.exp(-clampedDy * gain);
+      this.zoomByFactor(factor, css.x, css.y);
     } else {
-      this.panX -= ev.deltaX;
-      this.panY -= ev.deltaY;
+      const delta = this.screenDeltaToViewDelta(-rawDx, -rawDy);
+      this.panX += delta.dx;
+      this.panY += delta.dy;
       this.emitViewport();
       this.requestVisibleTiles();
       this.scheduleDraw();
@@ -3143,15 +4400,20 @@ export class TileCanvasController {
     const scaledW = Math.max(1, Math.ceil(doc.width * scale));
     const scaledH = Math.max(1, Math.ceil(doc.height * scale));
 
-    const visDocX0 = Math.max(0, Math.floor(-this.panX / this.zoom));
-    const visDocY0 = Math.max(0, Math.floor(-this.panY / this.zoom));
+    // Unproject all 4 viewport corners so rotated / mirrored canvases never cull visible tiles!
+    const c0 = this.cssToDoc(0, 0);
+    const c1 = this.cssToDoc(this.cssWidth, 0);
+    const c2 = this.cssToDoc(0, this.cssHeight);
+    const c3 = this.cssToDoc(this.cssWidth, this.cssHeight);
+    const visDocX0 = Math.max(0, Math.floor(Math.min(c0.x, c1.x, c2.x, c3.x)));
+    const visDocY0 = Math.max(0, Math.floor(Math.min(c0.y, c1.y, c2.y, c3.y)));
     const visDocX1 = Math.min(
       doc.width,
-      Math.ceil((this.cssWidth - this.panX) / this.zoom)
+      Math.ceil(Math.max(c0.x, c1.x, c2.x, c3.x))
     );
     const visDocY1 = Math.min(
       doc.height,
-      Math.ceil((this.cssHeight - this.panY) / this.zoom)
+      Math.ceil(Math.max(c0.y, c1.y, c2.y, c3.y))
     );
 
     if (visDocX1 <= visDocX0 || visDocY1 <= visDocY0) return;
@@ -3392,6 +4654,7 @@ export class TileCanvasController {
   };
 
   private drawWebGL(): void {
+    if (this.glContextLost) return;
     const gl = this.gl;
     const physW = this.glCanvas.width;
     const physH = this.glCanvas.height;
@@ -3418,23 +4681,37 @@ export class TileCanvasController {
     const docRectY = this.panY * this.dpr;
     const docRectW = doc.width * this.zoom * this.dpr;
     const docRectH = doc.height * this.zoom * this.dpr;
+    const viewRad = (this.viewRotationDeg * Math.PI) / 180;
+    const viewCos = Math.cos(viewRad);
+    const viewSin = Math.sin(viewRad);
+    const viewMirrorX = this.viewMirroredX ? -1.0 : 1.0;
+    const viewCx = physW * 0.5;
+    const viewCy = physH * 0.5;
 
     gl.bindVertexArray(this.quadVao);
 
     // 1. Transparency checkerboard or view-only inspection backdrop within document bounds
     gl.disable(gl.BLEND);
     gl.useProgram(this.checkerProg);
-    gl.uniform4f(
-      gl.getUniformLocation(this.checkerProg, "u_rect"),
-      docRectX,
-      docRectY,
-      docRectW,
-      docRectH
-    );
+    const uCheckerRect = gl.getUniformLocation(this.checkerProg, "u_rect");
     gl.uniform2f(
       gl.getUniformLocation(this.checkerProg, "u_viewport"),
       physW,
       physH
+    );
+    gl.uniform2f(
+      gl.getUniformLocation(this.checkerProg, "u_viewCenter"),
+      viewCx,
+      viewCy
+    );
+    gl.uniform2f(
+      gl.getUniformLocation(this.checkerProg, "u_viewCosSin"),
+      viewCos,
+      viewSin
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.checkerProg, "u_viewMirrorX"),
+      viewMirrorX
     );
     gl.uniform2f(
       gl.getUniformLocation(this.checkerProg, "u_docSize"),
@@ -3462,7 +4739,23 @@ export class TileCanvasController {
         gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), r, g, b);
       }
     }
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (this.wrapAroundMode) {
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          gl.uniform4f(
+            uCheckerRect,
+            docRectX + ox * docRectW,
+            docRectY + oy * docRectH,
+            docRectW,
+            docRectH
+          );
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+      }
+    } else {
+      gl.uniform4f(uCheckerRect, docRectX, docRectY, docRectW, docRectH);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
 
     // 2. Real GIMP projection tiles blended over checkerboard
     gl.enable(gl.BLEND);
@@ -3481,6 +4774,9 @@ export class TileCanvasController {
     const uExposureEv = gl.getUniformLocation(this.tileProg, "u_exposureEv");
     const uGamutWarn = gl.getUniformLocation(this.tileProg, "u_gamutWarn");
     gl.uniform2f(uViewport, physW, physH);
+    gl.uniform2f(gl.getUniformLocation(this.tileProg, "u_viewCenter"), viewCx, viewCy);
+    gl.uniform2f(gl.getUniformLocation(this.tileProg, "u_viewCosSin"), viewCos, viewSin);
+    gl.uniform1f(gl.getUniformLocation(this.tileProg, "u_viewMirrorX"), viewMirrorX);
     gl.uniform1i(uTex, 0);
     gl.uniform1i(uClipping, this.showClippingOverlay ? 1 : 0);
     gl.uniform1f(uExposureEv, this.hdrExposureEv);
@@ -3552,6 +4848,21 @@ export class TileCanvasController {
     ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
 
     if (!this.doc) return;
+
+    // Apply view rotation & mirror strictly around artwork-space geometry so
+    // Split Compare BEFORE/AFTER labels, Rulers, Scrub Brush HUD & Eyedropper
+    // loupe always stay upright and readable!
+    ctx.save();
+    if (this.viewRotationDeg !== 0 || this.viewMirroredX) {
+      const vcx = this.cssWidth * 0.5;
+      const vcy = this.cssHeight * 0.5;
+      ctx.translate(vcx, vcy);
+      if (this.viewMirroredX) ctx.scale(-1, 1);
+      if (this.viewRotationDeg !== 0) {
+        ctx.rotate((this.viewRotationDeg * Math.PI) / 180);
+      }
+      ctx.translate(-vcx, -vcy);
+    }
 
     // Subtle document elevation halo + crisp hairline frame
     const dx = Math.round(this.panX) + 0.5;
@@ -3755,16 +5066,6 @@ export class TileCanvasController {
         ctx.stroke();
         ctx.fillStyle = "#F1F3F5";
         ctx.fillText(badge, bx + 9, by + 16);
-      } else if (this.hoveredRotateCorner && this.cursorDocX !== null && this.cursorDocY !== null) {
-        const mx = this.panX + this.cursorDocX * this.zoom;
-        const my = this.panY + this.cursorDocY * this.zoom;
-        ctx.save();
-        ctx.strokeStyle = "rgba(94, 163, 255, 0.92)";
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(mx, my, 9, -Math.PI * 0.75, Math.PI * 0.15);
-        ctx.stroke();
-        ctx.restore();
       }
 
       if (this.isResizingLayer && this.resizeOriginBounds) {
@@ -3920,22 +5221,62 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Ephemeral in-flight stroke centerline guide
+    // Ephemeral in-flight stroke centerline guide (+ live Symmetry & Wrap-Around preview!)
     if (this.provisionalStroke.length > 1) {
       ctx.save();
       ctx.strokeStyle = "rgba(145, 191, 255, 0.65)";
       ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      const first = this.provisionalStroke[0];
-      ctx.moveTo(
-        this.panX + first.x * this.zoom,
-        this.panY + first.y * this.zoom
-      );
-      for (let i = 1; i < this.provisionalStroke.length; i++) {
-        const p = this.provisionalStroke[i];
-        ctx.lineTo(this.panX + p.x * this.zoom, this.panY + p.y * this.zoom);
+      const drawStrokePath = (pts: Array<{ x: number; y: number }>) => {
+        ctx.beginPath();
+        ctx.moveTo(this.panX + pts[0].x * this.zoom, this.panY + pts[0].y * this.zoom);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(this.panX + pts[i].x * this.zoom, this.panY + pts[i].y * this.zoom);
+        }
+        ctx.stroke();
+      };
+      drawStrokePath(this.provisionalStroke);
+      if (this.symmetryMode !== "off" || this.wrapAroundMode) {
+        ctx.strokeStyle = "rgba(192, 132, 252, 0.55)";
+        const w = this.doc.width;
+        const h = this.doc.height;
+        const cxDoc = w * 0.5;
+        const cyDoc = h * 0.5;
+        const symFns: Array<(p: { x: number; y: number }) => { x: number; y: number }> = [
+          (p) => p,
+        ];
+        if (this.symmetryMode === "vertical") {
+          symFns.push((p) => ({ x: w - p.x, y: p.y }));
+        } else if (this.symmetryMode === "horizontal") {
+          symFns.push((p) => ({ x: p.x, y: h - p.y }));
+        } else if (this.symmetryMode === "quad") {
+          symFns.push(
+            (p) => ({ x: w - p.x, y: p.y }),
+            (p) => ({ x: p.x, y: h - p.y }),
+            (p) => ({ x: w - p.x, y: h - p.y })
+          );
+        } else if (this.symmetryMode.startsWith("radial-")) {
+          const spokes = Number(this.symmetryMode.split("-")[1]) || 6;
+          for (let k = 1; k < spokes; k++) {
+            const ang = (k / spokes) * Math.PI * 2;
+            const ca = Math.cos(ang);
+            const sa = Math.sin(ang);
+            symFns.push((p) => {
+              const rx = p.x - cxDoc;
+              const ry = p.y - cyDoc;
+              return { x: cxDoc + rx * ca - ry * sa, y: cyDoc + rx * sa + ry * ca };
+            });
+          }
+        }
+        for (let fi = 0; fi < symFns.length; fi++) {
+          const basePts = fi === 0 ? this.provisionalStroke : this.provisionalStroke.map(symFns[fi]);
+          if (fi > 0) drawStrokePath(basePts);
+          if (this.wrapAroundMode) {
+            for (const [ox, oy] of [[-w, 0], [w, 0], [0, -h], [0, h]] as const) {
+              drawStrokePath(basePts.map((p) => ({ x: p.x + ox, y: p.y + oy })));
+            }
+          }
+        }
       }
-      ctx.stroke();
       ctx.restore();
     }
 
@@ -3943,7 +5284,7 @@ export class TileCanvasController {
     const strokeMarchingAnts = () => {
       ctx.lineWidth = 1.25;
       ctx.lineCap = "butt";
-      ctx.lineJoin = "miter";
+      ctx.lineJoin = "round";
       ctx.setLineDash([4, 4]);
       ctx.strokeStyle = "#000000";
       ctx.lineDashOffset = -this.antsOffset;
@@ -3976,7 +5317,26 @@ export class TileCanvasController {
     ) {
       const shiftX = this.isMovingSelection ? this.moveSelectionDeltaX : 0;
       const shiftY = this.isMovingSelection ? this.moveSelectionDeltaY : 0;
-      if (this.selectionShape?.kind === "ellipse") {
+      if (this.selectionContours && this.selectionContours.length > 0) {
+        // Authentic multi-loop pixel-accurate marching ants (unions, L-shapes, islands, holes, wand, lasso)
+        ctx.save();
+        ctx.beginPath();
+        for (const loop of this.selectionContours) {
+          const n = loop.length >> 1;
+          if (n < 3) continue;
+          const x0 = Math.round(this.panX + (loop[0] + shiftX) * this.zoom) + 0.5;
+          const y0 = Math.round(this.panY + (loop[1] + shiftY) * this.zoom) + 0.5;
+          ctx.moveTo(x0, y0);
+          for (let i = 1; i < n; i++) {
+            const px = Math.round(this.panX + (loop[i * 2] + shiftX) * this.zoom) + 0.5;
+            const py = Math.round(this.panY + (loop[i * 2 + 1] + shiftY) * this.zoom) + 0.5;
+            ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+        }
+        strokeMarchingAnts();
+        ctx.restore();
+      } else if (this.selectionShape?.kind === "ellipse") {
         const sh = this.selectionShape;
         ctx.save();
         ctx.beginPath();
@@ -4013,10 +5373,26 @@ export class TileCanvasController {
       }
     }
     if (this.isRectSelecting) {
-      const rx = Math.min(this.rectStartDocX, this.rectCurDocX);
-      const ry = Math.min(this.rectStartDocY, this.rectCurDocY);
-      const rw = Math.abs(this.rectCurDocX - this.rectStartDocX);
-      const rh = Math.abs(this.rectCurDocY - this.rectStartDocY);
+      const box = computeMarqueeBox(
+        this.rectStartDocX,
+        this.rectStartDocY,
+        this.rectCurDocX,
+        this.rectCurDocY,
+        this.rectConstrained,
+        this.rectFromCenter
+      );
+      const rx = box.x;
+      const ry = box.y;
+      const rw = box.width;
+      const rh = box.height;
+      const opTint =
+        this.activeSelectionOp === "add"
+          ? "rgba(56, 189, 248, 0.12)"
+          : this.activeSelectionOp === "subtract"
+          ? "rgba(244, 63, 94, 0.14)"
+          : this.activeSelectionOp === "intersect"
+          ? "rgba(250, 204, 21, 0.14)"
+          : "rgba(94, 163, 255, 0.06)";
       if (this.isEllipseSelect) {
         ctx.save();
         ctx.beginPath();
@@ -4029,12 +5405,57 @@ export class TileCanvasController {
           0,
           Math.PI * 2
         );
-        ctx.fillStyle = "rgba(94, 163, 255, 0.08)";
+        ctx.fillStyle = opTint;
         ctx.fill();
         strokeMarchingAnts();
         ctx.restore();
       } else {
-        drawMarquee(rx, ry, rw, rh);
+        const sx = Math.round(this.panX + rx * this.zoom) + 0.5;
+        const sy = Math.round(this.panY + ry * this.zoom) + 0.5;
+        const sw = Math.max(1, Math.round(rw * this.zoom));
+        const sh = Math.max(1, Math.round(rh * this.zoom));
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(sx, sy, sw, sh);
+        if (this.activeSelectionOp !== "replace") {
+          ctx.fillStyle = opTint;
+          ctx.fill();
+        }
+        strokeMarchingAnts();
+        ctx.restore();
+      }
+      if (rw >= 2 || rh >= 2) {
+        const opPrefix =
+          this.activeSelectionOp === "add"
+            ? "+ Add · "
+            : this.activeSelectionOp === "subtract"
+            ? "− Subtract · "
+            : this.activeSelectionOp === "intersect"
+            ? "∩ Intersect · "
+            : "";
+        const badge = `${opPrefix}${Math.round(rw)} × ${Math.round(rh)} px`;
+        const bx = Math.round(this.panX + rx * this.zoom);
+        const by = Math.max(6, Math.round(this.panY + ry * this.zoom) - 26);
+        ctx.save();
+        ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(badge).width + 14;
+        ctx.fillStyle = "rgba(15, 20, 30, 0.92)";
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, 20, 5);
+        ctx.fill();
+        ctx.strokeStyle =
+          this.activeSelectionOp === "add"
+            ? "rgba(56, 189, 248, 0.7)"
+            : this.activeSelectionOp === "subtract"
+            ? "rgba(244, 63, 94, 0.75)"
+            : this.activeSelectionOp === "intersect"
+            ? "rgba(250, 204, 21, 0.75)"
+            : "rgba(255, 255, 255, 0.16)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#F8FAFC";
+        ctx.fillText(badge, bx + 7, by + 13.5);
+        ctx.restore();
       }
     }
 
@@ -4059,9 +5480,16 @@ export class TileCanvasController {
       this.polyLassoPoints.forEach((p, idx) => {
         const px = this.panX + p.x * this.zoom;
         const py = this.panY + p.y * this.zoom;
+        if (idx === 0 && this.lastCloseLoopReady) {
+          ctx.beginPath();
+          ctx.arc(px, py, 9, 0, Math.PI * 2);
+          ctx.strokeStyle = "#38BDF8";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
         ctx.beginPath();
         ctx.arc(px, py, idx === 0 ? 5 : 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = idx === 0 ? "#5EA3FF" : "#FFFFFF";
+        ctx.fillStyle = idx === 0 ? (this.lastCloseLoopReady ? "#22C55E" : "#5EA3FF") : "#FFFFFF";
         ctx.fill();
         ctx.strokeStyle = "#0F172A";
         ctx.lineWidth = 1.25;
@@ -4103,6 +5531,14 @@ export class TileCanvasController {
 
     // Live freehand Lasso polygon overlay with animated marching ants
     if (this.isLassoSelecting && this.lassoPoints.length > 1) {
+      const lassoTint =
+        this.activeSelectionOp === "add"
+          ? "rgba(56, 189, 248, 0.12)"
+          : this.activeSelectionOp === "subtract"
+          ? "rgba(244, 63, 94, 0.14)"
+          : this.activeSelectionOp === "intersect"
+          ? "rgba(250, 204, 21, 0.14)"
+          : "rgba(94, 163, 255, 0.08)";
       ctx.save();
       ctx.beginPath();
       this.lassoPoints.forEach((p, idx) => {
@@ -4112,70 +5548,13 @@ export class TileCanvasController {
         else ctx.lineTo(px, py);
       });
       ctx.closePath();
-      ctx.fillStyle = "rgba(94, 163, 255, 0.08)";
+      ctx.fillStyle = lassoTint;
       ctx.fill();
       strokeMarchingAnts();
       ctx.restore();
     }
 
-    // Real-time Before / After Split-Screen Wipe divider + pills
-    if (this.splitCompareActive) {
-      const splitX = Math.round(this.splitRatio * this.cssWidth) + 0.5;
-      const midY = this.cssHeight * 0.5;
-      ctx.save();
-      // Luminous hairline divider
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(splitX, 0);
-      ctx.lineTo(splitX, this.cssHeight);
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      ctx.moveTo(splitX, 0);
-      ctx.lineTo(splitX, this.cssHeight);
-      ctx.stroke();
-
-      // Machined circular drag puck
-      ctx.fillStyle = "rgba(22, 26, 34, 0.94)";
-      ctx.beginPath();
-      ctx.arc(splitX, midY, 17, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.48)";
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
-      ctx.fillStyle = "#F1F3F5";
-      ctx.beginPath();
-      ctx.moveTo(splitX - 9, midY);
-      ctx.lineTo(splitX - 4, midY - 4);
-      ctx.lineTo(splitX - 4, midY + 4);
-      ctx.closePath();
-      ctx.moveTo(splitX + 9, midY);
-      ctx.lineTo(splitX + 4, midY - 4);
-      ctx.lineTo(splitX + 4, midY + 4);
-      ctx.closePath();
-      ctx.fill();
-
-      // BEFORE / AFTER labels
-      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
-      const pillY = Math.max(76, dy + 14);
-      const drawSplitPill = (text: string, x: number) => {
-        const w = ctx.measureText(text).width + 16;
-        ctx.fillStyle = "rgba(18, 21, 28, 0.88)";
-        ctx.beginPath();
-        ctx.roundRect(x, pillY, w, 20, 999);
-        ctx.fill();
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = "#E8ECF3";
-        ctx.fillText(text, x + 8, pillY + 13.5);
-      };
-      if (splitX > 100) drawSplitPill("BEFORE", splitX - 66);
-      if (splitX < this.cssWidth - 100) drawSplitPill("AFTER", splitX + 12);
-      ctx.restore();
-    }
+    // Real-time Before / After Split-Screen Wipe divider + pills rendered AFTER restoring artwork transform below!
 
     // Interactive Crop & Generative Expand overlay: outside dimming + expand glow + rule-of-thirds + badge
     if (this.cropRect && this.tool === "crop") {
@@ -4190,19 +5569,30 @@ export class TileCanvasController {
         this.cropRect.y + this.cropRect.height > this.doc.height;
 
       ctx.save();
+      // 1. Always dim any cropped-away interior region (doc \ crop) dark
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(dx, dy, dw, dh);
+      ctx.clip();
+      ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
+      ctx.beginPath();
+      ctx.rect(dx, dy, dw, dh);
+      ctx.rect(cx, cy, cw, ch);
+      ctx.fill("evenodd");
+      ctx.restore();
+
+      // 2. If expanding beyond canvas, highlight ONLY the exterior expansion zone (crop \ doc) in luminous violet
       if (isExpand) {
-        // Highlight new outpaint expansion border zone in luminous violet
-        ctx.fillStyle = "rgba(139, 92, 246, 0.22)";
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(cx, cy, cw, ch);
+        ctx.clip();
+        ctx.fillStyle = "rgba(139, 92, 246, 0.24)";
         ctx.beginPath();
         ctx.rect(cx, cy, cw, ch);
         ctx.rect(dx, dy, dw, dh);
         ctx.fill("evenodd");
-      } else {
-        ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
-        ctx.beginPath();
-        ctx.rect(dx, dy, dw, dh);
-        ctx.rect(cx, cy, cw, ch);
-        ctx.fill("evenodd");
+        ctx.restore();
       }
 
       ctx.strokeStyle = isExpand ? "#a78bfa" : "#91BFFF";
@@ -4265,13 +5655,36 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Clone / Heal source crosshair overlay
+    // Clone / Heal live offset source crosshair overlay (tracks cursor while painting!)
     if ((this.tool === "clone" || this.tool === "heal") && this.cloneSource) {
-      const sx = this.panX + this.cloneSource.x * this.zoom;
-      const sy = this.panY + this.cloneSource.y * this.zoom;
+      let srcDocX = this.cloneSource.x;
+      let srcDocY = this.cloneSource.y;
+      if (this.isPainting && this.cloneStrokeStartDoc && this.cursorDocX !== null && this.cursorDocY !== null) {
+        if (this.cloneAligned && this.cloneAlignedOffset) {
+          srcDocX = this.cursorDocX + this.cloneAlignedOffset.x;
+          srcDocY = this.cursorDocY + this.cloneAlignedOffset.y;
+        } else {
+          srcDocX = this.cloneSource.x + (this.cursorDocX - this.cloneStrokeStartDoc.x);
+          srcDocY = this.cloneSource.y + (this.cursorDocY - this.cloneStrokeStartDoc.y);
+        }
+      } else if (this.cloneAligned && this.cloneAlignedOffset && this.cursorDocX !== null && this.cursorDocY !== null) {
+        srcDocX = this.cursorDocX + this.cloneAlignedOffset.x;
+        srcDocY = this.cursorDocY + this.cloneAlignedOffset.y;
+      }
+      const sx = this.panX + srcDocX * this.zoom;
+      const sy = this.panY + srcDocY * this.zoom;
       ctx.save();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+      ctx.moveTo(sx - 11, sy);
+      ctx.lineTo(sx + 11, sy);
+      ctx.moveTo(sx, sy - 11);
+      ctx.lineTo(sx, sy + 11);
+      ctx.stroke();
       ctx.strokeStyle = "#FFD086";
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.arc(sx, sy, 7, 0, Math.PI * 2);
       ctx.moveTo(sx - 11, sy);
@@ -4282,74 +5695,130 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Pen tool draft Bezier path preview overlay
-    if (this.draftPathPoints.length > 0) {
+    // Pen tool draft cubic Bezier path + handles + rubber-band preview overlay
+    if (this.draftPathPoints.length > 0 && this.tool === "pen") {
       ctx.save();
       ctx.strokeStyle = "#91BFFF";
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       this.draftPathPoints.forEach((p, idx) => {
         const px = this.panX + p.x * this.zoom;
         const py = this.panY + p.y * this.zoom;
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        if (idx === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          const prev = this.draftPathPoints[idx - 1];
+          const cp1x = this.panX + (prev.handleOutX ?? prev.x) * this.zoom;
+          const cp1y = this.panY + (prev.handleOutY ?? prev.y) * this.zoom;
+          const cp2x = this.panX + (p.handleInX ?? p.x) * this.zoom;
+          const cp2y = this.panY + (p.handleInY ?? p.y) * this.zoom;
+          ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, px, py);
+        }
       });
       ctx.stroke();
-      for (const p of this.draftPathPoints) {
+
+      // Rubber-band curve/segment preview from last anchor to cursor
+      if (this.cursorDocX !== null && this.cursorDocY !== null && !this.isDraggingPenHandle) {
+        const last = this.draftPathPoints[this.draftPathPoints.length - 1];
+        const nextPt = this.shiftHeld
+          ? this.snapAngle45(last, { x: this.cursorDocX, y: this.cursorDocY })
+          : { x: this.cursorDocX, y: this.cursorDocY };
+        const lx = this.panX + last.x * this.zoom;
+        const ly = this.panY + last.y * this.zoom;
+        const cp1x = this.panX + (last.handleOutX ?? last.x) * this.zoom;
+        const cp1y = this.panY + (last.handleOutY ?? last.y) * this.zoom;
+        const nx = this.panX + nextPt.x * this.zoom;
+        const ny = this.panY + nextPt.y * this.zoom;
+        ctx.save();
+        ctx.strokeStyle = "rgba(145, 191, 255, 0.58)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly);
+        ctx.bezierCurveTo(cp1x, cp1y, nx, ny, nx, ny);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Tangent handle stems + round handle knobs + square anchors
+      this.draftPathPoints.forEach((p, idx) => {
         const px = this.panX + p.x * this.zoom;
         const py = this.panY + p.y * this.zoom;
-        ctx.fillStyle = "#FFFFFF";
+        const hasIn = p.handleInX !== undefined && p.handleInY !== undefined && (p.handleInX !== p.x || p.handleInY !== p.y);
+        const hasOut = p.handleOutX !== undefined && p.handleOutY !== undefined && (p.handleOutX !== p.x || p.handleOutY !== p.y);
+        if (hasIn || hasOut) {
+          ctx.strokeStyle = "#F59E0B";
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          if (hasIn) {
+            const ix = this.panX + p.handleInX! * this.zoom;
+            const iy = this.panY + p.handleInY! * this.zoom;
+            ctx.moveTo(px, py);
+            ctx.lineTo(ix, iy);
+          }
+          if (hasOut) {
+            const ox = this.panX + p.handleOutX! * this.zoom;
+            const oy = this.panY + p.handleOutY! * this.zoom;
+            ctx.moveTo(px, py);
+            ctx.lineTo(ox, oy);
+          }
+          ctx.stroke();
+          ctx.fillStyle = "#F59E0B";
+          if (hasIn) {
+            ctx.beginPath();
+            ctx.arc(this.panX + p.handleInX! * this.zoom, this.panY + p.handleInY! * this.zoom, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          if (hasOut) {
+            ctx.beginPath();
+            ctx.arc(this.panX + p.handleOutX! * this.zoom, this.panY + p.handleOutY! * this.zoom, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        if (idx === 0 && this.lastCloseLoopReady) {
+          ctx.beginPath();
+          ctx.arc(px, py, 9, 0, Math.PI * 2);
+          ctx.strokeStyle = "#38BDF8";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        ctx.fillStyle = idx === 0 && this.lastCloseLoopReady ? "#22C55E" : "#FFFFFF";
         ctx.strokeStyle = "#18191B";
-        ctx.fillRect(px - 3, py - 3, 6, 6);
-        ctx.strokeRect(px - 3, py - 3, 6, 6);
-      }
+        ctx.lineWidth = 1.25;
+        ctx.fillRect(px - 3.5, py - 3.5, 7, 7);
+        ctx.strokeRect(px - 3.5, py - 3.5, 7, 7);
+      });
       ctx.restore();
     }
 
     // Brush / Eraser / Pencil / Clone / Heal / Dodge / Burn / Smudge size outline + center indicator
-    // Hide the brush ring while Option is invoking Quick Eyedropper; render a gold sampling ring for Clone/Heal.
+    // Hide over rulers, during Quick Eyedropper, when Caps Lock precision crosshair is active, or when blocked.
     if (
-      (this.tool === "brush" ||
-        this.tool === "eraser" ||
-        this.tool === "pencil" ||
-        this.tool === "clone" ||
-        this.tool === "heal" ||
-        this.tool === "dodge" ||
-        this.tool === "burn" ||
-        this.tool === "smudge") &&
+      this.isPaintTool() &&
       !(this.altMeasureHeld && supportsAltQuickEyedropper(this.tool)) &&
       !this.spaceHeld &&
       !this.isPanning &&
+      !this.paintBlocked &&
+      !this.capsLockPrecision &&
+      !this.isScrubbingBrush &&
+      this.lastHoverRulerAxis === null &&
       this.cursorDocX !== null &&
       this.cursorDocY !== null
     ) {
       const cx = this.panX + this.cursorDocX * this.zoom;
       const cy = this.panY + this.cursorDocY * this.zoom;
-      const r = Math.max(2, (this.brushSize * this.zoom) * 0.5);
+      const r = Math.max(1.5, this.brushSize * this.zoom * 0.5);
       const isCloneSampleMode =
         (this.tool === "clone" || this.tool === "heal") && this.altMeasureHeld;
 
       ctx.save();
       if (isCloneSampleMode) {
-        ctx.strokeStyle = "rgba(0, 0, 0, 0.78)";
-        ctx.lineWidth = 2.4;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.arc(cx, cy, Math.max(8, r), 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.strokeStyle = "#FBBF24";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(cx, cy, Math.max(8, r), 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
+        // OS cursor already renders CURSORS.cloneTarget; add only the crisp SAMPLE tag
         const tag = "SAMPLE";
         ctx.font = "700 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
         const tw = ctx.measureText(tag).width + 10;
         const bx = cx - tw * 0.5;
-        const by = cy - Math.max(12, r) - 20;
+        const by = cy - Math.max(14, r) - 20;
         ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
         ctx.beginPath();
         ctx.roundRect(bx, by, tw, 16, 4);
@@ -4360,6 +5829,17 @@ export class TileCanvasController {
         ctx.fillStyle = "#FDE68A";
         ctx.fillText(tag, bx + 5, by + 11.5);
       } else {
+        // Transient hardness inner ring preview when adjusting with { / }
+        if (performance.now() < this.hardnessHudUntil) {
+          const innerR = Math.max(0.5, r * this.brushHardness);
+          const grad = ctx.createRadialGradient(cx, cy, innerR * 0.8, cx, cy, r);
+          grad.addColorStop(0, "rgba(239, 68, 68, 0.42)");
+          grad.addColorStop(1, "rgba(239, 68, 68, 0.0)");
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -4372,9 +5852,43 @@ export class TileCanvasController {
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.stroke();
 
-        // Center dot
-        ctx.fillStyle = "#91BFFF";
-        ctx.fillRect(cx - 1, cy - 1, 2, 2);
+        // Subtle hollow center crosshair when brush >= 8px (so tiny 1–6px brushes are never obscured!)
+        if (r >= 6) {
+          ctx.strokeStyle = "rgba(0, 0, 0, 0.7)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx - 3.5, cy);
+          ctx.lineTo(cx + 3.5, cy);
+          ctx.moveTo(cx, cy - 3.5);
+          ctx.lineTo(cx, cy + 3.5);
+          ctx.stroke();
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cx - 3.5, cy);
+          ctx.lineTo(cx + 3.5, cy);
+          ctx.moveTo(cx, cy - 3.5);
+          ctx.lineTo(cx, cy + 3.5);
+          ctx.stroke();
+        }
+
+        // Dodge / Burn Option temporary-inversion micro badge (+ Lighten / − Darken)
+        if ((this.tool === "dodge" || this.tool === "burn") && this.altMeasureHeld) {
+          const invertedLabel = this.tool === "dodge" ? "BURN −" : "DODGE +";
+          ctx.font = "700 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+          const tw = ctx.measureText(invertedLabel).width + 10;
+          const bx = cx - tw * 0.5;
+          const by = cy - r - 20;
+          ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 16, 4);
+          ctx.fill();
+          ctx.strokeStyle = this.tool === "dodge" ? "#F97316" : "#FACC15";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = "#F8FAFC";
+          ctx.fillText(invertedLabel, bx + 5, by + 11.5);
+        }
       }
       // Lazy Nezumi weighted pull-string tether when stabilizer active
       if (this.isPainting && this.stabilizer > 0.05) {
@@ -4579,6 +6093,146 @@ export class TileCanvasController {
       ctx.restore();
     }
 
+    // Restore upright screen-space transform BEFORE drawing UI chrome (Split Compare,
+    // Brush Scrub HUD, Eyedropper Split Loupe, Pixel Rulers & Agent SOM HUD)!
+    ctx.restore();
+
+    // Real-time Before / After Split-Screen Wipe divider + upright pills
+    if (this.splitCompareActive) {
+      const splitX = Math.round(this.splitRatio * this.cssWidth) + 0.5;
+      const midY = this.cssHeight * 0.5;
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, this.cssHeight);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, this.cssHeight);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(22, 26, 34, 0.94)";
+      ctx.beginPath();
+      ctx.arc(splitX, midY, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.48)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      ctx.fillStyle = "#F1F3F5";
+      ctx.beginPath();
+      ctx.moveTo(splitX - 9, midY);
+      ctx.lineTo(splitX - 4, midY - 4);
+      ctx.lineTo(splitX - 4, midY + 4);
+      ctx.closePath();
+      ctx.moveTo(splitX + 9, midY);
+      ctx.lineTo(splitX + 4, midY - 4);
+      ctx.lineTo(splitX + 4, midY + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      const pillY = Math.max(76, dy + 14);
+      const drawSplitPill = (text: string, x: number) => {
+        const w = ctx.measureText(text).width + 16;
+        ctx.fillStyle = "rgba(18, 21, 28, 0.88)";
+        ctx.beginPath();
+        ctx.roundRect(x, pillY, w, 20, 999);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#E8ECF3";
+        ctx.fillText(text, x + 8, pillY + 13.5);
+      };
+      if (splitX > 100) drawSplitPill("BEFORE", splitX - 66);
+      if (splitX < this.cssWidth - 100) drawSplitPill("AFTER", splitX + 12);
+      ctx.restore();
+    }
+
+    // Live Photoshop-style Ctrl+Option+Drag Brush Size & Hardness HUD preview
+    if (this.isScrubbingBrush) {
+      const center = this.docToCss(this.brushScrubAnchorDocX, this.brushScrubAnchorDocY);
+      const r = Math.max(2, this.brushSize * this.zoom * 0.5);
+      const innerR = Math.max(0.5, r * this.brushHardness);
+      ctx.save();
+      const grad = ctx.createRadialGradient(center.x, center.y, innerR * 0.7, center.x, center.y, r);
+      grad.addColorStop(0, "rgba(239, 68, 68, 0.65)");
+      grad.addColorStop(1, "rgba(239, 68, 68, 0.0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+
+      const label = `Size ${this.brushSize} px · Hardness ${Math.round(this.brushHardness * 100)}%`;
+      ctx.font = "600 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(label).width + 18;
+      const bx = Math.max(12, Math.min(this.cssWidth - tw - 12, center.x - tw * 0.5));
+      const by = Math.max(66, center.y - r - 34);
+      ctx.fillStyle = "rgba(15, 20, 30, 0.94)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, 24, 7);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(239, 68, 68, 0.65)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#F8FAFC";
+      ctx.fillText(label, bx + 9, by + 16);
+      ctx.restore();
+    }
+
+    // Photoshop-grade Eyedropper Split New/Old Color Loupe while drag-sampling
+    if (this.isSamplingColor && this.cursorDocX !== null && this.cursorDocY !== null) {
+      const cur = this.docToCss(this.cursorDocX, this.cursorDocY);
+      const lr = 30;
+      const newHex = this.sampleLiveColor ?? this.samplePrevColor;
+      ctx.save();
+      // Top semicircle = new sampled color
+      ctx.beginPath();
+      ctx.arc(cur.x, cur.y, lr, Math.PI, Math.PI * 2);
+      ctx.arc(cur.x, cur.y, lr - 8, Math.PI * 2, Math.PI, true);
+      ctx.closePath();
+      ctx.fillStyle = newHex;
+      ctx.fill();
+      // Bottom semicircle = previous color
+      ctx.beginPath();
+      ctx.arc(cur.x, cur.y, lr, 0, Math.PI);
+      ctx.arc(cur.x, cur.y, lr - 8, Math.PI, 0, true);
+      ctx.closePath();
+      ctx.fillStyle = this.samplePrevColor;
+      ctx.fill();
+      // Crisp outer/inner borders
+      ctx.strokeStyle = "rgba(15, 20, 30, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cur.x, cur.y, lr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(cur.x, cur.y, lr - 8, 0, Math.PI * 2);
+      ctx.stroke();
+      // Hex readout pill
+      const tag = `${this.sampleBackground ? "BG " : ""}${newHex.toUpperCase()}`;
+      ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(tag).width + 14;
+      const bx = Math.max(12, Math.min(this.cssWidth - tw - 12, cur.x - tw * 0.5));
+      const by = Math.max(66, cur.y - lr - 26);
+      ctx.fillStyle = "rgba(15, 20, 30, 0.92)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, 20, 6);
+      ctx.fill();
+      ctx.fillStyle = "#F8FAFC";
+      ctx.fillText(tag, bx + 7, by + 13.5);
+      ctx.restore();
+    }
+
     // Photoshop-grade Interactive Pixel Rulers (⌘R)
     if (this.showRulers && this.doc) {
       const R = 22;
@@ -4632,8 +6286,9 @@ export class TileCanvasController {
       }
       ctx.stroke();
 
-      // Rotated vertical labels
-      for (let d = minDocY; d <= maxDocY; d += majorStep) {
+      // Rotated vertical labels — aligned strictly to majorStep multiples (fixes minor-tick drift!)
+      const firstMajorY = Math.floor((R - this.panY) / this.zoom / majorStep) * majorStep;
+      for (let d = firstMajorY; d <= maxDocY; d += majorStep) {
         const sy = Math.round(this.panY + d * this.zoom) + 0.5;
         if (sy <= R + 6 || sy > this.cssHeight) continue;
         ctx.save();

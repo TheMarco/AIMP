@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { ArrowCounterClockwise, ClockCounterClockwise, Sparkle } from "@phosphor-icons/react";
 import { HistoryTimeline as HistoryTimelineData } from "../protocol";
 
@@ -16,6 +16,11 @@ export const HistoryTimeline: React.FC<HistoryTimelineProps> = ({
   // Undo stack comes newest-first (index 0 = current state = 1 undo step to revert)
   // Render chronological top-to-bottom: oldest at top -> current state -> dimmed redo states below
   const pastOrdered = [...timeline.undo].reverse();
+  const currentRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    currentRef.current?.scrollIntoView({ block: "nearest" });
+  }, [timeline.undo.length, timeline.redo.length]);
 
   return (
     <div className="history-timeline" role="list" aria-label="Edit history timeline">
@@ -27,6 +32,7 @@ export const HistoryTimeline: React.FC<HistoryTimelineProps> = ({
       ) : (
         <>
           <button
+            ref={pastOrdered.length === 0 ? currentRef : undefined}
             type="button"
             className={`history-row is-origin ${pastOrdered.length === 0 ? "is-current" : ""}`}
             disabled={busy || pastOrdered.length === 0}
@@ -48,6 +54,7 @@ export const HistoryTimeline: React.FC<HistoryTimelineProps> = ({
             return (
               <button
                 key={`u-${entry.steps}-${entry.label}`}
+                ref={isCurrent ? currentRef : undefined}
                 type="button"
                 className={`history-row ${isCurrent ? "is-current" : ""}`}
                 disabled={busy || isCurrent}

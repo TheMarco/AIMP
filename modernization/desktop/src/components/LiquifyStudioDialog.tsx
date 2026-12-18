@@ -74,12 +74,17 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   const glRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
+    vsh: WebGLShader;
+    fsh: WebGLShader;
+    buf: WebGLBuffer;
     imgTex: WebGLTexture;
     dispTex: WebGLTexture;
     vao: WebGLVertexArrayObject;
   } | null>(null);
   // Float32 RGBA displacement field: [dx, dy, freeze, 1]
   const fieldRef = useRef<Float32Array>(new Float32Array(GRID_W * GRID_H * 4));
+  const undoStackRef = useRef<Float32Array[]>([]);
+  const [undoDepth, setUndoDepth] = useState(0);
   const dragRef = useRef<{ active: boolean; lastU: number; lastV: number }>({
     active: false,
     lastU: 0,
@@ -99,11 +104,28 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     if (!el) return;
     if (open) {
       fieldRef.current.fill(0);
+      undoStackRef.current = [];
+      setUndoDepth(0);
       if (!el.open) el.showModal();
     } else if (el.open) {
       el.close();
     }
   }, [open]);
+
+  const pushUndoSnapshot = () => {
+    const stack = undoStackRef.current;
+    stack.push(fieldRef.current.slice());
+    if (stack.length > 20) stack.shift();
+    setUndoDepth(stack.length);
+  };
+
+  const handleUndoStroke = () => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    fieldRef.current.set(prev);
+    setUndoDepth(undoStackRef.current.length);
+    drawFrame();
+  };
 
   const drawFrame = () => {
     const ctx = glRef.current;
@@ -169,9 +191,11 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
           gl.compileShader(sh);
           return sh;
         };
+        const vsh = mkShader(gl.VERTEX_SHADER, VERT_SRC);
+        const fsh = mkShader(gl.FRAGMENT_SHADER, FRAG_SRC);
         const prog = gl.createProgram()!;
-        gl.attachShader(prog, mkShader(gl.VERTEX_SHADER, VERT_SRC));
-        gl.attachShader(prog, mkShader(gl.FRAGMENT_SHADER, FRAG_SRC));
+        gl.attachShader(prog, vsh);
+        gl.attachShader(prog, fsh);
         gl.linkProgram(prog);
 
         const vao = gl.createVertexArray()!;
@@ -199,7 +223,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
 
-        glRef.current = { gl, prog, imgTex, dispTex, vao };
+        glRef.current = { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao };
         drawFrame();
       };
       img.src = url;
@@ -207,29 +231,44 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     return () => {
       alive = false;
       if (url) URL.revokeObjectURL(url);
+      if (glRef.current) {
+        const { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao } = glRef.current;
+        gl.deleteTexture(imgTex);
+        gl.deleteTexture(dispTex);
+        gl.deleteBuffer(buf);
+        gl.deleteVertexArray(vao);
+        gl.deleteShader(vsh);
+        gl.deleteShader(fsh);
+        gl.deleteProgram(prog);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      }
       glRef.current = null;
     };
   }, [open, documentId, incarnation, layer?.id]);
 
   const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
     const f = fieldRef.current;
-    const r = brushRadius;
-    const r2 = r * r;
-    const x0 = Math.max(0, Math.floor((u - r) * GRID_W));
-    const x1 = Math.min(GRID_W - 1, Math.ceil((u + r) * GRID_W));
-    const y0 = Math.max(0, Math.floor((v - r) * GRID_H));
-    const y1 = Math.min(GRID_H - 1, Math.ceil((v + r) * GRID_H));
+    // Aspect-ratio corrected circular brush in pixel space (radius fraction of width)
+    const aspect = dims.w > 0 && dims.h > 0 ? dims.w / dims.h : 1;
+    const rU = brushRadius;
+    const rV = brushRadius * aspect;
+    const x0 = Math.max(0, Math.floor((u - rU) * GRID_W));
+    const x1 = Math.min(GRID_W - 1, Math.ceil((u + rU) * GRID_W));
+    const y0 = Math.max(0, Math.floor((v - rV) * GRID_H));
+    const y1 = Math.min(GRID_H - 1, Math.ceil((v + rV) * GRID_H));
     const pwr = strength;
 
     for (let gy = y0; gy <= y1; gy++) {
       const py = (gy + 0.5) / GRID_H;
       const ry = py - v;
+      const ny = ry / Math.max(1e-5, rV);
       for (let gx = x0; gx <= x1; gx++) {
         const px = (gx + 0.5) / GRID_W;
         const rx = px - u;
-        const d2 = rx * rx + ry * ry;
-        if (d2 >= r2) continue;
-        const t = 1 - Math.sqrt(d2) / r;
+        const nx = rx / Math.max(1e-5, rU);
+        const dNorm2 = nx * nx + ny * ny;
+        if (dNorm2 >= 1) continue;
+        const t = 1 - Math.sqrt(dNorm2);
         const falloff = t * t * (3 - 2 * t);
         const idx = (gy * GRID_W + gx) * 4;
 
@@ -329,6 +368,12 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     // WebGL readPixels is bottom-to-top; flip rows cleanly into top-to-bottom RGBA8
     const flipped = new Uint8Array(dims.w * dims.h * 4);
     gl.readPixels(0, 0, dims.w, dims.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    gl.deleteTexture(imgTex);
+    gl.deleteTexture(dispTex);
+    gl.deleteBuffer(buf);
+    gl.deleteVertexArray(vao);
+    gl.deleteProgram(prog);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
     const out = new Uint8Array(dims.w * dims.h * 4);
     const stride = dims.w * 4;
     for (let y = 0; y < dims.h; y++) {
@@ -369,6 +414,13 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         e.preventDefault();
         onClose();
       }}
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleUndoStroke();
+        }
+      }}
     >
       <div className="dialog-header">
         <h2 id="liquify-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -398,6 +450,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
             ref={canvasRef}
             style={{ maxWidth: "100%", maxHeight: 480, cursor: "crosshair", touchAction: "none" }}
             onPointerDown={(e) => {
+              pushUndoSnapshot();
               const uv = toUv(e);
               dragRef.current = { active: true, lastU: uv.u, lastV: uv.v };
               e.currentTarget.setPointerCapture(e.pointerId);
@@ -414,12 +467,20 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
               dragRef.current.lastV = uv.v;
               applyBrushAt(uv.u, uv.v, du, dv);
             }}
-            onPointerUp={() => {
+            onPointerUp={(e) => {
               dragRef.current.active = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onPointerCancel={(e) => {
+              dragRef.current.active = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
             }}
             onPointerLeave={() => {
-              setCursorUv(null);
-              dragRef.current.active = false;
+              if (!dragRef.current.active) setCursorUv(null);
             }}
           />
           {cursorUv && canvasRef.current && (
@@ -453,7 +514,12 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
             ))}
           </div>
           <div className="slider-field">
-            <label><span>Brush Size</span><span className="tabular">{Math.round(brushRadius * 1000)} px</span></label>
+            <label>
+              <span>Brush Size</span>
+              <span className="tabular">
+                {Math.round(brushRadius * 2 * Math.max(dims.w || 500, 1))} px
+              </span>
+            </label>
             <input type="range" min={0.02} max={0.34} step={0.005} value={brushRadius} onChange={(e) => setBrushRadius(Number(e.target.value))} />
           </div>
           <div className="slider-field">
@@ -468,16 +534,30 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
             <input type="checkbox" checked={showFreeze} onChange={(e) => setShowFreeze(e.target.checked)} />
             Show Freeze Mask
           </label>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            onClick={() => {
-              fieldRef.current.fill(0);
-              drawFrame();
-            }}
-          >
-            Reset Mesh &amp; Mask
-          </button>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              style={{ flex: 1 }}
+              disabled={undoDepth === 0}
+              title="Undo last Liquify stroke (⌘Z)"
+              onClick={handleUndoStroke}
+            >
+              Undo ({undoDepth})
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              style={{ flex: 1 }}
+              onClick={() => {
+                pushUndoSnapshot();
+                fieldRef.current.fill(0);
+                drawFrame();
+              }}
+            >
+              Reset
+            </button>
+          </div>
         </div>
       </div>
 

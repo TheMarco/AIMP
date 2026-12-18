@@ -14,6 +14,9 @@ interface EffectsInspectorProps {
   selectedFilter: FilterNode | null;
   activePreviewId: string | null;
   previewLayerId: string | null;
+  previewLayerName?: string | null;
+  previewOperation?: SupportedFilterOp | null;
+  previewProperties?: FilterProperties | null;
   splitCompareActive?: boolean;
   histogram: HistogramResult | null;
   busy: boolean;
@@ -537,11 +540,88 @@ const GRADIENT_SHADOWS =
 const GRADIENT_HIGHLIGHTS =
   "linear-gradient(90deg, #4B5568 0%, #A9B4C7 50%, #FFFFFF 100%)";
 
+function buildMonotoneSplinePath(
+  pts: Array<[number, number]>,
+  W: number,
+  H: number
+): string {
+  const n = pts.length;
+  if (n === 0) return "";
+  if (n === 1) return `M ${(pts[0][0] * W).toFixed(1)} ${((1 - pts[0][1]) * H).toFixed(1)}`;
+  if (n === 2) {
+    return `M ${(pts[0][0] * W).toFixed(1)} ${((1 - pts[0][1]) * H).toFixed(1)} L ${(pts[1][0] * W).toFixed(1)} ${((1 - pts[1][1]) * H).toFixed(1)}`;
+  }
+  // Fritsch-Carlson monotone cubic Hermite spline (matches Photoshop/GIMP tone curve shape)
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const dx: number[] = [];
+  const dy: number[] = [];
+  const m: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(1e-4, xs[i + 1] - xs[i]);
+    dy[i] = ys[i + 1] - ys[i];
+    m[i] = dy[i] / dx[i];
+  }
+  const tangents = new Array<number>(n).fill(0);
+  tangents[0] = m[0];
+  tangents[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      tangents[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const a = tangents[i] / m[i];
+      const b = tangents[i + 1] / m[i];
+      const hypot = Math.hypot(a, b);
+      if (hypot > 3) {
+        const t = 3 / hypot;
+        tangents[i] = t * a * m[i];
+        tangents[i + 1] = t * b * m[i];
+      }
+    }
+  }
+  const parts: string[] = [
+    `M ${(xs[0] * W).toFixed(1)} ${((1 - ys[0]) * H).toFixed(1)}`,
+  ];
+  const samplesPerSeg = 14;
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i];
+    for (let s = 1; s <= samplesPerSeg; s++) {
+      const t = s / samplesPerSeg;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const h00 = 2 * t3 - 3 * t2 + 1;
+      const h10 = t3 - 2 * t2 + t;
+      const h01 = -2 * t3 + 3 * t2;
+      const h11 = t3 - t2;
+      const x = xs[i] + t * h;
+      const y = Math.max(
+        0,
+        Math.min(1, h00 * ys[i] + h10 * h * tangents[i] + h01 * ys[i + 1] + h11 * h * tangents[i + 1])
+      );
+      parts.push(`L ${(x * W).toFixed(1)} ${((1 - y) * H).toFixed(1)}`);
+    }
+  }
+  return parts.join(" ");
+}
+
 export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   layer,
   selectedFilter,
   activePreviewId,
   previewLayerId,
+  previewLayerName = null,
+  previewOperation = null,
+  previewProperties = null,
   splitCompareActive = false,
   histogram,
   busy,
@@ -562,6 +642,59 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   const [linkedBlur, setLinkedBlur] = useState(true);
   const [comparing, setComparing] = useState(false);
   const [dragPtIdx, setDragPtIdx] = useState<number | null>(null);
+  const [selectedPtIdx, setSelectedPtIdx] = useState<number | null>(null);
+  const [curveChannels, setCurveChannels] = useState<
+    Record<"value" | "red" | "green" | "blue", Array<[number, number]>>
+  >({
+    value: DEFAULT_CURVE,
+    red: [
+      [0, 0],
+      [1, 1],
+    ],
+    green: [
+      [0, 0],
+      [1, 1],
+    ],
+    blue: [
+      [0, 0],
+      [1, 1],
+    ],
+  });
+
+  // Sync inspector to externally started live previews (⌘L / ⌘M / ⌘U / Menu) and direct handle drags
+  useEffect(() => {
+    if (activePreviewId && previewOperation && isSupportedOp(previewOperation)) {
+      setOp(previewOperation);
+      setCategory(OP_META[previewOperation].category);
+      if (previewProperties) {
+        setProps((prev) => ({
+          ...OP_META[previewOperation].defaults,
+          ...prev,
+          ...previewProperties,
+        }));
+      }
+      if (previewOperation === "gimp:curves" || previewOperation === "gegl:levels") {
+        onRefreshHistogram();
+      }
+    }
+  }, [activePreviewId, previewOperation, previewProperties, onRefreshHistogram]);
+
+  // Ensure Hold Compare never gets stuck ON if pointer is released outside or window blurs
+  useEffect(() => {
+    if (!comparing) return;
+    const finish = () => {
+      setComparing(false);
+      if (activePreviewId !== null) onUpdatePreview(props);
+    };
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
+    return () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
+    };
+  }, [comparing, activePreviewId, onUpdatePreview, props]);
 
   useEffect(() => {
     if (selectedFilter && isSupportedOp(selectedFilter.operation) && !activePreviewId) {
@@ -617,7 +750,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
       case "gegl:hue-chroma":
         return { hue: 0, chroma: 0, lightness: 0 };
       case "gegl:color-temperature":
-        return { originalTemp: 6500, intendedTemp: 6500 };
+        return { originalTemperature: 6500, intendedTemperature: 6500 };
       case "gegl:shadows-highlights":
         return { shadows: 0, highlights: 0, whitepoint: 0, radius: 100 };
       case "gegl:vignette":
@@ -676,8 +809,11 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
     }
   };
 
+  const holdCompareSupported =
+    op !== "gegl:invert-gamma" && op !== "gegl:mono-mixer" && op !== "gegl:high-pass";
+
   const startCompare = () => {
-    if (!isPreviewing) return;
+    if (!isPreviewing || !holdCompareSupported) return;
     setComparing(true);
     onUpdatePreview(identityPropsForCompare());
   };
@@ -742,7 +878,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         </div>
       </div>
 
-      {!canEditLayer ? (
+      {!canEditLayer && !isPreviewing ? (
         <p className="field-hint">
           Select a layer, text, or shape to grade color or preview live non-destructive effects.
         </p>
@@ -771,8 +907,10 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
           <div className="fx-status-row">
             <p className="field-hint">
               {isPreviewing
-                ? `Live on ${layer.name} · ${comparing ? "Original" : "\\ splits · Esc cancels"}`
-                : selectedFilter
+                ? `Live on ${previewLayerName ?? layer?.name ?? "layer"} · ${
+                    comparing ? "Original" : "\\ splits · Esc cancels"
+                  }`
+                : selectedFilter && layer
                 ? `Revising ${selectedFilter.name} on ${layer.name}`
                 : `${OP_META[op].label} · Non-destructive`}
             </p>
@@ -1281,58 +1419,108 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             </div>
           )}
 
-          {op === "gegl:levels" && (
-            <div className="slider-stack">
-              <StudioSlider
-                id="lvl-in-low"
-                label="In Black"
-                min={0}
-                max={0.95}
-                step={0.01}
-                defaultValue={0}
-                trackGradient={GRADIENT_SHADOWS}
-                value={Number(props.inLow ?? 0)}
-                disabled={busy}
-                onChange={(v) => updateProp({ inLow: v })}
-              />
-              <StudioSlider
-                id="lvl-in-high"
-                label="In White"
-                min={0.05}
-                max={1.0}
-                step={0.01}
-                defaultValue={1}
-                trackGradient={GRADIENT_HIGHLIGHTS}
-                value={Number(props.inHigh ?? 1)}
-                disabled={busy}
-                onChange={(v) => updateProp({ inHigh: v })}
-              />
-              <StudioSlider
-                id="lvl-out-low"
-                label="Out Black"
-                min={0}
-                max={1.0}
-                step={0.01}
-                defaultValue={0}
-                compact
-                value={Number(props.outLow ?? 0)}
-                disabled={busy}
-                onChange={(v) => updateProp({ outLow: v })}
-              />
-              <StudioSlider
-                id="lvl-out-high"
-                label="Out White"
-                min={0}
-                max={1.0}
-                step={0.01}
-                defaultValue={1}
-                compact
-                value={Number(props.outHigh ?? 1)}
-                disabled={busy}
-                onChange={(v) => updateProp({ outHigh: v })}
-              />
-            </div>
-          )}
+          {op === "gegl:levels" && (() => {
+            const inLow = Number(props.inLow ?? 0);
+            const inHigh = Number(props.inHigh ?? 1);
+            const histArr = histogram?.value ?? [];
+            const maxBin = Math.max(1, ...histArr);
+            const LW = 220;
+            const LH = 48;
+            return (
+              <div className="slider-stack">
+                {histArr.length > 0 && (
+                  <svg
+                    className="levels-hist-svg"
+                    viewBox={`0 0 ${LW} ${LH}`}
+                    aria-hidden="true"
+                  >
+                    {histArr.map((count, i) => {
+                      const bw = LW / histArr.length;
+                      const bh = (Math.log1p(count) / Math.log1p(maxBin)) * (LH - 4);
+                      return (
+                        <rect
+                          key={i}
+                          x={i * bw}
+                          y={LH - bh}
+                          width={Math.max(0.8, bw)}
+                          height={bh}
+                          fill="rgba(145, 191, 255, 0.34)"
+                        />
+                      );
+                    })}
+                    <line
+                      x1={inLow * LW}
+                      y1={0}
+                      x2={inLow * LW}
+                      y2={LH}
+                      stroke="#60a5fa"
+                      strokeWidth={1.5}
+                    />
+                    <line
+                      x1={inHigh * LW}
+                      y1={0}
+                      x2={inHigh * LW}
+                      y2={LH}
+                      stroke="#f8fafc"
+                      strokeWidth={1.5}
+                    />
+                  </svg>
+                )}
+                <StudioSlider
+                  id="lvl-in-low"
+                  label="In Black"
+                  min={0}
+                  max={0.95}
+                  step={0.01}
+                  defaultValue={0}
+                  trackGradient={GRADIENT_SHADOWS}
+                  value={inLow}
+                  disabled={busy}
+                  onChange={(v) =>
+                    updateProp({ inLow: Math.min(v, Math.max(0, inHigh - 0.02)) })
+                  }
+                />
+                <StudioSlider
+                  id="lvl-in-high"
+                  label="In White"
+                  min={0.05}
+                  max={1.0}
+                  step={0.01}
+                  defaultValue={1}
+                  trackGradient={GRADIENT_HIGHLIGHTS}
+                  value={inHigh}
+                  disabled={busy}
+                  onChange={(v) =>
+                    updateProp({ inHigh: Math.max(v, Math.min(1, inLow + 0.02)) })
+                  }
+                />
+                <StudioSlider
+                  id="lvl-out-low"
+                  label="Out Black"
+                  min={0}
+                  max={1.0}
+                  step={0.01}
+                  defaultValue={0}
+                  compact
+                  value={Number(props.outLow ?? 0)}
+                  disabled={busy}
+                  onChange={(v) => updateProp({ outLow: v })}
+                />
+                <StudioSlider
+                  id="lvl-out-high"
+                  label="Out White"
+                  min={0}
+                  max={1.0}
+                  step={0.01}
+                  defaultValue={1}
+                  compact
+                  value={Number(props.outHigh ?? 1)}
+                  disabled={busy}
+                  onChange={(v) => updateProp({ outHigh: v })}
+                />
+              </div>
+            );
+          })()}
 
           {op === "gegl:dropshadow" && (
             <div className="slider-stack">
@@ -1492,13 +1680,31 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             const W = 220;
             const H = 136;
 
+            const commitCurvePoints = (
+              nextChannel: "value" | "red" | "green" | "blue",
+              nextPts: Array<[number, number]>
+            ) => {
+              setCurveChannels((prev) => ({ ...prev, [nextChannel]: nextPts }));
+              updateProp({ channel: nextChannel, points: nextPts });
+            };
+
+            const deletePointAt = (idx: number) => {
+              if (idx <= 0 || idx >= pts.length - 1 || pts.length <= 2) return;
+              const next = pts.filter((_, i) => i !== idx);
+              setDragPtIdx(null);
+              setSelectedPtIdx(null);
+              commitCurvePoints(ch, next);
+            };
+
             const handleSvgPointer = (
               ev: React.PointerEvent<SVGSVGElement>,
               isDown: boolean
             ) => {
               const rect = ev.currentTarget.getBoundingClientRect();
-              const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-              const ny = Math.max(0, Math.min(1, 1 - (ev.clientY - rect.top) / rect.height));
+              const rawNx = (ev.clientX - rect.left) / rect.width;
+              const rawNy = 1 - (ev.clientY - rect.top) / rect.height;
+              const nx = Math.max(0, Math.min(1, rawNx));
+              const ny = Math.max(0, Math.min(1, rawNy));
               if (isDown) {
                 let nearest = -1;
                 let bestD = 0.08;
@@ -1509,8 +1715,16 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                     nearest = idx;
                   }
                 });
+                if (ev.button === 2) {
+                  if (nearest > 0 && nearest < pts.length - 1) {
+                    ev.preventDefault();
+                    deletePointAt(nearest);
+                  }
+                  return;
+                }
                 if (nearest >= 0) {
                   setDragPtIdx(nearest);
+                  setSelectedPtIdx(nearest);
                   ev.currentTarget.setPointerCapture(ev.pointerId);
                   return;
                 }
@@ -1520,23 +1734,41 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                   );
                   const addedIdx = next.findIndex((p) => p[0] === nx && p[1] === ny);
                   setDragPtIdx(addedIdx);
-                  updateProp({ channel: ch, points: next });
+                  setSelectedPtIdx(addedIdx);
+                  commitCurvePoints(ch, next);
                   ev.currentTarget.setPointerCapture(ev.pointerId);
                 }
               } else if (dragPtIdx !== null) {
+                // Dragging an interior point far outside the curve box deletes it (Photoshop parity!)
+                const outsidePx = Math.max(
+                  rect.left - ev.clientX,
+                  ev.clientX - rect.right,
+                  rect.top - ev.clientY,
+                  ev.clientY - rect.bottom
+                );
+                if (dragPtIdx > 0 && dragPtIdx < pts.length - 1 && outsidePx > 26) {
+                  deletePointAt(dragPtIdx);
+                  return;
+                }
                 const next = pts.map((p, idx): [number, number] => {
                   if (idx !== dragPtIdx) return p;
                   const lo = idx === 0 ? 0 : pts[idx - 1][0] + 0.02;
                   const hi = idx === pts.length - 1 ? 1 : pts[idx + 1][0] - 0.02;
                   return [Math.max(lo, Math.min(hi, nx)), ny];
                 });
-                updateProp({ channel: ch, points: next });
+                commitCurvePoints(ch, next);
               }
             };
 
-            const polyline = pts
-              .map(([x, y]) => `${(x * W).toFixed(1)},${((1 - y) * H).toFixed(1)}`)
-              .join(" ");
+            const splinePath = buildMonotoneSplinePath(pts, W, H);
+            const curveStroke =
+              ch === "red"
+                ? "#f87171"
+                : ch === "green"
+                ? "#4ade80"
+                : ch === "blue"
+                ? "#60a5fa"
+                : "#64A8FF";
 
             return (
               <div className="curves-editor">
@@ -1548,12 +1780,18 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                     id="curve-chan"
                     className="select-input"
                     value={ch}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextCh = e.target.value as "value" | "red" | "green" | "blue";
+                      const savedPts = curveChannels[nextCh] ?? [
+                        [0, 0],
+                        [1, 1],
+                      ];
+                      setSelectedPtIdx(null);
                       updateProp({
-                        channel: e.target.value as "value" | "red" | "green" | "blue",
-                        points: pts,
-                      })
-                    }
+                        channel: nextCh,
+                        points: savedPts,
+                      });
+                    }}
                   >
                     <option value="value">Value (Luma)</option>
                     <option value="red">Red</option>
@@ -1563,15 +1801,13 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                   <button
                     type="button"
                     className="text-btn"
-                    onClick={() =>
-                      updateProp({
-                        channel: ch,
-                        points: [
-                          [0, 0],
-                          [1, 1],
-                        ],
-                      })
-                    }
+                    onClick={() => {
+                      setSelectedPtIdx(null);
+                      commitCurvePoints(ch, [
+                        [0, 0],
+                        [1, 1],
+                      ]);
+                    }}
                   >
                     Reset
                   </button>
@@ -1580,8 +1816,20 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                 <svg
                   className="curves-svg"
                   viewBox={`0 0 ${W} ${H}`}
+                  tabIndex={0}
                   role="application"
-                  aria-label="Curves control point graph — click to add or drag points"
+                  aria-label="Curves control point graph — click to add, drag outside or right-click/Backspace to delete points"
+                  onContextMenu={(e) => e.preventDefault()}
+                  onKeyDown={(e) => {
+                    if (
+                      (e.key === "Backspace" || e.key === "Delete") &&
+                      selectedPtIdx !== null
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      deletePointAt(selectedPtIdx);
+                    }
+                  }}
                   onPointerDown={(e) => handleSvgPointer(e, true)}
                   onPointerMove={(e) => handleSvgPointer(e, false)}
                   onPointerUp={() => setDragPtIdx(null)}
@@ -1590,13 +1838,13 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                   {histArr.length > 0 &&
                     histArr.map((count, i) => {
                       const bw = W / histArr.length;
-                      const bh = (count / maxBin) * (H - 4);
+                      const bh = (Math.log1p(count) / Math.log1p(maxBin)) * (H - 4);
                       return (
                         <rect
                           key={i}
                           x={i * bw}
                           y={H - bh}
-                          width={Math.max(1, bw - 0.3)}
+                          width={Math.max(0.8, bw)}
                           height={bh}
                           fill="rgba(145, 191, 255, 0.24)"
                         />
@@ -1607,32 +1855,34 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                     y1={H}
                     x2={W}
                     y2={0}
-                    stroke="rgba(255,255,255,0.16)"
+                    stroke="var(--border-default)"
                     strokeDasharray="3 3"
                   />
-                  <polyline
+                  <path
                     fill="none"
-                    stroke="#64A8FF"
+                    stroke={curveStroke}
                     strokeWidth={2}
-                    points={polyline}
+                    strokeLinecap="round"
+                    d={splinePath}
                   />
                   {pts.map(([x, y], idx) => (
                     <circle
                       key={idx}
                       cx={x * W}
                       cy={(1 - y) * H}
-                      r={4.5}
-                      fill={idx === dragPtIdx ? "#FFFFFF" : "#64A8FF"}
+                      r={idx === dragPtIdx || idx === selectedPtIdx ? 5.5 : 4.5}
+                      fill={
+                        idx === dragPtIdx || idx === selectedPtIdx
+                          ? "#FFFFFF"
+                          : curveStroke
+                      }
                       stroke="#141820"
                       strokeWidth={1.5}
                     />
                   ))}
                 </svg>
                 <div className="meta-dim tabular" style={{ marginTop: 4 }}>
-                  {pts.length} points ·{" "}
-                  {histogram
-                    ? `Histogram (${histogram.precision}, ${histogram.pixelCount.toLocaleString()} px)`
-                    : "Click graph to add/drag points"}
+                  {pts.length} pts · Drag off or right-click/⌫ to remove
                 </div>
               </div>
             );
@@ -1810,8 +2060,15 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
+                    disabled={!holdCompareSupported}
+                    title={
+                      holdCompareSupported
+                        ? "Hold to compare original"
+                        : "Use Split (\\) to compare original for this filter"
+                    }
                     onPointerDown={startCompare}
                     onPointerUp={endCompare}
+                    onPointerCancel={endCompare}
                     onPointerLeave={endCompare}
                   >
                     Hold
@@ -1848,7 +2105,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                   </button>
                 </div>
               </>
-            ) : selectedFilter && isSupportedOp(selectedFilter.operation) ? (
+            ) : selectedFilter && layer && isSupportedOp(selectedFilter.operation) ? (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1857,7 +2114,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               >
                 Update {OP_META[op].label}
               </button>
-            ) : (
+            ) : layer ? (
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -1868,7 +2125,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               >
                 Preview {OP_META[op].label}
               </button>
-            )}
+            ) : null}
           </div>
         </>
       )}

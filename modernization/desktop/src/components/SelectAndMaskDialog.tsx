@@ -6,6 +6,7 @@ interface SelectAndMaskDialogProps {
   open: boolean;
   documentId: string | null;
   incarnation: number;
+  docRevision?: number;
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
@@ -26,6 +27,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
   open,
   documentId,
   incarnation,
+  docRevision = 0,
   layer,
   busy,
   onClose,
@@ -72,7 +74,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
       alive = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, documentId, incarnation, docRevision, layer?.id]);
 
   // Draw live overlay preview on small canvas
   useEffect(() => {

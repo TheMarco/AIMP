@@ -68,9 +68,9 @@ export const HistogramHud: React.FC<HistogramHudProps> = ({
           <button
             type="button"
             className={`icon-btn ${clippingOverlay ? "is-active" : ""}`}
-            aria-label="Toggle shadow and highlight clipping overlay (J)"
+            aria-label="Toggle shadow and highlight clipping overlay (⇧J)"
             aria-pressed={clippingOverlay}
-            title="Show Clipping Warnings (J)"
+            title="Show Clipping Warnings (⇧J)"
             onClick={onToggleClipping}
           >
             <Warning size={13} weight={clippingOverlay ? "fill" : "regular"} aria-hidden="true" />
@@ -108,9 +108,9 @@ export const HistogramHud: React.FC<HistogramHudProps> = ({
       <div className="histogram-svg-wrap">
         <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true">
           {/* Quarter grid guides */}
-          <line x1={W * 0.25} y1={0} x2={W * 0.25} y2={H} stroke="rgba(255,255,255,0.07)" strokeWidth="1" />
-          <line x1={W * 0.5} y1={0} x2={W * 0.5} y2={H} stroke="rgba(255,255,255,0.09)" strokeWidth="1" />
-          <line x1={W * 0.75} y1={0} x2={W * 0.75} y2={H} stroke="rgba(255,255,255,0.07)" strokeWidth="1" />
+          <line x1={W * 0.25} y1={0} x2={W * 0.25} y2={H} stroke="var(--border-subtle)" strokeWidth="1" />
+          <line x1={W * 0.5} y1={0} x2={W * 0.5} y2={H} stroke="var(--border-default)" strokeWidth="1" />
+          <line x1={W * 0.75} y1={0} x2={W * 0.75} y2={H} stroke="var(--border-subtle)" strokeWidth="1" />
           {histogram && (
             <>
               <path d={buildAreaPath(histogram.red, W, H, stats.maxVal)} fill="rgba(239,68,68,0.42)" />
@@ -118,8 +118,8 @@ export const HistogramHud: React.FC<HistogramHudProps> = ({
               <path d={buildAreaPath(histogram.blue, W, H, stats.maxVal)} fill="rgba(59,130,246,0.45)" />
               <path
                 d={buildAreaPath(histogram.value, W, H, stats.maxVal)}
-                fill="rgba(241,245,249,0.22)"
-                stroke="rgba(241,245,249,0.55)"
+                fill="color-mix(in srgb, var(--ink-primary) 18%, transparent)"
+                stroke="color-mix(in srgb, var(--ink-primary) 55%, transparent)"
                 strokeWidth="1"
               />
             </>

@@ -178,11 +178,13 @@ import {
   ArtboardFrame,
   CanvasLayerBox,
   CropRect,
+  DraftPathPoint,
   InspectionBackdrop,
   MoveTargetMode,
   SelectionMode,
   ShapeDraftConfig,
   TileCanvasController,
+  ViewportSnapshot,
   ViewportState,
   ZoomToolMode,
 } from "./canvas/TileCanvasController";
@@ -313,6 +315,8 @@ interface OpenTab {
   snapshot: DocumentSnapshot;
   target: ActiveTarget | null;
   selectedIds: string[];
+  /** Shift-click range anchor preserved across repeated Shift+Click operations. */
+  selectionAnchorId?: string | null;
   selectedFilterId: string | null;
   /** Persistent collision-free recovery key (UUID for untitled/imported docs, never session doc-1). */
   recoveryKey?: string;
@@ -320,11 +324,22 @@ interface OpenTab {
   recoveredFromCheckpoint?: boolean;
   /** Original source path suggested in Save As when saving a recovered document. */
   suggestedSavePath?: string;
+  /** Friendly document title preserved across worker snapshots for recovered checkpoints. */
+  displayNameOverride?: string;
+  /** Per-tab camera state so switching tabs never resets zoom, pan, rotation, or backdrop! */
+  viewport?: ViewportSnapshot;
+  backdrop?: InspectionBackdrop;
+}
+
+function isInternalRecoveryPath(path: string): boolean {
+  if (!path) return false;
+  const norm = path.replace(/\\/g, "/").toLowerCase();
+  return norm.includes("/recovery/") && /-gen\d+\.xcf$/.test(norm);
 }
 
 function makeRecoveryKey(snap: DocumentSnapshot, explicitKey?: string): string {
   if (explicitKey) return explicitKey;
-  if (snap.path && !snap.imported) return snap.path;
+  if (snap.path && !snap.imported && !isInternalRecoveryPath(snap.path)) return snap.path;
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `rec-${crypto.randomUUID()}`;
   }
@@ -358,6 +373,7 @@ interface EffectPreviewState {
   previewId: string;
   layerId: string;
   operation: SupportedFilterOp;
+  name: string;
   pending: FilterProperties | null;
   inFlight: boolean;
 }
@@ -545,7 +561,26 @@ export const App: React.FC = () => {
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
   const [cropDeletePixels, setCropDeletePixels] = useState(false);
   const [cloneSource, setCloneSource] = useState<{ x: number; y: number } | null>(null);
-  const [draftPathPoints, setDraftPathPoints] = useState<Array<{ x: number; y: number }>>([]);
+  const [cloneAligned, setCloneAligned] = useState(true);
+  const [dodgeRange, setDodgeRange] = useState<"shadows" | "midtones" | "highlights">("midtones");
+  const [dodgeExposure, setDodgeExposure] = useState(50);
+  const [smudgeRate, setSmudgeRate] = useState(50);
+  const [draftPathPoints, setDraftPathPoints] = useState<DraftPathPoint[]>([]);
+  const [reducedGlass, setReducedGlass] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("neuralchroma:reducedGlass") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const lastCursorClientRef = useRef<{ x: number; y: number }>({ x: 640, y: 420 });
+  const spaceHeldRef = useRef(false);
+  const workspaceTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const colorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const adjMenuRef = useRef<HTMLDivElement | null>(null);
+  const adjTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const opacityDigitBufRef = useRef<{ digit: string; ts: number } | null>(null);
+  const quickOpacityInFlightRef = useRef(false);
   const [bottomTab, setBottomTab] = useState<"layers" | "paths" | "history">("layers");
   const [historyTimeline, setHistoryTimeline] = useState<HistoryTimelineData>({
     undo: [],
@@ -656,6 +691,7 @@ export const App: React.FC = () => {
   const [creativeFxOpen, setCreativeFxOpen] = useState(false);
   const [hdrExposureEv, setHdrExposureEv] = useState(0);
   const [hdrHudOpen, setHdrHudOpen] = useState(false);
+  const [hdrHudDismissed, setHdrHudDismissed] = useState(false);
   const [gamutWarning, setGamutWarning] = useState(false);
   const [pendingDropPaths, setPendingDropPaths] = useState<string[] | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -682,7 +718,7 @@ export const App: React.FC = () => {
   } | null>(null);
   liveSketchRef.current = liveSketch;
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
-  const lastClipboardRef = useRef<{ path: string; x: number; y: number } | null>(null);
+  const lastClipboardRef = useRef<{ path: string; x: number; y: number; ts: number } | null>(null);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -722,8 +758,16 @@ export const App: React.FC = () => {
   }, [secondaryColor]);
 
   const resetColorsBW = useCallback(() => {
-    setBrushColor("#ffffff");
-    setSecondaryColor("#000000");
+    const editingMask = stateRef.current.activeTarget?.component === "mask";
+    if (editingMask) {
+      // On layer masks, White reveals (default FG) and Black hides (BG).
+      setBrushColor("#ffffff");
+      setSecondaryColor("#000000");
+    } else {
+      // Photoshop parity on regular layers: Black FG, White BG.
+      setBrushColor("#000000");
+      setSecondaryColor("#ffffff");
+    }
   }, []);
 
   const [viewport, setViewport] = useState<ViewportState>({
@@ -752,6 +796,9 @@ export const App: React.FC = () => {
   const [blurPreview, setBlurPreview] = useState<{
     previewId: string;
     layerId: string;
+    operation: SupportedFilterOp;
+    name: string;
+    properties: FilterProperties;
   } | null>(null);
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -896,7 +943,9 @@ export const App: React.FC = () => {
 
           return {
             ...tab,
-            snapshot: snap,
+            snapshot: tab.displayNameOverride
+              ? { ...snap, name: tab.displayNameOverride }
+              : snap,
             target: nextTarget,
             selectedIds: nextSelected,
           };
@@ -1025,7 +1074,7 @@ export const App: React.FC = () => {
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
 
-  // Photoshop-style ⌥+Drag on Move tool: duplicate active layer then translate the copy
+  // Photoshop-style ⌥+Drag on Move tool: duplicate + translate in ONE atomic undo step!
   const duplicateAndTranslateActiveLayer = useCallback(
     async (dx: number, dy: number) => {
       const st = stateRef.current;
@@ -1039,38 +1088,18 @@ export const App: React.FC = () => {
         document: st.doc.document,
         incarnation: st.doc.incarnation,
         baseRevision: st.doc.revision,
-        arguments: { layerId: sourceLayerId },
+        arguments: { layerId: sourceLayerId, dx, dy },
       });
       recordCommandTiming("layer.duplicate", dupEnv);
       if (!dupEnv.ok || !dupEnv.data?.snapshot || !dupEnv.data.layerId) {
         handleProtocolFailure("layer.duplicate", dupEnv);
         return;
       }
-      const nextDoc = dupEnv.data.snapshot;
-      const copyId = dupEnv.data.layerId;
-      const moveEnv = await docCommand<{
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("layer.translate", {
-        document: nextDoc.document,
-        incarnation: nextDoc.incarnation,
-        baseRevision: nextDoc.revision,
-        arguments: { layerId: copyId, dx, dy },
+      applySnapshot(dupEnv.data.snapshot, dupEnv.data.dirtyRegions, {
+        layerId: dupEnv.data.layerId,
+        component: "layer",
       });
-      recordCommandTiming("layer.translate", moveEnv);
-      if (moveEnv.ok && moveEnv.data?.snapshot) {
-        applySnapshot(moveEnv.data.snapshot, moveEnv.data.dirtyRegions, {
-          layerId: copyId,
-          component: "layer",
-        });
-        announce(`Duplicated & moved layer by ${dx}, ${dy} pixels`);
-      } else {
-        applySnapshot(nextDoc, dupEnv.data.dirtyRegions, {
-          layerId: copyId,
-          component: "layer",
-        });
-        handleProtocolFailure("layer.translate", moveEnv);
-      }
+      announce(`Duplicated & moved layer by ${dx}, ${dy} pixels`);
     },
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
@@ -1169,13 +1198,98 @@ export const App: React.FC = () => {
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
 
+  const guardRasterOrMaskTarget = useCallback(
+    (actionLabel: string): { layer: LayerNode; component: "layer" | "mask" } | null => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeLayer || !st.activeTarget) {
+        setUnstuckNotice({
+          id: "no-layer-for-fill",
+          tone: "info",
+          title: `Select a layer to use ${actionLabel}.`,
+          detail: "Choose a raster layer or layer mask in the Layers panel first.",
+          actions: [
+            {
+              label: "New Paint Layer",
+              primary: true,
+              onClick: () => {
+                setUnstuckNotice(null);
+                void stateRef.current.createPaintLayer();
+              },
+            },
+          ],
+        });
+        return null;
+      }
+      const layer = st.activeLayer;
+      const comp = st.activeTarget.component;
+      if (!layer.visible) {
+        setUnstuckNotice({
+          id: "hidden-fill-layer",
+          tone: "warning",
+          title: `Layer “${layer.name}” is hidden.`,
+          detail: `Make the layer visible to see ${actionLabel}.`,
+          actions: [
+            {
+              label: "Show Layer",
+              primary: true,
+              onClick: () => {
+                setUnstuckNotice(null);
+                void stateRef.current.toggleVisibility(layer.id, true);
+              },
+            },
+          ],
+        });
+        return null;
+      }
+      if ((comp === "mask" && layer.maskLockContent) || (comp === "layer" && layer.lockContent)) {
+        setUnstuckNotice({
+          id: "locked-fill-layer",
+          tone: "warning",
+          title: `${comp === "mask" ? "Mask" : "Layer"} “${layer.name}” is locked.`,
+          detail: `Unlock it before applying ${actionLabel}.`,
+          actions: [
+            {
+              label: comp === "mask" ? "Unlock Mask" : "Unlock Layer",
+              primary: true,
+              onClick: () => {
+                setUnstuckNotice(null);
+                void stateRef.current.setLock(layer.id, comp, false);
+              },
+            },
+          ],
+        });
+        return null;
+      }
+      if (comp === "layer" && layer.kind !== "layer") {
+        setUnstuckNotice({
+          id: "non-raster-fill-layer",
+          tone: "warning",
+          title: `“${layer.name}” is a ${layer.kind} layer.`,
+          detail: `${actionLabel} works on raster layers or layer masks. Create a fresh paint layer above it.`,
+          actions: [
+            {
+              label: "New Paint Layer",
+              primary: true,
+              onClick: () => {
+                setUnstuckNotice(null);
+                void stateRef.current.createPaintLayer();
+              },
+            },
+          ],
+        });
+        return null;
+      }
+      return { layer, component: comp };
+    },
+    []
+  );
+
   const handleBucketFill = useCallback(
     async (x: number, y: number) => {
       const st = stateRef.current;
-      if (!st.doc || !st.activeLayer) {
-        announce("Select a raster layer to fill with Paint Bucket");
-        return;
-      }
+      if (!st.doc) return;
+      const guarded = guardRasterOrMaskTarget("Paint Bucket");
+      if (!guarded) return;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -1184,33 +1298,38 @@ export const App: React.FC = () => {
         incarnation: st.doc.incarnation,
         baseRevision: st.doc.revision,
         arguments: {
-          layerId: st.activeLayer.id,
+          layerId: guarded.layer.id,
+          component: guarded.component,
           x,
           y,
           colorHex: st.brushColor,
           threshold: st.bucketTolerance,
-          sampleMerged: st.bucketSampleMerged,
+          sampleMerged: guarded.component === "mask" ? false : st.bucketSampleMerged,
           fillTransparent: true,
         },
       });
       recordCommandTiming("paint.bucketFill", env);
       if (env.ok && env.data?.snapshot) {
+        setUnstuckNotice(null);
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Bucket filled region");
+        announce(
+          guarded.component === "mask"
+            ? "Bucket filled layer mask"
+            : "Bucket filled region"
+        );
       } else {
         handleProtocolFailure("paint.bucketFill", env);
       }
     },
-    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, guardRasterOrMaskTarget, handleProtocolFailure, recordCommandTiming]
   );
 
   const handleGradientCommit = useCallback(
     async (startX: number, startY: number, endX: number, endY: number) => {
       const st = stateRef.current;
-      if (!st.doc || !st.activeLayer) {
-        announce("Select a raster layer to apply a gradient");
-        return;
-      }
+      if (!st.doc) return;
+      const guarded = guardRasterOrMaskTarget("Gradient");
+      if (!guarded) return;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -1219,7 +1338,9 @@ export const App: React.FC = () => {
         incarnation: st.doc.incarnation,
         baseRevision: st.doc.revision,
         arguments: {
-          layerId: st.activeLayer.id,
+          layerId: guarded.layer.id,
+          component: guarded.component,
+          target: guarded.component,
           startX,
           startY,
           endX,
@@ -1234,13 +1355,18 @@ export const App: React.FC = () => {
       });
       recordCommandTiming("paint.gradient", env);
       if (env.ok && env.data?.snapshot) {
+        setUnstuckNotice(null);
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce(`Applied ${st.gradientShape} gradient`);
+        announce(
+          guarded.component === "mask"
+            ? `Applied ${st.gradientShape} gradient to mask`
+            : `Applied ${st.gradientShape} gradient`
+        );
       } else {
         handleProtocolFailure("paint.gradient", env);
       }
     },
-    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, guardRasterOrMaskTarget, handleProtocolFailure, recordCommandTiming]
   );
 
   const handleRefineSelection = useCallback(
@@ -1424,7 +1550,9 @@ export const App: React.FC = () => {
           layerId: env.data.layerId,
           component: "layer",
         });
-        announce("Created live text layer");
+        // Immediately enter inline on-canvas typing mode (Photoshop parity!)
+        setInlineTextEditId(env.data.layerId);
+        announce("Created live text layer — start typing");
       } else {
         handleProtocolFailure("text.create", env);
       }
@@ -1434,7 +1562,11 @@ export const App: React.FC = () => {
 
   // Authoritative Eyedropper sample (excludes overlays & inspection backdrops)
   const handleSampleColor = useCallback(
-    async (x: number, y: number) => {
+    async (
+      x: number,
+      y: number,
+      opts?: { background?: boolean; previewOnly?: boolean }
+    ): Promise<string | void> => {
       const st = stateRef.current;
       if (!st.doc) return;
       const args: Record<string, unknown> = {
@@ -1454,9 +1586,17 @@ export const App: React.FC = () => {
       recordCommandTiming("color.sample", env);
       if (env.ok && env.data) {
         setSampledColor(env.data);
-        setBrushColor(env.data.srgbHex);
-        announce(`Sampled ${env.data.srgbHex}`);
-      } else {
+        if (!opts?.previewOnly) {
+          if (opts?.background) {
+            setSecondaryColor(env.data.srgbHex);
+            announce(`Sampled background ${env.data.srgbHex}`);
+          } else {
+            setBrushColor(env.data.srgbHex);
+            announce(`Sampled ${env.data.srgbHex}`);
+          }
+        }
+        return env.data.srgbHex;
+      } else if (!opts?.previewOnly) {
         handleProtocolFailure("color.sample", env);
       }
     },
@@ -1646,7 +1786,7 @@ export const App: React.FC = () => {
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
 
-  // Direct canvas bounding-box handle resize (scale + optional origin shift)
+  // Direct canvas bounding-box handle resize (scale + origin shift in ONE atomic undo step!)
   const handleResizeLayerCommit = useCallback(
     async (
       layerId: string,
@@ -1657,6 +1797,17 @@ export const App: React.FC = () => {
     ) => {
       const st = stateRef.current;
       if (!st.doc) return;
+      const layer = findLayerById(st.doc.layers, layerId);
+      const transformArgs: Record<string, unknown> = {
+        layerId,
+        scaleX,
+        scaleY,
+        allowResample: true,
+      };
+      if (layer && (dx !== 0 || dy !== 0)) {
+        transformArgs.offsetX = layer.offsetX + dx;
+        transformArgs.offsetY = layer.offsetY + dy;
+      }
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -1664,12 +1815,7 @@ export const App: React.FC = () => {
         document: st.doc.document,
         incarnation: st.doc.incarnation,
         baseRevision: st.doc.revision,
-        arguments: {
-          layerId,
-          scaleX,
-          scaleY,
-          allowResample: true,
-        },
+        arguments: transformArgs,
       });
       recordCommandTiming("layer.setTransform", env);
       if (!env.ok || !env.data?.snapshot) {
@@ -1677,21 +1823,6 @@ export const App: React.FC = () => {
         return;
       }
       applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-      if (dx !== 0 || dy !== 0) {
-        const moveEnv = await docCommand<{
-          snapshot: DocumentSnapshot;
-          dirtyRegions?: DirtyRect[];
-        }>("layer.translate", {
-          document: env.data.snapshot.document,
-          incarnation: env.data.snapshot.incarnation,
-          baseRevision: env.data.snapshot.revision,
-          arguments: { layerId, dx, dy },
-        });
-        recordCommandTiming("layer.translate", moveEnv);
-        if (moveEnv.ok && moveEnv.data?.snapshot) {
-          applySnapshot(moveEnv.data.snapshot, moveEnv.data.dirtyRegions);
-        }
-      }
       announce("Resized layer");
     },
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
@@ -1709,6 +1840,10 @@ export const App: React.FC = () => {
     brushSize,
     brushHardness,
     brushOpacity,
+    dodgeRange,
+    dodgeExposure,
+    smudgeRate,
+    cloneAligned,
     symmetryMode,
     wrapAroundMode,
     pressureToOpacity,
@@ -1752,6 +1887,9 @@ export const App: React.FC = () => {
     selectAction: (_cmd: "select.all" | "select.clear" | "select.invert") =>
       Promise.resolve(),
     setOpacityFull: (_layer: LayerNode) => Promise.resolve(),
+    commitCrop: () => Promise.resolve(),
+    commitPath: (_closed: boolean) => Promise.resolve(),
+    syncDirectHandleProps: (_op: string, _props: Record<string, number>) => {},
   });
   stateRef.current = {
     ...stateRef.current,
@@ -1766,6 +1904,10 @@ export const App: React.FC = () => {
     brushSize,
     brushHardness,
     brushOpacity,
+    dodgeRange,
+    dodgeExposure,
+    smudgeRate,
+    cloneAligned,
     symmetryMode,
     wrapAroundMode,
     pressureToOpacity,
@@ -1832,6 +1974,28 @@ export const App: React.FC = () => {
       onDuplicateMoveCommit: async (dx, dy) => {
         await stateRef.current.duplicateAndTranslateActiveLayer(dx, dy);
       },
+      onBlockedLockedLayer: (layerName) => {
+        const st = stateRef.current;
+        const lockedLayer = st.activeLayer;
+        setUnstuckNotice({
+          id: "move-locked-layer",
+          tone: "warning",
+          title: `Layer “${layerName}” is locked.`,
+          detail: "Unlock the layer to move, resize, or rotate it on the canvas.",
+          actions: lockedLayer
+            ? [
+                {
+                  label: "Unlock Layer",
+                  primary: true,
+                  onClick: () => {
+                    setUnstuckNotice(null);
+                    void stateRef.current.setLock(lockedLayer.id, "layer", false);
+                  },
+                },
+              ]
+            : [],
+        });
+      },
       onSelectLayerByHit: (layerId, modifiers) => {
         stateRef.current.setLayerSelected(layerId, modifiers);
         setUnstuckNotice(null);
@@ -1893,11 +2057,14 @@ export const App: React.FC = () => {
       onPlaceText: async (x, y) => {
         await stateRef.current.handlePlaceText(x, y);
       },
-      onSampleColor: async (x, y) => {
-        await stateRef.current.handleSampleColor(x, y);
+      onSampleColor: async (x, y, opts) => {
+        return await stateRef.current.handleSampleColor(x, y, opts);
       },
       onCropRectChange: (rect) => {
         setCropRect(rect);
+      },
+      onCommitCrop: () => {
+        void stateRef.current.commitCrop();
       },
       onSetCloneSource: (pt) => {
         setCloneSource(pt);
@@ -1911,6 +2078,21 @@ export const App: React.FC = () => {
           return next;
         });
       },
+      onUpdateLastPathPoint: (pt) => {
+        setDraftPathPoints((prev) => {
+          if (prev.length === 0) return prev;
+          const next = [...prev.slice(0, -1), pt];
+          controllerRef.current?.setDraftPathPoints(next);
+          return next;
+        });
+      },
+      onClosePath: () => {
+        void stateRef.current.commitPath(true);
+      },
+      onBrushScrubChange: (nextSize, nextHardness) => {
+        setBrushSize(nextSize);
+        setBrushHardness(nextHardness);
+      },
       onDirectHandleMove: (kind, docX, docY) => {
         const bp = blurPreviewRef.current;
         const curDoc = stateRef.current.doc;
@@ -1919,25 +2101,31 @@ export const App: React.FC = () => {
           const layer = findLayerById(curDoc.layers, bp.layerId);
           const cx = layer ? layer.offsetX + layer.width * 0.5 : curDoc.width * 0.5;
           const cy = layer ? layer.offsetY + layer.height * 0.5 : curDoc.height * 0.5;
+          const nx = Math.max(-120, Math.min(120, Math.round(docX - cx)));
+          const ny = Math.max(-120, Math.min(120, Math.round(docY - cy)));
           bp.pending = {
-            ...(bp.pending ?? { radius: 16, opacity: 0.55 }),
-            x: Math.max(-120, Math.min(120, Math.round(docX - cx))),
-            y: Math.max(-120, Math.min(120, Math.round(docY - cy))),
+            ...(bp.pending ?? {}),
+            x: nx,
+            y: ny,
           };
+          stateRef.current.syncDirectHandleProps("gegl:dropshadow", { x: nx, y: ny });
           void flushBlurUpdateRef.current();
         } else if (kind === "focus" && bp.operation === "gegl:focus-blur") {
+          const nx = Math.max(0, Math.min(1, docX / Math.max(1, curDoc.width)));
+          const ny = Math.max(0, Math.min(1, docY / Math.max(1, curDoc.height)));
           bp.pending = {
-            ...(bp.pending ?? { blurRadius: 14, radius: 0.45, focus: 0.3 }),
-            x: Math.max(0, Math.min(1, docX / Math.max(1, curDoc.width))),
-            y: Math.max(0, Math.min(1, docY / Math.max(1, curDoc.height))),
+            ...(bp.pending ?? {}),
+            x: nx,
+            y: ny,
           };
+          stateRef.current.syncDirectHandleProps("gegl:focus-blur", { x: nx, y: ny });
           void flushBlurUpdateRef.current();
         }
       },
       onOpenRadialPalette: (clientX, clientY) => {
         setRadialPalettePos({ x: clientX, y: clientY });
       },
-      onStrokeBegin: async (coord: PaintCoord) => {
+      onStrokeBegin: async (coord: PaintCoord, opts) => {
         const st = stateRef.current;
         if (!st.doc) return false;
         if (!st.activeTarget || !st.activeLayer) {
@@ -1984,9 +2172,13 @@ export const App: React.FC = () => {
             : st.tool === "heal"
             ? "heal"
             : st.tool === "dodge"
-            ? "dodge"
+            ? opts?.altInverted
+              ? "burn"
+              : "dodge"
             : st.tool === "burn"
-            ? "burn"
+            ? opts?.altInverted
+              ? "dodge"
+              : "burn"
             : st.tool === "smudge"
             ? "smudge"
             : "brush";
@@ -2143,42 +2335,9 @@ export const App: React.FC = () => {
           return false;
         }
 
-        // Painting outside active selection bounds? Tell the user immediately with 1-click fixes!
-        const sel = st.doc.selection;
-        if (sel && !sel.empty) {
-          const margin = st.brushSize * 0.5;
-          const outsideSel =
-            coord.x + margin < sel.x ||
-            coord.x - margin > sel.x + sel.width ||
-            coord.y + margin < sel.y ||
-            coord.y - margin > sel.y + sel.height;
-          if (outsideSel) {
-            setUnstuckNotice({
-              id: "outside-selection",
-              tone: "warning",
-              title: "You're painting outside the active selection.",
-              detail: "Only pixels inside the dashed selection outline can be painted right now.",
-              actions: [
-                {
-                  label: "Deselect",
-                  primary: true,
-                  onClick: () => {
-                    setUnstuckNotice(null);
-                    void stateRef.current.selectAction("select.clear");
-                  },
-                },
-                {
-                  label: "Invert Selection",
-                  onClick: () => {
-                    setUnstuckNotice(null);
-                    void stateRef.current.selectAction("select.invert");
-                  },
-                },
-              ],
-            });
-            return false;
-          }
-        }
+        // Allow painting to start outside a selection so artists can sweep a soft feathered
+        // brush INTO the selection naturally (Photoshop parity). We only show the outside-selection
+        // coach on commit if the ENTIRE stroke never touched the selection bounds.
 
         // Painting outside layer boundaries: auto-expand by default (or coach with 1-click fix!)
         let activeDocRev = st.doc.revision;
@@ -2237,8 +2396,9 @@ export const App: React.FC = () => {
           tool: paintTool,
           layerId: st.activeTarget.layerId,
           component: st.activeTarget.component,
-          brushSize: st.brushSize,
+          brushSize: opts?.brushSize ?? st.brushSize,
           hardness: paintTool === "pencil" ? 1.0 : st.brushHardness,
+          opacity: st.brushOpacity,
           pressureToOpacity: paintTool === "pencil" ? false : st.pressureToOpacity,
           colorHex: st.brushColor,
           coords: {
@@ -2249,10 +2409,17 @@ export const App: React.FC = () => {
             ytilt: coord.ytilt ?? 0,
           },
         };
+        if (paintTool === "dodge" || paintTool === "burn") {
+          strokeArgs.dodgeRange = st.dodgeRange;
+          strokeArgs.exposure = st.dodgeExposure;
+        }
+        if (paintTool === "smudge") {
+          strokeArgs.rate = st.smudgeRate;
+        }
         if ((paintTool === "clone" || paintTool === "heal") && st.cloneSource) {
           strokeArgs.sourceX = st.cloneSource.x;
           strokeArgs.sourceY = st.cloneSource.y;
-          strokeArgs.aligned = true;
+          strokeArgs.aligned = st.cloneAligned;
           strokeArgs.sampleMerged = false;
         }
         lastStrokeArgsRef.current = strokeArgs;
@@ -2310,39 +2477,32 @@ export const App: React.FC = () => {
         const strokeId = activeStrokeIdRef.current;
         activeStrokeIdRef.current = null;
         if (!st.doc || !strokeId) return;
-        const env = await docCommand<{
-          snapshot: DocumentSnapshot;
-          dirtyRegions?: DirtyRect[];
-        }>("paint.commit", {
-          document: st.doc.document,
-          incarnation: st.doc.incarnation,
-          arguments: { strokeId },
-        });
-        recordCommandTiming("paint.commit", env);
-        if (!env.ok || !env.data?.snapshot) {
-          handleProtocolFailure("paint.commit", env);
-          return;
-        }
-        let latestSnap: DocumentSnapshot = env.data.snapshot;
-        applySnapshot(latestSnap, env.data.dirtyRegions);
 
-        // Pillar 4: Replicate Symmetry / Mandala & Wrap-Around Tiling strokes cleanly onto GIMP layer!
-        const baseArgs = lastStrokeArgsRef.current;
+        // Build composed Symmetry × Wrap-Around replicas to commit in ONE single atomic undo step!
         const sym = st.symmetryMode;
         const wrap = st.wrapAroundMode;
-        if (baseArgs && recordedPoints && recordedPoints.length > 0 && (sym !== "off" || wrap)) {
-          const w = latestSnap.width;
-          const h = latestSnap.height;
+        const replicas: Array<
+          Array<{
+            x: number;
+            y: number;
+            pressure: number;
+            xtilt: number;
+            ytilt: number;
+            timeMs: number;
+          }>
+        > = [];
+        if (recordedPoints && recordedPoints.length > 0 && (sym !== "off" || wrap)) {
+          const w = st.doc.width;
+          const h = st.doc.height;
           const cx = w * 0.5;
           const cy = h * 0.5;
-          const transforms: Array<(p: PaintCoord) => PaintCoord> = [];
-
+          const symFns: Array<(p: PaintCoord) => PaintCoord> = [(p) => p];
           if (sym === "vertical") {
-            transforms.push((p) => ({ ...p, x: w - p.x }));
+            symFns.push((p) => ({ ...p, x: w - p.x }));
           } else if (sym === "horizontal") {
-            transforms.push((p) => ({ ...p, y: h - p.y }));
+            symFns.push((p) => ({ ...p, y: h - p.y }));
           } else if (sym === "quad") {
-            transforms.push(
+            symFns.push(
               (p) => ({ ...p, x: w - p.x }),
               (p) => ({ ...p, y: h - p.y }),
               (p) => ({ ...p, x: w - p.x, y: h - p.y })
@@ -2353,7 +2513,7 @@ export const App: React.FC = () => {
               const ang = (k / n) * Math.PI * 2;
               const ca = Math.cos(ang);
               const sa = Math.sin(ang);
-              transforms.push((p) => {
+              symFns.push((p) => {
                 const dx = p.x - cx;
                 const dy = p.y - cy;
                 return { ...p, x: cx + dx * ca - dy * sa, y: cy + dx * sa + dy * ca };
@@ -2361,77 +2521,101 @@ export const App: React.FC = () => {
             }
           }
 
-          if (wrap) {
-            const pad = Math.max(40, st.brushSize * 1.5);
-            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-            for (const p of recordedPoints) {
-              if (p.x < minX) minX = p.x;
-              if (p.x > maxX) maxX = p.x;
-              if (p.y < minY) minY = p.y;
-              if (p.y > maxY) maxY = p.y;
+          const toWire = (pts: PaintCoord[]) =>
+            pts.map((p) => ({
+              x: p.x,
+              y: p.y,
+              pressure: p.pressure,
+              xtilt: p.xtilt ?? 0,
+              ytilt: p.ytilt ?? 0,
+              timeMs: p.timeMs ?? 0,
+            }));
+
+          const pad = Math.max(40, st.brushSize * 1.5);
+          for (let fi = 0; fi < symFns.length; fi++) {
+            const basePts = fi === 0 ? recordedPoints : recordedPoints.map(symFns[fi]);
+            if (fi > 0) {
+              replicas.push(toWire(basePts));
             }
-            const xShifts = [0];
-            const yShifts = [0];
-            if (minX < pad) xShifts.push(w);
-            if (maxX > w - pad) xShifts.push(-w);
-            if (minY < pad) yShifts.push(h);
-            if (maxY > h - pad) yShifts.push(-h);
-            for (const ox of xShifts) {
-              for (const oy of yShifts) {
-                if (ox === 0 && oy === 0) continue;
-                transforms.push((p) => ({ ...p, x: p.x + ox, y: p.y + oy }));
+            if (wrap) {
+              let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+              for (const p of basePts) {
+                if (p.x < minX) minX = p.x;
+                if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y;
+                if (p.y > maxY) maxY = p.y;
+              }
+              const xShifts = [0];
+              const yShifts = [0];
+              if (minX < pad) xShifts.push(w);
+              if (maxX > w - pad) xShifts.push(-w);
+              if (minY < pad) yShifts.push(h);
+              if (maxY > h - pad) yShifts.push(-h);
+              for (const ox of xShifts) {
+                for (const oy of yShifts) {
+                  if (ox === 0 && oy === 0) continue;
+                  replicas.push(toWire(basePts.map((p) => ({ ...p, x: p.x + ox, y: p.y + oy }))));
+                }
               }
             }
           }
+        }
 
-          for (const xf of transforms) {
-            const pts = recordedPoints.map(xf);
-            const first = pts[0];
-            const bEnv = await docCommand<{ strokeId: string }>("paint.begin", {
-              document: latestSnap.document,
-              incarnation: latestSnap.incarnation,
-              baseRevision: latestSnap.revision,
-              arguments: {
-                ...baseArgs,
-                coords: {
-                  x: first.x,
-                  y: first.y,
-                  pressure: first.pressure,
-                  xtilt: first.xtilt ?? 0,
-                  ytilt: first.ytilt ?? 0,
+        const commitArgs: Record<string, unknown> = { strokeId };
+        if (replicas.length > 0) {
+          commitArgs.replicas = replicas;
+        }
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("paint.commit", {
+          document: st.doc.document,
+          incarnation: st.doc.incarnation,
+          arguments: commitArgs,
+        });
+        recordCommandTiming("paint.commit", env);
+        if (!env.ok || !env.data?.snapshot) {
+          handleProtocolFailure("paint.commit", env);
+          return;
+        }
+        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+
+        // If an active selection exists and the ENTIRE committed stroke never intersected it,
+        // give a helpful coach banner with 1-click Deselect / Invert!
+        const sel = st.doc.selection;
+        if (sel && !sel.empty && recordedPoints && recordedPoints.length > 0) {
+          const margin = st.brushSize * 0.5;
+          const touched = recordedPoints.some(
+            (pt) =>
+              pt.x + margin >= sel.x &&
+              pt.x - margin <= sel.x + sel.width &&
+              pt.y + margin >= sel.y &&
+              pt.y - margin <= sel.y + sel.height
+          );
+          if (!touched) {
+            setUnstuckNotice({
+              id: "outside-selection",
+              tone: "warning",
+              title: "Your stroke fell outside the active selection.",
+              detail: "Only pixels inside the marching-ants outline can be painted right now.",
+              actions: [
+                {
+                  label: "Deselect",
+                  primary: true,
+                  onClick: () => {
+                    setUnstuckNotice(null);
+                    void stateRef.current.selectAction("select.clear");
+                  },
                 },
-              },
+                {
+                  label: "Invert Selection",
+                  onClick: () => {
+                    setUnstuckNotice(null);
+                    void stateRef.current.selectAction("select.invert");
+                  },
+                },
+              ],
             });
-            if (!bEnv.ok || !bEnv.data?.strokeId) continue;
-            if (pts.length > 1) {
-              await docCommand("paint.append", {
-                document: latestSnap.document,
-                incarnation: latestSnap.incarnation,
-                arguments: {
-                  strokeId: bEnv.data.strokeId,
-                  points: pts.slice(1).map((p) => ({
-                    x: p.x,
-                    y: p.y,
-                    pressure: p.pressure,
-                    xtilt: p.xtilt ?? 0,
-                    ytilt: p.ytilt ?? 0,
-                    timeMs: p.timeMs ?? 0,
-                  })),
-                },
-              });
-            }
-            const cEnv = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "paint.commit",
-              {
-                document: latestSnap.document,
-                incarnation: latestSnap.incarnation,
-                arguments: { strokeId: bEnv.data.strokeId },
-              }
-            );
-            if (cEnv.ok && cEnv.data?.snapshot) {
-              latestSnap = cEnv.data.snapshot;
-              applySnapshot(latestSnap, cEnv.data.dirtyRegions);
-            }
           }
         }
         announce("Brush stroke committed");
@@ -2486,21 +2670,70 @@ export const App: React.FC = () => {
         y: doc.selection.y,
         width: doc.selection.width,
         height: doc.selection.height,
+        contours: doc.selection.contours,
       });
     } else {
       controllerRef.current?.setSelectionRect(null);
     }
-  }, [
-    doc?.selection?.empty,
-    doc?.selection?.x,
-    doc?.selection?.y,
-    doc?.selection?.width,
-    doc?.selection?.height,
-  ]);
+  }, [doc?.selection]);
 
   useEffect(() => {
     controllerRef.current?.setBrushSize(brushSize);
   }, [brushSize]);
+
+  useEffect(() => {
+    controllerRef.current?.setBrushHardness(brushHardness, false);
+  }, [brushHardness]);
+
+  useEffect(() => {
+    controllerRef.current?.setCloneAligned(cloneAligned);
+  }, [cloneAligned]);
+
+  useEffect(() => {
+    controllerRef.current?.setSamplePrevColor(brushColor);
+  }, [brushColor]);
+
+  useEffect(() => {
+    document.documentElement.dataset.reducedGlass = reducedGlass ? "1" : "0";
+    try {
+      window.localStorage.setItem("neuralchroma:reducedGlass", reducedGlass ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [reducedGlass]);
+
+  useEffect(() => {
+    const onTrackPointer = (e: PointerEvent) => {
+      lastCursorClientRef.current = { x: e.clientX, y: e.clientY };
+    };
+    window.addEventListener("pointermove", onTrackPointer, { passive: true });
+    return () => window.removeEventListener("pointermove", onTrackPointer);
+  }, []);
+
+  // Keep canvas not-allowed cursor synchronized when active layer/mask cannot be painted/filled
+  useEffect(() => {
+    if (!doc || !activeLayer || !activeTarget) {
+      controllerRef.current?.setPaintBlocked(false);
+      return;
+    }
+    const isMask = activeTarget.component === "mask";
+    const blocked =
+      !activeLayer.visible ||
+      (isMask ? activeLayer.maskLockContent : activeLayer.lockContent) ||
+      (!isMask && activeLayer.kind !== "layer") ||
+      (!isMask && tool === "eraser" && activeLayer.hasAlpha === false);
+    controllerRef.current?.setPaintBlocked(blocked);
+  }, [
+    doc,
+    activeLayer?.id,
+    activeLayer?.visible,
+    activeLayer?.lockContent,
+    activeLayer?.maskLockContent,
+    activeLayer?.kind,
+    activeLayer?.hasAlpha,
+    activeTarget?.component,
+    tool,
+  ]);
 
   useEffect(() => {
     controllerRef.current?.setViewportInsets(
@@ -2543,7 +2776,11 @@ export const App: React.FC = () => {
   }, [doc?.layers]);
 
   useEffect(() => {
-    controllerRef.current?.setDocument(doc, true);
+    const savedVp = activeTab?.viewport;
+    controllerRef.current?.setDocument(doc, !savedVp);
+    if (savedVp && doc) {
+      controllerRef.current?.setViewportSnapshot(savedVp);
+    }
   }, [doc?.document, doc?.incarnation, doc?.width, doc?.height]);
 
   useEffect(() => {
@@ -2556,7 +2793,7 @@ export const App: React.FC = () => {
           width: activeLayer.width,
           height: activeLayer.height,
         },
-        activeLayer.kind === "layer" || activeLayer.kind === "link"
+        activeLayer.kind === "layer" || activeLayer.kind === "link" || activeLayer.kind === "text"
       );
     } else {
       controllerRef.current?.setActiveLayerMeta(null, null, false);
@@ -2590,7 +2827,12 @@ export const App: React.FC = () => {
       .then((fx) => setFixtures(fx))
       .catch(() => {});
     void getWorkspacePrefs()
-      .then((loaded) => setPrefs(loaded))
+      .then((loaded) =>
+        setPrefs({
+          ...loaded,
+          recentFiles: loaded.recentFiles.filter((r) => !isInternalRecoveryPath(r.path)),
+        })
+      )
       .catch(() => {});
     void listRecoverable()
       .then((entries) => setRecoverable(entries))
@@ -2617,10 +2859,10 @@ export const App: React.FC = () => {
     document.documentElement.lang = activeLocale;
   }, [activeLocale]);
 
-  // Keep History Timeline synchronized with the active document revision
+  // Keep History Timeline synchronized only when History tab is active
   useEffect(() => {
-    if (!doc) {
-      setHistoryTimeline({ undo: [], redo: [] });
+    if (!doc || bottomTab !== "history") {
+      if (!doc) setHistoryTimeline({ undo: [], redo: [] });
       return;
     }
     const isTauri =
@@ -2652,6 +2894,64 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [doc?.document, doc?.incarnation, doc?.revision, bottomTab]);
+
+  // Auto-dismiss transient non-blocking info notices without action buttons
+  useEffect(() => {
+    if (
+      !banner ||
+      banner.severity !== "info" ||
+      banner.unlockTarget ||
+      banner.addAlphaLayerId ||
+      banner.offerSaveCopy
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setBanner((cur) => (cur === banner ? null : cur));
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
+
+  // Close Adjustment Layer popover on outside pointerdown or Escape (capture-phase, no canvas leak)
+  useEffect(() => {
+    if (!adjMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (adjMenuRef.current?.contains(target)) return;
+      if (adjTriggerRef.current?.contains(target)) return;
+      setAdjMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setAdjMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [adjMenuOpen]);
+
+  // Ensure ToolDockTooltip never sticks open on window blur or outside pointerdown
+  useEffect(() => {
+    if (!hoveredTool) return;
+    const clear = () => setHoveredTool(null);
+    window.addEventListener("blur", clear);
+    window.addEventListener("pointerdown", clear, true);
+    return () => {
+      window.removeEventListener("blur", clear);
+      window.removeEventListener("pointerdown", clear, true);
+    };
+  }, [hoveredTool]);
+
+  // Reset HDR HUD dismissal when switching documents
+  useEffect(() => {
+    setHdrHudDismissed(false);
+  }, [activeDocId]);
 
   // Poll background local assistance jobs only while one is running (zero background probes when idle/disabled)
   useEffect(() => {
@@ -2687,6 +2987,9 @@ export const App: React.FC = () => {
   }, [tabs]);
 
   useEffect(() => {
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
     let unlisten: (() => void) | null = null;
     void listen<number>("app-close-requested", () => {
       const firstDirty = tabsRef.current.find(
@@ -2711,33 +3014,47 @@ export const App: React.FC = () => {
 
   // D6 fix: continuous 15-second max-interval checkpointing across ALL dirty tabs (even during steady editing!)
   const checkpointedRevRef = useRef<Record<string, number>>({});
+  const failedCheckpointRevRef = useRef<Record<string, number>>({});
   useEffect(() => {
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
     const id = window.setInterval(() => {
       const dirtyTabs = tabsRef.current.filter((t) => t.snapshot.dirty);
       for (const tab of dirtyTabs) {
         const s = tab.snapshot;
-        if (checkpointedRevRef.current[s.document] === s.revision) continue;
+        if (
+          checkpointedRevRef.current[s.document] === s.revision ||
+          failedCheckpointRevRef.current[s.document] === s.revision
+        ) {
+          continue;
+        }
         const docKey = tab.recoveryKey || makeRecoveryKey(s);
         checkpointedRevRef.current[s.document] = s.revision;
         void saveRecoveryCheckpoint({
           document: s.document,
           incarnation: s.incarnation,
           docKey,
-          displayName: s.name,
+          displayName: tab.displayNameOverride || s.name,
           sourcePath: tab.recoveredFromCheckpoint ? (tab.suggestedSavePath || "") : s.path,
+          currentPath: s.path,
           revision: s.revision,
           width: s.width,
           height: s.height,
         })
           .then((entry) => {
-            setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+            delete failedCheckpointRevRef.current[s.document];
+            if (entry && typeof entry.revision === "number") {
+              setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+            }
             void listRecoverable().then(setRecoverable).catch(() => {});
           })
           .catch((err) => {
             delete checkpointedRevRef.current[s.document];
+            failedCheckpointRevRef.current[s.document] = s.revision;
             setBanner({
               severity: "warning",
-              message: `Autosave recovery checkpoint failed for ${s.name}: ${String(err)}`,
+              message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
             });
           });
       }
@@ -2745,13 +3062,119 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
+  const closeAllPopovers = useCallback(
+    (
+      except?:
+        | "color"
+        | "workspace"
+        | "histogram"
+        | "adj"
+        | "layerMenu"
+        | "canvasMenu"
+        | "radial"
+    ) => {
+      if (except !== "color") setColorPickerOpen(false);
+      if (except !== "workspace") setWorkspaceMenuOpen(false);
+      if (except !== "histogram") setHistogramOpen(false);
+      if (except !== "adj") setAdjMenuOpen(false);
+      if (except !== "layerMenu") setLayerContextMenu(null);
+      if (except !== "canvasMenu") setContextMenu(null);
+      if (except !== "radial") setRadialPalettePos(null);
+    },
+    []
+  );
+
+  const switchActiveTab = useCallback(
+    (nextDocId: string | null) => {
+      const curDocId = stateRef.current.doc?.document ?? null;
+      if (curDocId === nextDocId) return;
+
+      // Save outgoing tab's camera & backdrop state so switching tabs never resets zoom/pan!
+      if (curDocId) {
+        const vpSnap = controllerRef.current?.getViewportSnapshot();
+        const curBackdrop = backdrop;
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.snapshot.document === curDocId
+              ? { ...tab, viewport: vpSnap ?? tab.viewport, backdrop: curBackdrop }
+              : tab
+          )
+        );
+      }
+
+      // Abort/clear document-scoped ephemeral state so nothing leaks across tabs
+      controllerRef.current?.cancelActiveGesture();
+      if (blurPreviewRef.current) {
+        const prevBp = blurPreviewRef.current;
+        blurPreviewRef.current = null;
+        setBlurPreview(null);
+        controllerRef.current?.setDirectHandle(null);
+        const oldTab = tabsRef.current.find((t) => t.snapshot.document === curDocId);
+        if (oldTab) {
+          void docCommand("filter.previewAbort", {
+            document: oldTab.snapshot.document,
+            incarnation: oldTab.snapshot.incarnation,
+            arguments: { previewId: prevBp.previewId },
+          }).catch(() => {});
+        }
+      }
+      if (opacityGestureRef.current) {
+        const prevOp = opacityGestureRef.current;
+        opacityGestureRef.current = null;
+        setOpacityDraft(null);
+        const oldTab = tabsRef.current.find((t) => t.snapshot.document === curDocId);
+        if (oldTab) {
+          void docCommand("opacity.cancel", {
+            document: oldTab.snapshot.document,
+            incarnation: oldTab.snapshot.incarnation,
+            arguments: { gestureId: prevOp.gestureId },
+          }).catch(() => {});
+        }
+      }
+      setCropRect(null);
+      controllerRef.current?.setCropRect(null);
+      setDraftPathPoints([]);
+      controllerRef.current?.setDraftPathPoints([]);
+      setInlineTextEditId(null);
+      setSplitCompareActive(false);
+      controllerRef.current?.setSplitCompare(false);
+      setCloneSource(null);
+      controllerRef.current?.setCloneSource(null);
+      setUnstuckNotice(null);
+      setSampledColor(null);
+      setLayerStylesTargetId(null);
+      setPendingDropPaths([]);
+      soloRestoreRef.current = null;
+      closeAllPopovers();
+
+      // Restore incoming tab's rotation/mirror & backdrop
+      const nextTab = nextDocId
+        ? tabsRef.current.find((t) => t.snapshot.document === nextDocId)
+        : null;
+      if (nextTab?.viewport) {
+        setViewRotationDeg(nextTab.viewport.viewRotationDeg);
+        setViewMirroredX(nextTab.viewport.viewMirroredX);
+      } else {
+        setViewRotationDeg(0);
+        setViewMirroredX(false);
+      }
+      if (nextTab?.backdrop) {
+        setBackdrop(nextTab.backdrop);
+      }
+      setActiveDocId(nextDocId);
+    },
+    [backdrop, closeAllPopovers]
+  );
+
   // Document lifecycle
   const addRecentFile = useCallback(
     (path: string, name: string) => {
-      if (!path) return;
+      if (!path || isInternalRecoveryPath(path)) return;
       updatePrefs((prev) => {
         if (!prev.recentEnabled) return prev;
-        const filtered = prev.recentFiles.filter((r) => r.path !== path);
+        const filtered = prev.recentFiles.filter(
+          (r) => r.path !== path && !isInternalRecoveryPath(r.path)
+        );
         return {
           ...prev,
           recentFiles: [
@@ -2766,10 +3189,25 @@ export const App: React.FC = () => {
 
   const openAnyPath = useCallback(
     async (path: string) => {
+      // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
+      const existingTab = tabsRef.current.find(
+        (t) =>
+          t.snapshot.path &&
+          t.snapshot.path === path &&
+          !isInternalRecoveryPath(t.snapshot.path)
+      );
+      if (existingTab) {
+        switchActiveTab(existingTab.snapshot.document);
+        announce(`Switched to open document ${existingTab.snapshot.name}`);
+        return;
+      }
+
       const lower = path.toLowerCase();
       const isExternal =
         lower.endsWith(".psd") ||
         lower.endsWith(".psb") ||
+        lower.endsWith(".hdr") ||
+        lower.endsWith(".exr") ||
         lower.endsWith(".heic") ||
         lower.endsWith(".heif") ||
         lower.endsWith(".avif") ||
@@ -2961,6 +3399,9 @@ export const App: React.FC = () => {
               },
             ]);
             setActiveDocId(latestSnap.document);
+            if (!isInternalRecoveryPath(path)) {
+              addRecentFile(path, latestSnap.name);
+            }
             setBanner({
               severity: "info",
               message: `Imported ${extRes.formatLabel} (${extRes.layers.length} layers preserved)`,
@@ -2989,6 +3430,7 @@ export const App: React.FC = () => {
           ? { layerId: defaultLayer.id, component: "layer" }
           : null;
 
+        const openedFromRecovery = isInternalRecoveryPath(snap.path);
         setTabs((prev) => [
           ...prev,
           {
@@ -2997,11 +3439,12 @@ export const App: React.FC = () => {
             selectedIds: initialTarget ? [initialTarget.layerId] : [],
             selectedFilterId: null,
             recoveryKey: makeRecoveryKey(snap),
+            recoveredFromCheckpoint: openedFromRecovery,
           },
         ]);
         setActiveDocId(snap.document);
-        if (!isRaster && snap.path) {
-          addRecentFile(snap.path, snap.name);
+        if (!openedFromRecovery) {
+          addRecentFile(path, snap.name);
         }
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
@@ -3635,7 +4078,7 @@ export const App: React.FC = () => {
 
   const handleApplyCanvasAndResolution = useCallback(
     async (opts: {
-      canvas?: { width: number; height: number };
+      canvas?: { width: number; height: number; offsetX?: number; offsetY?: number };
       ppi?: number;
     }) => {
       if (!doc) return;
@@ -3648,7 +4091,12 @@ export const App: React.FC = () => {
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
           baseRevision: currentDoc.revision,
-          arguments: { width: opts.canvas.width, height: opts.canvas.height },
+          arguments: {
+            width: opts.canvas.width,
+            height: opts.canvas.height,
+            ...(opts.canvas.offsetX !== undefined ? { offsetX: opts.canvas.offsetX } : {}),
+            ...(opts.canvas.offsetY !== undefined ? { offsetY: opts.canvas.offsetY } : {}),
+          },
         });
         recordCommandTiming("image.resizeCanvas", env);
         if (env.ok && env.data?.snapshot) {
@@ -3792,6 +4240,7 @@ export const App: React.FC = () => {
                   ...t,
                   recoveredFromCheckpoint: false,
                   suggestedSavePath: undefined,
+                  displayNameOverride: undefined,
                   recoveryKey: env.data?.destPath || t.recoveryKey,
                 }
               : t
@@ -3961,7 +4410,7 @@ export const App: React.FC = () => {
     const env = await docCommand<HistogramResult>("image.histogram", {
       document: doc.document,
       incarnation: doc.incarnation,
-      arguments: { scope: "merged", bins: 64 },
+      arguments: { scope: "merged", bins: 256 },
     });
     recordCommandTiming("image.histogram", env);
     if (env.ok && env.data) {
@@ -4698,8 +5147,9 @@ export const App: React.FC = () => {
 
   const handleCloseDoc = useCallback(
     async (targetDocId: string) => {
-      const targetTab = tabs.find((t) => t.snapshot.document === targetDocId);
+      const targetTab = tabsRef.current.find((t) => t.snapshot.document === targetDocId);
       if (!targetTab) return;
+      const closingActive = activeDocId === targetDocId;
       const env = await docCommand("document.close", {
         document: targetTab.snapshot.document,
         incarnation: targetTab.snapshot.incarnation,
@@ -4707,32 +5157,43 @@ export const App: React.FC = () => {
       recordCommandTiming("document.close", env);
       setTabs((prev) => {
         const next = prev.filter((t) => t.snapshot.document !== targetDocId);
-        if (activeDocId === targetDocId) {
-          setActiveDocId(next[0]?.snapshot.document ?? null);
+        if (closingActive) {
+          const nextDoc = next[0]?.snapshot.document ?? null;
+          setActiveDocId(nextDoc);
         }
         return next;
       });
-      setBlurPreview(null);
-      blurPreviewRef.current = null;
-      opacityGestureRef.current = null;
-      setOpacityDraft(null);
-      setCompatOpen(false);
+      if (closingActive) {
+        setBlurPreview(null);
+        blurPreviewRef.current = null;
+        controllerRef.current?.setDirectHandle(null);
+        opacityGestureRef.current = null;
+        setOpacityDraft(null);
+        setCropRect(null);
+        controllerRef.current?.setCropRect(null);
+        setDraftPathPoints([]);
+        controllerRef.current?.setDraftPathPoints([]);
+        setInlineTextEditId(null);
+        setSplitCompareActive(false);
+        controllerRef.current?.setSplitCompare(false);
+        setCompatOpen(false);
+      }
       announce(`Closed ${targetTab.snapshot.name}`);
     },
-    [activeDocId, announce, recordCommandTiming, tabs]
+    [activeDocId, announce, recordCommandTiming]
   );
 
   const handleRequestCloseDoc = useCallback(
     (targetDocId: string) => {
-      const targetTab = tabs.find((t) => t.snapshot.document === targetDocId);
+      const targetTab = tabsRef.current.find((t) => t.snapshot.document === targetDocId);
       if (!targetTab) return;
-      if (targetTab.snapshot.dirty) {
+      if (targetTab.snapshot.dirty || targetTab.recoveredFromCheckpoint) {
         setPendingCloseDocId(targetDocId);
         return;
       }
       void handleCloseDoc(targetDocId);
     },
-    [handleCloseDoc, tabs]
+    [handleCloseDoc]
   );
 
   useEffect(() => {
@@ -4779,7 +5240,7 @@ export const App: React.FC = () => {
     }
   }, [announce]);
 
-  // Layer selection (with Shift range & Cmd/Ctrl multi-toggle per Section 6)
+  // Layer selection (with stable Shift-range anchor & Cmd/Ctrl multi-toggle including primary deselect)
   const handleSelectTarget = useCallback(
     (
       nextTarget: ActiveTarget,
@@ -4790,27 +5251,47 @@ export const App: React.FC = () => {
         prev.map((tab) => {
           if (tab.snapshot.document !== doc.document) return tab;
           let nextSelected = [nextTarget.layerId];
+          let resolvedTarget: ActiveTarget = nextTarget;
+          let nextAnchor = tab.selectionAnchorId ?? tab.target?.layerId ?? nextTarget.layerId;
+
           if (modifiers?.toggle) {
             const exists = tab.selectedIds.includes(nextTarget.layerId);
-            nextSelected = exists
-              ? tab.selectedIds.filter((id) => id !== nextTarget.layerId)
-              : [...tab.selectedIds, nextTarget.layerId];
-            if (nextSelected.length === 0) nextSelected = [nextTarget.layerId];
-          } else if (modifiers?.shift && tab.target) {
+            if (exists && tab.selectedIds.length > 1) {
+              nextSelected = tab.selectedIds.filter((id) => id !== nextTarget.layerId);
+              if (tab.target?.layerId === nextTarget.layerId) {
+                resolvedTarget = { layerId: nextSelected[0], component: "layer" };
+              }
+            } else if (!exists) {
+              nextSelected = [...tab.selectedIds, nextTarget.layerId];
+            } else {
+              nextSelected = [nextTarget.layerId];
+            }
+            nextAnchor = resolvedTarget.layerId;
+          } else if (modifiers?.shift && (tab.selectionAnchorId || tab.target)) {
             const flat = flattenLayers(tab.snapshot.layers).map((e) => e.layer.id);
-            const a = flat.indexOf(tab.target.layerId);
+            const anchorId = tab.selectionAnchorId ?? tab.target!.layerId;
+            const a = flat.indexOf(anchorId);
             const b = flat.indexOf(nextTarget.layerId);
             if (a >= 0 && b >= 0) {
               const lo = Math.min(a, b);
               const hi = Math.max(a, b);
               nextSelected = flat.slice(lo, hi + 1);
             }
+            nextAnchor = anchorId;
+          } else {
+            nextAnchor = nextTarget.layerId;
           }
-          return { ...tab, target: nextTarget, selectedIds: nextSelected };
+          return {
+            ...tab,
+            target: resolvedTarget,
+            selectedIds: nextSelected,
+            selectionAnchorId: nextAnchor,
+          };
         })
       );
       if (nextTarget.component === "mask") {
         setBrushColor("#ffffff");
+        setSecondaryColor("#000000");
       }
       setBanner((prev) => (prev?.code === "TARGET_LOCKED" ? null : prev));
     },
@@ -4863,68 +5344,105 @@ export const App: React.FC = () => {
   const handleDuplicateLayer = useCallback(
     async (layerId: string) => {
       if (!doc) return;
-      const env = await docCommand<{
-        layerId: string;
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("layer.duplicate", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        baseRevision: doc.revision,
-        arguments: { layerId },
-      });
-      recordCommandTiming("layer.duplicate", env);
-      if (env.ok && env.data?.snapshot) {
-        applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-          layerId: env.data.layerId,
+      const targetIds =
+        selectedIds.length > 1 && selectedIds.includes(layerId)
+          ? [...selectedIds]
+          : [layerId];
+      let curDoc = doc;
+      let lastCreatedId = layerId;
+      let lastDirty: DirtyRect[] | undefined;
+      let count = 0;
+      for (const lid of targetIds) {
+        const env = await docCommand<{
+          layerId: string;
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.duplicate", {
+          document: curDoc.document,
+          incarnation: curDoc.incarnation,
+          baseRevision: curDoc.revision,
+          arguments: { layerId: lid },
+        });
+        recordCommandTiming("layer.duplicate", env);
+        if (env.ok && env.data?.snapshot) {
+          curDoc = env.data.snapshot;
+          lastCreatedId = env.data.layerId;
+          lastDirty = env.data.dirtyRegions;
+          count++;
+        } else {
+          handleProtocolFailure("layer.duplicate", env);
+          break;
+        }
+      }
+      if (count > 0) {
+        applySnapshot(curDoc, lastDirty, {
+          layerId: lastCreatedId,
           component: "layer",
         });
-        announce("Duplicated layer");
-      } else {
-        handleProtocolFailure("layer.duplicate", env);
+        announce(count > 1 ? `Duplicated ${count} layers` : "Duplicated layer");
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
   );
 
   const handleDeleteLayer = useCallback(
     async (layerId: string) => {
       if (!doc) return;
+      const targetIds =
+        selectedIds.length > 1 && selectedIds.includes(layerId)
+          ? [...selectedIds]
+          : [layerId];
       // Section 6: choose nearest surviving sibling, then parent
+      const targetSet = new Set(targetIds);
       const loc = findLayerLocation(doc.layers, layerId);
       let fallbackId: string | null = null;
       if (loc) {
-        if (loc.index + 1 < loc.siblings.length) {
-          fallbackId = loc.siblings[loc.index + 1].id;
-        } else if (loc.index - 1 >= 0) {
-          fallbackId = loc.siblings[loc.index - 1].id;
-        } else if (loc.parentId) {
-          fallbackId = loc.parentId;
-        }
+        const after = loc.siblings.slice(loc.index + 1).find((s) => !targetSet.has(s.id));
+        const before = loc.siblings
+          .slice(0, loc.index)
+          .reverse()
+          .find((s) => !targetSet.has(s.id));
+        fallbackId = after?.id ?? before?.id ?? (loc.parentId && !targetSet.has(loc.parentId) ? loc.parentId : null);
       }
 
-      const env = await docCommand<{
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("layer.delete", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        baseRevision: doc.revision,
-        arguments: { layerId },
-      });
-      recordCommandTiming("layer.delete", env);
-      if (env.ok && env.data?.snapshot) {
+      let curDoc = doc;
+      let lastDirty: DirtyRect[] | undefined;
+      let deleted = 0;
+      for (const lid of targetIds) {
+        if (!findLayerById(curDoc.layers, lid)) continue;
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.delete", {
+          document: curDoc.document,
+          incarnation: curDoc.incarnation,
+          baseRevision: curDoc.revision,
+          arguments: { layerId: lid },
+        });
+        recordCommandTiming("layer.delete", env);
+        if (env.ok && env.data?.snapshot) {
+          curDoc = env.data.snapshot;
+          lastDirty = env.data.dirtyRegions;
+          deleted++;
+        } else {
+          handleProtocolFailure("layer.delete", env);
+          break;
+        }
+      }
+      if (deleted > 0) {
+        const survivingFallback =
+          fallbackId && findLayerById(curDoc.layers, fallbackId)
+            ? fallbackId
+            : curDoc.layers[0]?.id ?? null;
         applySnapshot(
-          env.data.snapshot,
-          env.data.dirtyRegions,
-          fallbackId ? { layerId: fallbackId, component: "layer" } : null
+          curDoc,
+          lastDirty,
+          survivingFallback ? { layerId: survivingFallback, component: "layer" } : null
         );
-        announce("Deleted layer");
-      } else {
-        handleProtocolFailure("layer.delete", env);
+        announce(deleted > 1 ? `Deleted ${deleted} layers` : "Deleted layer");
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
   );
 
   const handleRenameLayer = useCallback(
@@ -5344,11 +5862,20 @@ export const App: React.FC = () => {
   const handleSoloLayer = useCallback(
     async (layerId: string) => {
       if (!doc) return;
-      const topLayers = doc.layers;
+      // Collect every node in the nested layer tree plus ancestor IDs of target layer
+      const allLayers: LayerNode[] = [];
+      const walk = (nodes: LayerNode[]) => {
+        for (const n of nodes) {
+          allLayers.push(n);
+          if (n.children && n.children.length > 0) walk(n.children);
+        }
+      };
+      walk(doc.layers);
+
       const saved = soloRestoreRef.current;
       if (saved && saved.layerId === layerId) {
         soloRestoreRef.current = null;
-        for (const l of topLayers) {
+        for (const l of allLayers) {
           const want = saved.prevVis[l.id] ?? true;
           if (l.visible !== want) {
             await stateRef.current.toggleVisibility(l.id, want);
@@ -5357,11 +5884,38 @@ export const App: React.FC = () => {
         announce("Restored layer visibility");
         return;
       }
+
+      // Compute ancestor group chain + descendants of layerId so soloing inside a group stays visible!
+      const keepVisible = new Set<string>([layerId]);
+      const collectAncestors = (nodes: LayerNode[], target: string, trail: string[]): boolean => {
+        for (const n of nodes) {
+          if (n.id === target) {
+            for (const aid of trail) keepVisible.add(aid);
+            return true;
+          }
+          if (n.children && collectAncestors(n.children, target, [...trail, n.id])) {
+            return true;
+          }
+        }
+        return false;
+      };
+      collectAncestors(doc.layers, layerId, []);
+      const targetNode = findLayerById(doc.layers, layerId);
+      if (targetNode?.children) {
+        const addDescendants = (nodes: LayerNode[]) => {
+          for (const c of nodes) {
+            keepVisible.add(c.id);
+            if (c.children) addDescendants(c.children);
+          }
+        };
+        addDescendants(targetNode.children);
+      }
+
       const prevVis: Record<string, boolean> = {};
-      for (const l of topLayers) prevVis[l.id] = l.visible;
+      for (const l of allLayers) prevVis[l.id] = l.visible;
       soloRestoreRef.current = { layerId, prevVis };
-      for (const l of topLayers) {
-        const want = l.id === layerId;
+      for (const l of allLayers) {
+        const want = keepVisible.has(l.id);
         if (l.visible !== want) {
           await stateRef.current.toggleVisibility(l.id, want);
         }
@@ -6300,7 +6854,6 @@ export const App: React.FC = () => {
           target: firstL ? { layerId: firstL.id, component: "layer" } : null,
           selectedIds: firstL ? [firstL.id] : [],
           selectedFilterId: null,
-          viewport: { zoom: 1, panX: 0, panY: 0, cursorDocX: null, cursorDocY: null },
         },
       ]);
       setActiveDocId(snap.document);
@@ -6529,6 +7082,9 @@ export const App: React.FC = () => {
 
   // Live co-editing sync: when an external MCP agent creates or mutates a document, update canvas & tabs instantly!
   useEffect(() => {
+    const isTauri =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) return;
     let disposed = false;
     let unlistenUpdate: (() => void) | null = null;
     let unlistenOpened: (() => void) | null = null;
@@ -7093,6 +7649,7 @@ export const App: React.FC = () => {
   const handleFillLayer = useCallback(
     async (colorHex: string) => {
       if (!doc || !activeLayer) return;
+      const comp = activeTarget?.component ?? "layer";
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -7100,17 +7657,21 @@ export const App: React.FC = () => {
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
-        arguments: { layerId: activeLayer.id, colorHex, opacity: 1.0 },
+        arguments: { layerId: activeLayer.id, component: comp, colorHex, opacity: 1.0 },
       });
       recordCommandTiming("layer.fill", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce(`Filled with ${colorHex.toUpperCase()}`);
+        announce(
+          comp === "mask"
+            ? `Filled mask with ${colorHex.toUpperCase()}`
+            : `Filled with ${colorHex.toUpperCase()}`
+        );
       } else {
         handleProtocolFailure("layer.fill", env);
       }
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [activeLayer, activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
   const handleCopyPixels = useCallback(
@@ -7145,6 +7706,7 @@ export const App: React.FC = () => {
             path: env.data.path,
             x: env.data.x,
             y: env.data.y,
+            ts: Date.now(),
           };
           await clipboardWritePng(env.data.path).catch(() => {});
           if (cut && env.data.snapshot) {
@@ -7187,7 +7749,8 @@ export const App: React.FC = () => {
         path: pastePath,
         name: osPng && !internal ? "Pasted Image" : "Pasted Layer",
       };
-      if (!osPng && internal) {
+      // Preserve Photoshop Paste-in-Place coordinates when pasting an internal copy
+      if (internal && (!osPng || internal.path === pastePath || Date.now() - internal.ts < 300000)) {
         args.x = internal.x;
         args.y = internal.y;
       }
@@ -7220,16 +7783,19 @@ export const App: React.FC = () => {
   const handleSetBlendMode = useCallback(
     async (mode: string) => {
       if (!doc || !activeLayer) return;
+      const prevOrig = blendPreviewOrigRef.current;
       blendPreviewOrigRef.current = null;
+      const targetIds = selectedIds.length > 1 ? selectedIds : [activeLayer.id];
       const isTauri =
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (!isTauri) {
+        const idSet = new Set(targetIds);
         setTabs((prev) =>
           prev.map((tab) => {
             if (tab.snapshot.document !== doc.document) return tab;
             const patchMode = (nodes: LayerNode[]): LayerNode[] =>
               nodes.map((n) =>
-                n.id === activeLayer.id
+                idSet.has(n.id)
                   ? { ...n, mode }
                   : { ...n, children: patchMode(n.children) }
               );
@@ -7241,24 +7807,36 @@ export const App: React.FC = () => {
         );
         return;
       }
-      const currentDoc = stateRef.current.doc ?? doc;
-      const env = await docCommand<{
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("layer.setMode", {
-        document: currentDoc.document,
-        incarnation: currentDoc.incarnation,
-        arguments: { layerId: activeLayer.id, mode },
-      });
-      recordCommandTiming("layer.setMode", env);
-      if (env.ok && env.data?.snapshot) {
-        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce(`Set blend mode to ${mode}`);
-      } else {
-        handleProtocolFailure("layer.setMode", env);
+      let currentDoc = stateRef.current.doc ?? doc;
+      for (const lid of targetIds) {
+        const cmdArgs: Record<string, unknown> = { layerId: lid, mode };
+        if (prevOrig && prevOrig.layerId === lid) {
+          cmdArgs.baselineMode = prevOrig.mode;
+        }
+        const env = await docCommand<{
+          snapshot: DocumentSnapshot;
+          dirtyRegions?: DirtyRect[];
+        }>("layer.setMode", {
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
+          arguments: cmdArgs,
+        });
+        recordCommandTiming("layer.setMode", env);
+        if (env.ok && env.data?.snapshot) {
+          currentDoc = env.data.snapshot;
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        } else {
+          handleProtocolFailure("layer.setMode", env);
+          break;
+        }
       }
+      announce(
+        targetIds.length > 1
+          ? `Set blend mode to ${mode} on ${targetIds.length} layers`
+          : `Set blend mode to ${mode}`
+      );
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
   );
 
   const handleBlendModeHover = useCallback(
@@ -7275,16 +7853,16 @@ export const App: React.FC = () => {
             mode: activeLayer.mode ?? "normal",
           };
         }
+        // Non-undoable preview: NEVER pollutes Undo history or wipes Redo stack!
         void docCommand<{
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.setMode", {
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
-          arguments: { layerId: activeLayer.id, mode },
+          arguments: { layerId: activeLayer.id, mode, preview: true },
         }).then((env) => {
           if (env.ok && env.data?.snapshot) {
-            // Keep document revision synchronized without changing the picker's selected label while hovering
             const nextRev = env.data.snapshot.revision;
             const docKey = env.data.snapshot.document;
             setTabs((prev) =>
@@ -7308,7 +7886,7 @@ export const App: React.FC = () => {
         }>("layer.setMode", {
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
-          arguments: { layerId: orig.layerId, mode: orig.mode },
+          arguments: { layerId: orig.layerId, mode: orig.mode, preview: true },
         }).then((env) => {
           if (env.ok && env.data?.snapshot) {
             applySnapshot(env.data.snapshot, env.data.dirtyRegions);
@@ -7344,34 +7922,53 @@ export const App: React.FC = () => {
   const handleSetLockContent = useCallback(
     async (layerId: string, component: "layer" | "mask", locked: boolean) => {
       if (!doc) return;
-      const env = await docCommand<{ snapshot: DocumentSnapshot }>(
-        "layer.setLockContent",
-        {
-          document: doc.document,
-          incarnation: doc.incarnation,
-          arguments: { layerId, component, locked },
+      const targetIds =
+        component === "layer" && selectedIds.length > 1 && selectedIds.includes(layerId)
+          ? [...selectedIds]
+          : [layerId];
+      let curDoc = doc;
+      let updated = 0;
+      for (const lid of targetIds) {
+        const env = await docCommand<{ snapshot: DocumentSnapshot }>(
+          "layer.setLockContent",
+          {
+            document: curDoc.document,
+            incarnation: curDoc.incarnation,
+            arguments: { layerId: lid, component, locked },
+          }
+        );
+        recordCommandTiming("layer.setLockContent", env);
+        if (env.ok && env.data?.snapshot) {
+          curDoc = env.data.snapshot;
+          updated++;
+        } else {
+          handleProtocolFailure("layer.setLockContent", env);
+          break;
         }
-      );
-      recordCommandTiming("layer.setLockContent", env);
-      if (env.ok && env.data?.snapshot) {
-        applySnapshot(env.data.snapshot);
+      }
+      if (updated > 0) {
+        applySnapshot(curDoc);
         setBanner(null);
         announce(
-          `${component === "mask" ? "Mask" : "Layer"} ${
-            locked ? "locked" : "unlocked"
-          }`
+          updated > 1
+            ? `${updated} layers ${locked ? "locked" : "unlocked"}`
+            : `${component === "mask" ? "Mask" : "Layer"} ${
+                locked ? "locked" : "unlocked"
+              }`
         );
-      } else {
-        handleProtocolFailure("layer.setLockContent", env);
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
   );
 
   // Mask lifecycle
   const handleAddMask = useCallback(
-    async (init: "white" | "black" | "alpha" = "white") => {
-      if (!doc || !activeLayer || activeLayer.hasMask) return;
+    async (init: "white" | "black" | "alpha" = "white", explicitLayerId?: string) => {
+      if (!doc) return;
+      const targetLayer = explicitLayerId
+        ? findLayerById(doc.layers, explicitLayerId)
+        : activeLayer;
+      if (!targetLayer || targetLayer.hasMask) return;
       const env = await docCommand<{
         maskId: string;
         snapshot: DocumentSnapshot;
@@ -7380,16 +7977,17 @@ export const App: React.FC = () => {
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
-        arguments: { layerId: activeLayer.id, init },
+        arguments: { layerId: targetLayer.id, init },
       });
       recordCommandTiming("mask.add", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions, {
-          layerId: activeLayer.id,
+          layerId: targetLayer.id,
           component: "mask",
         });
         setBrushColor("#ffffff");
-        announce(`Added ${init} mask to ${activeLayer.name}`);
+        setSecondaryColor("#000000");
+        announce(`Added ${init} mask to ${targetLayer.name}`);
       } else {
         handleProtocolFailure("mask.add", env);
       }
@@ -7680,43 +8278,56 @@ export const App: React.FC = () => {
         recordCommandTiming("filter.previewUpdate", env);
         if (env.ok && env.data?.dirtyRegions) {
           controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          if (histogramOpen) {
+            void handleRefreshHistogram();
+          }
         }
       }
     } finally {
       bp.inFlight = false;
     }
-  }, [recordCommandTiming]);
+  }, [handleRefreshHistogram, histogramOpen, recordCommandTiming]);
 
   const handleQuickLayerOpacity = useCallback(
     async (layer: LayerNode, opacity: number) => {
-      if (!doc || opacityGestureRef.current) return;
-      const clamped = Math.max(0.05, Math.min(1.0, opacity));
-      const beg = await docCommand<{ gestureId: string }>("opacity.begin", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        arguments: { layerId: layer.id },
-      });
-      if (!beg.ok || !beg.data?.gestureId) return;
-      const gid = beg.data.gestureId;
-      await docCommand("opacity.update", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        arguments: { gestureId: gid, opacity: clamped },
-      });
-      const com = await docCommand<{
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("opacity.commit", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        arguments: { gestureId: gid },
-      });
-      if (com.ok && com.data?.snapshot) {
-        applySnapshot(com.data.snapshot, com.data.dirtyRegions);
+      if (!doc || opacityGestureRef.current || quickOpacityInFlightRef.current) return;
+      const clamped = Math.max(0.0, Math.min(1.0, opacity));
+      const targetIds = selectedIds.length > 1 ? selectedIds : [layer.id];
+      quickOpacityInFlightRef.current = true;
+      try {
+        let curDoc = stateRef.current.doc ?? doc;
+        for (const lid of targetIds) {
+          const beg = await docCommand<{ gestureId: string }>("opacity.begin", {
+            document: curDoc.document,
+            incarnation: curDoc.incarnation,
+            arguments: { layerId: lid },
+          });
+          if (!beg.ok || !beg.data?.gestureId) continue;
+          const gid = beg.data.gestureId;
+          await docCommand("opacity.update", {
+            document: curDoc.document,
+            incarnation: curDoc.incarnation,
+            arguments: { gestureId: gid, opacity: clamped },
+          });
+          const com = await docCommand<{
+            snapshot: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+          }>("opacity.commit", {
+            document: curDoc.document,
+            incarnation: curDoc.incarnation,
+            arguments: { gestureId: gid },
+          });
+          if (com.ok && com.data?.snapshot) {
+            curDoc = com.data.snapshot;
+            applySnapshot(com.data.snapshot, com.data.dirtyRegions);
+          }
+        }
         announce(`Layer opacity ${Math.round(clamped * 100)}%`);
+      } finally {
+        quickOpacityInFlightRef.current = false;
       }
     },
-    [announce, applySnapshot, doc]
+    [announce, applySnapshot, doc, selectedIds]
   );
 
   const handleApplyInstantEffect = useCallback(
@@ -7785,10 +8396,17 @@ export const App: React.FC = () => {
         previewId: env.data.previewId,
         layerId,
         operation,
+        name,
         pending: null,
         inFlight: false,
       };
-      setBlurPreview({ previewId: env.data.previewId, layerId });
+      setBlurPreview({
+        previewId: env.data.previewId,
+        layerId,
+        operation,
+        name,
+        properties,
+      });
       if (operation === "gegl:dropshadow") {
         const l = findLayerById(doc.layers, layerId);
         const cx = l ? l.offsetX + l.width * 0.5 : doc.width * 0.5;
@@ -7824,11 +8442,17 @@ export const App: React.FC = () => {
       const bp = blurPreviewRef.current;
       if (!bp) return;
       bp.pending = properties;
+      setBlurPreview((prev) => (prev ? { ...prev, properties } : prev));
       void flushBlurUpdate();
     },
     [flushBlurUpdate]
   );
   flushBlurUpdateRef.current = flushBlurUpdate;
+  stateRef.current.syncDirectHandleProps = (_op, patch) => {
+    setBlurPreview((prev) =>
+      prev ? { ...prev, properties: { ...prev.properties, ...patch } } : prev
+    );
+  };
 
   const handleCommitBlurPreview = useCallback(async () => {
     const bp = blurPreviewRef.current;
@@ -7838,6 +8462,7 @@ export const App: React.FC = () => {
     }
     blurPreviewRef.current = null;
     setBlurPreview(null);
+    controllerRef.current?.setDirectHandle(null);
     if (splitCompareActive) {
       setSplitCompareActive(false);
       controllerRef.current?.setSplitCompare(false);
@@ -7861,7 +8486,7 @@ export const App: React.FC = () => {
             : tab
         )
       );
-      announce("Live Gaussian blur committed");
+      announce(`Applied ${bp.name}`);
     } else {
       handleProtocolFailure("filter.commitLive", env);
     }
@@ -7880,6 +8505,7 @@ export const App: React.FC = () => {
     bp.pending = null;
     blurPreviewRef.current = null;
     setBlurPreview(null);
+    controllerRef.current?.setDirectHandle(null);
     if (splitCompareActive) {
       setSplitCompareActive(false);
       controllerRef.current?.setSplitCompare(false);
@@ -7895,10 +8521,10 @@ export const App: React.FC = () => {
     recordCommandTiming("filter.previewAbort", env);
     if (env.ok && env.data?.snapshot) {
       applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-      announce("Gaussian blur preview canceled");
+      announce(`${bp.name} preview canceled`);
     }
     return true;
-  }, [announce, applySnapshot, doc, recordCommandTiming]);
+  }, [announce, applySnapshot, doc, recordCommandTiming, splitCompareActive]);
 
   const handleReviseFilter = useCallback(
     async (
@@ -8032,6 +8658,12 @@ export const App: React.FC = () => {
   const handleHistoryJump = useCallback(
     async (direction: "undo" | "redo", steps: number) => {
       if (!doc || steps <= 0) return;
+      if (blurPreviewRef.current) {
+        await handleAbortBlurPreview();
+      }
+      if (opacityGestureRef.current) {
+        await cancelOpacityGesture();
+      }
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
@@ -8048,7 +8680,15 @@ export const App: React.FC = () => {
         handleProtocolFailure("history.jump", env);
       }
     },
-    [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [
+      announce,
+      applySnapshot,
+      cancelOpacityGesture,
+      doc,
+      handleAbortBlurPreview,
+      handleProtocolFailure,
+      recordCommandTiming,
+    ]
   );
 
   const handleToggleSplitCompare = useCallback(() => {
@@ -8100,6 +8740,12 @@ export const App: React.FC = () => {
     await beginOpacityGesture(layer);
     await handleOpacityChange(1.0);
     await commitOpacityGesture();
+  };
+  stateRef.current.commitCrop = async () => {
+    await handleCommitCrop();
+  };
+  stateRef.current.commitPath = async (closed) => {
+    await handleCommitPath(closed);
   };
 
   const handleAddDropShadow = useCallback(async () => {
@@ -10205,33 +10851,75 @@ export const App: React.FC = () => {
       return false;
     };
 
+    const isRangeInput = (el: EventTarget | null) =>
+      el instanceof HTMLInputElement && el.type === "range";
+
+    const hasOpenModal = () =>
+      paletteOpen ||
+      newDocOpen ||
+      compatOpen ||
+      exportOpen ||
+      canvasSizeOpen ||
+      keyboardHelpOpen ||
+      aboutOpen ||
+      mcpOpen ||
+      Boolean(document.querySelector("dialog[open]"));
+
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
 
+      // Sync CapsLock precision crosshair state whenever any key event arrives
+      if (typeof e.getModifierState === "function") {
+        controllerRef.current?.setCapsLockPrecision(e.getModifierState("CapsLock"));
+      }
+
       if (mod && e.key.toLowerCase() === "k") {
+        // Don't stack Command Palette over other open modal studios (only toggle palette itself)
+        if (!paletteOpen && hasOpenModal()) return;
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
 
-      if (e.key === "F1" || (e.key === "?" && !mod && !isEditableField(e.target))) {
+      if (e.key === "F1") {
+        if (!manualOpen && hasOpenModal()) return;
+        e.preventDefault();
+        setManualOpen((v) => !v);
+        return;
+      }
+
+      if (e.key === "?" && !mod && !isEditableField(e.target)) {
+        if (!keyboardHelpOpen && hasOpenModal()) return;
         e.preventDefault();
         setKeyboardHelpOpen((v) => !v);
         return;
       }
 
-      if (
-        paletteOpen ||
-        newDocOpen ||
-        compatOpen ||
-        exportOpen ||
-        canvasSizeOpen ||
-        keyboardHelpOpen ||
-        aboutOpen ||
-        mcpOpen ||
-        Boolean(document.querySelector("dialog[open]"))
-      ) {
+      if (hasOpenModal()) {
         return;
+      }
+
+      // Ctrl+Tab / Ctrl+Shift+Tab cycles open documents cleanly
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab") {
+        if (tabsRef.current.length > 1) {
+          e.preventDefault();
+          const list = tabsRef.current;
+          const idx = list.findIndex((t) => t.snapshot.document === doc?.document);
+          const step = e.shiftKey ? -1 : 1;
+          const next = list[(Math.max(0, idx) + step + list.length) % list.length];
+          if (next) switchActiveTab(next.snapshot.document);
+        }
+        return;
+      }
+
+      // Photoshop Tab: toggle Focus Mode (hide/show all floating studio panels!)
+      if (e.key === "Tab" && !mod && !e.altKey && !e.shiftKey && !isEditableField(e.target)) {
+        const inTree = e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
+        if (!inTree && doc) {
+          e.preventDefault();
+          setFocusMode((v) => !v);
+          return;
+        }
       }
 
       if (e.key === "F6") {
@@ -10247,9 +10935,32 @@ export const App: React.FC = () => {
         return;
       }
 
+      // Global F2 renames the active layer cleanly
+      if (e.key === "F2" && !mod && !e.altKey && !isEditableField(e.target)) {
+        if (activeLayer) {
+          e.preventDefault();
+          setBottomTab("layers");
+          setLayerRenameReq({ layerId: activeLayer.id, seq: Date.now() });
+        }
+        return;
+      }
+
       if (e.key === "Escape") {
-        setContextMenu(null);
-        setWorkspaceMenuOpen(false);
+        // 1. Always close the top-most floating popover FIRST and STOP — never fall through
+        //    to deselect selections, cancel crops, or clear active layer!
+        if (
+          contextMenu ||
+          layerContextMenu ||
+          radialPalettePos ||
+          colorPickerOpen ||
+          workspaceMenuOpen ||
+          adjMenuOpen ||
+          histogramOpen
+        ) {
+          e.preventDefault();
+          closeAllPopovers();
+          return;
+        }
         if (inlineTextEditId) {
           e.preventDefault();
           setInlineTextEditId(null);
@@ -10280,12 +10991,12 @@ export const App: React.FC = () => {
           void controllerRef.current?.cancelActiveStroke();
           return;
         }
-        if (cropRect) {
+        if (cropRect && tool === "crop") {
           e.preventDefault();
           handleCancelCrop();
           return;
         }
-        if (draftPathPoints.length > 0) {
+        if (draftPathPoints.length > 0 && tool === "pen") {
           e.preventDefault();
           setDraftPathPoints([]);
           controllerRef.current?.setDraftPathPoints([]);
@@ -10303,29 +11014,61 @@ export const App: React.FC = () => {
         }
       }
 
-      if (e.key === "Enter" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
+      // Enter commits active live effect preview when not typing in a field
+      if (e.key === "Enter" && blurPreviewRef.current && !isEditableField(e.target)) {
+        e.preventDefault();
+        void handleCommitBlurPreview();
+        return;
+      }
+
+      if (e.key === "Enter" && tool === "poly-lasso" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
         e.preventDefault();
         controllerRef.current.commitPolyLasso();
         return;
       }
-      if (e.key === "Backspace" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
+      if (e.key === "Backspace" && tool === "poly-lasso" && controllerRef.current?.hasDraftPolyLasso() && !isEditableField(e.target)) {
         e.preventDefault();
         controllerRef.current.popPolyLassoPoint();
         return;
       }
 
-      if (e.key === "Enter" && cropRect && !isEditableField(e.target)) {
+      if (e.key === "Enter" && tool === "crop" && cropRect && !isEditableField(e.target)) {
         e.preventDefault();
         void handleCommitCrop();
         return;
       }
-      if (e.key === "Enter" && draftPathPoints.length >= 2 && !isEditableField(e.target)) {
+      if (e.key === "Enter" && tool === "pen" && draftPathPoints.length >= 2 && !isEditableField(e.target)) {
         e.preventDefault();
         void handleCommitPath(true);
         return;
       }
+      if (e.key === "Backspace" && tool === "pen" && draftPathPoints.length > 0 && !isEditableField(e.target)) {
+        e.preventDefault();
+        setDraftPathPoints((prev) => {
+          const next = prev.slice(0, -1);
+          controllerRef.current?.setDraftPathPoints(next);
+          return next;
+        });
+        return;
+      }
 
       if (isEditableField(e.target)) return;
+
+      // Cmd/Ctrl+W webview close-tab fallback
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+        if (doc) {
+          e.preventDefault();
+          handleRequestCloseDoc(doc.document);
+        }
+        return;
+      }
+
+      // Windows/Linux Ctrl+Y Redo support
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        void handleRedo();
+        return;
+      }
 
       if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
@@ -10487,7 +11230,7 @@ export const App: React.FC = () => {
         void handleSelectAction("select.all");
         return;
       }
-      if (mod && e.key.toLowerCase() === "d") {
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
         void handleSelectAction("select.clear");
         return;
@@ -10535,11 +11278,6 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (e.key === "F1") {
-        e.preventDefault();
-        setManualOpen((v) => !v);
-        return;
-      }
       if (mod && e.altKey && matchLetterShortcut(e, "v") && !isEditableField(e.target)) {
         e.preventDefault();
         void handleNewFromClipboard();
@@ -10548,7 +11286,10 @@ export const App: React.FC = () => {
       if (e.key === "Backspace" || e.key === "Delete") {
         const inLayerTree =
           e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
-        if (!inLayerTree && doc && activeLayer) {
+        const hasActiveSelection = Boolean(doc?.selection && !doc.selection.empty);
+        const hasFillModifier = e.shiftKey || e.altKey || mod;
+        // Fill shortcuts (⌥⌫ / ⌘⌫ / ⇧⌫) and Clear Selected Pixels ALWAYS win even if layer tree had focus!
+        if (doc && activeLayer && (!inLayerTree || hasActiveSelection || hasFillModifier)) {
           if (e.shiftKey && !mod && !e.altKey) {
             e.preventDefault();
             void handleContentAwareFill();
@@ -10564,7 +11305,7 @@ export const App: React.FC = () => {
             void handleFillLayer(secondaryColor);
             return;
           }
-          if (!mod && !e.altKey && doc.selection && !doc.selection.empty) {
+          if (!mod && !e.altKey && hasActiveSelection) {
             e.preventDefault();
             void handleClearSelectedPixels();
             return;
@@ -10575,15 +11316,37 @@ export const App: React.FC = () => {
       if (e.key === "Alt" && !e.repeat) {
         setAltHeld(true);
         controllerRef.current?.setAltMeasureHeld(true);
+        if (spaceHeldRef.current && (e.metaKey || e.ctrlKey)) {
+          controllerRef.current?.setTempZoomMode("out");
+        }
       }
       if (e.key === "Shift" && !e.repeat) {
         setShiftHeld(true);
         controllerRef.current?.setShiftHeld(true);
       }
-      if (e.code === "Space" && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
-        e.preventDefault();
-        controllerRef.current?.setSpaceHeld(true);
-        return;
+      if ((e.key === "Meta" || e.key === "Control") && spaceHeldRef.current) {
+        controllerRef.current?.setTempZoomMode(e.altKey ? "out" : "in");
+      }
+      // Spacebar Pan works reliably even after clicking dock/topbar buttons!
+      // Only genuine keyboard-focused interactive controls inside popovers/trees bypass it.
+      if (e.code === "Space" && doc) {
+        const targetEl = e.target as HTMLElement | null;
+        const allowButtonActivate =
+          targetEl instanceof HTMLButtonElement &&
+          targetEl.matches(":focus-visible") &&
+          !targetEl.closest(".floating-tool-island, .floating-top-chrome");
+        if (!allowButtonActivate) {
+          e.preventDefault();
+          if (!e.repeat) {
+            spaceHeldRef.current = true;
+            if (e.metaKey || e.ctrlKey) {
+              controllerRef.current?.setTempZoomMode(e.altKey ? "out" : "in");
+            } else {
+              controllerRef.current?.setSpaceHeld(true);
+            }
+          }
+          return;
+        }
       }
 
       if (mod && e.key.toLowerCase() === "z") {
@@ -10613,33 +11376,46 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Canvas keyboard nudging (1px / 10px with Shift) when Move tool active & not inside tree
+      // Never hijack Arrow keys when user is adjusting an <input type="range"> slider!
+      if (isRangeInput(e.target)) return;
+
       const inTree =
         e.target instanceof HTMLElement && e.target.closest(".layer-tree") !== null;
-      if (
-        !inTree &&
-        !mod &&
-        !e.altKey &&
-        tool === "move" &&
-        activeLayer &&
-        ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
-      ) {
-        e.preventDefault();
+      const isArrow = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key);
+      if (!inTree && !mod && !e.altKey && isArrow) {
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        void translateActiveLayer(dx, dy);
-        return;
+        const isSelTool =
+          tool === "rect-select" ||
+          tool === "ellipse-select" ||
+          tool === "lasso" ||
+          tool === "poly-lasso" ||
+          tool === "wand";
+        if (isSelTool && doc?.selection && !doc.selection.empty) {
+          e.preventDefault();
+          void handleMoveSelectionContent(dx, dy, true, false);
+          return;
+        }
+        if (tool === "move" && activeLayer) {
+          e.preventDefault();
+          void translateActiveLayer(dx, dy);
+          return;
+        }
       }
 
-      if (!mod && !e.altKey && !inTree) {
+      // Single-key tool & brush shortcuts: ignore while actively dragging/painting!
+      if (!mod && !e.altKey && !controllerRef.current?.isGestureActive()) {
         const k = e.key.toLowerCase();
         if (k === "v") setTool("move");
         else if (k === "u") setTool("shape");
-        else if (k === "m") setTool(e.shiftKey ? "ellipse-select" : tool === "rect-select" ? "ellipse-select" : "rect-select");
-        else if (k === "l") setTool(e.shiftKey ? "poly-lasso" : tool === "lasso" ? "poly-lasso" : "lasso");
-        else if (k === "g") setTool(e.shiftKey ? "gradient" : tool === "bucket" ? "gradient" : "bucket");
-        else if (k === "w") setTool("wand");
+        else if (k === "m") {
+          setTool((cur) => (cur === "rect-select" ? "ellipse-select" : "rect-select"));
+        } else if (k === "l") {
+          setTool((cur) => (cur === "lasso" ? "poly-lasso" : "lasso"));
+        } else if (k === "g") {
+          setTool((cur) => (cur === "bucket" ? "gradient" : "bucket"));
+        } else if (k === "w") setTool("wand");
         else if (e.key === "\\") handleToggleSplitCompare();
         else if (k === "c") setTool("crop");
         else if (k === "b") setTool("brush");
@@ -10649,39 +11425,99 @@ export const App: React.FC = () => {
         else if (k === "j") {
           if (e.shiftKey) setClippingOverlay((v) => !v);
           else setTool("heal");
-        }
-        else if (k === "o") setTool(e.shiftKey ? "burn" : tool === "dodge" ? "burn" : "dodge");
-        else if (k === "r") setTool("smudge");
+        } else if (k === "o") {
+          setTool((cur) => (cur === "dodge" ? "burn" : "dodge"));
+        } else if (k === "r") setTool("smudge");
         else if (k === "n") setTool("pen");
         else if (k === "i") setTool("eyedropper");
         else if (k === "t") setTool("text");
         else if (k === "h") setTool("hand");
         else if (k === "z") setTool("zoom");
         else if (k === "q" && doc) {
+          const curPt = lastCursorClientRef.current;
           setRadialPalettePos((prev) =>
-            prev ? null : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 }
+            prev
+              ? null
+              : {
+                  x: curPt.x || window.innerWidth * 0.5,
+                  y: curPt.y || window.innerHeight * 0.48,
+                }
           );
-        }
-        else if (k === "x") swapColors();
+        } else if (k === "x") swapColors();
         else if (k === "d") resetColorsBW();
-        else if (e.key === "[") setBrushSize((s) => Math.max(2, s - 4));
-        else if (e.key === "]") setBrushSize((s) => Math.min(200, s + 4));
-        else if (e.key === "{") setBrushHardness((h) => Math.max(0.05, Number((h - 0.1).toFixed(2))));
-        else if (e.key === "}") setBrushHardness((h) => Math.min(1.0, Number((h + 0.1).toFixed(2))));
-        else if (/^[0-9]$/.test(e.key) && activeLayer && !e.shiftKey) {
-          const pct = e.key === "0" ? 1.0 : Number(e.key) / 10;
-          void handleQuickLayerOpacity(activeLayer, pct);
+        else if (e.key === "[") {
+          setBrushSize((s) => {
+            const step = s <= 10 ? 1 : s <= 30 ? 2 : s <= 100 ? 5 : Math.max(10, Math.round(s * 0.12));
+            return Math.max(1, s - step);
+          });
+        } else if (e.key === "]") {
+          setBrushSize((s) => {
+            const step = s < 10 ? 1 : s < 30 ? 2 : s < 100 ? 5 : Math.max(10, Math.round(s * 0.12));
+            return Math.min(500, s + step);
+          });
+        } else if (e.key === "{") {
+          setBrushHardness((h) => {
+            const next = Math.max(0.0, Number((h - 0.1).toFixed(2)));
+            controllerRef.current?.setBrushHardness(next, true);
+            return next;
+          });
+        } else if (e.key === "}") {
+          setBrushHardness((h) => {
+            const next = Math.min(1.0, Number((h + 0.1).toFixed(2)));
+            controllerRef.current?.setBrushHardness(next, true);
+            return next;
+          });
+        } else if (/^[0-9]$/.test(e.key) && !e.shiftKey && !inTree) {
+          // Photoshop 2-digit opacity typing buffer (e.g., "4"+"5" -> 45%, "0"+"0" -> 0%, single "0" -> 100%)
+          const now = Date.now();
+          const prev = opacityDigitBufRef.current;
+          let pct: number;
+          if (prev && now - prev.ts <= 550) {
+            const twoDigit = Number(prev.digit + e.key);
+            opacityDigitBufRef.current = null;
+            pct = twoDigit / 100;
+          } else {
+            opacityDigitBufRef.current = { digit: e.key, ts: now };
+            pct = e.key === "0" ? 1.0 : Number(e.key) / 10;
+          }
+          const isPaint =
+            tool === "brush" ||
+            tool === "eraser" ||
+            tool === "pencil" ||
+            tool === "clone" ||
+            tool === "heal" ||
+            tool === "dodge" ||
+            tool === "burn" ||
+            tool === "smudge";
+          if (isPaint) {
+            const clamped = Math.max(0.05, Math.min(1.0, pct));
+            setBrushOpacity(clamped);
+            announce(`Brush opacity ${Math.round(clamped * 100)}%`);
+          } else if (activeLayer) {
+            void handleQuickLayerOpacity(activeLayer, pct);
+          }
         }
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") {
+        spaceHeldRef.current = false;
         controllerRef.current?.setSpaceHeld(false);
+        controllerRef.current?.setTempZoomMode(null);
+      }
+      if (e.key === "Meta" || e.key === "Control") {
+        controllerRef.current?.setTempZoomMode(null);
+        if (spaceHeldRef.current) {
+          controllerRef.current?.setSpaceHeld(true);
+        }
       }
       if (e.key === "Alt") {
         setAltHeld(false);
         controllerRef.current?.setAltMeasureHeld(false);
+        if (spaceHeldRef.current && (e.metaKey || e.ctrlKey)) {
+          controllerRef.current?.setTempZoomMode("in");
+        }
       }
       if (e.key === "Shift") {
         setShiftHeld(false);
@@ -10690,9 +11526,11 @@ export const App: React.FC = () => {
     };
 
     const clearHeldModifiers = () => {
+      spaceHeldRef.current = false;
       setAltHeld(false);
       setShiftHeld(false);
       controllerRef.current?.setSpaceHeld(false);
+      controllerRef.current?.setTempZoomMode(null);
       controllerRef.current?.setAltMeasureHeld(false);
       controllerRef.current?.setShiftHeld(false);
     };
@@ -10715,12 +11553,16 @@ export const App: React.FC = () => {
     aboutOpen,
     activeLayer,
     activeTarget,
+    adjMenuOpen,
     announce,
     blurPreview,
     brushColor,
     cancelOpacityGesture,
     canvasSizeOpen,
+    closeAllPopovers,
+    colorPickerOpen,
     compatOpen,
+    contextMenu,
     cropRect,
     doc,
     draftPathPoints,
@@ -10731,8 +11573,10 @@ export const App: React.FC = () => {
     handleCancelCrop,
     handleClearLayerSelection,
     handleClearSelectedPixels,
+    handleCommitBlurPreview,
     handleCommitCrop,
     handleCommitPath,
+    handleContentAwareFill,
     handleCopyPixels,
     handleCreateLayer,
     handleDuplicateLayer,
@@ -10741,14 +11585,21 @@ export const App: React.FC = () => {
     handleLayerViaCopy,
     handleMergeSelected,
     handleMergeVisible,
+    handleMoveSelectionContent,
+    handleNewFromClipboard,
     handlePastePixels,
     handlePrintDocument,
     handleQuickLayerOpacity,
     handleRedo,
+    handleRequestCloseDoc,
     handleSaveCopy,
     handleStampVisible,
     handleStartEffectPreview,
+    handleToggleVoiceStudio,
     handleUngroupLayer,
+    histogramOpen,
+    layerContextMenu,
+    manualOpen,
     mcpOpen,
     handleSaveProject,
     handleSelectAction,
@@ -10759,12 +11610,15 @@ export const App: React.FC = () => {
     keyboardHelpOpen,
     newDocOpen,
     paletteOpen,
+    radialPalettePos,
     resetColorsBW,
     secondaryColor,
     splitCompareActive,
     swapColors,
+    switchActiveTab,
     tool,
     translateActiveLayer,
+    workspaceMenuOpen,
   ]);
 
   // Keep canvas selection boolean mode and zoom mode synchronized
@@ -10881,6 +11735,14 @@ export const App: React.FC = () => {
     void listen<string>("menu-action", (event) => {
       if (disposed) return;
       const id = event.payload;
+      // Block menu actions behind open modal dialogs so dialogs never stack or mutate underneath
+      const modalOpen = Boolean(document.querySelector("dialog[open]"));
+      if (modalOpen) {
+        if (id === "edit.palette" && paletteOpen) {
+          setPaletteOpen(false);
+        }
+        return;
+      }
       if (id === "file.new") setNewDocOpen(true);
       else if (id === "file.newFromClipboard") void handleNewFromClipboard();
       else if (id === "file.photoMerge") setPhotoMergeOpen(true);
@@ -10910,7 +11772,7 @@ export const App: React.FC = () => {
       else if (id === "edit.fillFg") void handleFillLayer(brushColor);
       else if (id === "edit.fillBg") void handleFillLayer(secondaryColor);
       else if (id === "edit.freeTransform") setTool("move");
-      else if (id === "edit.palette") setPaletteOpen(true);
+      else if (id === "edit.palette") setPaletteOpen((v) => !v);
       else if (id === "image.modeRgb") void handleConvertMode("rgb");
       else if (id === "image.modeCmyk") void handleConvertMode("cmyk-proof");
       else if (id === "image.modeGray") void handleConvertMode("grayscale");
@@ -11009,7 +11871,10 @@ export const App: React.FC = () => {
         });
       } else if (id === "view.clipping") setClippingOverlay((v) => !v);
       else if (id === "view.gamutWarn") setGamutWarning((v) => !v);
-      else if (id === "view.hdrHud") setHdrHudOpen((v) => !v);
+      else if (id === "view.hdrHud") {
+        setHdrHudDismissed(false);
+        setHdrHudOpen((v) => !v);
+      }
       else if (id === "view.splitCompare") handleToggleSplitCompare();
       else if (id === "view.rotateCW") setViewRotationDeg((d) => d + 15);
       else if (id === "view.rotateCCW") setViewRotationDeg((d) => d - 15);
@@ -11129,7 +11994,7 @@ export const App: React.FC = () => {
         } else if (event.payload.type === "drop") {
           setDragHover(false);
           const supported = event.payload.paths.filter((p) =>
-            /\.(xcf|psd|psb|hdr|heic|heif|png|jpe?g|webp|tiff?|svg|pdf)$/i.test(p)
+            /\.(xcf|psd|psb|hdr|exr|heic|heif|avif|png|jpe?g|webp|tiff?|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(p)
           );
           if (supported.length === 0) return;
           const allProjects = supported.every((p) => /\.(xcf|psd|psb)$/i.test(p));
@@ -11259,6 +12124,13 @@ export const App: React.FC = () => {
   );
 
   const hoverToolProps = (id: ActiveTool) => ({
+    onMouseDown: (e: React.MouseEvent<HTMLButtonElement>) => {
+      // Prevent pointer clicks on dock buttons from stealing keyboard focus away from canvas
+      // (so holding Space right after picking a tool pans instead of re-clicking the button!),
+      // while preserving full Tab keyboard navigation.
+      e.preventDefault();
+      setHoveredTool(null);
+    },
     onMouseEnter: (e: React.MouseEvent<HTMLButtonElement>) => {
       const rect = e.currentTarget.getBoundingClientRect();
       setHoveredTool({ tool: id, topPx: rect.top - 8 });
@@ -11296,7 +12168,7 @@ export const App: React.FC = () => {
           className="canvas-column"
           aria-label="Document workspace"
         >
-          <div className="canvas-stage" ref={canvasHostRef}>
+          <div className="canvas-stage" ref={canvasHostRef} tabIndex={-1}>
             <canvas
               ref={glCanvasRef}
               className="gl-canvas"
@@ -11394,6 +12266,7 @@ export const App: React.FC = () => {
                               recoveredFromCheckpoint: true,
                               suggestedSavePath: rec.sourcePath || "",
                               recoveryKey: rec.docKey,
+                              displayNameOverride: rec.displayName || undefined,
                               snapshot: {
                                 ...t.snapshot,
                                 name: rec.displayName || t.snapshot.name,
@@ -11445,7 +12318,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.4.1 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.4.2 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -11485,7 +12358,7 @@ export const App: React.FC = () => {
                         role="tab"
                         aria-selected={isSelected}
                         className={`doc-tab-pill ${isSelected ? "is-active" : ""}`}
-                        onClick={() => setActiveDocId(tab.snapshot.document)}
+                        onClick={() => switchActiveTab(tab.snapshot.document)}
                       >
                         <span className="tab-name">{tab.snapshot.name}</span>
                         {tab.snapshot.imported && (
@@ -11518,7 +12391,7 @@ export const App: React.FC = () => {
                             title="View compatibility warnings"
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              setActiveDocId(tab.snapshot.document);
+                              switchActiveTab(tab.snapshot.document);
                               setCompatOpen(true);
                             }}
                           >
@@ -11595,6 +12468,7 @@ export const App: React.FC = () => {
                       aria-pressed={histogramOpen}
                       title="Live RGB Histogram, Clipping (⇧J) & Split Wipe (\)"
                       onClick={() => {
+                        closeAllPopovers("histogram");
                         setHistogramOpen((v) => {
                           if (!v) void handleRefreshHistogram();
                           return !v;
@@ -11729,10 +12603,14 @@ export const App: React.FC = () => {
 
                 <div className="workspace-trigger-wrap">
                   <button
+                    ref={workspaceTriggerRef}
                     type="button"
                     className={`studio-pill-btn ws-trigger-btn ${workspaceMenuOpen ? "is-active" : ""}`}
                     aria-expanded={workspaceMenuOpen}
-                    onClick={() => setWorkspaceMenuOpen((o) => !o)}
+                    onClick={() => {
+                      closeAllPopovers("workspace");
+                      setWorkspaceMenuOpen((o) => !o);
+                    }}
                     title="Switch curated workspace, Compact Pro mode, or reset panels"
                   >
                     <Layout size={14} weight="regular" aria-hidden="true" />
@@ -11749,7 +12627,9 @@ export const App: React.FC = () => {
                     density={prefs.density ?? "comfortable"}
                     layoutLocked={prefs.layoutLocked ?? false}
                     autoExpandLayer={prefs.autoExpandLayer ?? true}
+                    reducedGlass={reducedGlass}
                     panels={panelVisibility}
+                    triggerRef={workspaceTriggerRef}
                     onClose={() => setWorkspaceMenuOpen(false)}
                     onSelectPreset={handleSelectWorkspacePreset}
                     onChangeDensity={(density: UiDensity) =>
@@ -11764,6 +12644,7 @@ export const App: React.FC = () => {
                         autoExpandLayer: p.autoExpandLayer === false,
                       }))
                     }
+                    onToggleReducedGlass={() => setReducedGlass((v) => !v)}
                     onTogglePanel={(key) =>
                       setPanelVisibility((prev) => ({ ...prev, [key]: !prev[key] }))
                     }
@@ -11954,8 +12835,8 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Floating Left Studio Tool Island (ALWAYS visible unless Focus Mode or hidden!) */}
-            {!focusMode && panelVisibility.toolDock && (
+            {/* Floating Left Studio Tool Island (hidden on Welcome screen, Focus Mode, or when toggled off) */}
+            {doc && !focusMode && panelVisibility.toolDock && (
               <nav
                 ref={(el) => {
                   regionRefs.current[1] = el;
@@ -12235,32 +13116,43 @@ export const App: React.FC = () => {
                     onClick={swapColors}
                   />
                   <button
+                    ref={colorTriggerRef}
                     type="button"
                     className="rail-fg-swatch"
                     style={{ backgroundColor: brushColor }}
                     aria-label={`Open Color Studio (foreground ${brushColor})`}
                     title={`Foreground ${brushColor} · Click for Color Studio`}
-                    onClick={() => setColorPickerOpen((v) => !v)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      closeAllPopovers("color");
+                      setHoveredTool(null);
+                      setColorPickerOpen((v) => !v);
+                    }}
                   />
                 </div>
-
-                <ColorPickerPopover
-                  open={colorPickerOpen}
-                  color={brushColor}
-                  secondaryColor={secondaryColor}
-                  isMaskTarget={isTargetMask}
-                  recentColors={recentColors}
-                  onChange={selectBrushColor}
-                  onSwap={swapColors}
-                  onResetBW={resetColorsBW}
-                  onActivateEyedropper={() => setTool("eyedropper")}
-                  onClose={() => setColorPickerOpen(false)}
-                />
               </nav>
             )}
 
+            {/* Hoisted Color Studio Popover (escapes tool-island z-index: 30 stacking context!) */}
+            {doc && (
+              <ColorPickerPopover
+                open={colorPickerOpen}
+                color={brushColor}
+                secondaryColor={secondaryColor}
+                isMaskTarget={isTargetMask}
+                recentColors={recentColors}
+                triggerRef={colorTriggerRef}
+                onPreview={(hex) => setBrushColor(hex.toLowerCase())}
+                onChange={selectBrushColor}
+                onSwap={swapColors}
+                onResetBW={resetColorsBW}
+                onActivateEyedropper={() => setTool("eyedropper")}
+                onClose={() => setColorPickerOpen(false)}
+              />
+            )}
+
             {/* Visual Demonstration Tooltip for Left Tool Dock */}
-            {!focusMode && panelVisibility.toolDock && !colorPickerOpen && (
+            {doc && !focusMode && panelVisibility.toolDock && !colorPickerOpen && (
               <ToolDockTooltip
                 tool={hoveredTool?.tool ?? null}
                 topPx={hoveredTool?.topPx ?? 80}
@@ -12312,7 +13204,8 @@ export const App: React.FC = () => {
               const effectiveSelectionMode = resolveEffectiveSelectionOp(
                 selectionMode,
                 shiftHeld,
-                altHeld
+                altHeld,
+                hasActiveSelection
               );
               const selectionModOverridden = effectiveSelectionMode !== selectionMode;
               const effectiveZoomMode = resolveEffectiveZoomMode(zoomMode, altHeld);
@@ -12451,8 +13344,8 @@ export const App: React.FC = () => {
                       <StudioSlider
                         id="opt-brush-size"
                         label="Size"
-                        min={2}
-                        max={140}
+                        min={1}
+                        max={500}
                         step={1}
                         defaultValue={28}
                         unit=" px"
@@ -12461,20 +13354,99 @@ export const App: React.FC = () => {
                         onChange={(v) => setBrushSize(Math.round(v))}
                       />
                     </div>
+                    {tool !== "pencil" && (
+                      <div className="context-slider-slot">
+                        <StudioSlider
+                          id="opt-hardness"
+                          label="Hard"
+                          min={0.05}
+                          max={1}
+                          step={0.05}
+                          defaultValue={0.6}
+                          compact
+                          value={brushHardness}
+                          formatValue={(v) => `${Math.round(v * 100)}%`}
+                          onChange={setBrushHardness}
+                        />
+                      </div>
+                    )}
                     <div className="context-slider-slot">
                       <StudioSlider
-                        id="opt-hardness"
-                        label="Hardness"
+                        id="opt-brush-opacity"
+                        label="Opacity"
                         min={0.05}
                         max={1}
-                        step={0.05}
-                        defaultValue={0.6}
+                        step={0.01}
+                        defaultValue={1}
                         compact
-                        value={brushHardness}
+                        value={brushOpacity}
                         formatValue={(v) => `${Math.round(v * 100)}%`}
-                        onChange={setBrushHardness}
+                        onChange={setBrushOpacity}
                       />
                     </div>
+                    {(tool === "dodge" || tool === "burn") && (
+                      <>
+                        <div className="segmented-mini" role="group" aria-label="Tonal range">
+                          {(
+                            [
+                              ["shadows", "Shad"],
+                              ["midtones", "Mid"],
+                              ["highlights", "High"],
+                            ] as const
+                          ).map(([r, lbl]) => (
+                            <button
+                              key={r}
+                              type="button"
+                              className={dodgeRange === r ? "is-active" : ""}
+                              onClick={() => setDodgeRange(r)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="context-slider-slot is-narrow">
+                          <StudioSlider
+                            id="opt-dodge-exp"
+                            label="Exp"
+                            min={1}
+                            max={100}
+                            step={1}
+                            defaultValue={50}
+                            unit="%"
+                            compact
+                            value={dodgeExposure}
+                            onChange={(v) => setDodgeExposure(Math.round(v))}
+                          />
+                        </div>
+                      </>
+                    )}
+                    {tool === "smudge" && (
+                      <div className="context-slider-slot is-narrow">
+                        <StudioSlider
+                          id="opt-smudge-rate"
+                          label="Rate"
+                          min={1}
+                          max={100}
+                          step={1}
+                          defaultValue={50}
+                          unit="%"
+                          compact
+                          value={smudgeRate}
+                          onChange={(v) => setSmudgeRate(Math.round(v))}
+                        />
+                      </div>
+                    )}
+                    {(tool === "clone" || tool === "heal") && (
+                      <button
+                        type="button"
+                        className={`pill-toggle ${cloneAligned ? "is-active" : ""}`}
+                        aria-pressed={cloneAligned}
+                        onClick={() => setCloneAligned((v) => !v)}
+                        title="Keep clone/heal offset aligned across strokes"
+                      >
+                        Aligned
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`pill-toggle ${pressureToOpacity ? "is-active" : ""}`}
@@ -12484,18 +13456,23 @@ export const App: React.FC = () => {
                     >
                       Pressure
                     </button>
-                    <button
-                      type="button"
-                      className="color-pill-trigger"
-                      onClick={() => setColorPickerOpen((v) => !v)}
-                      aria-label={`Open color studio (current ${brushColor})`}
-                    >
-                      <span
-                        className="color-pill-dot"
-                        style={{ backgroundColor: brushColor }}
-                      />
-                      <span className="tabular">{brushColor.toUpperCase()}</span>
-                    </button>
+                    {(tool === "brush" || tool === "pencil") && (
+                      <button
+                        type="button"
+                        className="color-pill-trigger"
+                        onClick={() => {
+                          closeAllPopovers("color");
+                          setColorPickerOpen((v) => !v);
+                        }}
+                        aria-label={`Open color studio (current ${brushColor})`}
+                      >
+                        <span
+                          className="color-pill-dot"
+                          style={{ backgroundColor: brushColor }}
+                        />
+                        <span className="tabular">{brushColor.toUpperCase()}</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -12667,8 +13644,15 @@ export const App: React.FC = () => {
                         <input
                           type="checkbox"
                           checked={shapeConfig.fillEnabled}
+                          disabled={shapeConfig.fillEnabled && !shapeConfig.strokeEnabled}
                           onChange={(e) =>
-                            setShapeConfig((p) => ({ ...p, fillEnabled: e.target.checked }))
+                            setShapeConfig((p) => {
+                              const nextFill = e.target.checked;
+                              if (!nextFill && !p.strokeEnabled) {
+                                return { ...p, fillEnabled: false, strokeEnabled: true };
+                              }
+                              return { ...p, fillEnabled: nextFill };
+                            })
                           }
                         />
                         <span>Fill</span>
@@ -12686,8 +13670,20 @@ export const App: React.FC = () => {
                       <input
                         type="checkbox"
                         checked={shapeConfig.strokeEnabled}
+                        disabled={
+                          shapeConfig.strokeEnabled &&
+                          (shapeConfig.kind === "line" ||
+                            shapeConfig.kind === "arrow" ||
+                            !shapeConfig.fillEnabled)
+                        }
                         onChange={(e) =>
-                          setShapeConfig((p) => ({ ...p, strokeEnabled: e.target.checked }))
+                          setShapeConfig((p) => {
+                            const nextStroke = e.target.checked;
+                            if (!nextStroke && !p.fillEnabled) {
+                              return { ...p, strokeEnabled: false, fillEnabled: true };
+                            }
+                            return { ...p, strokeEnabled: nextStroke };
+                          })
                         }
                       />
                       <span>Stroke</span>
@@ -13072,7 +14068,10 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="color-pill-trigger"
-                      onClick={() => setColorPickerOpen((v) => !v)}
+                      onClick={() => {
+                        closeAllPopovers("color");
+                        setColorPickerOpen((v) => !v);
+                      }}
                       aria-label={`Fill color ${brushColor}`}
                     >
                       <span className="color-pill-dot" style={{ backgroundColor: brushColor }} />
@@ -13221,8 +14220,9 @@ export const App: React.FC = () => {
                 )}
                   </>
                 )}
-                  {/* Inline On-Canvas AI Generative Bar (single mounted instance to preserve live run state) */}
+                  {/* Inline On-Canvas AI Generative Bar (keyed per document so previews cannot leak across tabs!) */}
                   <InlineAiBar
+                    key={doc?.document ?? "none"}
                     open={inlineAiOpen}
                     hideCollapsedLauncher={hasActiveSelection}
                     doc={doc}
@@ -13311,7 +14311,16 @@ export const App: React.FC = () => {
                 )}
                 <span className="zoom-hud-sep" aria-hidden="true" />
                 <span className="zoom-hud-meta tabular" title={lastCheckpointNote ?? undefined}>
-                  {doc.width}×{doc.height} · {doc.precision.startsWith("u16") ? "16-bit" : doc.precision.startsWith("float") ? "32f" : "8-bit"}
+                  {doc.width}×{doc.height} ·{" "}
+                  {doc.precision.startsWith("half")
+                    ? "16f HDR"
+                    : doc.precision.startsWith("float")
+                    ? "32f HDR"
+                    : doc.precision.startsWith("u32")
+                    ? "32-bit"
+                    : doc.precision.startsWith("u16")
+                    ? "16-bit"
+                    : "8-bit"}
                   {lastCheckpointNote ? ` · ${lastCheckpointNote}` : ""}
                 </span>
               </div>
@@ -13705,6 +14714,13 @@ export const App: React.FC = () => {
                       selectedFilter={selectedFilter}
                       activePreviewId={blurPreview?.previewId ?? null}
                       previewLayerId={blurPreview?.layerId ?? null}
+                      previewLayerName={
+                        blurPreview
+                          ? findLayerById(doc.layers, blurPreview.layerId)?.name ?? null
+                          : null
+                      }
+                      previewOperation={blurPreview?.operation ?? null}
+                      previewProperties={blurPreview?.properties ?? null}
                       splitCompareActive={splitCompareActive}
                       histogram={histogram}
                       busy={busyCmd}
@@ -13856,9 +14872,10 @@ export const App: React.FC = () => {
                               )
                             );
                           }}
-                          onOpenContextMenu={(clientX, clientY, layerId) =>
-                            setLayerContextMenu({ clientX, clientY, layerId })
-                          }
+                          onOpenContextMenu={(clientX, clientY, layerId) => {
+                            closeAllPopovers("layerMenu");
+                            setLayerContextMenu({ clientX, clientY, layerId });
+                          }}
                           onSelectLayerAlpha={(layerId, mode, fromMask) =>
                             void handleSelectLayerAlpha(layerId, mode, fromMask)
                           }
@@ -13868,6 +14885,7 @@ export const App: React.FC = () => {
                           onToggleDisableMask={(layerId, disabled) =>
                             void handleToggleDisableMask(layerId, disabled)
                           }
+                          onDeleteMask={(layerId) => void handleDeleteMask(layerId, false)}
                           onSoloLayer={(layerId) => void handleSoloLayer(layerId)}
                           onToggleClipping={(layerId, clipped) =>
                             void handleToggleClipping(layerId, clipped)
@@ -13875,6 +14893,7 @@ export const App: React.FC = () => {
                           onOpenLayerStyles={(layerId) => setLayerStylesTargetId(layerId)}
                           renameRequest={layerRenameReq}
                           aiLayerIds={docAiLayerIds}
+                          hasSelection={Boolean(doc?.selection && !doc.selection.empty)}
                         />
                       ) : bottomTab === "history" ? (
                         <HistoryTimeline
@@ -13936,7 +14955,12 @@ export const App: React.FC = () => {
                     {/* Icon-Led Layer Stack Action Footer */}
                     <div className="layers-footer studio-icon-footer" style={{ position: "relative" }}>
                       {adjMenuOpen && (
-                        <div className="adj-layer-popover canvas-context-menu" role="menu" aria-label="New Adjustment Layer">
+                        <div
+                          ref={adjMenuRef}
+                          className="adj-layer-popover canvas-context-menu"
+                          role="menu"
+                          aria-label="New Adjustment Layer"
+                        >
                           <div className="ctx-label">New Adjustment Layer</div>
                           {(
                             [
@@ -13998,12 +15022,16 @@ export const App: React.FC = () => {
                         <Plus size={15} weight="bold" aria-hidden="true" />
                       </button>
                       <button
+                        ref={adjTriggerRef}
                         type="button"
                         className={`icon-btn footer-icon-btn ${adjMenuOpen ? "is-active" : ""}`}
                         aria-label="New Adjustment Layer or 3D LUT"
                         title="New Adjustment Layer (Curves, Levels, 3D LUT, Range Mask)"
                         disabled={busyCmd}
-                        onClick={() => setAdjMenuOpen((v) => !v)}
+                        onClick={() => {
+                          closeAllPopovers("adj");
+                          setAdjMenuOpen((v) => !v);
+                        }}
                       >
                         <CircleHalf size={15} weight="duotone" aria-hidden="true" />
                       </button>
@@ -14020,10 +15048,10 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="icon-btn footer-icon-btn"
-                        aria-label="Add Layer Mask"
-                        title="Add White Layer Mask"
+                        aria-label="Add Layer Mask (Option-click for Black hide-all mask)"
+                        title="Add Layer Mask (Click: Reveal All · ⌥Click: Hide All)"
                         disabled={!activeLayer || activeLayer.hasMask || busyCmd}
-                        onClick={() => void handleAddMask("white")}
+                        onClick={(e) => void handleAddMask(e.altKey ? "black" : "white")}
                       >
                         <SquareHalf size={15} weight="regular" aria-hidden="true" />
                       </button>
@@ -14071,6 +15099,7 @@ export const App: React.FC = () => {
                         disabled={!activeLayer || busyCmd}
                         onClick={(ev) => {
                           if (!activeLayer) return;
+                          closeAllPopovers("layerMenu");
                           const rect = ev.currentTarget.getBoundingClientRect();
                           setLayerContextMenu({
                             clientX: rect.left - 180,
@@ -14125,6 +15154,7 @@ export const App: React.FC = () => {
           docWidth={doc.width}
           docHeight={doc.height}
           hasSelection={!!doc.selection && !doc.selection.empty}
+          editingMask={activeTarget?.component === "mask"}
           onClose={() => setContextMenu(null)}
           onSelectLayer={(id) =>
             handleSelectTarget({ layerId: id, component: "layer" })
@@ -14206,8 +15236,12 @@ export const App: React.FC = () => {
           });
         }}
         onExportInstead={() => {
+          const targetId = pendingCloseDocId;
           pendingAppExitRef.current = false;
           setPendingCloseDocId(null);
+          if (targetId && targetId !== activeDocId) {
+            switchActiveTab(targetId);
+          }
           setExportOpen(true);
         }}
         onCloseWithoutSaving={() => {
@@ -14311,7 +15345,7 @@ export const App: React.FC = () => {
           onExpandToCanvas={(id) => void handleExpandLayerToCanvas(id)}
           onAddMask={(id, init) => {
             handleSelectTarget({ layerId: id, component: "layer" });
-            void handleAddMask(init);
+            void handleAddMask(init, id);
           }}
           onApplyMask={(id) => void handleApplyMask(id)}
           onInvertMask={(id) => void handleInvertMask(id)}
@@ -14384,6 +15418,7 @@ export const App: React.FC = () => {
           open={selectMaskOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
+          docRevision={doc.revision}
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setSelectMaskOpen(false)}
@@ -14870,86 +15905,71 @@ export const App: React.FC = () => {
       {brandStyleLockPrompt && (
         <button
           type="button"
-          className="glass-island"
+          className="glass-island brand-lock-pill"
           onClick={() => setBrandKitOpen(true)}
           title={`Brand AI Style Lock Active: ${brandStyleLockPrompt}`}
-          style={{
-            position: "fixed",
-            bottom: 42,
-            right: 344,
-            zIndex: 55,
-            padding: "4px 10px",
-            borderRadius: 999,
-            fontSize: 11,
-            color: "#fbbf24",
-            border: "1px solid rgba(251, 191, 36, 0.4)",
-            cursor: "pointer",
-          }}
         >
           🔒 Brand Style Lock ON
         </button>
       )}
 
-      {doc && (hdrHudOpen || doc.precision.startsWith("half-") || doc.precision.startsWith("float-") || Math.abs(hdrExposureEv) > 0.01 || gamutWarning) && (
-        <div
-          className="glass-island"
-          role="region"
-          aria-label="HDR Exposure & CMYK Gamut HUD"
-          style={{
-            position: "fixed",
-            bottom: 42,
-            left: "50%",
-            transform: "translateX(-50%)",
-            zIndex: 62,
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "6px 12px",
-            borderRadius: 999,
-            fontSize: 11,
-          }}
-        >
-          <span style={{ fontWeight: 700, color: "#fbbf24" }}>HDR EV</span>
-          <input
-            type="range"
-            min={-4}
-            max={4}
-            step={0.1}
-            value={hdrExposureEv}
-            aria-label="HDR Display Exposure EV"
-            onChange={(e) => setHdrExposureEv(Number(e.target.value))}
-            style={{ width: 110 }}
-          />
-          <span style={{ fontVariantNumeric: "tabular-nums", minWidth: 44 }}>
-            {hdrExposureEv > 0 ? `+${hdrExposureEv.toFixed(1)}` : hdrExposureEv.toFixed(1)} EV
-          </span>
-          {Math.abs(hdrExposureEv) > 0.01 && (
-            <button type="button" className="btn-ghost" style={{ padding: "2px 6px", fontSize: 10 }} onClick={() => setHdrExposureEv(0)}>
-              0 EV
+      {doc &&
+        !hdrHudDismissed &&
+        (hdrHudOpen ||
+          doc.precision.startsWith("half-") ||
+          doc.precision.startsWith("float-") ||
+          Math.abs(hdrExposureEv) > 0.01 ||
+          gamutWarning) && (
+          <div
+            className="glass-island hdr-ev-hud"
+            role="region"
+            aria-label="HDR Exposure & CMYK Gamut HUD"
+          >
+            <span className="hdr-ev-label">HDR EV</span>
+            <input
+              type="range"
+              min={-4}
+              max={4}
+              step={0.1}
+              value={hdrExposureEv}
+              aria-label="HDR Display Exposure EV"
+              onChange={(e) => setHdrExposureEv(Number(e.target.value))}
+              style={{ width: 110 }}
+            />
+            <span className="tabular" style={{ minWidth: 44 }}>
+              {hdrExposureEv > 0 ? `+${hdrExposureEv.toFixed(1)}` : hdrExposureEv.toFixed(1)} EV
+            </span>
+            {Math.abs(hdrExposureEv) > 0.01 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setHdrExposureEv(0)}
+              >
+                0 EV
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn btn-xs ${gamutWarning ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setGamutWarning((v) => !v)}
+            >
+              {gamutWarning ? "CMYK Gamut: ON" : "CMYK Gamut"}
             </button>
-          )}
-          <button
-            type="button"
-            className={gamutWarning ? "btn-primary" : "btn-ghost"}
-            style={{ padding: "2px 8px", fontSize: 10 }}
-            onClick={() => setGamutWarning((v) => !v)}
-          >
-            {gamutWarning ? "CMYK Gamut: ON" : "CMYK Gamut"}
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Close HDR HUD"
-            onClick={() => {
-              setHdrHudOpen(false);
-              setHdrExposureEv(0);
-              setGamutWarning(false);
-            }}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              className="icon-btn mini-btn"
+              aria-label="Close HDR HUD"
+              onClick={() => {
+                setHdrHudOpen(false);
+                setHdrHudDismissed(true);
+                setHdrExposureEv(0);
+                setGamutWarning(false);
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
       {pendingDropPaths && pendingDropPaths.length > 0 && (
         <div
@@ -14990,7 +16010,7 @@ export const App: React.FC = () => {
           <div style={{ display: "flex", gap: 8 }}>
             <button
               type="button"
-              className="btn-primary"
+              className="btn btn-primary"
               style={{ flex: 1 }}
               onClick={() => {
                 const paths = pendingDropPaths;
@@ -15002,7 +16022,7 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              className="btn-ghost"
+              className="btn btn-ghost"
               style={{ flex: 1 }}
               onClick={() => {
                 const paths = pendingDropPaths;

@@ -94,12 +94,47 @@ pub fn generate_recovery_uuid() -> String {
     format!("rec-{hex}")
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
 pub fn next_checkpoint_path(config_dir: &Path, doc_key: &str, generation: u64) -> Result<PathBuf, String> {
+    next_checkpoint_path_avoiding(config_dir, doc_key, generation, &[])
+}
+
+/// Picks the next recovery checkpoint path while guaranteeing it NEVER collides
+/// with the open document's source/active path (preventing `"Choose a different
+/// destination from the source file"` loops when editing a recovered document).
+pub fn next_checkpoint_path_avoiding(
+    config_dir: &Path,
+    doc_key: &str,
+    generation: u64,
+    avoid_paths: &[&str],
+) -> Result<PathBuf, String> {
     let root = recovery_root(config_dir);
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
     let safe = sanitize_key(doc_key);
-    let slot = (generation % (MAX_GENERATIONS as u64)) + 1;
-    Ok(root.join(format!("{safe}-gen{slot}.xcf")))
+    let avoid: Vec<PathBuf> = avoid_paths
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let max_slots = (MAX_GENERATIONS as u64).max(2) + 2;
+    for offset in 0..max_slots {
+        let slot = ((generation + offset) % max_slots) + 1;
+        let candidate = root.join(format!("{safe}-gen{slot}.xcf"));
+        if !avoid.iter().any(|p| same_file_path(&candidate, p)) {
+            return Ok(candidate);
+        }
+    }
+    Ok(root.join(format!("{safe}-gen{}.xcf", generation + max_slots + 1)))
 }
 
 fn load_manifest_raw(root: &Path) -> RecoveryManifest {
@@ -309,11 +344,18 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
         }
     }
     let safe = sanitize_key(doc_key);
-    for slot in 1..=(MAX_GENERATIONS as u64) {
-        let cand = root.join(format!("{safe}-gen{slot}.xcf"));
-        let cand_s = cand.display().to_string();
-        if !still_referenced.contains(cand_s.as_str()) {
-            let _ = fs::remove_file(&cand);
+    let prefix = format!("{safe}-gen");
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if fname.starts_with(&prefix) && fname.ends_with(".xcf") {
+                    let cand_s = p.display().to_string();
+                    if !still_referenced.contains(cand_s.as_str()) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
         }
     }
     save_manifest_atomic(&root, &manifest)
@@ -458,6 +500,30 @@ mod tests {
         assert!(cp_b.is_file());
 
         assert_ne!(generate_recovery_uuid(), generate_recovery_uuid());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_checkpoint_path_avoiding_never_overwrites_open_recovery_source_file() {
+        let dir = std::env::temp_dir().join(format!("gimp-next-rec-avoid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let key = "rec-4a4edff8-1040-41";
+        let open_cp = next_checkpoint_path(&dir, key, 0).expect("initial gen1 path");
+        fs::write(&open_cp, b"gimp xcf v014 recovered").unwrap();
+        let open_str = open_cp.display().to_string();
+
+        // Across 12 consecutive autosave generations while open_cp is the active document path,
+        // next_checkpoint_path_avoiding must NEVER pick open_cp!
+        for gen in 0..12 {
+            let next = next_checkpoint_path_avoiding(&dir, key, gen, &[open_str.as_str()])
+                .expect("avoided path");
+            assert_ne!(
+                next, open_cp,
+                "generation {gen} collided with currently open recovery file {open_str}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

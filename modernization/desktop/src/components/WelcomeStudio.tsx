@@ -244,19 +244,26 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
           </div>
 
           <div className="welcome-drop-hint">
-            <FileImage size={15} weight="regular" />
-            <span>
-              Drop <strong>.xcf</strong>, <strong>.png</strong>, <strong>.tiff</strong>,{" "}
-              <strong>.jpg</strong>, or <strong>.webp</strong> anywhere to open ·{" "}
-              <kbd>⌘K</kbd> commands ·{" "}
-              <button type="button" className="inline-link-btn" onClick={onOpenShortcuts}>
-                <kbd>?</kbd> shortcuts
-              </button>{" "}
-              ·{" "}
-              <button type="button" className="inline-link-btn" onClick={onOpenAbout}>
-                About NeuralChroma
-              </button>
-            </span>
+            <FileImage size={15} weight="regular" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <span>
+                Drop <strong>.psd</strong>, <strong>.xcf</strong>, <strong>.png</strong>,{" "}
+                <strong>.tiff</strong>, <strong>.jpg</strong>, or <strong>.webp</strong> anywhere to open
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span>
+                  <kbd>⌘K</kbd> commands
+                </span>
+                <span aria-hidden="true">·</span>
+                <button type="button" className="inline-link-btn" onClick={onOpenShortcuts}>
+                  <kbd>?</kbd> shortcuts
+                </button>
+                <span aria-hidden="true">·</span>
+                <button type="button" className="inline-link-btn" onClick={onOpenAbout}>
+                  About NeuralChroma
+                </button>
+              </span>
+            </div>
           </div>
         </div>
 

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 export interface StudioSliderProps {
   id?: string;
@@ -10,6 +10,8 @@ export interface StudioSliderProps {
   defaultValue?: number;
   unit?: string;
   formatValue?: (v: number) => string;
+  formatEditValue?: (v: number) => string;
+  parseEditValue?: (text: string) => number;
   disabled?: boolean;
   compact?: boolean;
   trackGradient?: string;
@@ -36,6 +38,8 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   defaultValue,
   unit = "",
   formatValue,
+  formatEditValue,
+  parseEditValue,
   disabled = false,
   compact = false,
   trackGradient,
@@ -47,19 +51,38 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [scrubbing, setScrubbing] = useState(false);
+  const inlineInputRef = useRef<HTMLInputElement | null>(null);
+  const rangeInputRef = useRef<HTMLInputElement | null>(null);
+  const rangeDragActiveRef = useRef(false);
+  const latestValRef = useRef(value);
   const scrubRef = useRef<{
     startX: number;
-    startVal: number;
+    lastClientX: number;
+    accumVal: number;
     moved: boolean;
     lastVal: number;
   } | null>(null);
 
   const clamped = Math.min(max, Math.max(min, Number.isFinite(value) ? value : min));
+  latestValRef.current = clamped;
   const pct = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
   const decimals = step < 0.01 ? 3 : step < 0.1 ? 2 : step < 1 ? 1 : 0;
   const formatted = formatValue
     ? formatValue(clamped)
     : `${decimals > 0 ? clamped.toFixed(decimals) : Math.round(clamped)}${unit}`;
+  const isNormalizedPct = Boolean(
+    formatValue && !parseEditValue && min >= 0 && max <= 1 && formatted.trim().endsWith("%")
+  );
+
+  // Ensure any range drag cleans up if component unmounts mid-drag
+  useEffect(() => {
+    return () => {
+      if (rangeDragActiveRef.current) {
+        rangeDragActiveRef.current = false;
+        onEnd?.(latestValRef.current);
+      }
+    };
+  }, [onEnd]);
 
   const snapValue = (raw: number): number => {
     const snapped = Math.round(raw / step) * step;
@@ -69,15 +92,33 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
 
   const beginInlineEdit = () => {
     if (disabled) return;
-    setDraft(decimals > 0 ? clamped.toFixed(decimals) : String(Math.round(clamped)));
+    if (formatEditValue) {
+      setDraft(formatEditValue(clamped));
+    } else if (isNormalizedPct) {
+      setDraft(String(Math.round(clamped * 100)));
+    } else {
+      setDraft(decimals > 0 ? clamped.toFixed(decimals) : String(Math.round(clamped)));
+    }
     setEditing(true);
+    requestAnimationFrame(() => {
+      inlineInputRef.current?.focus();
+      inlineInputRef.current?.select();
+    });
   };
 
   const commitInlineEdit = () => {
     setEditing(false);
-    const parsed = parseFloat(draft);
-    if (!Number.isFinite(parsed)) return;
-    const next = Math.min(max, Math.max(min, parsed));
+    const cleaned = draft.trim().replace(/%$/, "");
+    const rawParsed = parseEditValue ? parseEditValue(draft) : parseFloat(cleaned);
+    if (!Number.isFinite(rawParsed)) return;
+    const scaled =
+      parseEditValue || !isNormalizedPct
+        ? rawParsed
+        : draft.includes("%") || rawParsed > 1
+        ? rawParsed / 100
+        : rawParsed;
+    const next = Math.min(max, Math.max(min, scaled));
+    if (Math.abs(next - clamped) < 1e-6) return;
     onStart?.();
     onChange(next);
     onEnd?.(next);
@@ -104,7 +145,8 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
     }
     scrubRef.current = {
       startX: e.clientX,
-      startVal: clamped,
+      lastClientX: e.clientX,
+      accumVal: clamped,
       moved: false,
       lastVal: clamped,
     };
@@ -112,17 +154,23 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
     const onMove = (ev: PointerEvent) => {
       const s = scrubRef.current;
       if (!s) return;
-      const dx = ev.clientX - s.startX;
-      if (!s.moved && Math.abs(dx) >= 3) {
+      const totalDx = ev.clientX - s.startX;
+      if (!s.moved && Math.abs(totalDx) >= 3) {
         s.moved = true;
+        s.lastClientX = ev.clientX;
         setScrubbing(true);
         onStart?.();
       }
       if (!s.moved) return;
+      const stepDx = ev.clientX - s.lastClientX;
+      s.lastClientX = ev.clientX;
       const range = max - min;
       const sensitivity = ev.shiftKey ? 2.5 : ev.altKey ? 0.15 : 1.0;
-      const delta = (dx / 180) * range * sensitivity;
-      const next = snapValue(s.startVal + delta);
+      s.accumVal = Math.min(
+        max,
+        Math.max(min, s.accumVal + (stepDx / 180) * range * sensitivity)
+      );
+      const next = snapValue(s.accumVal);
       if (next !== s.lastVal) {
         s.lastVal = next;
         onChange(next);
@@ -170,19 +218,23 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
         </label>
         {editing ? (
           <input
+            ref={inlineInputRef}
             type="text"
             className="studio-slider-inline-input tabular"
             aria-label={`Enter exact ${label}`}
             value={draft}
             autoFocus
+            onDoubleClick={(e) => e.stopPropagation()}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commitInlineEdit}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
+                e.stopPropagation();
                 commitInlineEdit();
               } else if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setEditing(false);
                 onCancel?.();
               }
@@ -206,6 +258,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       </div>
 
       <input
+        ref={rangeInputRef}
         id={id}
         type="range"
         className={`studio-range ${trackGradient ? "has-gradient" : ""}`}
@@ -222,23 +275,56 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
             ...(trackGradient ? { "--slider-track-gradient": trackGradient } : {}),
           } as React.CSSProperties
         }
-        onPointerDown={() => onStart?.()}
-        onChange={(e) => onChange(parseFloat(e.target.value))}
-        onPointerUp={(e) => onEnd?.(parseFloat((e.target as HTMLInputElement).value))}
+        onPointerDown={(e) => {
+          if (disabled || e.button !== 0) return;
+          rangeDragActiveRef.current = true;
+          onStart?.();
+          const finishRangeDrag = () => {
+            window.removeEventListener("pointerup", finishRangeDrag);
+            window.removeEventListener("pointercancel", finishRangeDrag);
+            if (!rangeDragActiveRef.current) return;
+            rangeDragActiveRef.current = false;
+            const raw = rangeInputRef.current
+              ? parseFloat(rangeInputRef.current.value)
+              : latestValRef.current;
+            onEnd?.(Number.isFinite(raw) ? raw : latestValRef.current);
+          };
+          window.addEventListener("pointerup", finishRangeDrag);
+          window.addEventListener("pointercancel", finishRangeDrag);
+        }}
+        onChange={(e) => {
+          const next = parseFloat(e.target.value);
+          latestValRef.current = next;
+          onChange(next);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
+            if (rangeDragActiveRef.current) rangeDragActiveRef.current = false;
             onCancel?.();
+            return;
+          }
+          const isUp = e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "PageUp";
+          const isDown = e.key === "ArrowLeft" || e.key === "ArrowDown" || e.key === "PageDown";
+          if ((e.shiftKey || e.key === "PageUp" || e.key === "PageDown") && (isUp || isDown)) {
+            e.preventDefault();
+            const delta = (isUp ? 1 : -1) * step * 10;
+            const next = snapValue(clamped + delta);
+            onStart?.();
+            onChange(next);
+            onEnd?.(next);
           }
         }}
         onKeyUp={(e) => {
           if (
-            e.key === "ArrowLeft" ||
-            e.key === "ArrowRight" ||
-            e.key === "ArrowUp" ||
-            e.key === "ArrowDown" ||
-            e.key === "Home" ||
-            e.key === "End"
+            !e.shiftKey &&
+            (e.key === "ArrowLeft" ||
+              e.key === "ArrowRight" ||
+              e.key === "ArrowUp" ||
+              e.key === "ArrowDown" ||
+              e.key === "Home" ||
+              e.key === "End")
           ) {
             onEnd?.(parseFloat((e.target as HTMLInputElement).value));
           }

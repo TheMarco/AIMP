@@ -108,21 +108,30 @@ class Workflow:
             assert self.state["history"]["undoDepth"] == expected["history"]["undoDepth"]
 
 
+def sel_box(selection):
+    return {k: v for k, v in selection.items() if k != "contours"}
+
+
 def check_selection(client):
     call = client.call
     call("select.rect", x=3, y=5, width=30, height=40)
-    assert client.state["selection"] == dict(empty=False, x=3, y=5, width=30, height=40)
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=3, y=5, width=30, height=40)
+    assert len(client.state["selection"]["contours"]) == 1
     call("select.rect", x=3, y=5, width=10, height=40, mode="subtract")
-    assert client.state["selection"] == dict(empty=False, x=13, y=5, width=20, height=40)
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=13, y=5, width=20, height=40)
+    assert len(client.state["selection"]["contours"]) == 1
     call("select.rect", x=3, y=5, width=10, height=40, mode="add")
     call("select.rect", x=3, y=5, width=8, height=10, mode="intersect")
-    assert client.state["selection"] == dict(empty=False, x=3, y=5, width=8, height=10)
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=3, y=5, width=8, height=10)
+    assert len(client.state["selection"]["contours"]) == 1
     call("select.all")
-    assert client.state["selection"] == dict(empty=False, x=0, y=0, width=240, height=180)
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=0, y=0, width=240, height=180)
+    assert len(client.state["selection"]["contours"]) == 1
     call("select.invert")
     assert client.state["selection"] == EMPTY
     call("select.contiguous", x=120.5, y=90.5, sampleMerged=True, threshold=0, antialias=False)
-    assert client.state["selection"] == dict(empty=False, x=40, y=30, width=160, height=120)
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=40, y=30, width=160, height=120)
+    assert len(client.state["selection"]["contours"]) == 1
     call("select.clear")
     assert client.state["selection"] == EMPTY
 
@@ -154,7 +163,10 @@ def exercise(client, directory):
     assert call("document.snapshot")["snapshot"] == initial
     call("select.contiguous", **target, x=0, y=0)
     selected = client.state
-    assert selected["selection"] == dict(empty=False, x=0, y=0, width=240, height=180)
+    assert {k: v for k, v in selected["selection"].items() if k != "contours"} == dict(
+        empty=False, x=0, y=0, width=240, height=180
+    )
+    assert len(selected["selection"]["contours"]) >= 1
     masked = call("select.maskBackground", **target)
     layer = client.state["layers"][0]
     assert layer["maskApplied"] and layer["maskId"] == masked["maskId"]

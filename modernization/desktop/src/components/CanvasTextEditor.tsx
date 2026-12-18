@@ -23,21 +23,60 @@ export const CanvasTextEditor: React.FC<CanvasTextEditorProps> = ({
   onCancel,
 }) => {
   const t = layer.text;
-  const [draft, setDraft] = useState(t?.content ?? "");
+  const initialContent = t?.content ?? "";
+  const [draft, setDraft] = useState(initialContent);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const initialRef = useRef(initialContent);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    setDraft(t?.content ?? "");
-    requestAnimationFrame(() => {
+    const startText = t?.content ?? "";
+    initialRef.current = startText;
+    setDraft(startText);
+    draftRef.current = startText;
+    const raf = requestAnimationFrame(() => {
       areaRef.current?.focus();
       areaRef.current?.select();
     });
-  }, [layer.id, t?.content]);
+    return () => cancelAnimationFrame(raf);
+    // Only reset draft when switching to a different text layer ID.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layer.id]);
+
+  // Capture-phase outside click commits (or cancels if empty/unchanged) and prevents
+  // the pointerdown from leaking through to trigger a stray tool stroke underneath.
+  useEffect(() => {
+    const onPointerDownCapture = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (wrapRef.current && target && wrapRef.current.contains(target)) return;
+      // Let clicks inside the Typography Inspector adjust font/size/color without closing.
+      if (target instanceof Element && target.closest(".floating-inspector-island, .color-picker-popover")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const val = draftRef.current;
+      if (val.trim() && val !== initialRef.current) {
+        onCommit(val);
+      } else {
+        onCancel();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDownCapture, true);
+    return () => window.removeEventListener("pointerdown", onPointerDownCapture, true);
+  }, [onCommit, onCancel]);
 
   if (!t) return null;
 
-  const scaledSize = Math.max(12, Math.min(180, (t.fontSize || 48) * zoom));
+  const fontSizePx = Math.max(8, t.fontSize || 48);
+  const scaledSize = Math.max(10, Math.min(260, fontSizePx * zoom));
   const scaledLetter = (t.letterSpacing ?? 0) * zoom;
+  const computedLineHeight =
+    typeof t.lineSpacing === "number" && Number.isFinite(t.lineSpacing)
+      ? Math.max(0.8, 1.15 + t.lineSpacing / fontSizePx)
+      : 1.15;
   const align =
     t.justify === "center"
       ? "center"
@@ -47,24 +86,38 @@ export const CanvasTextEditor: React.FC<CanvasTextEditorProps> = ({
       ? "justify"
       : "left";
 
+  const commitOrCancel = () => {
+    if (draft.trim()) onCommit(draft);
+    else onCancel();
+  };
+
   return (
     <div
+      ref={wrapRef}
       className="canvas-inline-text-wrap"
       style={{
-        left: `${Math.max(12, screenRect.left - 4)}px`,
-        top: `${Math.max(54, screenRect.top - 4)}px`,
+        left: `${Math.max(8, screenRect.left - 2)}px`,
+        top: `${Math.max(48, screenRect.top - 2)}px`,
         minWidth: `${Math.max(140, screenRect.width + 16)}px`,
-        minHeight: `${Math.max(48, screenRect.height + 12)}px`,
+        minHeight: `${Math.max(40, screenRect.height + 10)}px`,
       }}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div className="canvas-inline-text-bar">
+      <div
+        className="canvas-inline-text-bar"
+        style={{
+          position: "absolute",
+          bottom: "calc(100% + 6px)",
+          left: 0,
+          whiteSpace: "nowrap",
+        }}
+      >
         <span>Editing Type · {t.font || "System"}</span>
         <div className="canvas-inline-text-btns">
           <button
             type="button"
             className="coach-btn is-primary"
-            onClick={() => draft.trim() && onCommit(draft)}
+            onClick={commitOrCancel}
             title="Apply text edit (⌘Enter)"
           >
             <Check size={11} weight="bold" aria-hidden="true" />
@@ -92,16 +145,18 @@ export const CanvasTextEditor: React.FC<CanvasTextEditorProps> = ({
           letterSpacing: `${scaledLetter}px`,
           color: t.colorHex || "#ffffff",
           textAlign: align,
-          lineHeight: 1.15,
+          lineHeight: computedLineHeight,
         }}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
             onCancel();
           } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
-            if (draft.trim()) onCommit(draft);
+            e.stopPropagation();
+            commitOrCancel();
           }
         }}
       />

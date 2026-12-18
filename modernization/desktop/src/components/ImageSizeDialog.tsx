@@ -25,6 +25,8 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
   const [unit, setUnit] = useState<SizeUnit>("px");
   const [widthPx, setWidthPx] = useState(1920);
   const [heightPx, setHeightPx] = useState(1080);
+  const [widthDraft, setWidthDraft] = useState("1920");
+  const [heightDraft, setHeightDraft] = useState("1080");
   const [lockAspect, setLockAspect] = useState(true);
   const [interpolation, setInterpolation] = useState<ScaleInterpolation>("nohalo");
 
@@ -32,6 +34,8 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
     if (open && doc) {
       setWidthPx(doc.width);
       setHeightPx(doc.height);
+      setWidthDraft(String(doc.width));
+      setHeightDraft(String(doc.height));
       setUnit("px");
       setLockAspect(true);
     }
@@ -49,10 +53,10 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
   const dpi = Math.max(1, doc.resolutionX || 300);
   const aspect = doc.width / Math.max(1, doc.height);
 
-  const toDisplay = (px: number, refPx: number): string => {
-    if (unit === "px") return String(Math.round(px));
-    if (unit === "percent") return ((px / Math.max(1, refPx)) * 100).toFixed(1);
-    if (unit === "in") return (px / dpi).toFixed(2);
+  const toDisplayForUnit = (px: number, refPx: number, u: SizeUnit): string => {
+    if (u === "px") return String(Math.round(px));
+    if (u === "percent") return ((px / Math.max(1, refPx)) * 100).toFixed(1);
+    if (u === "in") return (px / dpi).toFixed(2);
     return ((px / dpi) * 2.54).toFixed(2);
   };
 
@@ -65,38 +69,60 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
   };
 
   const handleWidthInput = (raw: string) => {
+    setWidthDraft(raw);
     const n = Number(raw);
     if (!Number.isFinite(n) || n <= 0) return;
     const nextW = Math.max(1, Math.min(32768, fromDisplay(n, doc.width)));
     setWidthPx(nextW);
     if (lockAspect) {
-      setHeightPx(Math.max(1, Math.min(32768, Math.round(nextW / aspect))));
+      const nextH = Math.max(1, Math.min(32768, Math.round(nextW / aspect)));
+      setHeightPx(nextH);
+      setHeightDraft(toDisplayForUnit(nextH, doc.height, unit));
     }
   };
 
   const handleHeightInput = (raw: string) => {
+    setHeightDraft(raw);
     const n = Number(raw);
     if (!Number.isFinite(n) || n <= 0) return;
     const nextH = Math.max(1, Math.min(32768, fromDisplay(n, doc.height)));
     setHeightPx(nextH);
     if (lockAspect) {
-      setWidthPx(Math.max(1, Math.min(32768, Math.round(nextH * aspect))));
+      const nextW = Math.max(1, Math.min(32768, Math.round(nextH * aspect)));
+      setWidthPx(nextW);
+      setWidthDraft(toDisplayForUnit(nextW, doc.width, unit));
     }
+  };
+
+  const handleUnitChange = (nextUnit: SizeUnit) => {
+    setUnit(nextUnit);
+    setWidthDraft(toDisplayForUnit(widthPx, doc.width, nextUnit));
+    setHeightDraft(toDisplayForUnit(heightPx, doc.height, nextUnit));
   };
 
   const applyScalePct = (pct: number) => {
-    setWidthPx(Math.max(1, Math.min(32768, Math.round((doc.width * pct) / 100))));
-    setHeightPx(Math.max(1, Math.min(32768, Math.round((doc.height * pct) / 100))));
+    const nw = Math.max(1, Math.min(32768, Math.round((doc.width * pct) / 100)));
+    const nh = Math.max(1, Math.min(32768, Math.round((doc.height * pct) / 100)));
+    setWidthPx(nw);
+    setHeightPx(nh);
+    setWidthDraft(toDisplayForUnit(nw, doc.width, unit));
+    setHeightDraft(toDisplayForUnit(nh, doc.height, unit));
   };
 
   const applyLongEdge = (longEdge: number) => {
+    let nw: number;
+    let nh: number;
     if (doc.width >= doc.height) {
-      setWidthPx(longEdge);
-      setHeightPx(Math.max(1, Math.round(longEdge / aspect)));
+      nw = longEdge;
+      nh = Math.max(1, Math.round(longEdge / aspect));
     } else {
-      setHeightPx(longEdge);
-      setWidthPx(Math.max(1, Math.round(longEdge * aspect)));
+      nh = longEdge;
+      nw = Math.max(1, Math.round(longEdge * aspect));
     }
+    setWidthPx(nw);
+    setHeightPx(nh);
+    setWidthDraft(toDisplayForUnit(nw, doc.width, unit));
+    setHeightDraft(toDisplayForUnit(nh, doc.height, unit));
   };
 
   const origMb = ((doc.width * doc.height * 4) / (1024 * 1024)).toFixed(1);
@@ -114,6 +140,13 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
         onClose();
       }}
     >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (busy || unchanged) return;
+          void onApply(widthPx, heightPx, interpolation).then(onClose);
+        }}
+      >
       <div className="modal-header">
         <h3 id="image-size-title">Image Size</h3>
         <button type="button" className="icon-btn" aria-label="Close Image Size dialog" onClick={onClose}>
@@ -164,10 +197,11 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
             <input
               type="number"
               className="text-input tabular"
-              min={1}
-              step={unit === "px" ? 1 : 0.1}
-              value={toDisplay(widthPx, doc.width)}
+              min={unit === "px" ? 1 : 0.01}
+              step={unit === "px" ? 1 : "any"}
+              value={widthDraft}
               onChange={(e) => handleWidthInput(e.target.value)}
+              onBlur={() => setWidthDraft(toDisplayForUnit(widthPx, doc.width, unit))}
             />
           </label>
           <button
@@ -185,10 +219,11 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
             <input
               type="number"
               className="text-input tabular"
-              min={1}
-              step={unit === "px" ? 1 : 0.1}
-              value={toDisplay(heightPx, doc.height)}
+              min={unit === "px" ? 1 : 0.01}
+              step={unit === "px" ? 1 : "any"}
+              value={heightDraft}
               onChange={(e) => handleHeightInput(e.target.value)}
+              onBlur={() => setHeightDraft(toDisplayForUnit(heightPx, doc.height, unit))}
             />
           </label>
           <label className="field-label" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -197,7 +232,7 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
               className="select-input"
               aria-label="Image size unit"
               value={unit}
-              onChange={(e) => setUnit(e.target.value as SizeUnit)}
+              onChange={(e) => handleUnitChange(e.target.value as SizeUnit)}
             >
               <option value="px">px</option>
               <option value="percent">%</option>
@@ -228,14 +263,14 @@ export const ImageSizeDialog: React.FC<ImageSizeDialogProps> = ({
           Cancel
         </button>
         <button
-          type="button"
+          type="submit"
           className="btn btn-primary"
           disabled={busy || unchanged}
-          onClick={() => void onApply(widthPx, heightPx, interpolation).then(onClose)}
         >
           {busy ? "Resampling…" : "Resize Image"}
         </button>
       </div>
+      </form>
     </dialog>
   );
 };

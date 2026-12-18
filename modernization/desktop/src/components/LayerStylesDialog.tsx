@@ -117,14 +117,13 @@ export const LayerStylesDialog: React.FC<LayerStylesDialogProps> = ({
     }));
   };
 
-  const handleClearAll = async () => {
+  const handleClearAll = () => {
     const cleared: Required<LayerStylesConfig> = {
       ...DEFAULT_STYLES,
       globalLightAngle: draft.globalLightAngle,
     };
     setDraft(cleared);
-    await onApply(layer.id, cleared);
-    onClose();
+    setAslNote("Styles cleared in draft — click Apply Layer Styles to commit");
   };
 
   return (
@@ -165,19 +164,25 @@ export const LayerStylesDialog: React.FC<LayerStylesDialogProps> = ({
               <div
                 key={item.id}
                 className={`fx-list-row ${tab === item.id ? "is-selected" : ""}`}
-                onClick={() => setTab(item.id)}
               >
                 <input
                   type="checkbox"
                   checked={enabled}
                   aria-label={`Enable ${item.label}`}
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
-                    e.stopPropagation();
                     updateSection(item.id, { enabled: e.target.checked } as Partial<Required<LayerStylesConfig>[typeof item.id]>);
                     if (e.target.checked) setTab(item.id);
                   }}
                 />
-                <span>{item.label}</span>
+                <button
+                  type="button"
+                  className="fx-list-tab-btn"
+                  aria-pressed={tab === item.id}
+                  onClick={() => setTab(item.id)}
+                >
+                  {item.label}
+                </button>
               </div>
             );
           })}
@@ -403,8 +408,8 @@ export const LayerStylesDialog: React.FC<LayerStylesDialogProps> = ({
       </div>
 
       <div className="dialog-footer" style={{ justifyContent: "space-between" }}>
-        <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void handleClearAll()}>
-          <Trash size={14} aria-hidden="true" /> Clear Styles
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={handleClearAll}>
+          <Trash size={14} aria-hidden="true" /> Clear Draft
         </button>
         <div style={{ display: "flex", gap: 8 }}>
           <button type="button" className="btn btn-secondary" onClick={onClose}>

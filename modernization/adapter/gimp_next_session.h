@@ -165,6 +165,15 @@ typedef struct
   gboolean      sample_merged;
 } GimpNextPaintSource;
 
+typedef struct
+{
+  gdouble opacity;      /* 0.0..1.0; <= 0 defaults to 1.0 unless explicit_opacity */
+  gboolean explicit_opacity;
+  gint    dodge_range;  /* 0=shadows, 1=midtones, 2=highlights */
+  gdouble exposure;     /* 1.0..100.0 (dodge/burn) */
+  gdouble rate;         /* 0.0..100.0 (smudge) */
+} GimpNextPaintExtra;
+
 /* Coordinates are in image space. Cancel and commit consume the stroke. */
 GimpNextPaint * gimp_next_paint_begin  (GimpNextSession   *session,
                                         GimpImage         *image,
@@ -208,6 +217,19 @@ GimpNextPaint * gimp_next_paint_begin_source
                                         const gchar             *color_hex,
                                         const GimpCoords        *first_coords,
                                         GError                 **error);
+GimpNextPaint * gimp_next_paint_begin_ex
+                                       (GimpNextSession           *session,
+                                        GimpImage                 *image,
+                                        GimpDrawable              *drawable,
+                                        GimpNextPaintTool          tool,
+                                        const GimpNextPaintSource *source,
+                                        gdouble                    brush_size,
+                                        gdouble                    hardness,
+                                        gboolean                   pressure_to_opacity,
+                                        const gchar               *color_hex,
+                                        const GimpCoords          *first_coords,
+                                        const GimpNextPaintExtra  *extra,
+                                        GError                   **error);
 void            gimp_next_paint_append (GimpNextPaint     *tx,
                                         const GimpCoords  *coords,
                                         guint32            time_ms);

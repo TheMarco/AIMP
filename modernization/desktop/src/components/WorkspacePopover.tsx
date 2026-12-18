@@ -27,12 +27,15 @@ interface WorkspacePopoverProps {
   density: UiDensity;
   layoutLocked: boolean;
   autoExpandLayer: boolean;
+  reducedGlass?: boolean;
   panels: PanelVisibility;
+  triggerRef?: React.RefObject<HTMLElement | null>;
   onClose: () => void;
   onSelectPreset: (preset: WorkspacePreset) => void;
   onChangeDensity: (density: UiDensity) => void;
   onToggleLayoutLocked: () => void;
   onToggleAutoExpand: () => void;
+  onToggleReducedGlass?: () => void;
   onTogglePanel: (key: keyof PanelVisibility) => void;
   onResetWorkspace: () => void;
 }
@@ -87,12 +90,15 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
   density,
   layoutLocked,
   autoExpandLayer,
+  reducedGlass = false,
   panels,
+  triggerRef,
   onClose,
   onSelectPreset,
   onChangeDensity,
   onToggleLayoutLocked,
   onToggleAutoExpand,
+  onToggleReducedGlass,
   onTogglePanel,
   onResetWorkspace,
 }) => {
@@ -100,21 +106,26 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (ref.current?.contains(target)) return;
+      if (triggerRef?.current?.contains(target)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, onClose]);
+  }, [open, onClose, triggerRef]);
 
   if (!open) return null;
 
@@ -223,6 +234,26 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
           <span>{layoutLocked ? "Locked" : "Unlocked"}</span>
         </button>
       </div>
+
+      {onToggleReducedGlass && (
+        <div className="ws-row">
+          <span
+            className="ws-row-label"
+            title="Disables translucent backdrop blur over the WebGL canvas. Helpful on Windows/NVIDIA multi-plane drivers or lower-end GPUs."
+          >
+            GPU Safe Mode (Solid Panels)
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reducedGlass}
+            className={`ws-switch ${reducedGlass ? "is-on" : ""}`}
+            onClick={onToggleReducedGlass}
+          >
+            <span>{reducedGlass ? "On" : "Off"}</span>
+          </button>
+        </div>
+      )}
 
       <div className="ws-divider" />
 

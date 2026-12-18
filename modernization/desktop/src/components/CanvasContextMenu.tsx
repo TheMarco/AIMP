@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlignCenterHorizontalSimple,
   ArrowsOut,
@@ -32,6 +32,7 @@ interface CanvasContextMenuProps {
   docWidth: number;
   docHeight: number;
   hasSelection: boolean;
+  editingMask?: boolean;
   onClose: () => void;
   onSelectLayer: (layerId: string) => void;
   onCenterLayer: () => void;
@@ -58,6 +59,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   docWidth,
   docHeight,
   hasSelection,
+  editingMask = false,
   onClose,
   onSelectLayer,
   onCenterLayer,
@@ -77,31 +79,47 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   onOpenInlineAi,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 12, top: 12 });
+
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = ref.current?.getBoundingClientRect();
+    const menuW = rect?.width || 248;
+    const menuH = Math.min(rect?.height || 420, vh - 24);
+    const left = Math.min(vw - menuW - 12, Math.max(12, menu.clientX));
+    const top = Math.min(vh - menuH - 12, Math.max(12, menu.clientY));
+    setPos({ left, top });
+  }, [menu, hasSelection, activeLayer?.id, hitLayer?.id]);
 
   useEffect(() => {
     if (!menu) return;
-    const onDown = (e: MouseEvent) => {
+    const onPointerDownCapture = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointerDownCapture, true);
+    window.addEventListener("keydown", onKeyCapture, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDownCapture, true);
+      window.removeEventListener("keydown", onKeyCapture, true);
     };
   }, [menu, onClose]);
 
   if (!menu) return null;
 
-  const menuW = 244;
-  const menuH = 380;
-  const left = Math.min(window.innerWidth - menuW - 12, Math.max(12, menu.clientX));
-  const top = Math.min(window.innerHeight - menuH - 12, Math.max(12, menu.clientY));
+  const { left, top } = pos;
 
   const run = (fn: () => void) => {
     onClose();
@@ -283,12 +301,20 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             className="ctx-item"
             onClick={() => run(onToggleLock)}
           >
-            {activeLayer.lockContent ? (
+            {(editingMask ? activeLayer.maskLockContent : activeLayer.lockContent) ? (
               <LockOpen size={14} aria-hidden="true" />
             ) : (
               <LockSimple size={14} aria-hidden="true" />
             )}
-            <span>{activeLayer.lockContent ? "Unlock Layer" : "Lock Layer"}</span>
+            <span>
+              {editingMask
+                ? activeLayer.maskLockContent
+                  ? "Unlock Mask"
+                  : "Lock Mask"
+                : activeLayer.lockContent
+                ? "Unlock Layer"
+                : "Lock Layer"}
+            </span>
           </button>
           <button
             type="button"

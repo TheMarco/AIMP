@@ -61,13 +61,49 @@ function evalPerspectiveQuad(corners: Array<[number, number]>, u: number, v: num
   return [x, y];
 }
 
-function renderWarpedToWebGL(
-  canvas: HTMLCanvasElement,
-  img: HTMLImageElement,
+interface CachedWarpGl {
+  gl: WebGL2RenderingContext;
+  prog: WebGLProgram;
+  vsh: WebGLShader;
+  fsh: WebGLShader;
+  vao: WebGLVertexArrayObject;
+  buf: WebGLBuffer;
+  tex: WebGLTexture;
+  texLoc: WebGLUniformLocation | null;
+}
+
+function buildWarpVerts(
   mode: WarpMode,
   corners: Array<[number, number]>,
   mesh: Array<[number, number]>
-): WebGL2RenderingContext | null {
+): Float32Array {
+  const N = 36;
+  const verts = new Float32Array(N * N * 6 * 4);
+  let k = 0;
+  for (let r = 0; r < N; r++) {
+    const v0 = r / N;
+    const v1 = (r + 1) / N;
+    for (let c = 0; c < N; c++) {
+      const u0 = c / N;
+      const u1 = (c + 1) / N;
+      const ev = (u: number, v: number) =>
+        mode === "perspective" ? evalPerspectiveQuad(corners, u, v) : evalBezierPatch(mesh, u, v);
+      const p00 = ev(u0, v0);
+      const p10 = ev(u1, v0);
+      const p11 = ev(u1, v1);
+      const p01 = ev(u0, v1);
+      verts[k++] = p00[0]; verts[k++] = p00[1]; verts[k++] = u0; verts[k++] = v0;
+      verts[k++] = p10[0]; verts[k++] = p10[1]; verts[k++] = u1; verts[k++] = v0;
+      verts[k++] = p11[0]; verts[k++] = p11[1]; verts[k++] = u1; verts[k++] = v1;
+      verts[k++] = p00[0]; verts[k++] = p00[1]; verts[k++] = u0; verts[k++] = v0;
+      verts[k++] = p11[0]; verts[k++] = p11[1]; verts[k++] = u1; verts[k++] = v1;
+      verts[k++] = p01[0]; verts[k++] = p01[1]; verts[k++] = u0; verts[k++] = v1;
+    }
+  }
+  return verts;
+}
+
+function initCachedWarpGl(canvas: HTMLCanvasElement, img: HTMLImageElement): CachedWarpGl | null {
   const gl = canvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
   if (!gl) return null;
   const vs = `#version 300 es
@@ -99,40 +135,15 @@ function renderWarpedToWebGL(
   gl.attachShader(prog, fsh);
   gl.linkProgram(prog);
 
-  const N = 36;
-  const verts: number[] = [];
-  for (let r = 0; r < N; r++) {
-    const v0 = r / N;
-    const v1 = (r + 1) / N;
-    for (let c = 0; c < N; c++) {
-      const u0 = c / N;
-      const u1 = (c + 1) / N;
-      const ev = (u: number, v: number) =>
-        mode === "perspective" ? evalPerspectiveQuad(corners, u, v) : evalBezierPatch(mesh, u, v);
-      const p00 = ev(u0, v0);
-      const p10 = ev(u1, v0);
-      const p11 = ev(u1, v1);
-      const p01 = ev(u0, v1);
-      verts.push(
-        p00[0], p00[1], u0, v0,
-        p10[0], p10[1], u1, v0,
-        p11[0], p11[1], u1, v1,
-        p00[0], p00[1], u0, v0,
-        p11[0], p11[1], u1, v1,
-        p01[0], p01[1], u0, v1
-      );
-    }
-  }
-
   const vao = gl.createVertexArray()!;
   gl.bindVertexArray(vao);
   const buf = gl.createBuffer()!;
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
   gl.enableVertexAttribArray(1);
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+  gl.bindVertexArray(null);
 
   const tex = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -142,30 +153,55 @@ function renderWarpedToWebGL(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
 
-  gl.viewport(0, 0, canvas.width, canvas.height);
+  return { gl, prog, vsh, fsh, vao, buf, tex, texLoc: gl.getUniformLocation(prog, "u_tex") };
+}
+
+function drawCachedWarp(
+  ctx: CachedWarpGl,
+  width: number,
+  height: number,
+  mode: WarpMode,
+  corners: Array<[number, number]>,
+  mesh: Array<[number, number]>
+): void {
+  const { gl, prog, vao, buf, tex, texLoc } = ctx;
+  const verts = buildWarpVerts(mode, corners, mesh);
+  gl.viewport(0, 0, width, height);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.useProgram(prog);
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+  gl.uniform1i(texLoc, 0);
   gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
-
-  // Release GPU resources immediately after draw so pointer-move warps never leak textures/VAOs
-  gl.bindTexture(gl.TEXTURE_2D, null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
   gl.bindVertexArray(null);
-  gl.useProgram(null);
+}
+
+function disposeCachedWarp(ctx: CachedWarpGl | null, loseContext = false): void {
+  if (!ctx) return;
+  const { gl, prog, vsh, fsh, vao, buf, tex } = ctx;
   gl.deleteTexture(tex);
   gl.deleteBuffer(buf);
   gl.deleteVertexArray(vao);
   gl.deleteShader(vsh);
   gl.deleteShader(fsh);
   gl.deleteProgram(prog);
-  return gl;
+  if (loseContext) {
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+  }
 }
+
+const IDENTITY_CORNERS: Array<[number, number]> = [
+  [0, 0],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+];
 
 export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   open,
@@ -178,23 +214,23 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const glCacheRef = useRef<CachedWarpGl | null>(null);
   const [mode, setMode] = useState<WarpMode>("perspective");
-  const [corners, setCorners] = useState<Array<[number, number]>>([
-    [0.08, 0.08],
-    [0.92, 0.08],
-    [0.92, 0.92],
-    [0.08, 0.92],
-  ]);
+  const [corners, setCorners] = useState<Array<[number, number]>>(() =>
+    IDENTITY_CORNERS.map((p) => [p[0], p[1]])
+  );
   const [mesh, setMesh] = useState<Array<[number, number]>>(() => makeIdentityMesh());
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [previewSize, setPreviewSize] = useState<{ w: number; h: number }>({ w: 680, h: 420 });
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
     if (open) {
-      setCorners([[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]);
+      setCorners(IDENTITY_CORNERS.map((p) => [p[0], p[1]]));
       setMesh(makeIdentityMesh());
       if (!el.open) el.showModal();
     } else if (el.open) {
@@ -211,6 +247,10 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     void layerExportPngBytes(documentId, incarnation, layer.id).then(({ png, width, height }) => {
       if (!alive) return;
       setDims({ w: width, h: height });
+      const scale = Math.min(720 / Math.max(1, width), 420 / Math.max(1, height), 1);
+      const pw = Math.max(120, Math.round(width * scale));
+      const ph = Math.max(120, Math.round(height * scale));
+      setPreviewSize({ w: pw, h: ph });
       const copy = new Uint8Array(png.byteLength);
       copy.set(png);
       url = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
@@ -219,7 +259,13 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         if (!alive) return;
         imgRef.current = img;
         if (canvasRef.current) {
-          renderWarpedToWebGL(canvasRef.current, img, mode, corners, mesh);
+          canvasRef.current.width = pw;
+          canvasRef.current.height = ph;
+          disposeCachedWarp(glCacheRef.current, false);
+          glCacheRef.current = initCachedWarpGl(canvasRef.current, img);
+          if (glCacheRef.current) {
+            drawCachedWarp(glCacheRef.current, pw, ph, mode, corners, mesh);
+          }
         }
       };
       img.src = url;
@@ -227,14 +273,23 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     return () => {
       alive = false;
       if (url) URL.revokeObjectURL(url);
+      disposeCachedWarp(glCacheRef.current, true);
+      glCacheRef.current = null;
     };
   }, [open, documentId, incarnation, layer?.id]);
 
   useEffect(() => {
-    if (open && imgRef.current && canvasRef.current) {
-      renderWarpedToWebGL(canvasRef.current, imgRef.current, mode, corners, mesh);
+    if (open && glCacheRef.current && canvasRef.current) {
+      drawCachedWarp(
+        glCacheRef.current,
+        canvasRef.current.width,
+        canvasRef.current.height,
+        mode,
+        corners,
+        mesh
+      );
     }
-  }, [open, mode, corners, mesh]);
+  }, [open, mode, corners, mesh, previewSize]);
 
   if (!open || !layer) return null;
 
@@ -242,7 +297,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
 
   const applyPreset = (kind: "reset" | "arch" | "wave" | "bulge") => {
     if (kind === "reset") {
-      setCorners([[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]);
+      setCorners(IDENTITY_CORNERS.map((p) => [p[0], p[1]]));
       setMesh(makeIdentityMesh());
       return;
     }
@@ -268,10 +323,12 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     const off = document.createElement("canvas");
     off.width = dims.w;
     off.height = dims.h;
-    const gl = renderWarpedToWebGL(off, img, mode, corners, mesh);
-    if (!gl) return;
+    const ctx = initCachedWarpGl(off, img);
+    if (!ctx) return;
+    drawCachedWarp(ctx, dims.w, dims.h, mode, corners, mesh);
     const flipped = new Uint8Array(dims.w * dims.h * 4);
-    gl.readPixels(0, 0, dims.w, dims.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    ctx.gl.readPixels(0, 0, dims.w, dims.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
+    disposeCachedWarp(ctx, true);
     const out = new Uint8Array(dims.w * dims.h * 4);
     const stride = dims.w * 4;
     for (let y = 0; y < dims.h; y++) {
@@ -322,91 +379,124 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
 
         <div
           style={{
-            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
             width: "100%",
-            height: 440,
+            minHeight: 440,
+            padding: 18,
             borderRadius: 12,
             border: "1px solid var(--border-subtle)",
             background: "#0B0D12",
-            overflow: "hidden",
             userSelect: "none",
           }}
-          onPointerMove={(e) => {
-            if (dragIdx === null) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const nx = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / Math.max(1, rect.width)));
-            const ny = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / Math.max(1, rect.height)));
-            if (mode === "perspective") {
-              setCorners((prev) => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
-            } else {
-              setMesh((prev) => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
-            }
-          }}
-          onPointerUp={() => setDragIdx(null)}
-          onPointerLeave={() => setDragIdx(null)}
         >
-          <canvas ref={canvasRef} width={760} height={440} style={{ width: "100%", height: "100%", display: "block" }} />
-          <svg
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+          <div
+            ref={stageBoxRef}
+            style={{
+              position: "relative",
+              width: previewSize.w,
+              height: previewSize.h,
+              maxWidth: "100%",
+              touchAction: "none",
+            }}
+            onPointerMove={(e) => {
+              if (dragIdx === null || !stageBoxRef.current) return;
+              const rect = stageBoxRef.current.getBoundingClientRect();
+              const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+              if (mode === "perspective") {
+                setCorners((prev) => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
+              } else {
+                setMesh((prev) => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
+              }
+            }}
+            onPointerUp={(e) => {
+              setDragIdx(null);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onPointerCancel={(e) => {
+              setDragIdx(null);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
           >
-            {mode === "perspective" ? (
-              <polygon
-                points={corners.map(([x, y]) => `${x * 100},${y * 100}`).join(" ")}
-                fill="none"
-                stroke="#38BDF8"
-                strokeWidth="0.4"
-                strokeDasharray="1.2 0.8"
-              />
-            ) : (
-              <>
-                {[0, 1, 2, 3].map((r) => (
-                  <polyline
-                    key={`r-${r}`}
-                    fill="none"
-                    stroke="rgba(56,189,248,0.65)"
-                    strokeWidth="0.3"
-                    points={[0, 1, 2, 3].map((c) => `${mesh[r * 4 + c][0] * 100},${mesh[r * 4 + c][1] * 100}`).join(" ")}
-                  />
-                ))}
-                {[0, 1, 2, 3].map((c) => (
-                  <polyline
-                    key={`c-${c}`}
-                    fill="none"
-                    stroke="rgba(56,189,248,0.65)"
-                    strokeWidth="0.3"
-                    points={[0, 1, 2, 3].map((r) => `${mesh[r * 4 + c][0] * 100},${mesh[r * 4 + c][1] * 100}`).join(" ")}
-                  />
-                ))}
-              </>
-            )}
-          </svg>
-          {activePts.map(([px, py], i) => (
-            <button
-              key={i}
-              type="button"
-              aria-label={`Warp handle ${i + 1}`}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                setDragIdx(i);
-              }}
-              style={{
-                position: "absolute",
-                left: `${px * 100}%`,
-                top: `${py * 100}%`,
-                transform: "translate(-50%, -50%)",
-                width: 14,
-                height: 14,
-                borderRadius: 999,
-                background: dragIdx === i ? "#38BDF8" : "#FFFFFF",
-                border: "2px solid #0F172A",
-                boxShadow: "0 2px 6px rgba(0,0,0,0.5)",
-                cursor: "grab",
-                padding: 0,
-              }}
+            <canvas
+              ref={canvasRef}
+              width={previewSize.w}
+              height={previewSize.h}
+              style={{ width: "100%", height: "100%", display: "block" }}
             />
-          ))}
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+            >
+              {mode === "perspective" ? (
+                <polygon
+                  points={corners.map(([x, y]) => `${x * 100},${y * 100}`).join(" ")}
+                  fill="none"
+                  stroke="#38BDF8"
+                  strokeWidth="0.4"
+                  strokeDasharray="1.2 0.8"
+                />
+              ) : (
+                <>
+                  {[0, 1, 2, 3].map((r) => (
+                    <polyline
+                      key={`r-${r}`}
+                      fill="none"
+                      stroke="rgba(56,189,248,0.65)"
+                      strokeWidth="0.3"
+                      points={[0, 1, 2, 3].map((c) => `${mesh[r * 4 + c][0] * 100},${mesh[r * 4 + c][1] * 100}`).join(" ")}
+                    />
+                  ))}
+                  {[0, 1, 2, 3].map((c) => (
+                    <polyline
+                      key={`c-${c}`}
+                      fill="none"
+                      stroke="rgba(56,189,248,0.65)"
+                      strokeWidth="0.3"
+                      points={[0, 1, 2, 3].map((r) => `${mesh[r * 4 + c][0] * 100},${mesh[r * 4 + c][1] * 100}`).join(" ")}
+                    />
+                  ))}
+                </>
+              )}
+            </svg>
+            {activePts.map(([px, py], i) => (
+              <button
+                key={i}
+                type="button"
+                aria-label={`Warp handle ${i + 1}`}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setDragIdx(i);
+                  try {
+                    stageBoxRef.current?.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                style={{
+                  position: "absolute",
+                  left: `${px * 100}%`,
+                  top: `${py * 100}%`,
+                  transform: "translate(-50%, -50%)",
+                  width: 14,
+                  height: 14,
+                  borderRadius: 999,
+                  background: dragIdx === i ? "#38BDF8" : "#FFFFFF",
+                  border: "2px solid #0F172A",
+                  boxShadow: "0 2px 6px rgba(0,0,0,0.5)",
+                  cursor: dragIdx === i ? "grabbing" : "grab",
+                  padding: 0,
+                }}
+              />
+            ))}
+          </div>
         </div>
       </div>
 

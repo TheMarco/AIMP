@@ -68,6 +68,7 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
   }
 
   let hasSelection = params.get("sel") === "1";
+  let selBox = { x: 215, y: 345, width: 540, height: 220 };
   let precision = params.get("hdr") === "1" ? "float-linear" : "u16-non-linear";
   let cmykProof = params.get("cmyk") === "1";
   let rev = 14;
@@ -98,7 +99,25 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
       isCmykProof: cmykProof,
     },
     selection: hasSelection
-      ? { empty: false, x: 215, y: 345, width: 540, height: 220 }
+      ? {
+          empty: false,
+          x: selBox.x,
+          y: selBox.y,
+          width: selBox.width,
+          height: selBox.height,
+          contours: [
+            [
+              selBox.x,
+              selBox.y,
+              selBox.x + selBox.width,
+              selBox.y,
+              selBox.x + selBox.width,
+              selBox.y + selBox.height,
+              selBox.x,
+              selBox.y + selBox.height,
+            ],
+          ],
+        }
       : { empty: true, x: 0, y: 0, width: 0, height: 0 },
     dirty: true,
     dirtyCount: 3,
@@ -513,6 +532,21 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
       if (cmd === "mark_startup_healthy" || cmd === "agent_set_active_doc" || cmd === "save_workspace_prefs") {
         return null;
       }
+      if (cmd === "recovery_save_checkpoint") {
+        const req = (args.req ?? args) as Record<string, unknown>;
+        return {
+          docKey: String(req.docKey ?? "showcase"),
+          displayName: String(req.displayName ?? "iceland-pavilion-editorial.xcf"),
+          sourcePath: String(req.sourcePath ?? ""),
+          checkpointPath: "/tmp/showcase-checkpoint.xcf",
+          revision: Number(req.revision ?? rev),
+          width: DOC_W,
+          height: DOC_H,
+          savedAtMs: Date.now(),
+          sha256: "showcase",
+          sourceModifiedMs: null,
+        };
+      }
       if (cmd === "get_workspace_prefs") {
         return {
           schemaVersion: 1,
@@ -704,6 +738,43 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
             data: { fonts: ["Inter", "SF Pro Display", "Avenir Next", "Georgia", "Helvetica Neue", "SF Mono"] },
           };
         }
+        if (command === "select.clear") {
+          hasSelection = false;
+          rev += 1;
+        } else if (command === "select.all") {
+          hasSelection = true;
+          selBox = { x: 0, y: 0, width: DOC_W, height: DOC_H };
+          rev += 1;
+        } else if (command === "select.rect" || command === "select.ellipse") {
+          const cmdArgs = (args.arguments ?? {}) as Record<string, unknown>;
+          const mode = String(cmdArgs.mode ?? "replace");
+          const rx = Math.max(0, Math.round(Number(cmdArgs.x ?? 0)));
+          const ry = Math.max(0, Math.round(Number(cmdArgs.y ?? 0)));
+          const rw = Math.max(1, Math.round(Number(cmdArgs.width ?? 100)));
+          const rh = Math.max(1, Math.round(Number(cmdArgs.height ?? 100)));
+          if (mode === "add" && hasSelection) {
+            const x0 = Math.min(selBox.x, rx);
+            const y0 = Math.min(selBox.y, ry);
+            const x1 = Math.max(selBox.x + selBox.width, rx + rw);
+            const y1 = Math.max(selBox.y + selBox.height, ry + rh);
+            selBox = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+          } else if (mode === "subtract" && hasSelection) {
+            // Shrink bounding box if subtracting across an edge
+            if (rx <= selBox.x && rx + rw >= selBox.x + selBox.width && ry <= selBox.y && ry + rh >= selBox.y + selBox.height) {
+              hasSelection = false;
+            }
+          } else {
+            hasSelection = true;
+            selBox = { x: rx, y: ry, width: rw, height: rh };
+          }
+          rev += 1;
+        } else if (command === "select.moveContent") {
+          const cmdArgs = (args.arguments ?? {}) as Record<string, unknown>;
+          const dx = Math.round(Number(cmdArgs.dx ?? 0));
+          const dy = Math.round(Number(cmdArgs.dy ?? 0));
+          selBox = { ...selBox, x: selBox.x + dx, y: selBox.y + dy };
+          rev += 1;
+        }
         return {
           protocol: 1,
           requestId: `req-${Date.now()}`,
@@ -721,4 +792,9 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
   };
 
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = tauriInternals;
+  (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(ev: string, id: number) {
+      eventListeners.get(ev)?.delete(id);
+    },
+  };
 }

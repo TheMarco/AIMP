@@ -10,13 +10,28 @@ export interface CursorContext {
   shiftHeld: boolean;
   zoomMode: ZoomToolMode;
   selectionMode: SelectionMode;
+  hasSelection?: boolean;
+  paintBlocked?: boolean;
   overSplitDivider?: boolean;
+  isDraggingSplit?: boolean;
+  overGuideAxis?: "h" | "v" | null;
+  draggingGuideAxis?: "h" | "v" | null;
+  overRulerAxis?: "h" | "v" | null;
+  overDirectHandle?: boolean;
+  draggingDirectHandle?: boolean;
   overSelectionInterior?: boolean;
   overMoveLayer?: boolean;
   overTransformHandle?: "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | null;
   overRotateCorner?: boolean;
+  isRotatingLayer?: boolean;
   overCropHandle?: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null;
   isScrubbingZoom?: boolean;
+  tempZoomMode?: ZoomToolMode | null;
+  closeLoopReady?: boolean;
+  capsLockPrecision?: boolean;
+  useCanvasBrushReticle?: boolean;
+  viewRotationDeg?: number;
+  viewMirroredX?: boolean;
 }
 
 function svgCursor(svgBody: string, hotX: number, hotY: number, fallback: string): string {
@@ -62,13 +77,19 @@ const WAND_BASE =
   `<path d="M15 4v3M15 11v3M10 9h3M17 9h3" stroke="#000000" stroke-width="2.2" stroke-linecap="round"/>` +
   `<path d="M15 4v3M15 11v3M10 9h3M17 9h3" stroke="#FACC15" stroke-width="1.2" stroke-linecap="round"/>`;
 
+const CLOSE_LOOP_BADGE_SVG =
+  `<circle cx="18.5" cy="18.5" r="4.3" fill="#0B0F17" stroke="#38BDF8" stroke-width="1.5"/>` +
+  `<circle cx="18.5" cy="18.5" r="1.9" fill="none" stroke="#FFFFFF" stroke-width="1.3"/>`;
+
 export const CURSORS = {
   brushDot: svgCursor(
-    `<circle cx="12" cy="12" r="2.2" fill="#FFFFFF" stroke="#000000" stroke-width="1.2"/>`,
+    `<path d="M12 6.5v3M12 14.5v3M6.5 12h3M14.5 12h3" stroke="#000000" stroke-width="2.4" stroke-linecap="round"/>` +
+      `<path d="M12 6.5v3M12 14.5v3M6.5 12h3M14.5 12h3" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round"/>`,
     12,
     12,
     "crosshair"
   ),
+  precisionCrosshair: svgCursor(PRECISION_CROSSHAIR_BASE, 11, 11, "crosshair"),
   cloneTarget: svgCursor(
     `<circle cx="12" cy="12" r="7.2" fill="none" stroke="#000000" stroke-width="2.8"/>` +
       `<circle cx="12" cy="12" r="7.2" fill="none" stroke="#FBBF24" stroke-width="1.4"/>` +
@@ -83,7 +104,7 @@ export const CURSORS = {
     `<path d="M4 20l4.2-1.1 9.5-9.5-3.1-3.1-9.5 9.5L4 20z" fill="#FFFFFF" stroke="#000000" stroke-width="1.6" stroke-linejoin="round"/>` +
       `<path d="M14.2 5.4l3.5-2.6a1.6 1.6 0 012.2.2l1.1 1.1a1.6 1.6 0 01.2 2.2l-2.6 3.5" fill="#38BDF8" stroke="#000000" stroke-width="1.4" stroke-linejoin="round"/>` +
       `<path d="M12.5 4.8l6.7 6.7" stroke="#000000" stroke-width="2.2" stroke-linecap="round"/>`,
-    3,
+    4,
     20,
     "crosshair"
   ),
@@ -107,6 +128,14 @@ export const CURSORS = {
       `<path d="M12.8 10.8l6.2 6.2" stroke="#000000" stroke-width="2.6" stroke-linecap="round"/>` +
       `<path d="M12.8 10.8l6.2 6.2" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round"/>` +
       `<circle cx="9.2" cy="8.2" r="1.3" fill="#000000"/>`,
+    4,
+    3,
+    "crosshair"
+  ),
+  penClose: svgCursor(
+    `<path d="M4 3l14 5.5-5.2 2.3-2.3 5.2L4 3z" fill="#FFFFFF" stroke="#000000" stroke-width="1.5" stroke-linejoin="round"/>` +
+      `<circle cx="9.2" cy="8.2" r="1.3" fill="#000000"/>` +
+      CLOSE_LOOP_BADGE_SVG,
     4,
     3,
     "crosshair"
@@ -146,6 +175,7 @@ export const CURSORS = {
     subtract: svgCursor(LASSO_BASE + modifierBadgeSvg("subtract"), 4, 19, "crosshair"),
     intersect: svgCursor(LASSO_BASE + modifierBadgeSvg("intersect"), 4, 19, "crosshair"),
   },
+  lassoClose: svgCursor(LASSO_BASE + CLOSE_LOOP_BADGE_SVG, 4, 19, "crosshair"),
   wand: {
     replace: svgCursor(WAND_BASE, 15, 9, "crosshair"),
     add: svgCursor(WAND_BASE + modifierBadgeSvg("add"), 15, 9, "crosshair"),
@@ -154,11 +184,42 @@ export const CURSORS = {
   },
 } as const;
 
+function resolveDirectionalResizeCursor(
+  handle: "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w",
+  viewRotationDeg = 0,
+  viewMirroredX = false
+): string {
+  const baseAngles: Record<typeof handle, number> = {
+    e: 0,
+    se: 45,
+    s: 90,
+    sw: 135,
+    w: 180,
+    nw: 225,
+    n: 270,
+    ne: 315,
+  };
+  let deg = baseAngles[handle];
+  if (viewMirroredX) deg = 180 - deg;
+  deg = ((deg + viewRotationDeg) % 180 + 180) % 180;
+  if (deg < 22.5 || deg >= 157.5) return "ew-resize";
+  if (deg < 67.5) return "nwse-resize";
+  if (deg < 112.5) return "ns-resize";
+  return "nesw-resize";
+}
+
 export function resolveEffectiveSelectionOp(
   baseMode: SelectionMode,
   shiftHeld: boolean,
-  altHeld: boolean
+  altHeld: boolean,
+  hasSelection = true
 ): SelectionMode {
+  // Photoshop semantics for marquees/selection tools: when no selection exists yet
+  // and baseMode is replace, Shift = 1:1 square/circle and Option = draw from center
+  // rather than Add/Subtract booleans (Shift+Alt still indicates intersect/centered-square).
+  if (!hasSelection && baseMode === "replace") {
+    return "replace";
+  }
   if (shiftHeld && altHeld) return "intersect";
   if (shiftHeld) return "add";
   if (altHeld) return "subtract";
@@ -184,8 +245,18 @@ export function supportsAltQuickEyedropper(tool: ActiveTool): boolean {
 
 export function resolveCanvasCursor(ctx: CursorContext): string {
   if (ctx.isPanning) return "grabbing";
+  if (ctx.tempZoomMode) {
+    return ctx.tempZoomMode === "out" ? "zoom-out" : "zoom-in";
+  }
   if (ctx.spaceHeld || ctx.tool === "hand") return "grab";
-  if (ctx.overSplitDivider) return "ew-resize";
+  if (ctx.isDraggingSplit || ctx.overSplitDivider) return "ew-resize";
+  if (ctx.draggingGuideAxis === "h" || ctx.overGuideAxis === "h") return "ns-resize";
+  if (ctx.draggingGuideAxis === "v" || ctx.overGuideAxis === "v") return "ew-resize";
+  if (ctx.overRulerAxis === "h") return "ns-resize";
+  if (ctx.overRulerAxis === "v") return "ew-resize";
+  if (ctx.draggingDirectHandle) return "grabbing";
+  if (ctx.overDirectHandle) return "grab";
+  if (ctx.isRotatingLayer) return CURSORS.rotateCorner;
 
   if (ctx.tool === "zoom") {
     if (ctx.isScrubbingZoom) return "ew-resize";
@@ -196,17 +267,14 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
 
   if (ctx.tool === "move") {
     if (ctx.overTransformHandle) {
-      const h = ctx.overTransformHandle;
-      return h === "nw" || h === "se"
-        ? "nwse-resize"
-        : h === "ne" || h === "sw"
-        ? "nesw-resize"
-        : h === "n" || h === "s"
-        ? "ns-resize"
-        : "ew-resize";
+      return resolveDirectionalResizeCursor(
+        ctx.overTransformHandle,
+        ctx.viewRotationDeg ?? 0,
+        Boolean(ctx.viewMirroredX)
+      );
     }
     if (ctx.overRotateCorner) return CURSORS.rotateCorner;
-    if (ctx.overSelectionInterior) return "move";
+    if (ctx.overSelectionInterior) return ctx.altHeld ? CURSORS.moveDuplicate : "move";
     if (ctx.overMoveLayer === false) return "default";
     if (ctx.altHeld) return CURSORS.moveDuplicate;
     return "move";
@@ -214,25 +282,23 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
 
   if (ctx.tool === "crop") {
     if (ctx.overCropHandle) {
-      const h = ctx.overCropHandle;
-      return h === "nw" || h === "se"
-        ? "nwse-resize"
-        : h === "ne" || h === "sw"
-        ? "nesw-resize"
-        : h === "n" || h === "s"
-        ? "ns-resize"
-        : h === "e" || h === "w"
-        ? "ew-resize"
-        : "move";
+      if (ctx.overCropHandle === "move") return "move";
+      return resolveDirectionalResizeCursor(
+        ctx.overCropHandle,
+        ctx.viewRotationDeg ?? 0,
+        Boolean(ctx.viewMirroredX)
+      );
     }
     return CURSORS.crop;
   }
 
   if (ctx.tool === "rect-select" || ctx.tool === "ellipse-select") {
+    const hasSel = ctx.hasSelection ?? true;
     const op = resolveEffectiveSelectionOp(
       ctx.selectionMode,
       ctx.shiftHeld,
-      ctx.altHeld
+      ctx.altHeld,
+      hasSel
     );
     if (ctx.overSelectionInterior && op === "replace" && !ctx.shiftHeld && !ctx.altHeld) {
       return "move";
@@ -241,11 +307,16 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
   }
 
   if (ctx.tool === "lasso" || ctx.tool === "poly-lasso") {
+    if (ctx.tool === "poly-lasso" && ctx.closeLoopReady) return CURSORS.lassoClose;
     const op = resolveEffectiveSelectionOp(
       ctx.selectionMode,
       ctx.shiftHeld,
-      ctx.altHeld
+      ctx.altHeld,
+      ctx.hasSelection ?? true
     );
+    if (ctx.overSelectionInterior && op === "replace" && !ctx.shiftHeld && !ctx.altHeld && !ctx.closeLoopReady) {
+      return "move";
+    }
     return CURSORS.lasso[op];
   }
 
@@ -253,13 +324,20 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
     const op = resolveEffectiveSelectionOp(
       ctx.selectionMode,
       ctx.shiftHeld,
-      ctx.altHeld
+      ctx.altHeld,
+      ctx.hasSelection ?? true
     );
+    if (ctx.overSelectionInterior && op === "replace" && !ctx.shiftHeld && !ctx.altHeld) {
+      return "move";
+    }
     return CURSORS.wand[op];
   }
 
   if (ctx.tool === "clone" || ctx.tool === "heal") {
-    return ctx.altHeld ? CURSORS.cloneTarget : CURSORS.brushDot;
+    if (ctx.altHeld) return CURSORS.cloneTarget;
+    if (ctx.paintBlocked) return "not-allowed";
+    if (ctx.capsLockPrecision) return CURSORS.precisionCrosshair;
+    return ctx.useCanvasBrushReticle ? "none" : CURSORS.brushDot;
   }
 
   if (supportsAltQuickEyedropper(ctx.tool) && ctx.altHeld) {
@@ -274,13 +352,15 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
     ctx.tool === "burn" ||
     ctx.tool === "smudge"
   ) {
-    return CURSORS.brushDot;
+    if (ctx.paintBlocked) return "not-allowed";
+    if (ctx.capsLockPrecision) return CURSORS.precisionCrosshair;
+    return ctx.useCanvasBrushReticle ? "none" : CURSORS.brushDot;
   }
 
   if (ctx.tool === "eyedropper") return CURSORS.eyedropper;
-  if (ctx.tool === "bucket") return CURSORS.bucket;
-  if (ctx.tool === "gradient") return CURSORS.gradient;
-  if (ctx.tool === "pen") return CURSORS.pen;
+  if (ctx.tool === "bucket") return ctx.paintBlocked ? "not-allowed" : CURSORS.bucket;
+  if (ctx.tool === "gradient") return ctx.paintBlocked ? "not-allowed" : CURSORS.gradient;
+  if (ctx.tool === "pen") return ctx.closeLoopReady ? CURSORS.penClose : CURSORS.pen;
   if (ctx.tool === "shape") return CURSORS.selectCross.replace;
   if (ctx.tool === "text") return "text";
 

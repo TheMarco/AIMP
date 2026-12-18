@@ -1,4 +1,4 @@
-# NeuralChroma — The AI-Age Image Studio (v1.4.1)
+# NeuralChroma — The AI-Age Image Studio (v1.4.2)
 
 **NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
 
@@ -24,7 +24,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 # 1. Run full Meson modernization test suite (13 suites)
 meson test -C _build-ref --suite modernization
 
-# 2. Run Rust Tauri host & MCP integration test suite (82 tests)
+# 2. Run Rust Tauri host & MCP integration test suite (84 tests)
 cargo test --manifest-path modernization/desktop/src-tauri/Cargo.toml
 
 # 3. Build, sign & verify standalone NeuralChroma.app + SHA256SUMS + BOM

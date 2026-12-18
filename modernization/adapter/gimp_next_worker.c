@@ -23,6 +23,7 @@
 #include "core/gimpcurve.h"
 #include "core/gimp.h"
 #include "core/gimp-utils.h"
+#include "core/gimpboundary.h"
 #include "core/gimpchannel.h"
 #include "core/gimpchannel-select.h"
 #include "core/gimpcontainer.h"
@@ -121,6 +122,14 @@ typedef struct
   GimpLayer          *opacity_layer; /* borrowed from the gesture */
   gdouble             baseline;
   GimpNextPaint      *paint;
+  GimpDrawable       *paint_drawable;
+  GimpNextPaintTool   paint_tool;
+  GimpNextPaintSource paint_source;
+  gdouble             paint_size;
+  gdouble             paint_hardness;
+  gboolean            paint_pressure;
+  gchar              *paint_color;
+  GimpNextPaintExtra  paint_extra;
   GimpDrawableFilter *preview;
 } Document;
 
@@ -1125,6 +1134,157 @@ snapshot_paths (GimpImage *image)
   return result;
 }
 
+/* Extract pixel-accurate closed polygon contours of the selection mask using
+ * GIMP's native boundary tracer so compound selections (Shift-Add L-shapes,
+ * disconnected islands, Option-Subtract holes, Lasso, Magic Wand, Invert)
+ * render authentic multi-loop marching ants instead of a single bounding box.
+ */
+static JsonArray *
+snapshot_selection_contours (GimpChannel *mask,
+                             gint         x,
+                             gint         y,
+                             gint         w,
+                             gint         h)
+{
+  JsonArray    *contours = json_array_new ();
+  GeglBuffer   *buffer;
+  GeglRectangle rect;
+  GimpBoundSeg *raw_segs = NULL;
+  GimpBoundSeg *sorted = NULL;
+  GimpBoundSeg *use_segs = NULL;
+  gint          num_raw = 0;
+  gint          num_groups = 0;
+  gint          num_use = 0;
+  gint          idx = 0;
+  gint          total_pts = 0;
+  const gint    MAX_TOTAL_PTS = 12000;
+
+  if (! mask || w <= 0 || h <= 0)
+    return contours;
+
+  buffer = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
+  if (! buffer)
+    return contours;
+
+  rect.x = x;
+  rect.y = y;
+  rect.width = w;
+  rect.height = h;
+
+  raw_segs = gimp_boundary_find (buffer, &rect,
+                                 babl_format ("Y float"),
+                                 GIMP_BOUNDARY_IGNORE_BOUNDS,
+                                 0, 0, 0, 0,
+                                 GIMP_BOUNDARY_HALF_WAY,
+                                 &num_raw);
+  if (! raw_segs || num_raw <= 0)
+    {
+      g_free (raw_segs);
+      return contours;
+    }
+
+  sorted = gimp_boundary_sort (raw_segs, num_raw, &num_groups);
+  g_free (raw_segs);
+  if (! sorted || num_groups <= 0)
+    {
+      g_free (sorted);
+      return contours;
+    }
+
+  if (num_raw > 6000)
+    {
+      use_segs = gimp_boundary_simplify (sorted, num_groups, &num_use);
+      g_free (sorted);
+    }
+  else
+    {
+      use_segs = sorted;
+      num_use = num_raw + num_groups;
+    }
+
+  if (! use_segs || num_use <= 0)
+    {
+      g_free (use_segs);
+      return contours;
+    }
+
+  while (idx < num_use && total_pts < MAX_TOTAL_PTS)
+    {
+      gint start = idx;
+      gint count = 0;
+      GArray *xs;
+      GArray *ys;
+      guint   k;
+
+      while (idx < num_use &&
+             (use_segs[idx].x1 != -1 || use_segs[idx].y1 != -1 ||
+              use_segs[idx].x2 != -1 || use_segs[idx].y2 != -1))
+        {
+          count++;
+          idx++;
+        }
+      /* Advance past sentinel (-1,-1,-1,-1) */
+      if (idx < num_use)
+        idx++;
+
+      if (count < 3)
+        continue;
+
+      /* Collect vertices and drop strictly collinear mid-edge points so
+       * rectangles have 4 vertices, L-shapes have 6, and holes stay exact.
+       */
+      xs = g_array_sized_new (FALSE, FALSE, sizeof (gint), (guint) count);
+      ys = g_array_sized_new (FALSE, FALSE, sizeof (gint), (guint) count);
+      for (k = 0; k < (guint) count; k++)
+        {
+          gint px = use_segs[start + (gint) k].x1;
+          gint py = use_segs[start + (gint) k].y1;
+          gint prev_idx = (k == 0) ? (count - 1) : ((gint) k - 1);
+          gint next_idx = ((gint) k + 1 == count) ? 0 : ((gint) k + 1);
+          gint ax = use_segs[start + prev_idx].x1;
+          gint ay = use_segs[start + prev_idx].y1;
+          gint bx = use_segs[start + next_idx].x1;
+          gint by = use_segs[start + next_idx].y1;
+          gint64 cross = (gint64) (px - ax) * (gint64) (by - py) -
+                         (gint64) (py - ay) * (gint64) (bx - px);
+          if (cross != 0)
+            {
+              g_array_append_val (xs, px);
+              g_array_append_val (ys, py);
+            }
+        }
+
+      if (xs->len >= 3)
+        {
+          JsonArray *loop = json_array_new ();
+          guint      step = 1;
+
+          /* Guard extremely dense loops so total payload stays compact */
+          if ((gint) xs->len > (MAX_TOTAL_PTS - total_pts))
+            {
+              gint budget = MAX (32, MAX_TOTAL_PTS - total_pts);
+              step = MAX (1u, (guint) ((xs->len + (guint) budget - 1) / (guint) budget));
+            }
+          for (k = 0; k < xs->len && total_pts < MAX_TOTAL_PTS; k += step)
+            {
+              json_array_add_int_element (loop, g_array_index (xs, gint, k));
+              json_array_add_int_element (loop, g_array_index (ys, gint, k));
+              total_pts++;
+            }
+          if (json_array_get_length (loop) >= 6)
+            json_array_add_array_element (contours, loop);
+          else
+            json_array_unref (loop);
+        }
+
+      g_array_free (xs, TRUE);
+      g_array_free (ys, TRUE);
+    }
+
+  g_free (use_segs);
+  return contours;
+}
+
 static gboolean
 snapshot (Request *r)
 {
@@ -1152,6 +1312,9 @@ snapshot (Request *r)
     gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h);
   json_object_set_boolean_member (selection, "empty", empty);
   set_rect (selection, x, y, w, h);
+  if (! empty && w > 0 && h > 0)
+    json_object_set_array_member (selection, "contours",
+                                  snapshot_selection_contours (mask, x, y, w, h));
   json_object_set_object_member (state, "selection", selection);
   json_object_set_string_member (state, "name", doc->name);
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
@@ -1454,6 +1617,8 @@ cancel_interaction (Document *doc)
   g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
   doc->opacity_layer = NULL;
   g_clear_pointer (&doc->paint, gimp_next_paint_cancel);
+  doc->paint_drawable = NULL;
+  g_clear_pointer (&doc->paint_color, g_free);
   if (doc->preview)
     {
       gimp_next_filter_preview_abort (doc->preview);
@@ -2152,7 +2317,29 @@ add_layer (Request   *r,
   GimpLayer *layer;
 
   if (original)
-    layer = gimp_next_duplicate_layer (original);
+    {
+      gint64 dx = 0, dy = 0;
+      gboolean has_shift = FALSE;
+      if (json_object_has_member (r->args, "dx"))
+        {
+          if (! get_int (r->args, "dx", &dx) || dx < -32768 || dx > 32768)
+            return invalid (r, "dx");
+          has_shift = has_shift || (dx != 0);
+        }
+      if (json_object_has_member (r->args, "dy"))
+        {
+          if (! get_int (r->args, "dy", &dy) || dy < -32768 || dy > 32768)
+            return invalid (r, "dy");
+          has_shift = has_shift || (dy != 0);
+        }
+      if (has_shift)
+        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Duplicate & move layer");
+      layer = gimp_next_duplicate_layer (original);
+      if (layer && has_shift)
+        gimp_item_translate (GIMP_ITEM (layer), (gint) dx, (gint) dy, TRUE);
+      if (has_shift)
+        gimp_image_undo_group_end (image);
+    }
   else
     {
       const gchar *kind = optional_string (r->args, "kind", "layer");
@@ -2276,6 +2463,8 @@ set_transform (Request   *r,
   gdouble   sx, sy;
   gboolean  resample = FALSE;
   gint      x, y;
+  gint      target_x, target_y;
+  gint64    opt_x = 0, opt_y = 0;
 
   if (! get_number (r->args, "scaleX", &sx) || sx < 0.05 || sx > 10 ||
       ! get_number (r->args, "scaleY", &sy) || sy < 0.05 || sy > 10)
@@ -2286,6 +2475,20 @@ set_transform (Request   *r,
   if (gimp_item_is_content_locked (item, NULL))
     return fail (r, "TARGET_LOCKED", "Content locked", "layerId");
   gimp_item_get_offset (item, &x, &y);
+  target_x = x;
+  target_y = y;
+  if (json_object_has_member (r->args, "offsetX"))
+    {
+      if (! get_int (r->args, "offsetX", &opt_x) || opt_x < -32768 || opt_x > 32768)
+        return invalid (r, "offsetX");
+      target_x = (gint) opt_x;
+    }
+  if (json_object_has_member (r->args, "offsetY"))
+    {
+      if (! get_int (r->args, "offsetY", &opt_y) || opt_y < -32768 || opt_y > 32768)
+        return invalid (r, "offsetY");
+      target_y = (gint) opt_y;
+    }
   if (GIMP_IS_LINK_LAYER (layer))
     {
       GimpLinkLayer *linked = GIMP_LINK_LAYER (layer);
@@ -2303,7 +2506,7 @@ set_transform (Request   *r,
       gimp_matrix3_identity (&matrix);
       gimp_matrix3_translate (&matrix, -original_x, -original_y);
       gimp_matrix3_scale (&matrix, sx, sy);
-      gimp_matrix3_translate (&matrix, x, y);
+      gimp_matrix3_translate (&matrix, target_x, target_y);
       gimp_image_undo_push_link_layer (r->doc->image, "Scale linked layer", linked);
       gimp_link_layer_set_transform (linked, &matrix, GIMP_INTERPOLATION_CUBIC, FALSE);
     }
@@ -2319,7 +2522,7 @@ set_transform (Request   *r,
                      "allowResample");
       if (width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
         return invalid (r, "scale");
-      gimp_item_scale (item, width, height, x, y, GIMP_INTERPOLATION_CUBIC, NULL);
+      gimp_item_scale (item, width, height, target_x, target_y, GIMP_INTERPOLATION_CUBIC, NULL);
     }
   r->doc->revision++;
   return TRUE;
@@ -2418,13 +2621,39 @@ change_layer (Request   *r,
       GimpLayerModeContext context = GIMP_IS_GROUP_LAYER (layer) ?
                                      GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
       gint                 mode;
+      gboolean             preview_only = FALSE;
 
       if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "mode"), &mode) ||
           ! (gimp_layer_mode_get_context (mode) & context))
         return invalid (r, "mode");
-      if (gimp_layer_get_mode (layer) == mode)
-        return TRUE;
-      gimp_layer_set_mode (layer, mode, TRUE);
+      if (json_object_has_member (r->args, "preview") &&
+          ! get_bool (r->args, "preview", &preview_only))
+        return invalid (r, "preview");
+
+      if (preview_only)
+        {
+          if (gimp_layer_get_mode (layer) == mode)
+            return TRUE;
+          gimp_layer_set_mode (layer, mode, FALSE);
+        }
+      else
+        {
+          if (json_object_has_member (r->args, "baselineMode"))
+            {
+              gint baseline;
+              if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "baselineMode"), &baseline) ||
+                  ! (gimp_layer_mode_get_context (baseline) & context))
+                return invalid (r, "baselineMode");
+              if (gimp_layer_get_mode (layer) != baseline)
+                gimp_layer_set_mode (layer, baseline, FALSE);
+            }
+          if (gimp_layer_get_mode (layer) == mode)
+            {
+              r->doc->revision++;
+              return TRUE;
+            }
+          gimp_layer_set_mode (layer, mode, TRUE);
+        }
     }
   else if (str_eq (r->command, "layer.alignCenter"))
     {
@@ -2770,6 +2999,7 @@ paint_begin (Request   *r,
   gdouble              size, hardness;
   gboolean             pressure;
   const gchar         *color = "#ff00ff";
+  GimpNextPaintExtra   extra = { 1.0, FALSE, 1, 50.0, 50.0 };
   GError              *error = NULL;
 
   if (! target)
@@ -2827,12 +3057,56 @@ paint_begin (Request   *r,
     return invalid (r, "coords");
   if (json_object_has_member (r->args, "colorHex"))
     color = get_string (r->args, "colorHex");
+  if (json_object_has_member (r->args, "opacity"))
+    {
+      gdouble op = 1.0;
+      if (! get_number (r->args, "opacity", &op) || op < 0.0 || op > 1.0)
+        return invalid (r, "opacity");
+      extra.opacity = op;
+      extra.explicit_opacity = TRUE;
+    }
+  if (json_object_has_member (r->args, "dodgeRange"))
+    {
+      const gchar *rng = get_string (r->args, "dodgeRange");
+      if (str_eq (rng, "shadows"))
+        extra.dodge_range = 0;
+      else if (str_eq (rng, "midtones"))
+        extra.dodge_range = 1;
+      else if (str_eq (rng, "highlights"))
+        extra.dodge_range = 2;
+      else
+        return invalid (r, "dodgeRange");
+    }
+  if (json_object_has_member (r->args, "exposure"))
+    {
+      gdouble exp_v = 50.0;
+      if (! get_number (r->args, "exposure", &exp_v) || exp_v < 1.0 || exp_v > 100.0)
+        return invalid (r, "exposure");
+      extra.exposure = exp_v;
+    }
+  if (json_object_has_member (r->args, "rate"))
+    {
+      gdouble rate_v = 50.0;
+      if (! get_number (r->args, "rate", &rate_v) || rate_v < 0.0 || rate_v > 100.0)
+        return invalid (r, "rate");
+      extra.rate = rate_v;
+    }
 
-  r->doc->paint = gimp_next_paint_begin_source (r->worker->session, r->doc->image,
-                                                GIMP_DRAWABLE (target), tool, &source,
-                                                size, hardness, pressure, color, &coords, &error);
+  r->doc->paint = gimp_next_paint_begin_ex (r->worker->session, r->doc->image,
+                                            GIMP_DRAWABLE (target), tool, &source,
+                                            size, hardness, pressure, color, &coords,
+                                            &extra, &error);
   if (! r->doc->paint)
     return native_error (r, error, "component");
+  r->doc->paint_drawable = GIMP_DRAWABLE (target);
+  r->doc->paint_tool = tool;
+  r->doc->paint_source = source;
+  r->doc->paint_size = size;
+  r->doc->paint_hardness = hardness;
+  r->doc->paint_pressure = pressure;
+  g_free (r->doc->paint_color);
+  r->doc->paint_color = g_strdup (color);
+  r->doc->paint_extra = extra;
   start_interaction (r, "strokeId", "stroke");
   return TRUE;
 }
@@ -2884,7 +3158,62 @@ paint_command (Request *r)
     }
   else
     {
-      g_clear_pointer (&doc->paint, gimp_next_paint_commit);
+      JsonNode *replicas_node = json_object_get_member (r->args, "replicas");
+      JsonArray *replicas = (replicas_node && JSON_NODE_HOLDS_ARRAY (replicas_node))
+                            ? json_node_get_array (replicas_node) : NULL;
+      guint n_replicas = replicas ? json_array_get_length (replicas) : 0;
+
+      if (n_replicas > 0 && doc->paint_drawable != NULL && doc->paint_color != NULL)
+        {
+          guint k;
+          gimp_image_undo_group_start (doc->image, GIMP_UNDO_GROUP_PAINT, "Symmetry stroke");
+          g_clear_pointer (&doc->paint, gimp_next_paint_commit);
+          for (k = 0; k < n_replicas; k++)
+            {
+              JsonNode *stroke_node = json_array_get_element (replicas, k);
+              JsonArray *pts;
+              guint n_pts, j;
+              GimpCoords first;
+              GError *err = NULL;
+              GimpNextPaint *rep_tx;
+
+              if (! stroke_node || ! JSON_NODE_HOLDS_ARRAY (stroke_node))
+                continue;
+              pts = json_node_get_array (stroke_node);
+              n_pts = json_array_get_length (pts);
+              if (n_pts == 0)
+                continue;
+              if (! parse_coords (json_array_get_element (pts, 0), &first, NULL))
+                continue;
+              rep_tx = gimp_next_paint_begin_ex (r->worker->session, doc->image,
+                                                 doc->paint_drawable, doc->paint_tool,
+                                                 &doc->paint_source, doc->paint_size,
+                                                 doc->paint_hardness, doc->paint_pressure,
+                                                 doc->paint_color, &first,
+                                                 &doc->paint_extra, &err);
+              if (! rep_tx)
+                {
+                  g_clear_error (&err);
+                  continue;
+                }
+              for (j = 1; j < n_pts; j++)
+                {
+                  GimpCoords c;
+                  guint32 t_ms = j * 8;
+                  JsonNode *pt_node = json_array_get_element (pts, j);
+                  if (parse_coords (pt_node, &c, &t_ms) || parse_coords (pt_node, &c, NULL))
+                    gimp_next_paint_append (rep_tx, &c, t_ms);
+                }
+              gimp_next_paint_commit (rep_tx);
+            }
+          gimp_image_undo_group_end (doc->image);
+        }
+      else
+        {
+          g_clear_pointer (&doc->paint, gimp_next_paint_commit);
+        }
+      doc->paint_drawable = NULL;
+      g_clear_pointer (&doc->paint_color, g_free);
       g_clear_pointer (&doc->interaction, g_free);
       doc->revision++;
       json_object_set_boolean_member (r->data, "committed", TRUE);
@@ -8640,13 +8969,18 @@ fill_layer_cmd (Request   *r,
   GimpImage       *image = r->doc->image;
   const gchar     *hex = optional_string (r->args, "colorHex", "#000000");
   gdouble          opacity = 1.0;
+  GimpItem        *target = json_object_has_member (r->args, "component")
+                            ? component (r, layer)
+                            : GIMP_ITEM (layer);
   GimpFillOptions *options;
   GeglColor       *color;
 
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
-    return fail (r, "INVALID_TARGET", "Fill requires a raster layer", "layerId");
-  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
-    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! target)
+    return FALSE;
+  if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+    return fail (r, "INVALID_TARGET", "Fill requires a raster layer or layer mask", "layerId");
+  if (gimp_item_is_content_locked (target, NULL) || gimp_item_get_lock_content (target))
+    return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
   if (! valid_hex (hex))
     return invalid (r, "colorHex");
   if (json_object_has_member (r->args, "opacity") &&
@@ -8659,7 +8993,7 @@ fill_layer_cmd (Request   *r,
   gimp_context_set_opacity (GIMP_CONTEXT (options), opacity);
   g_object_unref (color);
   gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
-  gimp_drawable_edit_fill (GIMP_DRAWABLE (layer), options, "Fill");
+  gimp_drawable_edit_fill (GIMP_DRAWABLE (target), options, "Fill");
   g_object_unref (options);
   r->doc->revision++;
   return TRUE;
@@ -8674,13 +9008,18 @@ bucket_fill_cmd (Request   *r,
   gdouble          x, y, threshold = 24.0, opacity = 1.0;
   gboolean         sample_merged = FALSE, fill_transparent = TRUE;
   gint             ox = 0, oy = 0;
+  GimpItem        *target = json_object_has_member (r->args, "component")
+                            ? component (r, layer)
+                            : GIMP_ITEM (layer);
   GimpFillOptions *options;
   GeglColor       *color;
 
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
-    return fail (r, "INVALID_TARGET", "Paint Bucket requires a raster layer", "layerId");
-  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
-    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! target)
+    return FALSE;
+  if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+    return fail (r, "INVALID_TARGET", "Paint Bucket requires a raster layer or layer mask", "layerId");
+  if (gimp_item_is_content_locked (target, NULL) || gimp_item_get_lock_content (target))
+    return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
   if (! get_number (r->args, "x", &x) || ! get_number (r->args, "y", &y))
     return invalid (r, "x");
   if (! valid_hex (hex))
@@ -8705,7 +9044,9 @@ bucket_fill_cmd (Request   *r,
   gimp_context_set_opacity (GIMP_CONTEXT (options), opacity);
   g_object_unref (color);
   gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
-  gimp_drawable_bucket_fill (GIMP_DRAWABLE (layer), options,
+  if (target != GIMP_ITEM (layer))
+    sample_merged = FALSE;
+  gimp_drawable_bucket_fill (GIMP_DRAWABLE (target), options,
                              fill_transparent, GIMP_SELECT_CRITERION_COMPOSITE,
                              threshold / 255.0, sample_merged, FALSE,
                              sample_merged ? x : (x - ox),
@@ -8740,7 +9081,9 @@ gradient_cmd (Request   *r,
   const gchar      *bg_hex = optional_string (r->args, "bgHex", "#ffffff");
   const gchar      *shape_str = optional_string (r->args, "shape", "linear");
   const gchar      *mode_str = optional_string (r->args, "mode", "fg-bg");
-  const gchar      *target_str = optional_string (r->args, "target", "layer");
+  const gchar      *target_str = json_object_has_member (r->args, "target")
+                                 ? get_string (r->args, "target")
+                                 : optional_string (r->args, "component", "layer");
   gdouble           sx, sy, ex, ey, opacity = 1.0;
   gboolean          reverse = FALSE;
   gboolean          to_mask = FALSE;

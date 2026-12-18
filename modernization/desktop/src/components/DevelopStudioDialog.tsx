@@ -284,20 +284,43 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   };
 
   useEffect(() => {
+    if (!showBefore) return;
+    const end = () => setShowBefore(false);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("blur", end);
+    return () => {
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("blur", end);
+    };
+  }, [showBefore]);
+
+  useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (!open) {
       if (dlg.open) dlg.close();
       return;
     }
-    if (!dlg.open) dlg.showModal();
+    if (!dlg.open) {
+      if (!initialXmpPreset) resetAll();
+      setShowBefore(false);
+      dlg.showModal();
+    }
     if (!documentId || incarnation === null || !layer) return;
 
+    let alive = true;
     setLoading(true);
     void layerExportPngBytes(documentId, incarnation, layer.id)
       .then(async (res) => {
+        if (!alive) return;
         const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
         const bmp = await createImageBitmap(blob);
+        if (!alive) {
+          bmp.close();
+          return;
+        }
         const fullW = bmp.width;
         const fullH = bmp.height;
         const fullC = document.createElement("canvas");
@@ -329,7 +352,12 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         };
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [open, documentId, incarnation, layer?.id]);
 
   const processBuffer = (src: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray => {
@@ -346,6 +374,37 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       const a = hslAdj[b.id];
       return Math.abs(a.h) > 0.5 || Math.abs(a.s) > 0.01 || Math.abs(a.l) > 0.01;
     });
+
+    // Real local midtone micro-contrast map for Clarity (separable box blur on luminance)
+    let localLumBlur: Float32Array | null = null;
+    if (Math.abs(clarity) > 0.005 && w > 2 && h > 2) {
+      const lum = new Float32Array(w * h);
+      const tmp = new Float32Array(w * h);
+      localLumBlur = new Float32Array(w * h);
+      for (let i = 0; i < w * h; i++) {
+        const o = i * 4;
+        lum[i] = (0.2126 * src[o] + 0.7152 * src[o + 1] + 0.0722 * src[o + 2]) / 255;
+      }
+      const rad = Math.max(2, Math.min(10, Math.round(Math.min(w, h) * 0.012)));
+      const win = rad * 2 + 1;
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        let acc = lum[row] * (rad + 1);
+        for (let k = 1; k <= rad; k++) acc += lum[row + Math.min(w - 1, k)];
+        for (let x = 0; x < w; x++) {
+          tmp[row + x] = acc / win;
+          acc += lum[row + Math.min(w - 1, x + rad + 1)] - lum[row + Math.max(0, x - rad)];
+        }
+      }
+      for (let x = 0; x < w; x++) {
+        let acc = tmp[x] * (rad + 1);
+        for (let k = 1; k <= rad; k++) acc += tmp[Math.min(h - 1, k) * w + x];
+        for (let y = 0; y < h; y++) {
+          localLumBlur[y * w + x] = acc / win;
+          acc += tmp[Math.min(h - 1, y + rad + 1) * w + x] - tmp[Math.max(0, y - rad) * w + x];
+        }
+      }
+    }
 
     for (let i = 0; i < w * h; i++) {
       const o = i * 4;
@@ -376,12 +435,22 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         b = (b - shift) * scale;
       }
 
-      // Contrast + Clarity midtone punch
-      const totalC = conFactor + clarity * 0.42;
-      if (Math.abs(totalC - 1) > 0.002) {
-        r = (r - 0.5) * totalC + 0.5;
-        g = (g - 0.5) * totalC + 0.5;
-        b = (b - 0.5) * totalC + 0.5;
+      // Global Contrast
+      if (Math.abs(conFactor - 1) > 0.002) {
+        r = (r - 0.5) * conFactor + 0.5;
+        g = (g - 0.5) * conFactor + 0.5;
+        b = (b - 0.5) * conFactor + 0.5;
+      }
+
+      // Local Midtone Clarity (unsharp luminance detail weighted to midtones)
+      if (localLumBlur) {
+        const curLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const clampedL = Math.max(0, Math.min(1, curLum));
+        const midMask = 4 * clampedL * (1 - clampedL); // peaks at 0.5, tapers cleanly to 0 at blacks/whites
+        const detail = (curLum - localLumBlur[i] * evMult) * clarity * midMask * 1.15;
+        r += detail;
+        g += detail;
+        b += detail;
       }
 
       // HDR Tone Mapping (ACES Filmic / Reinhard / Drago)
@@ -564,12 +633,12 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
               type="button"
               className={`btn btn-xs ${showBefore ? "btn-primary" : "btn-secondary"}`}
               style={{ position: "absolute", bottom: 8, right: 8 }}
-              onMouseDown={() => setShowBefore(true)}
-              onMouseUp={() => setShowBefore(false)}
-              onMouseLeave={() => setShowBefore(false)}
-              onClick={() => setShowBefore((v) => !v)}
+              onPointerDown={() => setShowBefore(true)}
+              onPointerUp={() => setShowBefore(false)}
+              onPointerCancel={() => setShowBefore(false)}
+              title="Hold to compare original image"
             >
-              <Eye size={12} aria-hidden="true" /> {showBefore ? "Showing Original" : "Compare Original"}
+              <Eye size={12} aria-hidden="true" /> {showBefore ? "Showing Original" : "Hold to Compare"}
             </button>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
