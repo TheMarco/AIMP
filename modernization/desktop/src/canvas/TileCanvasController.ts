@@ -6,6 +6,15 @@ import {
   ShapeKind,
   readProjectionTile,
 } from "../protocol";
+import {
+  ZoomToolMode,
+  resolveCanvasCursor,
+  resolveEffectiveSelectionOp,
+  resolveEffectiveZoomMode,
+  supportsAltQuickEyedropper,
+} from "./cursors";
+
+export type { ZoomToolMode };
 
 export type SelectionMode = "replace" | "add" | "subtract" | "intersect";
 
@@ -108,6 +117,7 @@ export interface CanvasCallbacks {
   onStrokeCommit: (recordedPoints?: PaintCoord[]) => Promise<void>;
   onStrokeCancel: () => Promise<void>;
   onMoveCommit: (dx: number, dy: number) => Promise<void>;
+  onDuplicateMoveCommit?: (dx: number, dy: number) => Promise<void>;
   onSelectLayerByHit?: (
     layerId: string,
     modifiers?: { shift?: boolean; toggle?: boolean }
@@ -427,6 +437,24 @@ export class TileCanvasController {
   private recordedStrokePoints: PaintCoord[] = [];
   private artboards: ArtboardFrame[] = [];
   private altMeasureHeld = false;
+  private shiftHeld = false;
+  private zoomMode: ZoomToolMode = "in";
+  private isZoomPressing = false;
+  private zoomPointerId: number | null = null;
+  private zoomStartClientX = 0;
+  private zoomAnchorCssX = 0;
+  private zoomAnchorCssY = 0;
+  private zoomStartScale = 1.0;
+  private zoomStartDocX = 0;
+  private zoomStartDocY = 0;
+  private zoomScrubbed = false;
+  private zoomDownAlt = false;
+  private moveDuplicateMode = false;
+  private lastHoverSplitDivider = false;
+  private lastHoverSelectionInterior = false;
+  private lastHoverMoveLayer: boolean | undefined = undefined;
+  private lastHoverTransformHandle: "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | null = null;
+  private lastHoverCropHandle: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w" | null = null;
   private directHandle: {
     kind: "shadow" | "focus";
     originX: number;
@@ -642,6 +670,12 @@ export class TileCanvasController {
 
   public setTool(tool: ActiveTool): void {
     this.tool = tool;
+    this.lastHoverSplitDivider = false;
+    this.lastHoverSelectionInterior = false;
+    this.lastHoverMoveLayer = undefined;
+    this.lastHoverTransformHandle = null;
+    this.lastHoverCropHandle = null;
+    this.hoveredRotateCorner = false;
     this.updateCursorStyle();
     this.scheduleDraw();
   }
@@ -770,6 +804,13 @@ export class TileCanvasController {
 
   public setSelectionMode(mode: SelectionMode): void {
     this.selectionMode = mode;
+    this.updateCursorStyle();
+  }
+
+  public setZoomMode(mode: ZoomToolMode): void {
+    if (this.zoomMode === mode) return;
+    this.zoomMode = mode;
+    this.updateCursorStyle();
   }
 
   public setShowRulers(show: boolean): void {
@@ -836,6 +877,17 @@ export class TileCanvasController {
   public setAltMeasureHeld(held: boolean): void {
     if (this.altMeasureHeld === held) return;
     this.altMeasureHeld = held;
+    this.updateCursorStyle();
+    this.scheduleDraw();
+  }
+
+  public setShiftHeld(held: boolean): void {
+    if (this.shiftHeld === held) return;
+    this.shiftHeld = held;
+    if (this.isDrawingShape) {
+      this.shapeConstrained = held;
+    }
+    this.updateCursorStyle();
     this.scheduleDraw();
   }
 
@@ -901,10 +953,7 @@ export class TileCanvasController {
   }
 
   private resolveSelectionOp(ev: PointerEvent): SelectionMode {
-    if (ev.shiftKey && ev.altKey) return "intersect";
-    if (ev.shiftKey) return "add";
-    if (ev.altKey) return "subtract";
-    return this.selectionMode;
+    return resolveEffectiveSelectionOp(this.selectionMode, ev.shiftKey, ev.altKey);
   }
 
   public setShapeConfig(cfg: ShapeDraftConfig): void {
@@ -1028,8 +1077,15 @@ export class TileCanvasController {
       this.shapePointerId = null;
       canceled = true;
     }
+    if (this.isZoomPressing) {
+      this.isZoomPressing = false;
+      this.zoomPointerId = null;
+      this.zoomScrubbed = false;
+      canceled = true;
+    }
     if (this.isMoving) {
       this.isMoving = false;
+      this.moveDuplicateMode = false;
       this.movePointerId = null;
       this.moveDeltaX = 0;
       this.moveDeltaY = 0;
@@ -1388,19 +1444,22 @@ export class TileCanvasController {
   }
 
   private updateCursorStyle(): void {
-    if (this.isPanning) {
-      this.glCanvas.style.cursor = "grabbing";
-    } else if (this.spaceHeld || this.tool === "hand") {
-      this.glCanvas.style.cursor = "grab";
-    } else if (this.tool === "move") {
-      this.glCanvas.style.cursor = "move";
-    } else if (this.tool === "text") {
-      this.glCanvas.style.cursor = "text";
-    } else if (this.tool === "zoom") {
-      this.glCanvas.style.cursor = "zoom-in";
-    } else {
-      this.glCanvas.style.cursor = "crosshair";
-    }
+    this.glCanvas.style.cursor = resolveCanvasCursor({
+      tool: this.tool,
+      spaceHeld: this.spaceHeld,
+      isPanning: this.isPanning,
+      altHeld: this.altMeasureHeld,
+      shiftHeld: this.shiftHeld,
+      zoomMode: this.zoomMode,
+      selectionMode: this.selectionMode,
+      overSplitDivider: this.lastHoverSplitDivider,
+      overSelectionInterior: this.lastHoverSelectionInterior,
+      overMoveLayer: this.lastHoverMoveLayer,
+      overTransformHandle: this.lastHoverTransformHandle,
+      overRotateCorner: this.hoveredRotateCorner,
+      overCropHandle: this.lastHoverCropHandle,
+      isScrubbingZoom: this.isZoomPressing && this.zoomScrubbed,
+    });
   }
 
   private screenToDoc(clientX: number, clientY: number): { x: number; y: number } {
@@ -1559,8 +1618,21 @@ export class TileCanvasController {
     if (this.tool === "zoom" && ev.button === 0) {
       ev.preventDefault();
       const rect = this.glCanvas.getBoundingClientRect();
-      const factor = ev.altKey ? 1 / 1.35 : 1.35;
-      this.zoomByFactor(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+      this.isZoomPressing = true;
+      this.zoomPointerId = ev.pointerId;
+      this.zoomStartClientX = ev.clientX;
+      this.zoomAnchorCssX = ev.clientX - rect.left;
+      this.zoomAnchorCssY = ev.clientY - rect.top;
+      this.zoomStartScale = this.zoom;
+      this.zoomStartDocX = (this.zoomAnchorCssX - this.panX) / this.zoom;
+      this.zoomStartDocY = (this.zoomAnchorCssY - this.panY) / this.zoom;
+      this.zoomScrubbed = false;
+      this.zoomDownAlt = ev.altKey;
+      try {
+        this.glCanvas.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
       return;
     }
 
@@ -1675,6 +1747,7 @@ export class TileCanvasController {
       if (!this.activeLayerId) return;
 
       this.isMoving = true;
+      this.moveDuplicateMode = ev.altKey && Boolean(this.callbacks.onDuplicateMoveCommit);
       this.movePointerId = ev.pointerId;
       this.moveStartDocX = pt.x;
       this.moveStartDocY = pt.y;
@@ -1825,6 +1898,19 @@ export class TileCanvasController {
       }
       this.selectionShape = { kind: "rect" };
       void this.callbacks.onWandSelect(Math.round(pt.x), Math.round(pt.y), selOp);
+      return;
+    }
+
+    if (
+      ev.button === 0 &&
+      ev.altKey &&
+      supportsAltQuickEyedropper(this.tool)
+    ) {
+      ev.preventDefault();
+      const pt = this.screenToDoc(ev.clientX, ev.clientY);
+      const ix = Math.max(0, Math.min(this.doc.width - 1, Math.floor(pt.x)));
+      const iy = Math.max(0, Math.min(this.doc.height - 1, Math.floor(pt.y)));
+      void this.callbacks.onSampleColor(ix, iy);
       return;
     }
 
@@ -1990,8 +2076,33 @@ export class TileCanvasController {
     const pt = this.screenToDoc(ev.clientX, ev.clientY);
     this.cursorDocX = pt.x;
     this.cursorDocY = pt.y;
+    let modifiersChanged = false;
     if (this.altMeasureHeld !== ev.altKey && !this.isMoving && !this.isPainting) {
       this.altMeasureHeld = ev.altKey;
+      modifiersChanged = true;
+    }
+    if (this.shiftHeld !== ev.shiftKey) {
+      this.shiftHeld = ev.shiftKey;
+      modifiersChanged = true;
+    }
+
+    if (this.isZoomPressing && ev.pointerId === this.zoomPointerId) {
+      const dx = ev.clientX - this.zoomStartClientX;
+      if (this.zoomScrubbed || Math.abs(dx) >= 4) {
+        this.zoomScrubbed = true;
+        const nextZoom = Math.max(
+          0.05,
+          Math.min(16.0, this.zoomStartScale * Math.exp(dx * 0.0085))
+        );
+        this.zoom = nextZoom;
+        this.panX = this.zoomAnchorCssX - this.zoomStartDocX * nextZoom;
+        this.panY = this.zoomAnchorCssY - this.zoomStartDocY * nextZoom;
+        this.updateCursorStyle();
+        this.emitViewport();
+        this.requestVisibleTiles();
+        this.scheduleDraw();
+      }
+      return;
     }
 
     if (this.draggingDirectHandle && this.directHandle && ev.pointerId === this.directHandlePointerId) {
@@ -2113,7 +2224,7 @@ export class TileCanvasController {
       this.snapGuideX = null;
       this.snapGuideY = null;
       this.snapBadges = [];
-      if (!ev.altKey && this.doc && this.activeLayerBounds) {
+      if ((!ev.altKey || this.moveDuplicateMode) && this.doc && this.activeLayerBounds) {
         const snapDoc = Math.max(3, 6 / Math.max(this.zoom, 0.25));
         const b = this.activeLayerBounds;
         const candX: number[] = [0, this.doc.width * 0.5, this.doc.width];
@@ -2222,18 +2333,6 @@ export class TileCanvasController {
       return;
     }
 
-    if (this.draggingDirectHandle && ev.pointerId === this.directHandlePointerId) {
-      this.draggingDirectHandle = false;
-      this.directHandlePointerId = null;
-      try {
-        this.glCanvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // ignore
-      }
-      this.updateCursorStyle();
-      return;
-    }
-
     if (this.draggingGuideId && ev.pointerId === this.guidePointerId) {
       const g = this.guides.find((item) => item.id === this.draggingGuideId);
       if (g) {
@@ -2336,27 +2435,25 @@ export class TileCanvasController {
       return;
     }
 
+    this.lastHoverSplitDivider = false;
+    this.lastHoverSelectionInterior = false;
+    this.lastHoverMoveLayer = undefined;
+    this.lastHoverTransformHandle = null;
+    this.lastHoverCropHandle = null;
+
     if (this.splitCompareActive && this.hitTestSplitDivider(ev.clientX) && !this.isPanning) {
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
-      this.glCanvas.style.cursor = "ew-resize";
+      this.lastHoverSplitDivider = true;
     } else if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
       const handleHit = this.hitTestTransformHandle(ev.clientX, ev.clientY);
       if (handleHit) {
         this.hoveredLayer = null;
         this.hoveredRotateCorner = false;
-        this.glCanvas.style.cursor =
-          handleHit === "nw" || handleHit === "se"
-            ? "nwse-resize"
-            : handleHit === "ne" || handleHit === "sw"
-            ? "nesw-resize"
-            : handleHit === "n" || handleHit === "s"
-            ? "ns-resize"
-            : "ew-resize";
+        this.lastHoverTransformHandle = handleHit;
       } else if (this.hitTestRotateCorner(ev.clientX, ev.clientY)) {
         this.hoveredLayer = null;
         this.hoveredRotateCorner = true;
-        this.glCanvas.style.cursor = "grab";
       } else if (
         this.selectionRect &&
         this.pointInSelection(pt.x, pt.y) &&
@@ -2364,12 +2461,12 @@ export class TileCanvasController {
       ) {
         this.hoveredLayer = null;
         this.hoveredRotateCorner = false;
-        this.glCanvas.style.cursor = "move";
+        this.lastHoverSelectionInterior = true;
       } else {
         this.hoveredRotateCorner = false;
         const hit = this.hitTestLayerAt(pt.x, pt.y);
         this.hoveredLayer = hit && hit.id !== this.activeLayerId ? hit : null;
-        this.glCanvas.style.cursor = hit ? "move" : "default";
+        this.lastHoverMoveLayer = Boolean(hit);
       }
     } else if (
       (this.tool === "rect-select" || this.tool === "ellipse-select") &&
@@ -2378,31 +2475,21 @@ export class TileCanvasController {
     ) {
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
-      this.glCanvas.style.cursor =
-        this.selectionRect &&
-        this.selectionMode === "replace" &&
-        this.pointInSelection(pt.x, pt.y)
-          ? "move"
-          : "crosshair";
+      this.lastHoverSelectionInterior = Boolean(
+        this.selectionRect && this.pointInSelection(pt.x, pt.y)
+      );
     } else {
       this.hoveredLayer = null;
       this.hoveredRotateCorner = false;
     }
 
     if (this.tool === "crop" && this.cropRect && !this.spaceHeld && !this.isPanning) {
-      const hoverHit = this.hitTestCropHandle(ev.clientX, ev.clientY);
-      this.glCanvas.style.cursor =
-        hoverHit === "nw" || hoverHit === "se"
-          ? "nwse-resize"
-          : hoverHit === "ne" || hoverHit === "sw"
-          ? "nesw-resize"
-          : hoverHit === "n" || hoverHit === "s"
-          ? "ns-resize"
-          : hoverHit === "e" || hoverHit === "w"
-          ? "ew-resize"
-          : hoverHit === "move"
-          ? "move"
-          : "crosshair";
+      this.lastHoverCropHandle = this.hitTestCropHandle(ev.clientX, ev.clientY);
+    }
+
+    this.updateCursorStyle();
+    if (modifiersChanged) {
+      this.scheduleDraw();
     }
 
     if (
@@ -2591,6 +2678,30 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.isZoomPressing && ev.pointerId === this.zoomPointerId) {
+      const wasScrub = this.zoomScrubbed;
+      const anchorX = this.zoomAnchorCssX;
+      const anchorY = this.zoomAnchorCssY;
+      const effectiveMode = resolveEffectiveZoomMode(
+        this.zoomMode,
+        this.zoomDownAlt || ev.altKey
+      );
+      this.isZoomPressing = false;
+      this.zoomPointerId = null;
+      this.zoomScrubbed = false;
+      try {
+        this.glCanvas.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      if (!wasScrub) {
+        const factor = effectiveMode === "out" ? 1 / 1.35 : 1.35;
+        this.zoomByFactor(factor, anchorX, anchorY);
+      }
+      this.updateCursorStyle();
+      return;
+    }
+
     if (this.isPanning && ev.pointerId === this.panPointerId) {
       this.isPanning = false;
       this.panPointerId = null;
@@ -2695,7 +2806,9 @@ export class TileCanvasController {
     }
 
     if (this.isMoving && ev.pointerId === this.movePointerId) {
+      const duplicateMove = this.moveDuplicateMode;
       this.isMoving = false;
+      this.moveDuplicateMode = false;
       this.movePointerId = null;
       const dx = this.moveDeltaX;
       const dy = this.moveDeltaY;
@@ -2709,9 +2822,14 @@ export class TileCanvasController {
       } catch {
         // ignore
       }
+      this.updateCursorStyle();
       this.scheduleDraw();
       if (dx !== 0 || dy !== 0) {
-        void this.callbacks.onMoveCommit(dx, dy);
+        if (duplicateMove && this.callbacks.onDuplicateMoveCommit) {
+          void this.callbacks.onDuplicateMoveCommit(dx, dy);
+        } else {
+          void this.callbacks.onMoveCommit(dx, dy);
+        }
       } else if (
         this.moveTargetMode === "auto" &&
         this.callbacks.onPickLayerAt &&
@@ -2834,6 +2952,7 @@ export class TileCanvasController {
       return;
     }
     if (
+      (this.isZoomPressing && ev.pointerId === this.zoomPointerId) ||
       (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
       (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
       (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
@@ -2857,6 +2976,7 @@ export class TileCanvasController {
       this.updateCursorStyle();
     }
     if (
+      (this.isZoomPressing && ev.pointerId === this.zoomPointerId) ||
       (this.isDraggingSplit && ev.pointerId === this.splitPointerId) ||
       (this.isRotatingLayer && ev.pointerId === this.rotatePointerId) ||
       (this.isLassoSelecting && ev.pointerId === this.lassoPointerId) ||
@@ -2960,6 +3080,13 @@ export class TileCanvasController {
     this.cursorDocX = null;
     this.cursorDocY = null;
     this.hoveredLayer = null;
+    this.lastHoverSplitDivider = false;
+    this.lastHoverSelectionInterior = false;
+    this.lastHoverMoveLayer = undefined;
+    this.lastHoverTransformHandle = null;
+    this.lastHoverCropHandle = null;
+    this.hoveredRotateCorner = false;
+    this.updateCursorStyle();
     this.emitViewport();
     this.scheduleDraw();
   };
@@ -2971,9 +3098,14 @@ export class TileCanvasController {
     const cssX = ev.clientX - rect.left;
     const cssY = ev.clientY - rect.top;
 
-    // Pinch-to-zoom (ctrlKey), Cmd/Ctrl+scroll, or discrete stepped mouse wheel zooms;
+    // Pinch-to-zoom (ctrlKey), Cmd/Ctrl+scroll, Option/Alt+scroll, or discrete stepped mouse wheel zooms;
     // two-finger trackpad scroll (both vertical & horizontal) pans smoothly.
-    if (ev.ctrlKey || ev.metaKey || (ev.deltaMode !== 0 && Math.abs(ev.deltaX) < 0.01)) {
+    if (
+      ev.ctrlKey ||
+      ev.metaKey ||
+      ev.altKey ||
+      (ev.deltaMode !== 0 && Math.abs(ev.deltaX) < 0.01)
+    ) {
       const factor = Math.exp(-ev.deltaY * 0.0022);
       this.zoomByFactor(factor, cssX, cssY);
     } else {
@@ -3653,13 +3785,16 @@ export class TileCanvasController {
         ctx.fillStyle = "#F1F3F5";
         ctx.fillText(badge, lx + 8, by + 15);
       } else if (this.isMoving && (this.moveDeltaX !== 0 || this.moveDeltaY !== 0)) {
-        const badge = `${this.moveDeltaX >= 0 ? "+" : ""}${this.moveDeltaX}, ${
+        const prefix = this.moveDuplicateMode ? "COPY · " : "";
+        const badge = `${prefix}${this.moveDeltaX >= 0 ? "+" : ""}${this.moveDeltaX}, ${
           this.moveDeltaY >= 0 ? "+" : ""
         }${this.moveDeltaY} px`;
         ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
         const tw = ctx.measureText(badge).width + 16;
         const by = Math.max(6, ly - 28);
-        ctx.fillStyle = "rgba(18, 22, 30, 0.92)";
+        ctx.fillStyle = this.moveDuplicateMode
+          ? "rgba(23, 58, 94, 0.94)"
+          : "rgba(18, 22, 30, 0.92)";
         ctx.beginPath();
         ctx.roundRect(lx, by, tw, 22, 6);
         ctx.fill();
@@ -4172,6 +4307,7 @@ export class TileCanvasController {
     }
 
     // Brush / Eraser / Pencil / Clone / Heal / Dodge / Burn / Smudge size outline + center indicator
+    // Hide the brush ring while Option is invoking Quick Eyedropper; render a gold sampling ring for Clone/Heal.
     if (
       (this.tool === "brush" ||
         this.tool === "eraser" ||
@@ -4181,6 +4317,7 @@ export class TileCanvasController {
         this.tool === "dodge" ||
         this.tool === "burn" ||
         this.tool === "smudge") &&
+      !(this.altMeasureHeld && supportsAltQuickEyedropper(this.tool)) &&
       !this.spaceHeld &&
       !this.isPanning &&
       this.cursorDocX !== null &&
@@ -4189,23 +4326,56 @@ export class TileCanvasController {
       const cx = this.panX + this.cursorDocX * this.zoom;
       const cy = this.panY + this.cursorDocY * this.zoom;
       const r = Math.max(2, (this.brushSize * this.zoom) * 0.5);
+      const isCloneSampleMode =
+        (this.tool === "clone" || this.tool === "heal") && this.altMeasureHeld;
 
       ctx.save();
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.stroke();
+      if (isCloneSampleMode) {
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.78)";
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(8, r), 0, Math.PI * 2);
+        ctx.stroke();
 
-      ctx.strokeStyle = "rgba(241, 243, 245, 0.92)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.stroke();
+        ctx.strokeStyle = "#FBBF24";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(8, r), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
-      // Center dot
-      ctx.fillStyle = "#91BFFF";
-      ctx.fillRect(cx - 1, cy - 1, 2, 2);
+        const tag = "SAMPLE";
+        ctx.font = "700 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(tag).width + 10;
+        const bx = cx - tw * 0.5;
+        const by = cy - Math.max(12, r) - 20;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, 16, 4);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#FDE68A";
+        ctx.fillText(tag, bx + 5, by + 11.5);
+      } else {
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(241, 243, 245, 0.92)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Center dot
+        ctx.fillStyle = "#91BFFF";
+        ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      }
       // Lazy Nezumi weighted pull-string tether when stabilizer active
       if (this.isPainting && this.stabilizer > 0.05) {
         const sx = this.panX + this.stabX * this.zoom;

@@ -54,8 +54,11 @@ interface LayerTreeProps {
   onOpenContextMenu?: (clientX: number, clientY: number, layerId: string) => void;
   onSelectLayerAlpha?: (
     layerId: string,
-    mode: "replace" | "add" | "subtract" | "intersect"
+    mode: "replace" | "add" | "subtract" | "intersect",
+    fromMask?: boolean
   ) => void;
+  onToggleShowMask?: (layerId: string, show: boolean) => void;
+  onToggleDisableMask?: (layerId: string, disabled: boolean) => void;
   onSoloLayer?: (layerId: string) => void;
   onToggleClipping?: (layerId: string, clipped: boolean) => void;
   onOpenLayerStyles?: (layerId: string) => void;
@@ -87,6 +90,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onSelectFilter,
   onOpenContextMenu,
   onSelectLayerAlpha,
+  onToggleShowMask,
+  onToggleDisableMask,
   onSoloLayer,
   onToggleClipping,
   onOpenLayerStyles,
@@ -492,13 +497,33 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                 node.maskLockContent ? " (locked)" : ""
               }${node.showMask ? " (isolating)" : ""}${
                 node.maskApplied === false ? " (disabled)" : ""
-              }`}
+              } · ⌥Click isolate · ⇧Click toggle · ⌘Click load selection`}
               aria-label={`Select ${node.name} mask${
                 node.maskLockContent ? " (locked)" : ""
               }`}
               aria-pressed={isMaskActive}
               onClick={(ev) => {
                 ev.stopPropagation();
+                if ((ev.metaKey || ev.ctrlKey) && onSelectLayerAlpha) {
+                  const mode =
+                    ev.shiftKey && ev.altKey
+                      ? "intersect"
+                      : ev.shiftKey
+                      ? "add"
+                      : ev.altKey
+                      ? "subtract"
+                      : "replace";
+                  onSelectLayerAlpha(node.id, mode, true);
+                  return;
+                }
+                if (ev.altKey && !ev.shiftKey && onToggleShowMask) {
+                  onToggleShowMask(node.id, !node.showMask);
+                  return;
+                }
+                if (ev.shiftKey && !ev.altKey && onToggleDisableMask) {
+                  onToggleDisableMask(node.id, node.maskApplied !== false);
+                  return;
+                }
                 onSelectTarget({ layerId: node.id, component: "mask" });
               }}
             >

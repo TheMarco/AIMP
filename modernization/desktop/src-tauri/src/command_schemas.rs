@@ -862,10 +862,11 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "select.fromLayerAlpha", "selection", true, true, true,
-            "Load a layer's non-transparent alpha silhouette directly as the canvas selection (Photoshop Cmd+Click layer thumbnail).",
+            "Load a layer's non-transparent alpha silhouette (or its layer mask when fromMask=true) directly as the canvas selection (Photoshop Cmd+Click layer or mask thumbnail).",
             json!({
                 "layerId": "string (required)",
-                "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
+                "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')",
+                "fromMask": "bool? (default false — when true, loads the layer's mask channel instead of alpha)"
             }),
             "{ selection }",
             json!({ "layerId": "$activeLayer", "mode": "replace" }),

@@ -14,7 +14,7 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     name: "Select & Transform",
     shortcut: "V",
     summary: "Click to select layers, drag to move with smart guides, or pull handles to resize.",
-    hint: "Drag inside a selection to move pixels · ⇧ constrains axis",
+    hint: "⌥+Drag duplicates layer · ⌥-Hover measures · ⇧ constrains axis",
     groupAccent: "select",
   },
   shape: {
@@ -70,14 +70,14 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     name: "Paint Bucket",
     shortcut: "G",
     summary: "Fill connected pixels of similar color with your foreground swatch.",
-    hint: "⇧G switches to Gradient · Adjust Tolerance in bottom HUD",
+    hint: "Hold ⌥ for Quick Eyedropper · ⇧G switches to Gradient",
     groupAccent: "paint",
   },
   gradient: {
     name: "Gradient Fill",
     shortcut: "⇧G",
     summary: "Drag across canvas or selection for smooth Linear, Radial, or Conical blends.",
-    hint: "Hold ⇧ for 45° snap · FG→BG or FG→Transparent in HUD",
+    hint: "Hold ⇧ for 45° snap · Hold ⌥ for Quick Eyedropper",
     groupAccent: "paint",
   },
   dodge: {
@@ -105,7 +105,7 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     name: "Paintbrush",
     shortcut: "B",
     summary: "Smooth pressure-sensitive strokes with soft or crisp edges.",
-    hint: "[ / ] resize · Auto-expands small layers",
+    hint: "[ / ] resize · Hold ⌥ for Quick Eyedropper",
     groupAccent: "paint",
   },
   eraser: {
@@ -119,7 +119,7 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     name: "Pencil",
     shortcut: "P",
     summary: "Hard pixel-aligned drawing with zero anti-aliasing blur.",
-    hint: "Great for pixel art & crisp masks",
+    hint: "Hold ⌥ for Quick Eyedropper · Crisp pixel edges & masks",
     groupAccent: "paint",
   },
   clone: {
@@ -161,14 +161,14 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     name: "Pan Canvas",
     shortcut: "H",
     summary: "Drag to glide smoothly across large high-DPI artwork.",
-    hint: "Hold Space from any tool to pan",
+    hint: "Hold Space from any tool to pan · Double-click Hand to Fit",
     groupAccent: "view",
   },
   zoom: {
     name: "Zoom View",
     shortcut: "Z",
-    summary: "Click to zoom in around the cursor or ⌥+Click to zoom out.",
-    hint: "⌘0 Fit · ⌘1 Actual 100%",
+    summary: "Click to zoom in, ⌥+Click to zoom out, or drag left/right for Scrubby Zoom.",
+    hint: "⌘+ / ⌘− · ⌥+Scroll · Double-click Zoom for 100%",
     groupAccent: "view",
   },
 };

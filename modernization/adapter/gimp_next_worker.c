@@ -5759,10 +5759,29 @@ change_selection (Request *r)
   else if (str_eq (cmd, "select.fromLayerAlpha"))
     {
       GimpLayer *layer = lookup_layer (r, "layerId");
+      gboolean   from_mask = FALSE;
 
       if (! layer)
         return FALSE;
-      gimp_channel_select_alpha (selection, GIMP_DRAWABLE (layer), op, FALSE, 0.0, 0.0);
+      if (json_object_has_member (args, "fromMask") &&
+          ! get_bool (args, "fromMask", &from_mask))
+        return invalid (r, "fromMask");
+      if (from_mask)
+        {
+          GimpLayerMask *mask = gimp_layer_get_mask (layer);
+          gint           off_x = 0, off_y = 0;
+
+          if (! mask)
+            return fail (r, "NO_MASK", "Layer has no mask", "layerId");
+          gimp_item_get_offset (GIMP_ITEM (layer), &off_x, &off_y);
+          gimp_channel_select_channel (selection, "Mask to Selection",
+                                       GIMP_CHANNEL (mask),
+                                       off_x, off_y, op, FALSE, 0.0, 0.0);
+        }
+      else
+        {
+          gimp_channel_select_alpha (selection, GIMP_DRAWABLE (layer), op, FALSE, 0.0, 0.0);
+        }
     }
   else if (str_eq (cmd, "select.contiguous"))
     {

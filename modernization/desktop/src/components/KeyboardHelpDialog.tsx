@@ -18,17 +18,18 @@ const CANVAS_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘Z / ⇧⌘Z", action: "Undo / Redo (native single-step history)" },
   { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste (macOS clipboard)" },
   { keys: "⌥⌘I / ⌥⌘C", action: "Image Size (Resample) / Canvas Size" },
-  { keys: "⌘T / ⌘K / ⌥⌘G", action: "Free Transform / Command Palette / Inline AI Bar" },
-  { keys: "Space (hold) / ⌘0 / ⌘1 / ⌘R", action: "Pan / Fit / 100% / Toggle Rulers & Drag Guides" },
+  { keys: "⌘T / ⌘K / ⌘/", action: "Free Transform / Command Palette / Inline AI Bar" },
+  { keys: "⌘+ / ⌘− / ⌘0 / ⌘1", action: "Zoom In / Zoom Out / Fit to Screen / Actual 100%" },
+  { keys: "Space (hold) / ⌥+Scroll / ⌘R", action: "Pan / Smooth Wheel Zoom / Toggle Rulers & Guides" },
   { keys: "⌘L / ⌘M / ⌘U / ⌘I / ⇧⌘U", action: "Levels / Curves / Hue-Sat / Invert / Desaturate" },
 ];
 
 const TOOL_SHORTCUTS: ShortcutRow[] = [
-  { keys: "V / Arrows (+Shift)", action: "Move & Transform / 1 px or 10 px Nudge" },
-  { keys: "M / ⇧M", action: "Rectangle Marquee / Elliptical Marquee (⇧ Add · ⌥ Sub)" },
+  { keys: "V / ⌥+Drag / Arrows (+⇧)", action: "Move & Transform / Duplicate Layer / 1 px or 10 px Nudge" },
+  { keys: "M / ⇧M", action: "Rectangle / Elliptical Marquee (⇧ Add · ⌥ Sub · ⇧⌥ Int)" },
   { keys: "L / ⇧L / W", action: "Freehand Lasso / Polygonal Lasso / Magic Wand" },
-  { keys: "G / ⇧G", action: "Paint Bucket / Gradient Tool (Linear, Radial, Conical)" },
-  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil · Size & Hardness" },
+  { keys: "G / ⇧G", action: "Paint Bucket / Gradient Tool (hold ⌥ for Eyedropper)" },
+  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil (hold ⌥ for Eyedropper) · Size & Hardness" },
   { keys: "S / J / O / ⇧O / R", action: "Clone / Heal / Dodge / Burn / Smudge" },
   { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shapes" },
   { keys: "X / D / ⌥⌫ / ⌘⌫ / 1–9,0", action: "Swap FG-BG / Reset B&W / Fill FG-BG / Layer Opacity" },
@@ -37,8 +38,9 @@ const TOOL_SHORTCUTS: ShortcutRow[] = [
 const LAYER_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘E / ⇧⌘E / ⌥⇧⌘E", action: "Merge Down or Selected / Merge Visible / Stamp Visible" },
   { keys: "⌘J / ⇧⌘J", action: "Duplicate or Layer via Copy / Layer via Cut" },
-  { keys: "⌘G / ⇧⌘G / ⇧⌘N", action: "Group Layers / Ungroup / New Layer" },
-  { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer Transparency Selection / Solo Layer" },
+  { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup / Clipping Mask / New Layer" },
+  { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer or Mask Selection / Solo Layer" },
+  { keys: "⌥-Click / ⇧-Click Mask Thumb", action: "Isolate Mask View / Temporarily Disable Mask" },
   { keys: "Right-Click Layer", action: "Full Layer Menu (Merge, Flatten, Rasterize, Masks)" },
   { keys: "⌘D / ⇧⌘I / ⌫", action: "Deselect / Invert Selection / Clear Selected Pixels" },
 ];

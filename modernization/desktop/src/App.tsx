@@ -184,7 +184,17 @@ import {
   ShapeDraftConfig,
   TileCanvasController,
   ViewportState,
+  ZoomToolMode,
 } from "./canvas/TileCanvasController";
+import {
+  resolveEffectiveSelectionOp,
+  resolveEffectiveZoomMode,
+} from "./canvas/cursors";
+import {
+  isZoomInShortcut,
+  isZoomOutShortcut,
+  matchLetterShortcut,
+} from "./canvas/shortcuts";
 import { LayerTree } from "./components/LayerTree";
 import {
   LayerContextMenu,
@@ -572,6 +582,9 @@ export const App: React.FC = () => {
   const [layerContextMenu, setLayerContextMenu] = useState<LayerContextMenuState | null>(null);
   const [layerRenameReq, setLayerRenameReq] = useState<{ layerId: string; seq: number } | null>(null);
   const [selectionMode, setSelectionMode] = useState<SelectionMode>("replace");
+  const [zoomMode, setZoomMode] = useState<ZoomToolMode>("in");
+  const [altHeld, setAltHeld] = useState(false);
+  const [shiftHeld, setShiftHeld] = useState(false);
   const [bucketTolerance, setBucketTolerance] = useState(24);
   const [bucketSampleMerged, setBucketSampleMerged] = useState(false);
   const [gradientShape, setGradientShape] = useState<"linear" | "radial" | "bilinear" | "conical">("linear");
@@ -1008,6 +1021,56 @@ export const App: React.FC = () => {
           ? `Moved ${ids.length} layers by ${dx}, ${dy} pixels`
           : `Moved layer by ${dx}, ${dy} pixels`
       );
+    },
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+  );
+
+  // Photoshop-style ⌥+Drag on Move tool: duplicate active layer then translate the copy
+  const duplicateAndTranslateActiveLayer = useCallback(
+    async (dx: number, dy: number) => {
+      const st = stateRef.current;
+      if (!st.doc || !st.activeTarget || (dx === 0 && dy === 0)) return;
+      const sourceLayerId = st.activeTarget.layerId;
+      const dupEnv = await docCommand<{
+        layerId: string;
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.duplicate", {
+        document: st.doc.document,
+        incarnation: st.doc.incarnation,
+        baseRevision: st.doc.revision,
+        arguments: { layerId: sourceLayerId },
+      });
+      recordCommandTiming("layer.duplicate", dupEnv);
+      if (!dupEnv.ok || !dupEnv.data?.snapshot || !dupEnv.data.layerId) {
+        handleProtocolFailure("layer.duplicate", dupEnv);
+        return;
+      }
+      const nextDoc = dupEnv.data.snapshot;
+      const copyId = dupEnv.data.layerId;
+      const moveEnv = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.translate", {
+        document: nextDoc.document,
+        incarnation: nextDoc.incarnation,
+        baseRevision: nextDoc.revision,
+        arguments: { layerId: copyId, dx, dy },
+      });
+      recordCommandTiming("layer.translate", moveEnv);
+      if (moveEnv.ok && moveEnv.data?.snapshot) {
+        applySnapshot(moveEnv.data.snapshot, moveEnv.data.dirtyRegions, {
+          layerId: copyId,
+          component: "layer",
+        });
+        announce(`Duplicated & moved layer by ${dx}, ${dy} pixels`);
+      } else {
+        applySnapshot(nextDoc, dupEnv.data.dirtyRegions, {
+          layerId: copyId,
+          component: "layer",
+        });
+        handleProtocolFailure("layer.translate", moveEnv);
+      }
     },
     [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
   );
@@ -1661,6 +1724,7 @@ export const App: React.FC = () => {
     sampleScope,
     cloneSource,
     translateActiveLayer,
+    duplicateAndTranslateActiveLayer,
     handleRectSelect,
     handleEllipseSelect,
     handleWandSelect,
@@ -1717,6 +1781,7 @@ export const App: React.FC = () => {
     sampleScope,
     cloneSource,
     translateActiveLayer,
+    duplicateAndTranslateActiveLayer,
     handleRectSelect,
     handleEllipseSelect,
     handleWandSelect,
@@ -1763,6 +1828,9 @@ export const App: React.FC = () => {
         })),
       onMoveCommit: async (dx, dy) => {
         await stateRef.current.translateActiveLayer(dx, dy);
+      },
+      onDuplicateMoveCommit: async (dx, dy) => {
+        await stateRef.current.duplicateAndTranslateActiveLayer(dx, dy);
       },
       onSelectLayerByHit: (layerId, modifiers) => {
         stateRef.current.setLayerSelected(layerId, modifiers);
@@ -5244,7 +5312,11 @@ export const App: React.FC = () => {
   );
 
   const handleSelectLayerAlpha = useCallback(
-    async (layerId: string, mode: SelectionMode = "replace") => {
+    async (
+      layerId: string,
+      mode: SelectionMode = "replace",
+      fromMask = false
+    ) => {
       if (!doc) return;
       const env = await docCommand<{
         snapshot: DocumentSnapshot;
@@ -5252,12 +5324,16 @@ export const App: React.FC = () => {
       }>("select.fromLayerAlpha", {
         document: doc.document,
         incarnation: doc.incarnation,
-        arguments: { layerId, mode },
+        arguments: fromMask ? { layerId, mode, fromMask: true } : { layerId, mode },
       });
       recordCommandTiming("select.fromLayerAlpha", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Loaded selection from layer transparency");
+        announce(
+          fromMask
+            ? "Loaded selection from layer mask"
+            : "Loaded selection from layer transparency"
+        );
       } else {
         handleProtocolFailure("select.fromLayerAlpha", env);
       }
@@ -10275,12 +10351,12 @@ export const App: React.FC = () => {
         void handleSaveCopy();
         return;
       }
-      if (mod && e.altKey && e.shiftKey && e.key.toLowerCase() === "w") {
+      if (mod && e.altKey && e.shiftKey && matchLetterShortcut(e, "w")) {
         e.preventDefault();
         if (doc) setExportOpen(true);
         return;
       }
-      if (mod && e.altKey && e.shiftKey && e.key.toLowerCase() === "e") {
+      if (mod && e.altKey && e.shiftKey && matchLetterShortcut(e, "e")) {
         e.preventDefault();
         if (doc) void handleStampVisible();
         return;
@@ -10326,17 +10402,17 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
+      if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "r")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind !== "group") setSelectMaskOpen(true);
         return;
       }
-      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "i") {
+      if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "i")) {
         e.preventDefault();
         if (doc) setImageSizeOpen(true);
         return;
       }
-      if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+      if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "c")) {
         e.preventDefault();
         if (doc) setCanvasSizeOpen(true);
         return;
@@ -10426,7 +10502,14 @@ export const App: React.FC = () => {
         if (activeLayer) void handleLayerViaCopy(e.shiftKey);
         return;
       }
-      if (mod && (e.key === "/" || (e.altKey && e.key.toLowerCase() === "g"))) {
+      if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "g")) {
+        e.preventDefault();
+        if (activeLayer) {
+          void handleToggleClipping(activeLayer.id, !activeLayer.clipped);
+        }
+        return;
+      }
+      if (mod && !e.altKey && e.key === "/") {
         e.preventDefault();
         if (doc) {
           setInlineAiScope(
@@ -10436,7 +10519,7 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === "g") {
+      if (mod && !e.altKey && matchLetterShortcut(e, "g")) {
         e.preventDefault();
         if (e.shiftKey) {
           if (activeLayer?.kind === "group") {
@@ -10457,7 +10540,7 @@ export const App: React.FC = () => {
         setManualOpen((v) => !v);
         return;
       }
-      if (mod && e.altKey && e.key.toLowerCase() === "v" && !isEditableField(e.target)) {
+      if (mod && e.altKey && matchLetterShortcut(e, "v") && !isEditableField(e.target)) {
         e.preventDefault();
         void handleNewFromClipboard();
         return;
@@ -10490,7 +10573,12 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Alt" && !e.repeat) {
+        setAltHeld(true);
         controllerRef.current?.setAltMeasureHeld(true);
+      }
+      if (e.key === "Shift" && !e.repeat) {
+        setShiftHeld(true);
+        controllerRef.current?.setShiftHeld(true);
       }
       if (e.code === "Space" && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
         e.preventDefault();
@@ -10502,6 +10590,16 @@ export const App: React.FC = () => {
         e.preventDefault();
         if (e.shiftKey) void handleRedo();
         else void handleUndo();
+        return;
+      }
+      if (mod && !e.altKey && isZoomInShortcut(e)) {
+        e.preventDefault();
+        controllerRef.current?.zoomByFactor(1.25);
+        return;
+      }
+      if (mod && !e.altKey && isZoomOutShortcut(e)) {
+        e.preventDefault();
+        controllerRef.current?.zoomByFactor(0.8);
         return;
       }
       if (mod && e.key === "0") {
@@ -10582,22 +10680,36 @@ export const App: React.FC = () => {
         controllerRef.current?.setSpaceHeld(false);
       }
       if (e.key === "Alt") {
+        setAltHeld(false);
         controllerRef.current?.setAltMeasureHeld(false);
+      }
+      if (e.key === "Shift") {
+        setShiftHeld(false);
+        controllerRef.current?.setShiftHeld(false);
       }
     };
 
-    const onBlur = () => {
+    const clearHeldModifiers = () => {
+      setAltHeld(false);
+      setShiftHeld(false);
       controllerRef.current?.setSpaceHeld(false);
       controllerRef.current?.setAltMeasureHeld(false);
+      controllerRef.current?.setShiftHeld(false);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) clearHeldModifiers();
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("blur", clearHeldModifiers);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("blur", clearHeldModifiers);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [
     aboutOpen,
@@ -10640,6 +10752,7 @@ export const App: React.FC = () => {
     mcpOpen,
     handleSaveProject,
     handleSelectAction,
+    handleToggleClipping,
     handleToggleSplitCompare,
     handleUndo,
     inlineTextEditId,
@@ -10654,10 +10767,14 @@ export const App: React.FC = () => {
     translateActiveLayer,
   ]);
 
-  // Keep canvas selection boolean mode synchronized
+  // Keep canvas selection boolean mode and zoom mode synchronized
   useEffect(() => {
     controllerRef.current?.setSelectionMode(selectionMode);
   }, [selectionMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setZoomMode(zoomMode);
+  }, [zoomMode]);
 
   // Keep canvas pixel rulers synchronized
   useEffect(() => {
@@ -12077,9 +12194,13 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T18"
                     className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
-                    aria-label="Hand pan tool (H)"
+                    aria-label="Hand pan tool (H) — double-click to Fit canvas"
                     aria-pressed={tool === "hand"}
                     onClick={() => setTool("hand")}
+                    onDoubleClick={() => {
+                      controllerRef.current?.fitToViewport();
+                      announce("Fit canvas to window");
+                    }}
                     {...hoverToolProps("hand")}
                   >
                     <Hand size={18} weight={tool === "hand" ? "fill" : "regular"} aria-hidden="true" />
@@ -12088,9 +12209,13 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T19"
                     className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
-                    aria-label="Zoom tool (Z)"
+                    aria-label="Zoom tool (Z) — double-click for 100% actual pixels"
                     aria-pressed={tool === "zoom"}
                     onClick={() => setTool("zoom")}
+                    onDoubleClick={() => {
+                      controllerRef.current?.setActualPixels();
+                      announce("Zoom 100% actual pixels");
+                    }}
                     {...hoverToolProps("zoom")}
                   >
                     <MagnifyingGlass size={18} weight={tool === "zoom" ? "bold" : "regular"} aria-hidden="true" />
@@ -12182,15 +12307,100 @@ export const App: React.FC = () => {
             )}
 
             {/* Floating Bottom-Center Single Contextual Task Bar */}
-            {doc && panelVisibility.toolHud && (
+            {doc && panelVisibility.toolHud && (() => {
+              const hasActiveSelection = Boolean(doc.selection && !doc.selection.empty);
+              const effectiveSelectionMode = resolveEffectiveSelectionOp(
+                selectionMode,
+                shiftHeld,
+                altHeld
+              );
+              const selectionModOverridden = effectiveSelectionMode !== selectionMode;
+              const effectiveZoomMode = resolveEffectiveZoomMode(zoomMode, altHeld);
+              const zoomModOverridden = effectiveZoomMode !== zoomMode;
+              return (
               <div
                 className={`bottom-tool-hud ${inlineAiOpen ? "has-inline-ai" : ""} ${
-                  !focusMode && panelVisibility.inspector ? "with-inspector" : ""
-                }`}
+                  !inlineAiOpen && hasActiveSelection ? "has-selection-stack" : ""
+                } ${!focusMode && panelVisibility.inspector ? "with-inspector" : ""}`}
                 role="region"
                 aria-label="Active tool options"
               >
-                {!inlineAiOpen && !(doc.selection && !doc.selection.empty) && (
+                {!inlineAiOpen && hasActiveSelection && (
+                  <div className="glass-island context-pill is-selection-pill">
+                    <button
+                      type="button"
+                      className="studio-pill-btn ai-mcp-trigger"
+                      disabled={busyCmd}
+                      onClick={() => {
+                        setInlineAiScope("selection");
+                        setInlineAiOpen(true);
+                      }}
+                      title="Generative Fill or Edit inside this selection using your connected MCP (⌘/)"
+                    >
+                      <Sparkle size={13} weight="fill" aria-hidden="true" />
+                      <span>Generative Fill</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-pill-btn is-accent"
+                      disabled={!activeLayer || activeLayer.hasMask || busyCmd}
+                      onClick={() => void handleMaskBackground()}
+                    >
+                      Mask Background
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Soften selection edge by 4px"
+                      onClick={() => void handleRefineSelection("feather", 4)}
+                    >
+                      Feather
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Expand selection by 2px"
+                      onClick={() => void handleRefineSelection("grow", 2)}
+                    >
+                      Grow
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      title="Contract selection by 2px"
+                      onClick={() => void handleRefineSelection("shrink", 2)}
+                    >
+                      Shrink
+                    </button>
+                    {assistConfig.enabled && (
+                      <button
+                        type="button"
+                        className="studio-pill-btn"
+                        disabled={busyCmd}
+                        onClick={() => {
+                          void listAssistJobs().then(setAssistJobs).catch(() => {});
+                          setAssistOpen(true);
+                        }}
+                      >
+                        Repair…
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      disabled={busyCmd}
+                      onClick={() => void handleSelectAction("select.clear")}
+                    >
+                      Deselect
+                    </button>
+                  </div>
+                )}
+
+                <div className="bottom-tool-hud-row">
+                {!inlineAiOpen && (
                   <>
                 {(tool === "brush" ||
                   tool === "eraser" ||
@@ -12532,6 +12742,30 @@ export const App: React.FC = () => {
                 {tool === "wand" && (
                   <div className="glass-island context-pill">
                     <span className="context-tool-name">Magic Wand</span>
+                    <div className="segmented-mini" role="group" aria-label="Selection boolean mode">
+                      {(["replace", "add", "subtract", "intersect"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          aria-pressed={effectiveSelectionMode === m}
+                          className={`${effectiveSelectionMode === m ? "is-active" : ""} ${
+                            selectionModOverridden && effectiveSelectionMode === m ? "is-mod-override" : ""
+                          }`}
+                          title={
+                            m === "replace"
+                              ? "New selection"
+                              : m === "add"
+                              ? "Add to selection (⇧)"
+                              : m === "subtract"
+                              ? "Subtract from selection (⌥)"
+                              : "Intersect selection (⇧⌥)"
+                          }
+                          onClick={() => setSelectionMode(m)}
+                        >
+                          {m === "replace" ? "New" : m === "add" ? "+ Add" : m === "subtract" ? "− Sub" : "∩ Int"}
+                        </button>
+                      ))}
+                    </div>
                     <div className="context-slider-slot">
                       <StudioSlider
                         id="opt-wand-thresh"
@@ -12731,15 +12965,18 @@ export const App: React.FC = () => {
                         <button
                           key={m}
                           type="button"
-                          className={selectionMode === m ? "is-active" : ""}
+                          aria-pressed={effectiveSelectionMode === m}
+                          className={`${effectiveSelectionMode === m ? "is-active" : ""} ${
+                            selectionModOverridden && effectiveSelectionMode === m ? "is-mod-override" : ""
+                          }`}
                           title={
                             m === "replace"
                               ? "New selection"
                               : m === "add"
-                              ? "Add to selection (Shift)"
+                              ? "Add to selection (⇧)"
                               : m === "subtract"
-                              ? "Subtract from selection (Alt)"
-                              : "Intersect selection (Shift+Alt)"
+                              ? "Subtract from selection (⌥)"
+                              : "Intersect selection (⇧⌥)"
                           }
                           onClick={() => setSelectionMode(m)}
                         >
@@ -12756,6 +12993,7 @@ export const App: React.FC = () => {
                     <div className="segmented-mini" role="group" aria-label="Lasso style">
                       <button
                         type="button"
+                        aria-pressed={tool === "lasso"}
                         className={tool === "lasso" ? "is-active" : ""}
                         onClick={() => setTool("lasso")}
                       >
@@ -12763,6 +13001,7 @@ export const App: React.FC = () => {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={tool === "poly-lasso"}
                         className={tool === "poly-lasso" ? "is-active" : ""}
                         onClick={() => setTool("poly-lasso")}
                       >
@@ -12774,7 +13013,19 @@ export const App: React.FC = () => {
                         <button
                           key={m}
                           type="button"
-                          className={selectionMode === m ? "is-active" : ""}
+                          aria-pressed={effectiveSelectionMode === m}
+                          className={`${effectiveSelectionMode === m ? "is-active" : ""} ${
+                            selectionModOverridden && effectiveSelectionMode === m ? "is-mod-override" : ""
+                          }`}
+                          title={
+                            m === "replace"
+                              ? "New selection"
+                              : m === "add"
+                              ? "Add to selection (⇧)"
+                              : m === "subtract"
+                              ? "Subtract from selection (⌥)"
+                              : "Intersect selection (⇧⌥)"
+                          }
                           onClick={() => setSelectionMode(m)}
                         >
                           {m === "replace" ? "New" : m === "add" ? "+ Add" : m === "subtract" ? "− Sub" : "∩ Int"}
@@ -12885,109 +13136,119 @@ export const App: React.FC = () => {
                     <span className="inline-label">Click canvas to place · double-click any text to edit live</span>
                   </div>
                 )}
-                  </>
-                )}
 
-                {!inlineAiOpen && doc.selection && !doc.selection.empty && (
-                  <div className="glass-island context-pill is-selection-pill">
-                    <button
-                      type="button"
-                      className="studio-pill-btn ai-mcp-trigger"
-                      disabled={busyCmd}
-                      onClick={() => {
-                        setInlineAiScope("selection");
-                        setInlineAiOpen(true);
-                      }}
-                      title="Generative Fill or Edit inside this selection using your connected MCP (⇧⌘G)"
-                    >
-                      <Sparkle size={13} weight="fill" aria-hidden="true" />
-                      <span>Generative Fill</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-pill-btn is-accent"
-                      disabled={!activeLayer || activeLayer.hasMask || busyCmd}
-                      onClick={() => void handleMaskBackground()}
-                    >
-                      Mask Background
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-toggle"
-                      disabled={busyCmd}
-                      title="Soften selection edge by 4px"
-                      onClick={() => void handleRefineSelection("feather", 4)}
-                    >
-                      Feather
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-toggle"
-                      disabled={busyCmd}
-                      title="Expand selection by 2px"
-                      onClick={() => void handleRefineSelection("grow", 2)}
-                    >
-                      Grow
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-toggle"
-                      disabled={busyCmd}
-                      title="Contract selection by 2px"
-                      onClick={() => void handleRefineSelection("shrink", 2)}
-                    >
-                      Shrink
-                    </button>
-                    {assistConfig.enabled && (
+                {tool === "zoom" && (
+                  <div className="glass-island context-pill">
+                    <span className="context-tool-name">Zoom</span>
+                    <div className="segmented-mini" role="group" aria-label="Zoom click direction">
                       <button
                         type="button"
-                        className="studio-pill-btn"
-                        disabled={busyCmd}
-                        onClick={() => {
-                          void listAssistJobs().then(setAssistJobs).catch(() => {});
-                          setAssistOpen(true);
-                        }}
+                        aria-pressed={effectiveZoomMode === "in"}
+                        className={`${effectiveZoomMode === "in" ? "is-active" : ""} ${
+                          zoomModOverridden && effectiveZoomMode === "in" ? "is-mod-override" : ""
+                        }`}
+                        title="Zoom In on click (hold ⌥ to flip)"
+                        onClick={() => setZoomMode("in")}
                       >
-                        Repair…
+                        + In
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        aria-pressed={effectiveZoomMode === "out"}
+                        className={`${effectiveZoomMode === "out" ? "is-active" : ""} ${
+                          zoomModOverridden && effectiveZoomMode === "out" ? "is-mod-override" : ""
+                        }`}
+                        title="Zoom Out on click (hold ⌥ to flip)"
+                        onClick={() => setZoomMode("out")}
+                      >
+                        − Out
+                      </button>
+                    </div>
                     <button
                       type="button"
                       className="pill-toggle"
-                      disabled={busyCmd}
-                      onClick={() => void handleSelectAction("select.clear")}
+                      title="Fit canvas to window (⌘0)"
+                      onClick={() => controllerRef.current?.fitToViewport()}
                     >
-                      Deselect
+                      Fit
                     </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      title="Actual 100% pixels (⌘1)"
+                      onClick={() => controllerRef.current?.setActualPixels()}
+                    >
+                      100%
+                    </button>
+                    <span className="inline-label">Drag L/R to scrub · ⌥ flips +/−</span>
                   </div>
                 )}
 
-                {/* Inline On-Canvas AI Generative Bar (single unified contextual task bar) */}
-                <InlineAiBar
-                  open={inlineAiOpen}
-                  hideCollapsedLauncher={Boolean(doc.selection && !doc.selection.empty)}
-                  doc={doc}
-                  activeLayer={activeLayer}
-                  servers={mcpServers}
-                  initialScope={inlineAiScope}
-                  onToggleOpen={(next) => {
-                    if (!next) setInlineAiScope(null);
-                    setInlineAiOpen(next);
-                  }}
-                  onOpenFullStudio={(srvId) => {
-                    setMcpInitialTarget(srvId ? { serverId: srvId } : null);
-                    setMcpOpen(true);
-                  }}
-                  onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
-                  onDiscardLayer={handleDeleteLayer}
-                  onTogglePreviewVisibility={(layerId, visible) =>
-                    handleToggleVisibility(layerId, visible)
-                  }
-                  onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
-                  onLiveProgressChange={setInlineAiProgress}
-                />
+                {tool === "hand" && (
+                  <div className="glass-island context-pill">
+                    <span className="context-tool-name">Hand</span>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      title="Fit canvas to window (⌘0)"
+                      onClick={() => controllerRef.current?.fitToViewport()}
+                    >
+                      Fit
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-toggle"
+                      title="Actual 100% pixels (⌘1)"
+                      onClick={() => controllerRef.current?.setActualPixels()}
+                    >
+                      100%
+                    </button>
+                    {(viewRotationDeg !== 0 || viewMirroredX) && (
+                      <button
+                        type="button"
+                        className="pill-toggle is-active"
+                        title="Reset canvas rotation and mirror (⌥0)"
+                        onClick={() => {
+                          setViewRotationDeg(0);
+                          setViewMirroredX(false);
+                        }}
+                      >
+                        Reset View
+                      </button>
+                    )}
+                    <span className="inline-label">Drag to pan · ⌥+Scroll zooms</span>
+                  </div>
+                )}
+                  </>
+                )}
+                  {/* Inline On-Canvas AI Generative Bar (single mounted instance to preserve live run state) */}
+                  <InlineAiBar
+                    open={inlineAiOpen}
+                    hideCollapsedLauncher={hasActiveSelection}
+                    doc={doc}
+                    activeLayer={activeLayer}
+                    servers={mcpServers}
+                    initialScope={inlineAiScope}
+                    onToggleOpen={(next) => {
+                      if (!next) setInlineAiScope(null);
+                      setInlineAiOpen(next);
+                    }}
+                    onOpenFullStudio={(srvId) => {
+                      setMcpInitialTarget(srvId ? { serverId: srvId } : null);
+                      setMcpOpen(true);
+                    }}
+                    onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
+                    onDiscardLayer={handleDeleteLayer}
+                    onTogglePreviewVisibility={(layerId, visible) =>
+                      handleToggleVisibility(layerId, visible)
+                    }
+                    onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
+                    onLiveProgressChange={setInlineAiProgress}
+                  />
+                </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* Floating Bottom-Left Zoom & Specs Pill */}
             {doc && panelVisibility.zoomPill && (
@@ -13598,8 +13859,14 @@ export const App: React.FC = () => {
                           onOpenContextMenu={(clientX, clientY, layerId) =>
                             setLayerContextMenu({ clientX, clientY, layerId })
                           }
-                          onSelectLayerAlpha={(layerId, mode) =>
-                            void handleSelectLayerAlpha(layerId, mode)
+                          onSelectLayerAlpha={(layerId, mode, fromMask) =>
+                            void handleSelectLayerAlpha(layerId, mode, fromMask)
+                          }
+                          onToggleShowMask={(layerId, show) =>
+                            void handleToggleShowMask(layerId, show)
+                          }
+                          onToggleDisableMask={(layerId, disabled) =>
+                            void handleToggleDisableMask(layerId, disabled)
                           }
                           onSoloLayer={(layerId) => void handleSoloLayer(layerId)}
                           onToggleClipping={(layerId, clipped) =>
