@@ -489,10 +489,14 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
         .unwrap_or("Brush");
     let mut tips = Vec::new();
 
+    let mut total_decoded_bytes: usize = 0;
+    const MAX_VISION_ABR_DECODED: usize = 96 * 1024 * 1024;
+    const MAX_VISION_ABR_TIPS: usize = 1024;
+
     if version == 1 || version == 2 {
         // Legacy ABR v1/v2 format
         let count = sub_or_count as usize;
-        for idx in 0..count.min(48) {
+        for idx in 0..count.min(MAX_VISION_ABR_TIPS) {
             let brush_type = match read_u16_be(&data, &mut off) {
                 Some(v) => v,
                 None => break,
@@ -501,7 +505,7 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                 Some(v) => v as usize,
                 None => break,
             };
-            let next_off = (off + brush_size).min(data.len());
+            let next_off = off.saturating_add(brush_size).min(data.len());
             if brush_type == 2 && brush_size > 24 {
                 let mut cur = off;
                 cur += 4; // misc
@@ -510,7 +514,7 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                 if version == 2 {
                     if let Some(name_len) = read_u32_be(&data, &mut cur) {
                         let byte_len = (name_len as usize).saturating_mul(2);
-                        if cur + byte_len <= next_off {
+                        if cur.saturating_add(byte_len) <= next_off {
                             let utf16: Vec<u16> = data[cur..cur + byte_len]
                                 .chunks_exact(2)
                                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -535,17 +539,26 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                 ) {
                     let compression = data.get(cur).copied().unwrap_or(0);
                     cur += 1;
-                    let w = (right - left).max(0) as u32;
-                    let h = (bottom - top).max(0) as u32;
-                    if let Some(gray) = decode_abr_image_block(&data, cur, next_off, w, h, depth, compression) {
-                        if let Ok(url) = gray_tip_to_data_url(&gray, w, h) {
-                            tips.push(AbrBrushTip {
-                                name,
-                                width: w.min(256),
-                                height: h.min(256),
-                                spacing: spacing.clamp(0.05, 2.0),
-                                data_url: url,
-                            });
+                    let w64 = (right as i64) - (left as i64);
+                    let h64 = (bottom as i64) - (top as i64);
+                    if (2..=4096).contains(&w64) && (2..=4096).contains(&h64) {
+                        let w = w64 as u32;
+                        let h = h64 as u32;
+                        let needed = (w as usize).saturating_mul(h as usize);
+                        if total_decoded_bytes.saturating_add(needed) > MAX_VISION_ABR_DECODED {
+                            break;
+                        }
+                        if let Some(gray) = decode_abr_image_block(&data, cur, next_off, w, h, depth, compression) {
+                            total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len());
+                            if let Ok(url) = gray_tip_to_data_url(&gray, w, h) {
+                                tips.push(AbrBrushTip {
+                                    name,
+                                    width: w.min(256),
+                                    height: h.min(256),
+                                    spacing: spacing.clamp(0.05, 2.0),
+                                    data_url: url,
+                                });
+                            }
                         }
                     }
                 }
@@ -555,6 +568,7 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
     } else if version >= 6 {
         // Modern ABR v6..v10: 8BIM sections containing "samp" sampled brush tips
         let subver = sub_or_count;
+        let mut seen_keys = std::collections::HashSet::new();
         while off + 12 <= data.len() {
             if &data[off..off + 4] != b"8BIM" {
                 break;
@@ -562,28 +576,34 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
             let tag = &data[off + 4..off + 8];
             let sec_len = u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
             off += 12;
-            let sec_end = (off + sec_len).min(data.len());
+            let sec_end = off.saturating_add(sec_len).min(data.len());
             if tag == b"samp" {
                 let mut cur = off;
                 let mut idx = 0usize;
-                while cur + 4 <= sec_end && tips.len() < 48 {
+                let mut scanned = 0usize;
+                while cur + 4 <= sec_end && tips.len() < MAX_VISION_ABR_TIPS && scanned < MAX_VISION_ABR_TIPS * 2 {
+                    scanned += 1;
                     let bsize = match read_u32_be(&data, &mut cur) {
                         Some(v) => v as usize,
                         None => break,
                     };
-                    let padded = (bsize + 3) & !3;
-                    let bend = (cur + bsize).min(sec_end);
-                    let next_brush = (cur + padded).min(sec_end);
-                    // Skip Pascal string key (37 bytes typical in v6.1/6.2)
+                    let padded = bsize.saturating_add(3) & !3;
+                    let bend = cur.saturating_add(bsize).min(sec_end);
+                    let next_brush = cur.saturating_add(padded).min(sec_end);
                     if let Some(&key_len) = data.get(cur) {
-                        let mut p = cur + 1 + key_len as usize;
-                        if subver == 1 {
-                            p += 10;
-                        } else {
-                            // v6.2: 264 bytes of sampled header before bounds
-                            p = cur + 1 + key_len as usize + 264;
+                        let key_end = cur.saturating_add(1).saturating_add(key_len as usize).min(bend);
+                        let key_slice = data.get(cur + 1..key_end).unwrap_or(&[]);
+                        if !key_slice.is_empty() && !seen_keys.insert(key_slice.to_vec()) {
+                            cur = next_brush;
+                            continue;
                         }
-                        if p + 19 <= bend {
+                        let mut p = cur.saturating_add(1).saturating_add(key_len as usize);
+                        if subver == 1 {
+                            p = p.saturating_add(10);
+                        } else {
+                            p = p.saturating_add(264);
+                        }
+                        if p.saturating_add(19) <= bend {
                             if let (Some(top), Some(left), Some(bottom), Some(right), Some(depth)) = (
                                 read_i32_be(&data, &mut p),
                                 read_i32_be(&data, &mut p),
@@ -593,10 +613,17 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                             ) {
                                 let compression = data.get(p).copied().unwrap_or(0);
                                 p += 1;
-                                let w = (right - left).max(0) as u32;
-                                let h = (bottom - top).max(0) as u32;
-                                if w >= 2 && h >= 2 && w <= 4096 && h <= 4096 {
+                                let w64 = (right as i64) - (left as i64);
+                                let h64 = (bottom as i64) - (top as i64);
+                                if (2..=4096).contains(&w64) && (2..=4096).contains(&h64) {
+                                    let w = w64 as u32;
+                                    let h = h64 as u32;
+                                    let needed = (w as usize).saturating_mul(h as usize);
+                                    if total_decoded_bytes.saturating_add(needed) > MAX_VISION_ABR_DECODED {
+                                        break;
+                                    }
                                     if let Some(gray) = decode_abr_image_block(&data, p, bend, w, h, depth, compression) {
+                                        total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len());
                                         idx += 1;
                                         if let Ok(url) = gray_tip_to_data_url(&gray, w, h) {
                                             tips.push(AbrBrushTip {

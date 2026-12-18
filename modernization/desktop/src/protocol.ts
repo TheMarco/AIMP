@@ -1534,8 +1534,14 @@ export async function layerCommitRgbaBytes(params: {
   });
 }
 
-export async function importAbrBrushes(path: string): Promise<AbrBrushTip[]> {
-  return invoke<AbrBrushTip[]>("import_abr_brushes", { path });
+export interface ImportedBrushSet {
+  brushes: AbrBrushTip[];
+  totalInFile: number;
+  warning?: string | null;
+}
+
+export async function importAbrBrushes(path: string): Promise<ImportedBrushSet> {
+  return invoke<ImportedBrushSet>("import_abr_brushes", { path });
 }
 
 export async function captureMacosLayeredWindows(): Promise<CapturedDesktopResult> {
@@ -1600,6 +1606,7 @@ export interface McpClientInstallResult {
   client: string;
   transport: string;
   configPath: string;
+  backupPath?: string | null;
   message: string;
 }
 
@@ -2018,6 +2025,16 @@ export async function pluginsDelete(id: string): Promise<UserPluginSpec[]> {
   return invoke<UserPluginSpec[]>("plugins_delete", { id });
 }
 
+export async function pluginsRunPipeline(params: {
+  document: string;
+  incarnation: number;
+  name: string;
+  permissions: string[];
+  steps: RecordedSkillStep[];
+}): Promise<{ executed: number; snapshot?: DocumentSnapshot; results?: unknown[] }> {
+  return invoke("plugins_run_pipeline", params);
+}
+
 // --- v1.3.0 Adobe Ecosystem & Migration Parsers (.aco/.ase/.gpl/.xmp/.abr/.grd/.pat/.asl/.atn) ---
 
 export interface ImportedSwatch {
@@ -2141,8 +2158,14 @@ export async function importAdobeGradients(path: string): Promise<ImportedGradie
   return invoke<ImportedGradient[]>("import_adobe_gradients", { path });
 }
 
-export async function importAdobePatterns(path: string): Promise<ImportedPattern[]> {
-  return invoke<ImportedPattern[]>("import_adobe_patterns", { path });
+export interface ImportedPatternSet {
+  patterns: ImportedPattern[];
+  totalInFile: number;
+  warning?: string | null;
+}
+
+export async function importAdobePatterns(path: string): Promise<ImportedPatternSet> {
+  return invoke<ImportedPatternSet>("import_adobe_patterns", { path });
 }
 
 export async function importAdobeStyles(path: string): Promise<ImportedLayerStyle[]> {

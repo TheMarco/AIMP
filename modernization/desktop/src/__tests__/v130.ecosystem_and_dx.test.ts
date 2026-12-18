@@ -63,14 +63,21 @@ describe("v1.3.0 Modern Sandboxed Plugin SDK 2.0 (CSP-safe multi-param AST)", ()
     expect(() => compilePixelKernel("const constructor = 1; return [r, g, b, a];")).toThrow();
   });
 
-  it("wires SDK 2.0 templates, .ncplugin.json import/export, and action pipelines in CreativeFxPluginDialog", () => {
+  it("wires SDK 2.0 templates, .ncplugin.json import/export, and sandboxed action pipelines in CreativeFxPluginDialog", () => {
     expect(pluginDialogSrc).toContain("Plugin SDK 2.0");
     expect(pluginDialogSrc).toContain("pluginsImportFile");
     expect(pluginDialogSrc).toContain("pluginsExportFile");
     expect(pluginDialogSrc).toContain("action-pipeline");
     expect(pluginDialogSrc).toContain("Run Pipeline on Document");
+    expect(pluginDialogSrc).toContain("SANDBOX PERMISSIONS");
+    expect(pluginDialogSrc).toContain("filter.commitLive");
+    expect(pluginDialogSrc).not.toContain("layer.addFilter");
     expect(pluginDialogSrc).not.toContain("new Function(");
     expect(pluginDialogSrc).not.toContain("eval(");
+    // Pipeline runs and compiled Photoshop actions must execute via sandboxed pluginsRunPipeline, never agentSaveSkill
+    expect(appSrc).toContain("pluginsRunPipeline(");
+    expect(appSrc).not.toContain("await agentSaveSkill(");
+    expect(appSrc).not.toContain("await agentRunSkill(");
   });
 });
 

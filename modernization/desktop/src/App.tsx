@@ -118,8 +118,7 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
-  agentRunSkill,
-  agentSaveSkill,
+  pluginsRunPipeline,
   agentServerStart,
   agentSetActiveDoc,
   captureMacosLayeredWindows,
@@ -9423,10 +9422,14 @@ export const App: React.FC = () => {
           });
           if (typeof picked === "string" && picked) {
             try {
-              const tips = await importAbrBrushes(picked);
-              setAbrTips((prev) => [...tips, ...prev].slice(0, 32));
+              const res = await importAbrBrushes(picked);
+              setAbrTips((prev) => [...res.brushes, ...prev].slice(0, 1024));
               setRadialPalettePos({ x: window.innerWidth * 0.5, y: window.innerHeight * 0.48 });
-              announce(`Imported ${tips.length} Photoshop .abr brush tip${tips.length === 1 ? "" : "s"}`);
+              announce(
+                res.warning
+                  ? `Imported ${res.brushes.length} Photoshop .abr brush tips (${res.warning})`
+                  : `Imported ${res.brushes.length} Photoshop .abr brush tip${res.brushes.length === 1 ? "" : "s"}`
+              );
             } catch (err) {
               setBanner({ severity: "error", message: String(err) });
             }
@@ -11325,7 +11328,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.3.0 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.3.1 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -14194,9 +14197,13 @@ export const App: React.FC = () => {
           onChangePressureCurve={setPressureCurve}
           onImportAbr={async (path) => {
             try {
-              const tips = await importAbrBrushes(path);
-              setAbrTips((prev) => [...tips, ...prev].slice(0, 32));
-              announce(`Imported ${tips.length} .abr brush tip${tips.length === 1 ? "" : "s"}`);
+              const res = await importAbrBrushes(path);
+              setAbrTips((prev) => [...res.brushes, ...prev].slice(0, 1024));
+              announce(
+                res.warning
+                  ? `Imported ${res.brushes.length} .abr brush tips (${res.warning})`
+                  : `Imported ${res.brushes.length} .abr brush tip${res.brushes.length === 1 ? "" : "s"}`
+              );
             } catch (err) {
               setBanner({ severity: "error", message: String(err) });
             }
@@ -14359,22 +14366,24 @@ export const App: React.FC = () => {
         }}
         onRunCompiledSkill={async (skill: SavedAgentSkill) => {
           if (!doc || !activeLayer) return;
-          const boundSkill: SavedAgentSkill = {
-            ...skill,
-            steps: skill.steps.map((st) => ({
-              ...st,
-              arguments: Object.fromEntries(
-                Object.entries(st.arguments ?? {}).map(([k, v]) => [
-                  k,
-                  v === "$activeLayer" ? activeLayer.id : v,
-                ])
-              ),
-            })),
-          };
-          await agentSaveSkill(boundSkill);
-          const out = await agentRunSkill(doc.document, doc.incarnation, boundSkill.id);
+          const boundSteps = skill.steps.map((st) => ({
+            ...st,
+            arguments: Object.fromEntries(
+              Object.entries(st.arguments ?? {}).map(([k, v]) => [
+                k,
+                v === "$activeLayer" ? activeLayer.id : v,
+              ])
+            ),
+          }));
+          const out = await pluginsRunPipeline({
+            document: doc.document,
+            incarnation: doc.incarnation,
+            name: skill.name,
+            permissions: ["document:filter", "layer:write", "document:write"],
+            steps: boundSteps,
+          });
           if (out?.snapshot) applySnapshot(out.snapshot);
-          announce(`Executed Photoshop Action "${skill.name}" (${boundSkill.steps.length} native steps)`);
+          announce(`Executed Photoshop Action "${skill.name}" (${boundSteps.length} sandboxed native steps)`);
         }}
       />
 
@@ -14567,27 +14576,26 @@ export const App: React.FC = () => {
           onCommit={(rgba, w, h, asNewLayerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName)
           }
-          onRunPipelineSteps={async (name, steps) => {
+          onRunPipelineSteps={async (name, steps, permissions) => {
             if (!doc || !activeLayer) return;
-            const boundSkill: SavedAgentSkill = {
-              id: `plugin-pipeline-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}`,
+            const boundSteps = steps.map((st) => ({
+              ...st,
+              arguments: Object.fromEntries(
+                Object.entries(st.arguments ?? {}).map(([k, v]) => [
+                  k,
+                  v === "$activeLayer" ? activeLayer.id : v,
+                ])
+              ),
+            }));
+            const out = await pluginsRunPipeline({
+              document: doc.document,
+              incarnation: doc.incarnation,
               name,
-              description: `NeuralChroma Plugin SDK 2.0 Pipeline (${steps.length} steps)`,
-              createdAtMs: Date.now(),
-              steps: steps.map((st) => ({
-                ...st,
-                arguments: Object.fromEntries(
-                  Object.entries(st.arguments ?? {}).map(([k, v]) => [
-                    k,
-                    v === "$activeLayer" ? activeLayer.id : v,
-                  ])
-                ),
-              })),
-            };
-            await agentSaveSkill(boundSkill);
-            const out = await agentRunSkill(doc.document, doc.incarnation, boundSkill.id);
+              permissions,
+              steps: boundSteps,
+            });
             if (out?.snapshot) applySnapshot(out.snapshot);
-            announce(`Executed Plugin Pipeline "${name}" (${boundSkill.steps.length} non-destructive steps)`);
+            announce(`Executed Sandboxed Plugin Pipeline "${name}" (${boundSteps.length} atomic steps)`);
           }}
         />
       )}

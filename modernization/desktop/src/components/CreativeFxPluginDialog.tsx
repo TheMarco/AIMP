@@ -391,27 +391,27 @@ return [
     kernelJs: "",
     steps: [
       {
-        command: "layer.addFilter",
+        command: "filter.commitLive",
         label: "Micro Sharpen (Unsharp Mask)",
         arguments: {
           layerId: "$activeLayer",
           operation: "gegl:unsharp-mask",
           name: "Plugin: Micro Sharpen",
-          properties: { "std-dev": 1.6, scale: "{{sharpenScale}}", threshold: 0.0 },
+          properties: { stdDev: 1.6, scale: "{{sharpenScale}}", threshold: 0.0 },
         },
       },
       {
-        command: "layer.addFilter",
+        command: "filter.commitLive",
         label: "Editorial Exposure Lift",
         arguments: {
           layerId: "$activeLayer",
           operation: "gegl:exposure",
           name: "Plugin: Exposure Lift",
-          properties: { exposure: "{{exposure}}", "black-level": 0.0 },
+          properties: { exposure: "{{exposure}}", blackLevel: 0.0 },
         },
       },
       {
-        command: "layer.addFilter",
+        command: "filter.commitLive",
         label: "Optical Vignette",
         arguments: {
           layerId: "$activeLayer",
@@ -492,7 +492,7 @@ interface CreativeFxPluginDialogProps {
   busy: boolean;
   onClose: () => void;
   onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
-  onRunPipelineSteps?: (name: string, steps: RecordedSkillStep[]) => Promise<void>;
+  onRunPipelineSteps?: (name: string, steps: RecordedSkillStep[], permissions: string[]) => Promise<void>;
 }
 
 export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
@@ -522,6 +522,9 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   const [pluginVersion, setPluginVersion] = useState("2.0.0");
   const [pluginCategory, setPluginCategory] = useState("Color Grading");
   const [pluginKind, setPluginKind] = useState<PluginKind>("pixel-kernel");
+  const [pluginPermissions, setPluginPermissions] = useState<string[]>(
+    SDK_TEMPLATES[0].permissions ?? ["pixel:read", "pixel:write"]
+  );
   const [pluginParam, setPluginParam] = useState(0.35);
   const [pluginParams, setPluginParams] = useState<PluginParamSpec[]>(SDK_TEMPLATES[0].params ?? []);
   const [paramValues, setParamValues] = useState<Record<string, number | boolean | string>>(() =>
@@ -547,6 +550,13 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     setPluginVersion(pl.version || "1.0.0");
     setPluginCategory(pl.category || "Effects");
     setPluginKind(kind);
+    setPluginPermissions(
+      pl.permissions && pl.permissions.length > 0
+        ? [...pl.permissions]
+        : kind === "pixel-kernel"
+          ? ["pixel:read", "pixel:write"]
+          : ["document:filter", "layer:write"]
+    );
     setPluginParam(pl.paramDefault ?? 0.5);
     setPluginParams(params);
     setParamValues(buildInitialParamValues(params, pl.paramDefault ?? 0.5));
@@ -723,7 +733,10 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       kind: pluginKind,
       version: pluginVersion.trim() || "2.0.0",
       category: pluginCategory.trim() || "Effects",
-      permissions: pluginKind === "pixel-kernel" ? ["pixel:read", "pixel:write"] : ["document:filter", "layer:write"],
+      permissions:
+        pluginKind === "pixel-kernel"
+          ? ["pixel:read", "pixel:write"]
+          : pluginPermissions.filter((p) => p !== "pixel:read" && p !== "pixel:write"),
       params: pluginParams,
       paramLabel: firstSlider?.label ?? "Intensity",
       paramMin: firstSlider?.min ?? 0,
@@ -811,8 +824,14 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       ...st,
       arguments: (resolveTemplateValue(st.arguments ?? {}, paramValues) as Record<string, unknown>) ?? {},
     }));
-    await onRunPipelineSteps(pluginName.trim() || "Plugin Pipeline", boundSteps);
-    onClose();
+    const activePerms = pluginPermissions.filter((p) => p !== "pixel:read" && p !== "pixel:write");
+    try {
+      await onRunPipelineSteps(pluginName.trim() || "Plugin Pipeline", boundSteps, activePerms);
+      setPluginErr(null);
+      onClose();
+    } catch (err) {
+      setPluginErr(String(err));
+    }
   };
 
   const handleCommit = async (asNewLayer: boolean) => {
@@ -998,7 +1017,15 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                 <select
                   className="text-input"
                   value={pluginKind}
-                  onChange={(e) => setPluginKind(e.target.value as PluginKind)}
+                  onChange={(e) => {
+                    const next = e.target.value as PluginKind;
+                    setPluginKind(next);
+                    setPluginPermissions(
+                      next === "pixel-kernel"
+                        ? ["pixel:read", "pixel:write"]
+                        : ["document:filter", "layer:write"]
+                    );
+                  }}
                   aria-label="Plugin type"
                   style={{ fontSize: 11 }}
                 >
@@ -1006,6 +1033,34 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                   <option value="action-pipeline">Action Pipeline</option>
                 </select>
               </div>
+
+              {pluginKind === "action-pipeline" && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", fontSize: 10.5, padding: "5px 8px", borderRadius: 6, background: "rgba(59,130,246,0.06)", border: "1px solid rgba(59,130,246,0.18)" }}>
+                  <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>SANDBOX PERMISSIONS:</span>
+                  {(["document:filter", "layer:write", "document:write", "vision:local"] as const).map((perm) => {
+                    const checked = pluginPermissions.includes(perm);
+                    return (
+                      <label key={perm} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setPluginPermissions((prev) =>
+                              e.target.checked
+                                ? Array.from(new Set([...prev, perm]))
+                                : prev.filter((x) => x !== perm)
+                            )
+                          }
+                        />
+                        <code>{perm}</code>
+                      </label>
+                    );
+                  })}
+                  <span style={{ color: "var(--text-muted)", marginLeft: "auto", fontSize: 9.5 }}>
+                    No file I/O
+                  </span>
+                </div>
+              )}
 
               {/* Dynamic Auto-Generated Typed Parameter Controls */}
               <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 9px", borderRadius: 8, background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)" }}>

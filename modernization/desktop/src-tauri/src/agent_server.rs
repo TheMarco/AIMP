@@ -1867,6 +1867,93 @@ pub fn discover_local_mcp_endpoint(config_dir: &Path) -> String {
 
 /// Native `--mcp-stdio` bridge: runs before Tauri GUI startup, reading newline-delimited JSON-RPC 2.0
 /// requests from stdin, forwarding them with the persisted OS Keychain bearer token to the running
+pub(crate) const MAX_STDIO_BRIDGE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn read_ureq_response_string_bounded(
+    resp: ureq::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut limited = resp.into_reader().take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading MCP HTTP response body: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "NeuralChroma MCP response exceeded {} MB safety limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("NeuralChroma MCP response is not valid UTF-8: {e}"))
+}
+
+pub(crate) fn forward_stdio_jsonrpc_request(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    token: &str,
+    req_id: Value,
+    trimmed_body: &str,
+) -> String {
+    let resp_res = agent
+        .post(endpoint)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_string(trimmed_body);
+
+    match resp_res {
+        Ok(resp) => match read_ureq_response_string_bounded(resp, MAX_STDIO_BRIDGE_RESPONSE_BYTES) {
+            Ok(body) => body.trim().replace(['\r', '\n'], " "),
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32002, "message": format!("Failed reading NeuralChroma MCP response: {e}") }
+            })
+            .to_string(),
+        },
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = read_ureq_response_string_bounded(resp, 4096)
+                .unwrap_or_default()
+                .trim()
+                .replace(['\r', '\n'], " ");
+            let (rpc_code, message) = if code == 401 || code == 403 {
+                (
+                    -32003,
+                    format!(
+                        "NeuralChroma Local MCP Server rejected authentication (HTTP {code}){}. Verify the Keychain token matches the running server or restart NeuralChroma.",
+                        if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                    ),
+                )
+            } else {
+                (
+                    -32004,
+                    format!(
+                        "NeuralChroma Local MCP Server returned HTTP {code}{}",
+                        if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                    ),
+                )
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": rpc_code, "message": message }
+            })
+            .to_string()
+        }
+        Err(ureq::Error::Transport(t)) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32001,
+                "message": format!("NeuralChroma Local MCP Server is not reachable at {endpoint} ({t}). Open NeuralChroma and enable Agent Hub → Local MCP Server (or enable Auto-Start).")
+            }
+        })
+        .to_string(),
+    }
+}
+
+/// Runs a zero-configuration stdio MCP bridge (`NeuralChroma --mcp-stdio`),
+/// reading newline-delimited JSON-RPC 2.0 from stdin, forwarding with Keychain bearer auth to the live
 /// NeuralChroma desktop Local MCP Server, and writing JSON-RPC responses back to stdout.
 /// Eliminates all manual token copy-pasting for Claude Desktop, Cursor, Claude Code, Codex, Windsurf, & Antigravity!
 pub fn run_stdio_mcp_bridge() {
@@ -1921,47 +2008,19 @@ pub fn run_stdio_mcp_bridge() {
             continue;
         }
 
-        let resp_res = agent
-            .post(&endpoint)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/json")
-            .send_string(trimmed);
-
         if !has_id {
             // JSON-RPC 2.0 notifications must NOT emit a response frame on stdout
+            let _ = agent
+                .post(&endpoint)
+                .set("Authorization", &format!("Bearer {token}"))
+                .set("Content-Type", "application/json")
+                .send_string(trimmed);
             continue;
         }
 
-        match resp_res {
-            Ok(resp) => match resp.into_string() {
-                Ok(body) => {
-                    let single_line = body.trim().replace(['\r', '\n'], " ");
-                    let _ = writeln!(out, "{single_line}");
-                    let _ = out.flush();
-                }
-                Err(e) => {
-                    let err_resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32002, "message": format!("Failed reading NeuralChroma MCP response: {e}") }
-                    });
-                    let _ = writeln!(out, "{err_resp}");
-                    let _ = out.flush();
-                }
-            },
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32001,
-                        "message": format!("NeuralChroma Local MCP Server is not reachable at {endpoint} ({e}). Open NeuralChroma and enable Agent Hub → Local MCP Server (or enable Auto-Start).")
-                    }
-                });
-                let _ = writeln!(out, "{err_resp}");
-                let _ = out.flush();
-            }
-        }
+        let single_line = forward_stdio_jsonrpc_request(&agent, &endpoint, &token, req_id, trimmed);
+        let _ = writeln!(out, "{single_line}");
+        let _ = out.flush();
     }
 }
 
@@ -1971,6 +2030,8 @@ pub struct McpClientInstallResult {
     pub client: String,
     pub transport: String,
     pub config_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
     pub message: String,
 }
 
@@ -2065,19 +2126,74 @@ pub fn install_mcp_client_config_at(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
+
+    // Back up any pre-existing client config file before modifying it
+    let backup_path = if config_path.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let fname = config_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mcp.json");
+        let bak = config_path.with_file_name(format!("{fname}.bak-{ts}"));
+        std::fs::copy(config_path, &bak)
+            .map_err(|e| format!("Failed backing up existing config to {}: {e}", bak.display()))?;
+        #[cfg(unix)]
+        if transport == "http" {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
+        }
+        Some(bak.display().to_string())
+    } else {
+        None
+    };
+
     let tmp_path = config_path.with_extension("json.nc-tmp");
     let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp_path, body)
-        .map_err(|e| format!("Failed writing temp config: {e}"))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if transport == "http" {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed opening temp config: {e}"))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("Failed writing temp config: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("Failed flushing temp config: {e}"))?;
+    }
+    #[cfg(unix)]
+    if transport == "http" {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp_path, config_path)
         .map_err(|e| format!("Failed saving {}: {e}", config_path.display()))?;
+
+    let backup_note = backup_path
+        .as_ref()
+        .map(|b| format!(" (backup saved at {b})"))
+        .unwrap_or_default();
+    let perm_note = if transport == "http" {
+        " Owner-only 0600 permissions applied (stdio bridge mode is recommended to keep tokens exclusively in OS Keychain)."
+    } else {
+        ""
+    };
 
     Ok(McpClientInstallResult {
         client: client.to_string(),
         transport: transport.to_string(),
         config_path: config_path.display().to_string(),
+        backup_path,
         message: format!(
-            "Installed NeuralChroma ({transport}) into {} — restart {client} if already open.",
+            "Installed NeuralChroma ({transport}) into {}{backup_note}.{perm_note} Restart {client} if already open.",
             config_path.display()
         ),
     })
@@ -2361,7 +2477,110 @@ mod tests {
         assert_eq!(parsed["theme"], "dark");
         assert_eq!(parsed["mcpServers"]["existing"]["command"], "npx");
         assert_eq!(parsed["mcpServers"]["neuralchroma"]["args"][0], "--mcp-stdio");
+        assert!(
+            res.backup_path.as_ref().map(|p| std::path::Path::new(p).is_file()).unwrap_or(false),
+            "Installing over an existing client config must create a backup file"
+        );
+
+        // HTTP mode writes backup + sets owner-only 0600 permissions on Unix
+        let http_cfg = tmp.join("cursor_mcp.json");
+        std::fs::write(&http_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        let http_res = install_mcp_client_config_at(
+            &http_cfg,
+            "cursor",
+            "http",
+            "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop",
+            "http://127.0.0.1:47321/mcp",
+            &rotated,
+        )
+        .unwrap();
+        assert!(http_res.backup_path.as_ref().map(|p| std::path::Path::new(p).is_file()).unwrap_or(false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&http_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "HTTP client config containing bearer token must be 0600");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stdio_bridge_handles_over_10mb_response_and_distinguishes_http_401_from_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mcp server");
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/mcp");
+
+        let server_thread = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if idx == 0 {
+                    // > 10 MB JSON-RPC payload (11.2 MB — exceeds ureq::into_string's 10 MB cap!)
+                    let big = "A".repeat(11 * 1024 * 1024 + 200_000);
+                    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"blob":"{big}"}}}}"#);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                } else {
+                    // HTTP 401 Unauthorized (rejected token)
+                    let body = r#"{"error":"Unauthorized: invalid bearer token"}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(5))
+            .timeout_read(std::time::Duration::from_secs(30))
+            .build();
+
+        // 1. 11.2 MB response succeeds intact
+        let line1 = forward_stdio_jsonrpc_request(
+            &agent,
+            &endpoint,
+            "nc_valid",
+            json!(1),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+        );
+        let parsed1: Value = serde_json::from_str(&line1).expect("parse 11.2MB jsonrpc");
+        assert!(parsed1["result"]["blob"].as_str().unwrap().len() > 11 * 1024 * 1024);
+
+        // 2. HTTP 401 reports auth rejection (-32003), NOT "server not reachable"!
+        let line2 = forward_stdio_jsonrpc_request(
+            &agent,
+            &endpoint,
+            "nc_wrong_token",
+            json!(2),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        );
+        let parsed2: Value = serde_json::from_str(&line2).expect("parse 401 jsonrpc");
+        assert_eq!(parsed2["error"]["code"], json!(-32003));
+        let msg2 = parsed2["error"]["message"].as_str().unwrap();
+        assert!(msg2.contains("HTTP 401"), "expected HTTP 401 in message: {msg2}");
+        assert!(!msg2.contains("not reachable"), "401 must not claim server is not reachable: {msg2}");
+
+        server_thread.join().unwrap();
+
+        // 3. Closed port reports transport unreachable (-32001)
+        let line3 = forward_stdio_jsonrpc_request(
+            &agent,
+            "http://127.0.0.1:1/mcp",
+            "nc_valid",
+            json!(3),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        );
+        let parsed3: Value = serde_json::from_str(&line3).expect("parse transport err");
+        assert_eq!(parsed3["error"]["code"], json!(-32001));
+        assert!(parsed3["error"]["message"].as_str().unwrap().contains("not reachable"));
     }
 }

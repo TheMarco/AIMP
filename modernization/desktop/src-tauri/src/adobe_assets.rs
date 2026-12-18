@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NeuralChroma v1.3.0 — Pure-Rust Adobe Ecosystem & Migration Parsers:
+// NeuralChroma v1.3.1 — Pure-Rust Adobe Ecosystem & Migration Parsers:
 //   - Swatches: .aco (v1/v2 read+write), .ase (read+write), .gpl (read+write)
 //   - Lightroom / Camera Raw Presets: .xmp (read+write mapped to Develop Studio)
 //   - Shared Adobe Binary Action Descriptor (desc / Objc) engine
@@ -21,6 +21,93 @@ use std::path::Path;
 const MAX_DESC_DEPTH: usize = 24;
 const MAX_DESC_ITEMS: usize = 4096;
 const MAX_ASSET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PACKBITS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODED_BYTES_PER_FILE: usize = 96 * 1024 * 1024;
+const MAX_PATTERNS_IMPORT: usize = 512;
+const MAX_BRUSHES_IMPORT: usize = 1024;
+
+/// Strip Photoshop localization resource prefixes like `$$$/Presets/Gradients/Blue_01=Blue_01`.
+pub(crate) fn clean_adobe_localized_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("$$$/") {
+        if let Some((_, label)) = trimmed.split_once('=') {
+            let cleaned = label.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+fn rgb_to_hue_deg(r: u8, g: u8, b: u8) -> f64 {
+    let rf = r as f64 / 255.0;
+    let gf = g as f64 / 255.0;
+    let bf = b as f64 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    if delta < 1e-6 {
+        return 0.0;
+    }
+    let h = if (max - rf).abs() < 1e-6 {
+        60.0 * (((gf - bf) / delta) % 6.0)
+    } else if (max - gf).abs() < 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    ((h % 360.0) + 360.0) % 360.0
+}
+
+pub(crate) fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded: Option<char> = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
 
 mod base64_inline {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -236,15 +323,30 @@ fn rgba_to_png_data_url(w: u32, h: u32, rgba: &[u8]) -> Result<String, String> {
 }
 
 fn decode_packbits_scanlines(data: &[u8], rows: usize, row_bytes: usize) -> Option<Vec<u8>> {
+    if rows == 0 || row_bytes == 0 || rows > 8192 || row_bytes > 16384 {
+        return None;
+    }
+    let total_out = rows.checked_mul(row_bytes)?;
+    if total_out > MAX_PACKBITS_BYTES {
+        return None;
+    }
+    let header_bytes = rows.checked_mul(2)?;
+    if data.len() < header_bytes {
+        return None;
+    }
     let mut r = BeReader::new(data);
-    let mut row_lens = Vec::with_capacity(rows);
+    let mut row_lens = Vec::new();
+    row_lens.try_reserve_exact(rows).ok()?;
     for _ in 0..rows {
         row_lens.push(r.u16()? as usize);
     }
-    let mut out = Vec::with_capacity(rows.saturating_mul(row_bytes));
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_out).ok()?;
+    let mut row = Vec::new();
+    row.try_reserve_exact(row_bytes).ok()?;
     for rlen in row_lens {
         let slice = r.read_bytes(rlen)?;
-        let mut row = Vec::with_capacity(row_bytes);
+        row.clear();
         let mut i = 0;
         while i < slice.len() && row.len() < row_bytes {
             let n = slice[i] as i8;
@@ -252,7 +354,8 @@ fn decode_packbits_scanlines(data: &[u8], rows: usize, row_bytes: usize) -> Opti
             if n >= 0 {
                 let cnt = (n as usize) + 1;
                 let end = (i + cnt).min(slice.len());
-                row.extend_from_slice(&slice[i..end]);
+                let take = (end - i).min(row_bytes - row.len());
+                row.extend_from_slice(&slice[i..i + take]);
                 i = end;
             } else if n != -128 {
                 let cnt = ((-n) as usize) + 1;
@@ -334,7 +437,9 @@ pub fn parse_aco_bytes(data: &[u8], fallback_name: &str) -> Result<ImportedSwatc
     let mut v1_swatches = Vec::new();
     let mut v2_swatches = Vec::new();
 
-    while r.remaining() >= 4 {
+    let mut sections = 0usize;
+    while r.remaining() >= 4 && sections < 16 {
+        sections += 1;
         let ver = match r.u16() {
             Some(v) => v,
             None => break,
@@ -367,6 +472,7 @@ pub fn parse_aco_bytes(data: &[u8], fallback_name: &str) -> Result<ImportedSwatc
                 };
                 let name = r
                     .unicode_string()
+                    .map(|s| clean_adobe_localized_name(&s))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("Swatch {}", idx + 1));
                 let (rgb, sp_name) = decode_aco_color(sp, w, x, y, z);
@@ -460,7 +566,7 @@ pub fn parse_ase_bytes(data: &[u8], fallback_name: &str) -> Result<ImportedSwatc
                             .map(|c| u16::from_be_bytes([c[0], c[1]]))
                             .take_while(|&v| v != 0)
                             .collect();
-                        let g = String::from_utf16_lossy(&u).trim().to_string();
+                        let g = clean_adobe_localized_name(&String::from_utf16_lossy(&u));
                         current_group = if g.is_empty() { None } else { Some(g) };
                     }
                 }
@@ -482,7 +588,7 @@ pub fn parse_ase_bytes(data: &[u8], fallback_name: &str) -> Result<ImportedSwatc
                             .map(|c| u16::from_be_bytes([c[0], c[1]]))
                             .take_while(|&v| v != 0)
                             .collect();
-                        String::from_utf16_lossy(&u).trim().to_string()
+                        clean_adobe_localized_name(&String::from_utf16_lossy(&u))
                     })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("Color {}", swatches.len() + 1));
@@ -721,7 +827,7 @@ fn find_xmp_value(xml: &str, key: &str) -> Option<String> {
         if let Some(pos) = xml.find(&needle) {
             let rest = &xml[pos + needle.len()..];
             if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim().to_string());
+                return Some(unescape_xml_entities(rest[..end].trim()));
             }
         }
     }
@@ -731,7 +837,7 @@ fn find_xmp_value(xml: &str, key: &str) -> Option<String> {
     if let Some(start) = xml.find(&open) {
         let rest = &xml[start + open.len()..];
         if let Some(end) = rest.find(&close) {
-            return Some(rest[..end].trim().to_string());
+            return Some(unescape_xml_entities(rest[..end].trim()));
         }
     }
     None
@@ -769,7 +875,7 @@ fn extract_xmp_seq_items(xml: &str, tag: &str) -> Vec<String> {
         let Some(gt) = after.find('>') else { break };
         let body = &after[gt + 1..];
         let Some(end_li) = body.find("</rdf:li>") else { break };
-        items.push(body[..end_li].trim().to_string());
+        items.push(unescape_xml_entities(body[..end_li].trim()));
         cur = &body[end_li + 9..];
     }
     items
@@ -939,8 +1045,12 @@ pub fn encode_xmp_preset(p: &ImportedXmpPreset) -> String {
         ));
     }
     let split_sat = (p.split_strength * 100.0).round().clamp(0.0, 100.0);
+    let [sr, sg, sb] = hex_to_rgb(&p.split_shadow_hex);
+    let [hr, hg, hb] = hex_to_rgb(&p.split_high_hex);
+    let sh_hue = rgb_to_hue_deg(sr, sg, sb).round();
+    let hi_hue = rgb_to_hue_deg(hr, hg, hb).round();
     attrs.push_str(&format!(
-        "   crs:SplitToningShadowSaturation=\"{split_sat:.0}\"\n   crs:SplitToningHighlightSaturation=\"{split_sat:.0}\"\n"
+        "   crs:SplitToningShadowHue=\"{sh_hue:.0}\"\n   crs:SplitToningShadowSaturation=\"{split_sat:.0}\"\n   crs:SplitToningHighlightHue=\"{hi_hue:.0}\"\n   crs:SplitToningHighlightSaturation=\"{split_sat:.0}\"\n"
     ));
 
     let mut curve_xml = String::new();
@@ -957,7 +1067,7 @@ pub fn encode_xmp_preset(p: &ImportedXmpPreset) -> String {
     }
 
     format!(
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"NeuralChroma 1.3.0\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{attrs}>\n   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></crs:Name>\n{curve_xml}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"NeuralChroma 1.3.1\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n{attrs}>\n   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></crs:Name>\n{curve_xml}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
         esc(&p.name)
     )
 }
@@ -1027,11 +1137,26 @@ pub enum AdbValue {
 
 impl AdbValue {
     fn as_f64(&self) -> Option<f64> {
+        let v = match self {
+            AdbValue::Double(v) => *v,
+            AdbValue::UnitFloat { value, .. } => *value,
+            AdbValue::Long(v) => *v as f64,
+            AdbValue::LargeInt(v) => *v as f64,
+            _ => return None,
+        };
+        if v.is_finite() { Some(v) } else { None }
+    }
+    fn as_pixel_f64(&self) -> Option<f64> {
         match self {
-            AdbValue::Double(v) => Some(*v),
-            AdbValue::UnitFloat { value, .. } => Some(*value),
+            AdbValue::UnitFloat { unit, value } if unit == "#Pxl" && value.is_finite() => Some(*value),
+            AdbValue::Double(v) if v.is_finite() => Some(*v),
             AdbValue::Long(v) => Some(*v as f64),
-            AdbValue::LargeInt(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+    fn unit_tag(&self) -> Option<&str> {
+        match self {
+            AdbValue::UnitFloat { unit, .. } => Some(unit.as_str()),
             _ => None,
         }
     }
@@ -1070,7 +1195,10 @@ fn read_descriptor_object(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
     }
     let class_name = r.unicode_string()?;
     let class_id = r.key_string()?;
-    let count = (r.u32()? as usize).min(MAX_DESC_ITEMS);
+    let count = r.u32()? as usize;
+    if count > MAX_DESC_ITEMS {
+        return None;
+    }
     let mut fields = HashMap::with_capacity(count.min(64));
     for _ in 0..count {
         let key = r.key_string()?;
@@ -1091,8 +1219,16 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
     let ostype = r.fourcc()?;
     match ostype.as_str() {
         "Objc" | "GlbO" => read_descriptor_object(r, depth + 1),
+        "ObAr" => {
+            // Photoshop ObjectArray: u32 items_count + descriptor object (class name, classID, field count, parallel arrays)
+            let _items_count = r.u32()?;
+            read_descriptor_object(r, depth + 1)
+        }
         "VlLs" => {
-            let count = (r.u32()? as usize).min(MAX_DESC_ITEMS);
+            let count = r.u32()? as usize;
+            if count > MAX_DESC_ITEMS {
+                return None;
+            }
             let mut items = Vec::with_capacity(count.min(64));
             for _ in 0..count {
                 items.push(read_descriptor_value(r, depth + 1)?);
@@ -1104,6 +1240,22 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
             let unit = r.fourcc()?;
             let value = r.f64()?;
             Some(AdbValue::UnitFloat { unit, value })
+        }
+        "UnFl" => {
+            // Photoshop UnitFloats array: fourcc unit + u32 count + count * f64
+            let unit = r.fourcc()?;
+            let count = r.u32()? as usize;
+            if count > MAX_DESC_ITEMS || r.remaining() < count.saturating_mul(8) {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                items.push(AdbValue::UnitFloat {
+                    unit: unit.clone(),
+                    value: r.f64()?,
+                });
+            }
+            Some(AdbValue::List(items))
         }
         "TEXT" => Some(AdbValue::String(r.unicode_string()?)),
         "enum" => {
@@ -1120,13 +1272,19 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
             Some(AdbValue::String(cid))
         }
         "alis" | "tdta" | "Pth " => {
-            let len = (r.u32()? as usize).min(4 * 1024 * 1024);
+            let len = r.u32()? as usize;
+            if len > 4 * 1024 * 1024 {
+                return None;
+            }
             let bytes = r.read_bytes(len)?.to_vec();
             Some(AdbValue::Raw(bytes))
         }
         "obj " => {
-            // Reference list
-            let count = (r.u32()? as usize).min(256);
+            // Reference list: every item begins with unicode_string(name) + key_string(classID)
+            let count = r.u32()? as usize;
+            if count > 256 {
+                return None;
+            }
             for _ in 0..count {
                 let ref_type = r.fourcc()?;
                 match ref_type.as_str() {
@@ -1145,12 +1303,9 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
                         let _ = r.key_string()?;
                         let _ = r.key_string()?;
                     }
-                    "rele" => {
+                    "rele" | "Idnt" | "indx" => {
                         let _ = r.unicode_string()?;
                         let _ = r.key_string()?;
-                        let _ = r.i32()?;
-                    }
-                    "Idnt" | "indx" => {
                         let _ = r.i32()?;
                     }
                     "name" => {
@@ -1264,7 +1419,25 @@ fn synth_round_brush_png(hardness: f32, roundness: f32, angle_deg: f32) -> Resul
     rgba_to_png_data_url(sz, sz, &rgba)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedBrushSet {
+    pub brushes: Vec<ImportedBrushPreset>,
+    pub total_in_file: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[allow(dead_code)]
 pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, String> {
+    parse_abr_presets_with_report(path).map(|s| s.brushes)
+}
+
+pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read .abr file: {e}"))?;
+    if meta.len() as usize > MAX_ASSET_BYTES {
+        return Err("Brush pack exceeds 128 MB size limit".into());
+    }
     let data = std::fs::read(path).map_err(|e| format!("Failed reading .abr file: {e}"))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Brush");
     if data.len() < 4 {
@@ -1273,9 +1446,11 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
     let version = u16::from_be_bytes([data[0], data[1]]);
     let subver = u16::from_be_bytes([data[2], data[3]]);
 
-    // Extract sampled bitmap tips keyed by UUID (for v6+) AND collect fallback tips from vision.rs
     let mut sampled_by_key: HashMap<String, (u32, u32, String)> = HashMap::new();
     let mut presets: Vec<ImportedBrushPreset> = Vec::new();
+    let mut total_in_file: usize = 0;
+    let mut warning: Option<String> = None;
+    let mut total_decoded_bytes: usize = 0;
 
     if version >= 6 {
         let mut r = BeReader::new(&data[4..]);
@@ -1297,10 +1472,12 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
             if tag == "samp" {
                 let mut sr = BeReader::new(sec);
                 let mut idx = 0usize;
-                while sr.remaining() >= 4 && sampled_by_key.len() < 96 {
+                let mut scanned = 0usize;
+                while sr.remaining() >= 4 && sampled_by_key.len() < MAX_BRUSHES_IMPORT && scanned < MAX_BRUSHES_IMPORT * 2 {
+                    scanned += 1;
                     let Some(bsize) = sr.u32() else { break };
                     let bsize = bsize as usize;
-                    let padded = (bsize + 3) & !3;
+                    let padded = bsize.saturating_add(3) & !3;
                     let Some(bdata) = sr.read_bytes(bsize.min(sr.remaining())) else {
                         break;
                     };
@@ -1309,44 +1486,62 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
                     }
                     let mut br = BeReader::new(bdata);
                     let key = br.pascal_string().unwrap_or_else(|| format!("tip-{idx}"));
+                    // Deduplicate repeated keys before decoding RLE (defeats same-key amplification bombs)
+                    if sampled_by_key.contains_key(&key) {
+                        continue;
+                    }
                     let header_skip = if subver == 1 { 10 } else { 264 };
                     if br.skip(header_skip).is_some() {
                         if let (Some(top), Some(left), Some(bottom), Some(right), Some(depth), Some(comp)) =
                             (br.i32(), br.i32(), br.i32(), br.i32(), br.u16(), br.u8())
                         {
-                            let w = (right - left).max(0) as u32;
-                            let h = (bottom - top).max(0) as u32;
-                            if w >= 2 && h >= 2 && w <= 4096 && h <= 4096 && (depth == 8 || depth == 16) {
+                            let w64 = (right as i64) - (left as i64);
+                            let h64 = (bottom as i64) - (top as i64);
+                            if (2..=4096).contains(&w64) && (2..=4096).contains(&h64) && (depth == 8 || depth == 16) {
+                                let w = w64 as u32;
+                                let h = h64 as u32;
                                 let bpp = if depth == 16 { 2 } else { 1 };
                                 let row_bytes = (w as usize) * bpp;
+                                let needed = (h as usize).saturating_mul(row_bytes);
+                                if total_decoded_bytes.saturating_add(needed) > MAX_DECODED_BYTES_PER_FILE {
+                                    warning.get_or_insert_with(|| {
+                                        format!(
+                                            "Stopped decoding sampled brush tips after reaching the {} MB memory safety budget.",
+                                            MAX_DECODED_BYTES_PER_FILE / (1024 * 1024)
+                                        )
+                                    });
+                                    break;
+                                }
                                 let raw_opt = if comp == 0 {
-                                    br.read_bytes((h as usize) * row_bytes).map(|s| s.to_vec())
+                                    br.read_bytes(needed).map(|s| s.to_vec())
                                 } else if comp == 1 {
                                     decode_packbits_scanlines(&bdata[br.pos..], h as usize, row_bytes)
                                 } else {
                                     None
                                 };
                                 if let Some(raw) = raw_opt {
-                                    // Downsample to <= 128px crisp alpha-on-white tip PNG
-                                    let scale = (w.max(h) as f32 / 128.0).max(1.0);
-                                    let ow = ((w as f32 / scale).round() as u32).max(2);
-                                    let oh = ((h as f32 / scale).round() as u32).max(2);
-                                    let mut rgba = vec![0u8; (ow * oh * 4) as usize];
-                                    for oy in 0..oh {
-                                        let sy = ((oy as f32 * scale) as usize).min(h as usize - 1);
-                                        for ox in 0..ow {
-                                            let sx = ((ox as f32 * scale) as usize).min(w as usize - 1);
-                                            let a = raw[sy * row_bytes + sx * bpp];
-                                            let di = ((oy * ow + ox) * 4) as usize;
-                                            rgba[di] = 255;
-                                            rgba[di + 1] = 255;
-                                            rgba[di + 2] = 255;
-                                            rgba[di + 3] = a;
+                                    if raw.len() >= needed {
+                                        total_decoded_bytes = total_decoded_bytes.saturating_add(raw.len());
+                                        let scale = (w.max(h) as f32 / 128.0).max(1.0);
+                                        let ow = ((w as f32 / scale).round() as u32).max(2);
+                                        let oh = ((h as f32 / scale).round() as u32).max(2);
+                                        let mut rgba = vec![0u8; (ow * oh * 4) as usize];
+                                        for oy in 0..oh {
+                                            let sy = ((oy as f32 * scale) as usize).min(h as usize - 1);
+                                            for ox in 0..ow {
+                                                let sx = ((ox as f32 * scale) as usize).min(w as usize - 1);
+                                                let a = raw[sy * row_bytes + sx * bpp];
+                                                let di = ((oy * ow + ox) * 4) as usize;
+                                                rgba[di] = 255;
+                                                rgba[di + 1] = 255;
+                                                rgba[di + 2] = 255;
+                                                rgba[di + 3] = a;
+                                            }
                                         }
-                                    }
-                                    if let Ok(url) = rgba_to_png_data_url(ow, oh, &rgba) {
-                                        sampled_by_key.insert(key, (w, h, url));
-                                        idx += 1;
+                                        if let Ok(url) = rgba_to_png_data_url(ow, oh, &rgba) {
+                                            sampled_by_key.insert(key, (w, h, url));
+                                            idx += 1;
+                                        }
                                     }
                                 }
                             }
@@ -1363,30 +1558,45 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
         // Pair 8BIMdesc brush entries with their sampled tips + dynamics!
         if let Some(ref root) = desc_root {
             if let Some(list) = root.field("Brsh").and_then(AdbValue::as_list) {
-                for (i, item) in list.iter().take(96).enumerate() {
+                total_in_file = list.len();
+                if list.len() > MAX_BRUSHES_IMPORT {
+                    warning = Some(format!(
+                        "Imported {} of {} brushes (capped at {} per file for memory safety).",
+                        MAX_BRUSHES_IMPORT,
+                        list.len(),
+                        MAX_BRUSHES_IMPORT
+                    ));
+                }
+                for (i, item) in list.iter().take(MAX_BRUSHES_IMPORT).enumerate() {
                     let bname = item
                         .field("Nm  ")
                         .and_then(AdbValue::as_str)
+                        .map(clean_adobe_localized_name)
                         .filter(|s| !s.is_empty())
-                        .map(String::from)
                         .unwrap_or_else(|| format!("{stem} {}", i + 1));
                     let brsh = item.field("Brsh").unwrap_or(item);
-                    let diameter = brsh.field("Dmtr").and_then(AdbValue::as_f64).unwrap_or(48.0) as f32;
-                    let spacing = (brsh.field("Spcn").and_then(AdbValue::as_f64).unwrap_or(25.0) / 100.0).clamp(0.02, 4.0) as f32;
-                    let hardness = brsh.field("Hrdn").and_then(AdbValue::as_f64).unwrap_or(80.0).clamp(0.0, 100.0) as f32;
-                    let angle = brsh.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.0) as f32;
-                    let roundness = brsh.field("Rndn").and_then(AdbValue::as_f64).unwrap_or(100.0).clamp(5.0, 100.0) as f32;
-                    let scatter = item.field("Sctr").and_then(AdbValue::as_f64).unwrap_or(0.0).clamp(0.0, 1000.0) as f32;
-                    let size_jitter = item
-                        .field("szVr")
-                        .and_then(|v| v.field("jitter"))
-                        .and_then(AdbValue::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let opacity_jitter = item
-                        .field("opVr")
-                        .and_then(|v| v.field("jitter"))
-                        .and_then(AdbValue::as_f64)
-                        .unwrap_or(0.0) as f32;
+                    let diameter = finite_or(brsh.field("Dmtr").and_then(AdbValue::as_f64).unwrap_or(48.0), 48.0).clamp(1.0, 5000.0) as f32;
+                    let spacing = (finite_or(brsh.field("Spcn").and_then(AdbValue::as_f64).unwrap_or(25.0), 25.0) / 100.0).clamp(0.02, 4.0) as f32;
+                    let hardness = finite_or(brsh.field("Hrdn").and_then(AdbValue::as_f64).unwrap_or(80.0), 80.0).clamp(0.0, 100.0) as f32;
+                    let angle = finite_or(brsh.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0).clamp(-360.0, 360.0) as f32;
+                    let roundness = finite_or(brsh.field("Rndn").and_then(AdbValue::as_f64).unwrap_or(100.0), 100.0).clamp(5.0, 100.0) as f32;
+                    let scatter = finite_or(item.field("Sctr").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0).clamp(0.0, 1000.0) as f32;
+                    let size_jitter = finite_or(
+                        item.field("szVr")
+                            .and_then(|v| v.field("jitter"))
+                            .and_then(AdbValue::as_f64)
+                            .unwrap_or(0.0),
+                        0.0,
+                    )
+                    .clamp(0.0, 100.0) as f32;
+                    let opacity_jitter = finite_or(
+                        item.field("opVr")
+                            .and_then(|v| v.field("jitter"))
+                            .and_then(AdbValue::as_f64)
+                            .unwrap_or(0.0),
+                        0.0,
+                    )
+                    .clamp(0.0, 100.0) as f32;
 
                     let sampled_key = brsh.field("sampledData").and_then(AdbValue::as_str);
                     if let Some((w, h, url)) = sampled_key.and_then(|k| sampled_by_key.get(k)) {
@@ -1426,15 +1636,20 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
     }
 
     if !presets.is_empty() {
-        return Ok(presets);
+        return Ok(ImportedBrushSet {
+            total_in_file: total_in_file.max(presets.len()),
+            brushes: presets,
+            warning,
+        });
     }
 
     // Fallback to v1/v2 or headless sampled tips from vision::parse_abr_brushes
     let legacy = crate::vision::parse_abr_brushes(path)?;
-    Ok(legacy
+    let count = legacy.len();
+    let brushes: Vec<ImportedBrushPreset> = legacy
         .into_iter()
         .map(|t| ImportedBrushPreset {
-            name: t.name,
+            name: clean_adobe_localized_name(&t.name),
             width: t.width,
             height: t.height,
             diameter: t.width.max(t.height) as f32,
@@ -1447,7 +1662,19 @@ pub fn parse_abr_presets_full(path: &Path) -> Result<Vec<ImportedBrushPreset>, S
             opacity_jitter: 0.0,
             data_url: t.data_url,
         })
-        .collect())
+        .collect();
+    let fallback_warn = if count >= MAX_BRUSHES_IMPORT {
+        Some(format!(
+            "Imported {count} brushes (capped at {MAX_BRUSHES_IMPORT} per file for memory safety)."
+        ))
+    } else {
+        warning
+    };
+    Ok(ImportedBrushSet {
+        total_in_file: brushes.len(),
+        brushes,
+        warning: fallback_warn,
+    })
 }
 
 // ===========================================================================
@@ -1483,9 +1710,9 @@ fn parse_grd_descriptor(grad_obj: &AdbValue, fallback_name: &str) -> Option<Impo
     let name = g
         .field("Nm  ")
         .and_then(AdbValue::as_str)
+        .map(clean_adobe_localized_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_name)
-        .to_string();
+        .unwrap_or_else(|| fallback_name.to_string());
     let mut stops = Vec::new();
     if let Some(clrs) = g.field("Clrs").and_then(AdbValue::as_list) {
         for stop in clrs {
@@ -1493,8 +1720,8 @@ fn parse_grd_descriptor(grad_obj: &AdbValue, fallback_name: &str) -> Option<Impo
                 .field("Clr ")
                 .and_then(descriptor_color_to_hex)
                 .unwrap_or_else(|| "#808080".into());
-            let loc = stop.field("Lctn").and_then(AdbValue::as_f64).unwrap_or(0.0);
-            let mdp = stop.field("Mdpn").and_then(AdbValue::as_f64).unwrap_or(50.0);
+            let loc = finite_or(stop.field("Lctn").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0);
+            let mdp = finite_or(stop.field("Mdpn").and_then(AdbValue::as_f64).unwrap_or(50.0), 50.0);
             stops.push(GradientColorStop {
                 hex,
                 position: (loc / 4096.0).clamp(0.0, 1.0),
@@ -1510,9 +1737,9 @@ fn parse_grd_descriptor(grad_obj: &AdbValue, fallback_name: &str) -> Option<Impo
     let mut opacity_stops = Vec::new();
     if let Some(trns) = g.field("Trns").and_then(AdbValue::as_list) {
         for stop in trns {
-            let op = stop.field("Opct").and_then(AdbValue::as_f64).unwrap_or(100.0) / 100.0;
-            let loc = stop.field("Lctn").and_then(AdbValue::as_f64).unwrap_or(0.0);
-            let mdp = stop.field("Mdpn").and_then(AdbValue::as_f64).unwrap_or(50.0);
+            let op = finite_or(stop.field("Opct").and_then(AdbValue::as_f64).unwrap_or(100.0), 100.0) / 100.0;
+            let loc = finite_or(stop.field("Lctn").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0);
+            let mdp = finite_or(stop.field("Mdpn").and_then(AdbValue::as_f64).unwrap_or(50.0), 50.0);
             opacity_stops.push(GradientOpacityStop {
                 opacity: op.clamp(0.0, 1.0),
                 position: (loc / 4096.0).clamp(0.0, 1.0),
@@ -1555,6 +1782,7 @@ pub fn parse_grd_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedG
         for idx in 0..count {
             let name = r
                 .pascal_string()
+                .map(|s| clean_adobe_localized_name(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("{fallback_name} {}", idx + 1));
             let c_stops = (r.u16().unwrap_or(0) as usize).min(64);
@@ -1617,23 +1845,47 @@ pub struct ImportedPattern {
     pub data_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedPatternSet {
+    pub patterns: Vec<ImportedPattern>,
+    pub total_in_file: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[allow(dead_code)]
 pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedPattern>, String> {
+    parse_pat_bytes_with_report(data, fallback_name).map(|s| s.patterns)
+}
+
+pub fn parse_pat_bytes_with_report(data: &[u8], fallback_name: &str) -> Result<ImportedPatternSet, String> {
     let mut r = BeReader::new(data);
     let sig = r.fourcc().ok_or("Invalid .pat file (too short)")?;
     if sig != "8BPT" {
         return Err("Invalid .pat signature (expected 8BPT)".into());
     }
     let _ver = r.u16().ok_or("Missing .pat version")?;
-    let count = (r.u32().ok_or("Missing .pat pattern count")? as usize).min(64);
+    let declared_count = r.u32().ok_or("Missing .pat pattern count")? as usize;
+    let limit = declared_count.min(MAX_PATTERNS_IMPORT);
+    let mut warning: Option<String> = if declared_count > MAX_PATTERNS_IMPORT {
+        Some(format!(
+            "Pattern file declares {declared_count} entries; capped at {MAX_PATTERNS_IMPORT} for memory safety."
+        ))
+    } else {
+        None
+    };
     let mut patterns = Vec::new();
+    let mut total_decoded_bytes: usize = 0;
 
-    for idx in 0..count {
+    for idx in 0..limit {
         let Some(_pat_ver) = r.u32() else { break };
         let Some(mode) = r.u32() else { break }; // 1=Gray, 2=Indexed, 3=RGB, 4=CMYK
         let Some(h16) = r.u16() else { break };
         let Some(w16) = r.u16() else { break };
         let name = r
             .unicode_string()
+            .map(|s| clean_adobe_localized_name(&s))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{fallback_name} {}", idx + 1));
         let id = r.pascal_string().unwrap_or_else(|| format!("pat-{idx}"));
@@ -1653,7 +1905,11 @@ pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedP
         // Virtual Memory Array List header
         let Some(_vma_ver) = r.u32() else { break };
         let Some(vma_len) = r.u32() else { break };
-        let Some(vma_bytes) = r.read_bytes((vma_len as usize).min(r.remaining())) else {
+        let vma_len = vma_len as usize;
+        if vma_len > r.remaining() {
+            break;
+        }
+        let Some(vma_bytes) = r.read_bytes(vma_len) else {
             break;
         };
         let mut vr = BeReader::new(vma_bytes);
@@ -1661,20 +1917,55 @@ pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedP
             continue;
         };
         let Some(n_channels_max) = vr.u32() else { continue };
-        let w = (right - left).max(w16 as i32).max(1) as u32;
-        let h = (bottom - top).max(h16 as i32).max(1) as u32;
-        if w > 4096 || h > 4096 {
+        let vw64 = (right as i64) - (left as i64);
+        let vh64 = (bottom as i64) - (top as i64);
+        let w64 = if vw64 > 0 { vw64 } else { w16 as i64 };
+        let h64 = if vh64 > 0 { vh64 } else { h16 as i64 };
+        if !(1..=4096).contains(&w64) || !(1..=4096).contains(&h64) {
             continue;
         }
+        let w = w64 as u32;
+        let h = h64 as u32;
+        let Some(npix) = (w as usize).checked_mul(h as usize) else {
+            continue;
+        };
+        let rgba_needed = npix.saturating_mul(4);
+        if total_decoded_bytes.saturating_add(rgba_needed) > MAX_DECODED_BYTES_PER_FILE {
+            warning.get_or_insert_with(|| {
+                format!(
+                    "Imported {} pattern(s) before reaching the {} MB decoded memory safety budget.",
+                    patterns.len(),
+                    MAX_DECODED_BYTES_PER_FILE / (1024 * 1024)
+                )
+            });
+            break;
+        }
 
-        let mut channel_planes: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..(n_channels_max as usize).min(24) {
+        let expected_color = match mode {
+            1 | 2 => 1usize,
+            4 => 4usize,
+            _ => 3usize,
+        };
+        let n_color_slots = (n_channels_max as usize).min(24);
+        let mut color_planes: Vec<Vec<u8>> = Vec::new();
+        let mut alpha_plane: Option<Vec<u8>> = None;
+
+        // Photoshop writes up to n_channels_max (24) color slots, followed by optional slot 24 (user mask)
+        // and slot 25 (transparency/alpha channel — cf. GIMP's gimppattern-load.c).
+        for slot in 0..(n_color_slots + 2) {
+            if vr.remaining() < 4 {
+                break;
+            }
             let Some(is_written) = vr.u32() else { break };
             if is_written == 0 {
                 continue;
             }
             let Some(ch_len) = vr.u32() else { break };
-            let Some(ch_data) = vr.read_bytes((ch_len as usize).min(vr.remaining())) else {
+            let ch_len = ch_len as usize;
+            if ch_len > vr.remaining() {
+                break;
+            }
+            let Some(ch_data) = vr.read_bytes(ch_len) else {
                 break;
             };
             let mut cr = BeReader::new(ch_data);
@@ -1684,12 +1975,25 @@ pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedP
             };
             let Some(depth16) = cr.u16() else { continue };
             let Some(comp) = cr.u8() else { continue };
-            let cw = (crg - cl).max(1) as usize;
-            let ch = (cb - ct).max(1) as usize;
-            let bpp = if depth16 == 16 || pixel_depth == 16 { 2 } else { 1 };
-            let row_bytes = cw * bpp;
+            let cw64 = (crg as i64) - (cl as i64);
+            let ch64 = (cb as i64) - (ct as i64);
+            if !(1..=4096).contains(&cw64) || !(1..=4096).contains(&ch64) {
+                continue;
+            }
+            let cw = cw64 as usize;
+            let ch = ch64 as usize;
+            let bpp = if depth16 == 16 || pixel_depth == 16 { 2usize } else { 1usize };
+            let Some(row_bytes) = cw.checked_mul(bpp) else {
+                continue;
+            };
+            let Some(chan_bytes) = ch.checked_mul(row_bytes) else {
+                continue;
+            };
+            if chan_bytes > MAX_PACKBITS_BYTES || total_decoded_bytes.saturating_add(chan_bytes) > MAX_DECODED_BYTES_PER_FILE {
+                continue;
+            }
             let decoded = if comp == 0 {
-                cr.read_bytes(ch * row_bytes).map(|s| s.to_vec())
+                cr.read_bytes(chan_bytes).map(|s| s.to_vec())
             } else if comp == 1 {
                 decode_packbits_scanlines(&ch_data[cr.pos..], ch, row_bytes)
             } else {
@@ -1701,41 +2005,65 @@ pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedP
                 } else {
                     raw
                 };
-                channel_planes.push(plane_u8);
+                if plane_u8.len() < npix {
+                    continue;
+                }
+                total_decoded_bytes = total_decoded_bytes.saturating_add(plane_u8.len());
+                if slot < n_color_slots {
+                    if color_planes.len() < expected_color {
+                        color_planes.push(plane_u8);
+                    } else if alpha_plane.is_none() {
+                        alpha_plane = Some(plane_u8);
+                    }
+                } else if slot == n_color_slots + 1 {
+                    // Explicit Photoshop pattern transparency channel
+                    alpha_plane = Some(plane_u8);
+                } else if slot == n_color_slots && alpha_plane.is_none() {
+                    // Fallback if user-mask slot carries alpha when no trailing transparency channel exists
+                    alpha_plane = Some(plane_u8);
+                }
             }
         }
 
-        let npix = (w as usize) * (h as usize);
-        if channel_planes.is_empty() || channel_planes[0].len() < npix {
+        if color_planes.is_empty() || color_planes[0].len() < npix {
+            continue;
+        }
+        if mode == 4 && (color_planes.len() < 4 || color_planes.iter().take(4).any(|p| p.len() < npix)) {
             continue;
         }
         let mut rgba = vec![255u8; npix * 4];
         for i in 0..npix {
+            let av = alpha_plane
+                .as_ref()
+                .and_then(|p| p.get(i).copied())
+                .unwrap_or(255);
             match mode {
                 1 => {
-                    let g = channel_planes[0][i];
-                    let a = channel_planes.get(1).and_then(|p| p.get(i).copied()).unwrap_or(255);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, a]);
+                    let g = color_planes[0].get(i).copied().unwrap_or(0);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, av]);
                 }
                 2 => {
-                    let idx_val = channel_planes[0][i] as usize;
+                    let idx_val = color_planes[0].get(i).copied().unwrap_or(0) as usize;
                     let rgb = palette.as_ref().and_then(|p| p.get(idx_val)).copied().unwrap_or([idx_val as u8; 3]);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], av]);
                 }
-                4 if channel_planes.len() >= 4 => {
+                4 => {
+                    let c = color_planes.first().and_then(|p| p.get(i).copied()).unwrap_or(255);
+                    let m = color_planes.get(1).and_then(|p| p.get(i).copied()).unwrap_or(255);
+                    let y = color_planes.get(2).and_then(|p| p.get(i).copied()).unwrap_or(255);
+                    let k = color_planes.get(3).and_then(|p| p.get(i).copied()).unwrap_or(255);
                     let rgb = cmyk_to_rgb(
-                        1.0 - channel_planes[0][i] as f64 / 255.0,
-                        1.0 - channel_planes[1][i] as f64 / 255.0,
-                        1.0 - channel_planes[2][i] as f64 / 255.0,
-                        1.0 - channel_planes[3][i] as f64 / 255.0,
+                        1.0 - c as f64 / 255.0,
+                        1.0 - m as f64 / 255.0,
+                        1.0 - y as f64 / 255.0,
+                        1.0 - k as f64 / 255.0,
                     );
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], av]);
                 }
                 _ => {
-                    let rv = channel_planes[0][i];
-                    let gv = channel_planes.get(1).and_then(|p| p.get(i).copied()).unwrap_or(rv);
-                    let bv = channel_planes.get(2).and_then(|p| p.get(i).copied()).unwrap_or(rv);
-                    let av = channel_planes.get(3).and_then(|p| p.get(i).copied()).unwrap_or(255);
+                    let rv = color_planes.first().and_then(|p| p.get(i).copied()).unwrap_or(0);
+                    let gv = color_planes.get(1).and_then(|p| p.get(i).copied()).unwrap_or(rv);
+                    let bv = color_planes.get(2).and_then(|p| p.get(i).copied()).unwrap_or(rv);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[rv, gv, bv, av]);
                 }
             }
@@ -1754,7 +2082,11 @@ pub fn parse_pat_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedP
     if patterns.is_empty() {
         return Err("No readable patterns found in .pat file".into());
     }
-    Ok(patterns)
+    Ok(ImportedPatternSet {
+        total_in_file: declared_count.max(patterns.len()),
+        patterns,
+        warning,
+    })
 }
 
 // ===========================================================================
@@ -1957,8 +2289,8 @@ pub fn parse_asl_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<ImportedL
         let style_name = meta_desc
             .field("Nm  ")
             .and_then(AdbValue::as_str)
+            .map(clean_adobe_localized_name)
             .filter(|s| !s.is_empty())
-            .map(String::from)
             .unwrap_or_else(|| format!("{fallback_name} {}", idx + 1));
 
         // Second descriptor holds Styl -> Lefx (or first descriptor itself contains Lefx)
@@ -2017,7 +2349,7 @@ fn map_ps_action_item(
     event_key: &str,
     display_name: &str,
     desc: Option<&AdbValue>,
-) -> Option<(RecordedSkillStep, String)> {
+) -> Result<(RecordedSkillStep, String), Option<String>> {
     let ev = event_key.trim();
     match ev {
         "GsnB" | "gaussianBlur" => {
@@ -2026,7 +2358,7 @@ fn map_ps_action_item(
                 .and_then(AdbValue::as_f64)
                 .unwrap_or(4.0)
                 .clamp(0.1, 200.0);
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2044,7 +2376,7 @@ fn map_ps_action_item(
             let amt = desc.and_then(|d| d.field("Amnt")).and_then(AdbValue::as_f64).unwrap_or(80.0) / 100.0;
             let rad = desc.and_then(|d| d.field("Rds ")).and_then(AdbValue::as_f64).unwrap_or(2.0);
             let thr = desc.and_then(|d| d.field("Thsh")).and_then(AdbValue::as_f64).unwrap_or(0.0) / 255.0;
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2061,7 +2393,7 @@ fn map_ps_action_item(
         "BrgC" | "brightnessEvent" => {
             let b = desc.and_then(|d| d.field("Brgh")).and_then(AdbValue::as_f64).unwrap_or(0.0) / 150.0;
             let c = 1.0 + desc.and_then(|d| d.field("Cntr")).and_then(AdbValue::as_f64).unwrap_or(0.0) / 100.0;
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2078,7 +2410,7 @@ fn map_ps_action_item(
         "Exps" | "exposure" => {
             let e = desc.and_then(|d| d.field("Exps")).and_then(AdbValue::as_f64).unwrap_or(0.35);
             let o = desc.and_then(|d| d.field("Ofst")).and_then(AdbValue::as_f64).unwrap_or(0.0);
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2097,7 +2429,7 @@ fn map_ps_action_item(
             let h = adj.and_then(|a| a.field("H   ")).and_then(AdbValue::as_f64).unwrap_or(0.0);
             let s = adj.and_then(|a| a.field("Strt")).and_then(AdbValue::as_f64).unwrap_or(0.0);
             let l = adj.and_then(|a| a.field("Lght")).and_then(AdbValue::as_f64).unwrap_or(0.0);
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2117,7 +2449,7 @@ fn map_ps_action_item(
             let mg = mids.and_then(|l| l.get(1)).and_then(AdbValue::as_f64).unwrap_or(0.0) / 100.0;
             let yb = mids.and_then(|l| l.get(2)).and_then(AdbValue::as_f64).unwrap_or(0.0) / 100.0;
             let pl = desc.and_then(|d| d.field("PrsL")).and_then(AdbValue::as_bool).unwrap_or(true);
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "filter.commitLive".into(),
                     arguments: json!({
@@ -2137,7 +2469,7 @@ fn map_ps_action_item(
                 "Mapped Color Balance -> live gimp:color-balance".into(),
             ))
         }
-        "Lvls" | "levels" => Some((
+        "Lvls" | "levels" => Ok((
             RecordedSkillStep {
                 command: "layer.addAdjustment".into(),
                 arguments: json!({ "kind": "levels", "clipToBelow": false }),
@@ -2145,7 +2477,7 @@ fn map_ps_action_item(
             },
             "Mapped Levels -> live Levels adjustment layer".into(),
         )),
-        "Crvs" | "curves" => Some((
+        "Crvs" | "curves" => Ok((
             RecordedSkillStep {
                 command: "layer.addAdjustment".into(),
                 arguments: json!({ "kind": "curves", "clipToBelow": false }),
@@ -2153,7 +2485,7 @@ fn map_ps_action_item(
             },
             "Mapped Curves -> live Curves adjustment layer".into(),
         )),
-        "Invr" | "invert" => Some((
+        "Invr" | "invert" => Ok((
             RecordedSkillStep {
                 command: "filter.commitLive".into(),
                 arguments: json!({
@@ -2166,7 +2498,7 @@ fn map_ps_action_item(
             },
             "Mapped Invert -> gegl:invert-gamma".into(),
         )),
-        "Dstt" | "desaturate" => Some((
+        "Dstt" | "desaturate" => Ok((
             RecordedSkillStep {
                 command: "filter.commitLive".into(),
                 arguments: json!({
@@ -2179,7 +2511,7 @@ fn map_ps_action_item(
             },
             "Mapped Desaturate -> gegl:saturation(0)".into(),
         )),
-        "FltI" | "flattenImage" => Some((
+        "FltI" | "flattenImage" => Ok((
             RecordedSkillStep {
                 command: "image.flatten".into(),
                 arguments: json!({}),
@@ -2187,7 +2519,7 @@ fn map_ps_action_item(
             },
             "Mapped Flatten Image -> image.flatten".into(),
         )),
-        "MrgV" | "mergeVisible" => Some((
+        "MrgV" | "mergeVisible" => Ok((
             RecordedSkillStep {
                 command: "layer.mergeVisible".into(),
                 arguments: json!({}),
@@ -2195,7 +2527,7 @@ fn map_ps_action_item(
             },
             "Mapped Merge Visible -> layer.mergeVisible".into(),
         )),
-        "Mrg2" | "mergeLayersNew" => Some((
+        "Mrg2" | "mergeLayersNew" => Ok((
             RecordedSkillStep {
                 command: "layer.mergeDown".into(),
                 arguments: json!({ "layerId": "$activeLayer" }),
@@ -2203,7 +2535,7 @@ fn map_ps_action_item(
             },
             "Mapped Merge Layers -> layer.mergeDown".into(),
         )),
-        "Dplc" | "duplicate" => Some((
+        "Dplc" | "duplicate" => Ok((
             RecordedSkillStep {
                 command: "layer.duplicate".into(),
                 arguments: json!({ "layerId": "$activeLayer" }),
@@ -2211,7 +2543,7 @@ fn map_ps_action_item(
             },
             "Mapped Duplicate -> layer.duplicate".into(),
         )),
-        "Mk" | "make" => Some((
+        "Mk" | "make" => Ok((
             RecordedSkillStep {
                 command: "layer.create".into(),
                 arguments: json!({ "kind": "layer", "name": display_name, "position": 0 }),
@@ -2225,7 +2557,7 @@ fn map_ps_action_item(
                 .and_then(descriptor_color_to_hex)
                 .unwrap_or_else(|| "#808080".into());
             let op = desc.and_then(|d| d.field("Opct")).and_then(AdbValue::as_f64).unwrap_or(100.0) / 100.0;
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "layer.fill".into(),
                     arguments: json!({ "layerId": "$activeLayer", "colorHex": hex, "opacity": op.clamp(0.0, 1.0) }),
@@ -2235,23 +2567,38 @@ fn map_ps_action_item(
             ))
         }
         "ImgS" | "imageSize" => {
-            let w = desc.and_then(|d| d.field("Wdth")).and_then(AdbValue::as_f64).unwrap_or(1920.0).round() as i64;
-            let h = desc.and_then(|d| d.field("Hght")).and_then(AdbValue::as_f64).unwrap_or(1080.0).round() as i64;
-            Some((
-                RecordedSkillStep {
-                    command: "image.scale".into(),
-                    arguments: json!({ "width": w.clamp(16, 16384), "height": h.clamp(16, 16384) }),
-                    label: Some(format!("Image Size ({w}×{h})")),
-                },
-                format!("Mapped Image Size -> image.scale ({w}×{h})"),
-            ))
+            let wf = desc.and_then(|d| d.field("Wdth"));
+            let hf = desc.and_then(|d| d.field("Hght"));
+            match (wf.and_then(AdbValue::as_pixel_f64), hf.and_then(AdbValue::as_pixel_f64)) {
+                (Some(w_raw), Some(h_raw)) if w_raw >= 1.0 && h_raw >= 1.0 => {
+                    let w = w_raw.round() as i64;
+                    let h = h_raw.round() as i64;
+                    Ok((
+                        RecordedSkillStep {
+                            command: "image.scale".into(),
+                            arguments: json!({ "width": w.clamp(16, 16384), "height": h.clamp(16, 16384) }),
+                            label: Some(format!("Image Size ({w}×{h} px)")),
+                        },
+                        format!("Mapped Image Size -> image.scale ({w}×{h} px)"),
+                    ))
+                }
+                _ => {
+                    let unit_hint = wf
+                        .and_then(AdbValue::unit_tag)
+                        .or_else(|| hf.and_then(AdbValue::unit_tag))
+                        .unwrap_or("relative");
+                    Err(Some(format!(
+                        "Image Size uses non-pixel/relative units ('{unit_hint}') or partial dimensions and cannot be mapped to fixed-pixel image.scale."
+                    )))
+                }
+            }
         }
         "Flip" | "flip" => {
             let axis = match desc.and_then(|d| d.field("Axis")).and_then(AdbValue::as_str).unwrap_or("Hrzn") {
                 "Vrtc" => "vertical",
                 _ => "horizontal",
             };
-            Some((
+            Ok((
                 RecordedSkillStep {
                     command: "image.flip".into(),
                     arguments: json!({ "axis": axis }),
@@ -2261,24 +2608,34 @@ fn map_ps_action_item(
             ))
         }
         "Rtte" | "rotateEventEnum" => {
-            let ang = desc.and_then(|d| d.field("Angl")).and_then(AdbValue::as_f64).unwrap_or(90.0);
-            let deg = if (ang - 180.0).abs() < 15.0 || (ang + 180.0).abs() < 15.0 {
-                180
-            } else if ang < 0.0 || (ang - 270.0).abs() < 15.0 {
-                270
-            } else {
-                90
+            let Some(ang) = desc.and_then(|d| d.field("Angl")).and_then(AdbValue::as_f64) else {
+                return Err(Some("Rotate step has no explicit angle value.".into()));
             };
-            Some((
-                RecordedSkillStep {
-                    command: "image.rotate90".into(),
-                    arguments: json!({ "degrees": deg }),
-                    label: Some(format!("Rotate Canvas {deg}°")),
-                },
-                format!("Mapped Rotate -> image.rotate90 ({deg}°)"),
-            ))
+            let norm = ((ang % 360.0) + 360.0) % 360.0;
+            let deg = if (norm - 90.0).abs() <= 0.1 {
+                Some(90)
+            } else if (norm - 180.0).abs() <= 0.1 {
+                Some(180)
+            } else if (norm - 270.0).abs() <= 0.1 {
+                Some(270)
+            } else {
+                None
+            };
+            match deg {
+                Some(d) => Ok((
+                    RecordedSkillStep {
+                        command: "image.rotate90".into(),
+                        arguments: json!({ "degrees": d }),
+                        label: Some(format!("Rotate Canvas {d}°")),
+                    },
+                    format!("Mapped Rotate -> image.rotate90 ({d}°)"),
+                )),
+                None => Err(Some(format!(
+                    "Arbitrary-angle rotation ({ang:.1}°) is not an exact 90°/180°/270° multiple and cannot be mapped to image.rotate90."
+                ))),
+            }
         }
-        "Invs" | "inverse" => Some((
+        "Invs" | "inverse" => Ok((
             RecordedSkillStep {
                 command: "select.invert".into(),
                 arguments: json!({}),
@@ -2289,7 +2646,7 @@ fn map_ps_action_item(
         "setd" | "set" => {
             if let Some(to) = desc.and_then(|d| d.field("T   ")) {
                 if let Some(op) = to.field("Opct").and_then(AdbValue::as_f64) {
-                    return Some((
+                    return Ok((
                         RecordedSkillStep {
                             command: "opacity.commit".into(),
                             arguments: json!({ "layerId": "$activeLayer", "opacity": (op / 100.0).clamp(0.0, 1.0) }),
@@ -2312,7 +2669,7 @@ fn map_ps_action_item(
                         "Lmns" => "luminance",
                         _ => "normal",
                     };
-                    return Some((
+                    return Ok((
                         RecordedSkillStep {
                             command: "layer.setMode".into(),
                             arguments: json!({ "layerId": "$activeLayer", "mode": nc_mode }),
@@ -2322,9 +2679,9 @@ fn map_ps_action_item(
                     ));
                 }
             }
-            None
+            Err(None)
         }
-        _ => None,
+        _ => Err(None),
     }
 }
 
@@ -2336,10 +2693,15 @@ pub fn parse_atn_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<CompiledP
     }
     let set_name = r
         .unicode_string()
+        .map(|s| clean_adobe_localized_name(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_name.to_string());
     let _expanded = r.u8().ok_or("Missing .atn expanded flag")?;
-    let action_count = (r.u32().ok_or("Missing .atn action count")? as usize).min(128);
+    let raw_action_count = r.u32().ok_or("Missing .atn action count")? as usize;
+    if raw_action_count == 0 || raw_action_count > 1024 {
+        return Err(format!("Invalid .atn action count ({raw_action_count})"));
+    }
+    let action_count = raw_action_count.min(256);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2347,47 +2709,112 @@ pub fn parse_atn_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<CompiledP
 
     let mut out = Vec::new();
     for a_idx in 0..action_count {
-        let Some(_fn_idx) = r.u16() else { break };
-        let Some(_shift) = r.u8() else { break };
-        let Some(_cmd_key) = r.u8() else { break };
-        let Some(_color_idx) = r.u16() else { break };
+        let _fn_idx = r.u16().ok_or_else(|| format!("Truncated .atn at action {}", a_idx + 1))?;
+        let _shift = r.u8().ok_or_else(|| format!("Truncated .atn at action {}", a_idx + 1))?;
+        let _cmd_key = r.u8().ok_or_else(|| format!("Truncated .atn at action {}", a_idx + 1))?;
+        let _color_idx = r.u16().ok_or_else(|| format!("Truncated .atn at action {}", a_idx + 1))?;
         let action_name = r
             .unicode_string()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("Action {}", a_idx + 1));
-        let Some(_act_expanded) = r.u8() else { break };
-        let Some(item_count) = r.u32() else { break };
+            .ok_or_else(|| format!("Invalid action name at action {}", a_idx + 1))?;
+        let action_name = {
+            let c = clean_adobe_localized_name(&action_name);
+            if c.is_empty() {
+                format!("Action {}", a_idx + 1)
+            } else {
+                c
+            }
+        };
+        let _act_expanded = r.u8().ok_or_else(|| format!("Truncated .atn at action '{action_name}'"))?;
+        let raw_item_count = r.u32().ok_or_else(|| format!("Missing step count for action '{action_name}'"))? as usize;
+        if raw_item_count > 2048 {
+            return Err(format!("Corrupt .atn step count ({raw_item_count}) in action '{action_name}'"));
+        }
 
         let mut steps = Vec::new();
         let mut report = Vec::new();
         let mut mapped_steps = 0usize;
         let mut unsupported_steps = 0usize;
 
-        for i_idx in 0..(item_count as usize).min(256) {
-            let Some(_expanded_item) = r.u8() else { break };
-            let Some(enabled) = r.u8() else { break };
-            let Some(_with_dialog) = r.u8() else { break };
-            let Some(_dialog_opts) = r.u8() else { break };
-            let Some(ev_form) = r.fourcc() else { break };
+        for i_idx in 0..raw_item_count {
+            let _expanded_item = r.u8().ok_or_else(|| {
+                format!("Truncated .atn inside action '{action_name}' step {}", i_idx + 1)
+            })?;
+            let enabled = r.u8().ok_or_else(|| {
+                format!("Truncated .atn inside action '{action_name}' step {}", i_idx + 1)
+            })?;
+            let _with_dialog = r.u8().ok_or_else(|| {
+                format!("Truncated .atn inside action '{action_name}' step {}", i_idx + 1)
+            })?;
+            let _dialog_opts = r.u8().ok_or_else(|| {
+                format!("Truncated .atn inside action '{action_name}' step {}", i_idx + 1)
+            })?;
+            let ev_form = r.fourcc().ok_or_else(|| {
+                format!("Truncated .atn event form in action '{action_name}' step {}", i_idx + 1)
+            })?;
             let event_key = if ev_form == "TEXT" {
-                let len = r.u32().unwrap_or(0) as usize;
-                r.read_bytes(len.min(512))
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default()
+                let len = r.u32().ok_or_else(|| {
+                    format!("Truncated TEXT event length in action '{action_name}' step {}", i_idx + 1)
+                })? as usize;
+                if len > 4096 {
+                    return Err(format!(
+                        "Corrupt .atn TEXT event length ({len}) in action '{action_name}' step {}",
+                        i_idx + 1
+                    ));
+                }
+                let raw = r.read_bytes(len).ok_or_else(|| {
+                    format!("Truncated TEXT event payload in action '{action_name}' step {}", i_idx + 1)
+                })?;
+                String::from_utf8_lossy(raw).trim_matches('\0').to_string()
+            } else if ev_form == "long" {
+                r.fourcc().ok_or_else(|| {
+                    format!("Truncated long event code in action '{action_name}' step {}", i_idx + 1)
+                })?
             } else {
-                r.fourcc().unwrap_or_default()
+                return Err(format!(
+                    "Unsupported or desynchronized .atn stream at action '{action_name}' step {}: invalid event form '{ev_form}'",
+                    i_idx + 1
+                ));
             };
-            let display_len = r.u32().unwrap_or(0) as usize;
-            let display_name = r
-                .read_bytes(display_len.min(512))
-                .map(|b| String::from_utf8_lossy(b).trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| event_key.clone());
-            let has_desc = r.i32().unwrap_or(0);
+            let display_len = r.u32().ok_or_else(|| {
+                format!("Truncated step display name length in action '{action_name}' step {}", i_idx + 1)
+            })? as usize;
+            if display_len > 4096 {
+                return Err(format!(
+                    "Corrupt .atn display name length ({display_len}) in action '{action_name}' step {}",
+                    i_idx + 1
+                ));
+            }
+            let display_raw = r.read_bytes(display_len).ok_or_else(|| {
+                format!("Truncated step display name in action '{action_name}' step {}", i_idx + 1)
+            })?;
+            let display_name = {
+                let s = clean_adobe_localized_name(
+                    String::from_utf8_lossy(display_raw).trim_matches('\0').trim(),
+                );
+                if s.is_empty() {
+                    event_key.clone()
+                } else {
+                    s
+                }
+            };
+            let has_desc = r.i32().ok_or_else(|| {
+                format!("Truncated descriptor flag in action '{action_name}' step {}", i_idx + 1)
+            })?;
             let desc = if has_desc == -1 {
-                read_descriptor_object(&mut r, 0)
-            } else {
+                let parsed = read_descriptor_object(&mut r, 0).ok_or_else(|| {
+                    format!(
+                        "Failed parsing Action Descriptor in '{action_name}' step {} ('{display_name}' / '{event_key}'): unsupported or corrupt descriptor binary stream",
+                        i_idx + 1
+                    )
+                })?;
+                Some(parsed)
+            } else if has_desc == 0 {
                 None
+            } else {
+                return Err(format!(
+                    "Corrupt .atn descriptor flag ({has_desc}) in action '{action_name}' step {}",
+                    i_idx + 1
+                ));
             };
 
             if enabled == 0 {
@@ -2402,27 +2829,32 @@ pub fn parse_atn_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<CompiledP
                 continue;
             }
 
-            if let Some((step, note)) = map_ps_action_item(&event_key, &display_name, desc.as_ref()) {
-                mapped_steps += 1;
-                report.push(CompiledActionStepReport {
-                    index: i_idx + 1,
-                    ps_event: event_key,
-                    ps_name: display_name,
-                    mapped: true,
-                    command: Some(step.command.clone()),
-                    note,
-                });
-                steps.push(step);
-            } else {
-                unsupported_steps += 1;
-                report.push(CompiledActionStepReport {
-                    index: i_idx + 1,
-                    ps_event: event_key.clone(),
-                    ps_name: display_name,
-                    mapped: false,
-                    command: None,
-                    note: format!("Photoshop-specific step '{event_key}' has no 1:1 native mapping yet (can be adapted manually or via Vision-LLM Copilot)."),
-                });
+            match map_ps_action_item(&event_key, &display_name, desc.as_ref()) {
+                Ok((step, note)) => {
+                    mapped_steps += 1;
+                    report.push(CompiledActionStepReport {
+                        index: i_idx + 1,
+                        ps_event: event_key,
+                        ps_name: display_name,
+                        mapped: true,
+                        command: Some(step.command.clone()),
+                        note,
+                    });
+                    steps.push(step);
+                }
+                Err(custom_reason) => {
+                    unsupported_steps += 1;
+                    report.push(CompiledActionStepReport {
+                        index: i_idx + 1,
+                        ps_event: event_key.clone(),
+                        ps_name: display_name,
+                        mapped: false,
+                        command: None,
+                        note: custom_reason.unwrap_or_else(|| {
+                            format!("Photoshop-specific step '{event_key}' has no 1:1 native mapping yet (can be adapted manually or via Vision-LLM Copilot).")
+                        }),
+                    });
+                }
             }
         }
 
@@ -2808,5 +3240,415 @@ mod tests {
         assert!((presets[0].hardness - 35.0).abs() < 0.01);
         assert!((presets[0].scatter - 42.0).abs() < 0.01);
         assert!(presets[0].data_url.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn pat_parser_survives_malformed_cmyk_and_huge_alloc_and_preserves_alpha_and_warns_on_cap() {
+        let build_chan = |w: i32, h: i32, comp: u8, payload: &[u8]| -> Vec<u8> {
+            let mut ch = Vec::new();
+            ch.extend_from_slice(&8u32.to_be_bytes()); // pixel depth
+            ch.extend_from_slice(&0i32.to_be_bytes()); // top
+            ch.extend_from_slice(&0i32.to_be_bytes()); // left
+            ch.extend_from_slice(&h.to_be_bytes()); // bottom
+            ch.extend_from_slice(&w.to_be_bytes()); // right
+            ch.extend_from_slice(&8u16.to_be_bytes()); // depth16
+            ch.push(comp);
+            ch.extend_from_slice(payload);
+            ch
+        };
+
+        // 1. Malformed CMYK .pat with short plane 1 (1x1 inside 4x3) must NEVER panic
+        let mut vma_cmyk = Vec::new();
+        vma_cmyk.extend_from_slice(&0i32.to_be_bytes());
+        vma_cmyk.extend_from_slice(&0i32.to_be_bytes());
+        vma_cmyk.extend_from_slice(&3i32.to_be_bytes());
+        vma_cmyk.extend_from_slice(&4i32.to_be_bytes());
+        vma_cmyk.extend_from_slice(&4u32.to_be_bytes());
+        for (cw, ch_h, fill) in [(4, 3, vec![9u8; 12]), (1, 1, vec![9u8; 1]), (4, 3, vec![9u8; 12]), (4, 3, vec![9u8; 12])] {
+            let chan = build_chan(cw, ch_h, 0, &fill);
+            vma_cmyk.extend_from_slice(&1u32.to_be_bytes());
+            vma_cmyk.extend_from_slice(&(chan.len() as u32).to_be_bytes());
+            vma_cmyk.extend_from_slice(&chan);
+        }
+        let mut pat_cmyk = Vec::new();
+        pat_cmyk.extend_from_slice(b"8BPT");
+        pat_cmyk.extend_from_slice(&1u16.to_be_bytes());
+        pat_cmyk.extend_from_slice(&1u32.to_be_bytes());
+        pat_cmyk.extend_from_slice(&1u32.to_be_bytes());
+        pat_cmyk.extend_from_slice(&4u32.to_be_bytes()); // CMYK
+        pat_cmyk.extend_from_slice(&3u16.to_be_bytes());
+        pat_cmyk.extend_from_slice(&4u16.to_be_bytes());
+        push_unicode_str(&mut pat_cmyk, "bad-cmyk");
+        pat_cmyk.push(3);
+        pat_cmyk.extend_from_slice(b"id1");
+        pat_cmyk.extend_from_slice(&3u32.to_be_bytes());
+        pat_cmyk.extend_from_slice(&(vma_cmyk.len() as u32).to_be_bytes());
+        pat_cmyk.extend_from_slice(&vma_cmyk);
+        assert!(parse_pat_bytes(&pat_cmyk, "bad").is_err());
+
+        // 2. Hostile 17 GB PackBits row-count request (cb = 0x7f000003) must reject instantly without OOM
+        let mut vma_bomb = Vec::new();
+        vma_bomb.extend_from_slice(&0i32.to_be_bytes());
+        vma_bomb.extend_from_slice(&0i32.to_be_bytes());
+        vma_bomb.extend_from_slice(&3i32.to_be_bytes());
+        vma_bomb.extend_from_slice(&4i32.to_be_bytes());
+        vma_bomb.extend_from_slice(&3u32.to_be_bytes());
+        let huge_chan = build_chan(4, 0x7f00_0003, 1, &[0, 5, 0, 5]);
+        vma_bomb.extend_from_slice(&1u32.to_be_bytes());
+        vma_bomb.extend_from_slice(&(huge_chan.len() as u32).to_be_bytes());
+        vma_bomb.extend_from_slice(&huge_chan);
+        let mut pat_bomb = Vec::new();
+        pat_bomb.extend_from_slice(b"8BPT");
+        pat_bomb.extend_from_slice(&1u16.to_be_bytes());
+        pat_bomb.extend_from_slice(&1u32.to_be_bytes());
+        pat_bomb.extend_from_slice(&1u32.to_be_bytes());
+        pat_bomb.extend_from_slice(&3u32.to_be_bytes());
+        pat_bomb.extend_from_slice(&3u16.to_be_bytes());
+        pat_bomb.extend_from_slice(&4u16.to_be_bytes());
+        push_unicode_str(&mut pat_bomb, "oom-bomb");
+        pat_bomb.push(3);
+        pat_bomb.extend_from_slice(b"id2");
+        pat_bomb.extend_from_slice(&3u32.to_be_bytes());
+        pat_bomb.extend_from_slice(&(vma_bomb.len() as u32).to_be_bytes());
+        pat_bomb.extend_from_slice(&vma_bomb);
+        assert!(parse_pat_bytes(&pat_bomb, "bomb").is_err());
+
+        // 3. Real Photoshop transparent RGB .pat (24 color slots + empty user mask slot 24 + alpha at slot 25)
+        let mut vma_alpha = Vec::new();
+        vma_alpha.extend_from_slice(&0i32.to_be_bytes());
+        vma_alpha.extend_from_slice(&0i32.to_be_bytes());
+        vma_alpha.extend_from_slice(&2i32.to_be_bytes());
+        vma_alpha.extend_from_slice(&2i32.to_be_bytes());
+        vma_alpha.extend_from_slice(&24u32.to_be_bytes()); // n_channels_max = 24
+        for val in [200u8, 100u8, 50u8] {
+            let chan = build_chan(2, 2, 0, &[val; 4]);
+            vma_alpha.extend_from_slice(&1u32.to_be_bytes());
+            vma_alpha.extend_from_slice(&(chan.len() as u32).to_be_bytes());
+            vma_alpha.extend_from_slice(&chan);
+        }
+        // 21 empty color slots + 1 empty user mask slot = 88 zero bytes (matches GIMP gimppattern-load.c!)
+        for _ in 0..22 {
+            vma_alpha.extend_from_slice(&0u32.to_be_bytes());
+        }
+        // Slot 25: transparency/alpha channel with alpha = 64
+        let alpha_ch = build_chan(2, 2, 0, &[64u8; 4]);
+        vma_alpha.extend_from_slice(&1u32.to_be_bytes());
+        vma_alpha.extend_from_slice(&(alpha_ch.len() as u32).to_be_bytes());
+        vma_alpha.extend_from_slice(&alpha_ch);
+
+        let mut pat_alpha = Vec::new();
+        pat_alpha.extend_from_slice(b"8BPT");
+        pat_alpha.extend_from_slice(&1u16.to_be_bytes());
+        pat_alpha.extend_from_slice(&1u32.to_be_bytes());
+        pat_alpha.extend_from_slice(&1u32.to_be_bytes());
+        pat_alpha.extend_from_slice(&3u32.to_be_bytes()); // RGB
+        pat_alpha.extend_from_slice(&2u16.to_be_bytes());
+        pat_alpha.extend_from_slice(&2u16.to_be_bytes());
+        push_unicode_str(&mut pat_alpha, "$$$/Presets/Patterns/GlassTile=Glass Tile");
+        pat_alpha.push(4);
+        pat_alpha.extend_from_slice(b"id-a");
+        pat_alpha.extend_from_slice(&3u32.to_be_bytes());
+        pat_alpha.extend_from_slice(&(vma_alpha.len() as u32).to_be_bytes());
+        pat_alpha.extend_from_slice(&vma_alpha);
+
+        let parsed_alpha = parse_pat_bytes_with_report(&pat_alpha, "fallback").expect("parse alpha pat");
+        assert_eq!(parsed_alpha.patterns.len(), 1);
+        assert_eq!(parsed_alpha.patterns[0].name, "Glass Tile"); // localization prefix stripped!
+        let b64 = parsed_alpha.patterns[0].data_url.strip_prefix("data:image/png;base64,").unwrap();
+        let png_bytes = crate::agent_server::decode_base64_str(b64).expect("decode b64");
+        let img = image::load_from_memory(&png_bytes).expect("decode png").to_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [200, 100, 50, 64], "Pattern alpha channel must be preserved!");
+
+        // 4. Cap raised above 64 (70 patterns all import) + explicit warning when declared > 512
+        let mut pat_many = Vec::new();
+        pat_many.extend_from_slice(b"8BPT");
+        pat_many.extend_from_slice(&1u16.to_be_bytes());
+        pat_many.extend_from_slice(&70u32.to_be_bytes());
+        let pat_body_start = 10;
+        let single_entry = &pat_alpha[pat_body_start..];
+        for _ in 0..70 {
+            pat_many.extend_from_slice(single_entry);
+        }
+        let many_report = parse_pat_bytes_with_report(&pat_many, "many").expect("parse 70 patterns");
+        assert_eq!(many_report.patterns.len(), 70);
+        assert!(many_report.warning.is_none());
+
+        // Over-cap header emits non-empty warning
+        pat_many[6..10].copy_from_slice(&600u32.to_be_bytes());
+        let capped_report = parse_pat_bytes_with_report(&pat_many, "capped").expect("parse capped");
+        assert!(capped_report.warning.is_some());
+    }
+
+    #[test]
+    fn atn_parser_handles_idnt_indx_unfl_obar_rejects_desync_and_fixes_imgs_rtte() {
+        let mut atn = Vec::new();
+        atn.extend_from_slice(&16u32.to_be_bytes());
+        push_unicode_str(&mut atn, "$$$/Actions/Frames/SetName=Frames");
+        atn.push(1);
+        atn.extend_from_slice(&2u32.to_be_bytes()); // 2 actions
+
+        // Action 1: 4 items — (1) Idnt+indx+UnFl+ObAr descriptor, (2) ImgS 50%, (3) Rtte 45 deg, (4) Rtte -90 deg
+        atn.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        push_unicode_str(&mut atn, "$$$/Actions/Frames/WoodFrame=Wood Frame");
+        atn.push(1);
+        atn.extend_from_slice(&4u32.to_be_bytes());
+
+        // Step 1: Select with obj (Idnt + indx) + UnFl + ObAr (no desync!)
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"slct");
+        atn.extend_from_slice(&6u32.to_be_bytes());
+        atn.extend_from_slice(b"Select");
+        atn.extend_from_slice(&(-1i32).to_be_bytes());
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "slct");
+        atn.extend_from_slice(&3u32.to_be_bytes()); // 3 fields: null(obj ), Pts(UnFl), Arr(ObAr)
+        push_key(&mut atn, "null");
+        atn.extend_from_slice(b"obj ");
+        atn.extend_from_slice(&2u32.to_be_bytes()); // 2 refs: Idnt + indx
+        atn.extend_from_slice(b"Idnt");
+        push_unicode_str(&mut atn, "Layer");
+        push_key(&mut atn, "Lyr ");
+        atn.extend_from_slice(&42i32.to_be_bytes());
+        atn.extend_from_slice(b"indx");
+        push_unicode_str(&mut atn, "Channel");
+        push_key(&mut atn, "Chnl");
+        atn.extend_from_slice(&1i32.to_be_bytes());
+        push_key(&mut atn, "Pts ");
+        atn.extend_from_slice(b"UnFl");
+        atn.extend_from_slice(b"#Pxl");
+        atn.extend_from_slice(&2u32.to_be_bytes());
+        atn.extend_from_slice(&10.0f64.to_be_bytes());
+        atn.extend_from_slice(&20.0f64.to_be_bytes());
+        push_key(&mut atn, "Arr ");
+        atn.extend_from_slice(b"ObAr");
+        atn.extend_from_slice(&1u32.to_be_bytes()); // items_count
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "Pnt ");
+        atn.extend_from_slice(&1u32.to_be_bytes()); // 1 key inside ObAr
+        push_key(&mut atn, "Hrzn");
+        atn.extend_from_slice(b"UnFl");
+        atn.extend_from_slice(b"#Prc");
+        atn.extend_from_slice(&1u32.to_be_bytes());
+        atn.extend_from_slice(&50.0f64.to_be_bytes());
+
+        // Step 2: ImgS with 50% (#Prc) — MUST NOT map to 50x50 px!
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"ImgS");
+        atn.extend_from_slice(&10u32.to_be_bytes());
+        atn.extend_from_slice(b"Image Size");
+        atn.extend_from_slice(&(-1i32).to_be_bytes());
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "ImgS");
+        atn.extend_from_slice(&2u32.to_be_bytes());
+        push_key(&mut atn, "Wdth");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Prc");
+        atn.extend_from_slice(&50.0f64.to_be_bytes());
+        push_key(&mut atn, "Hght");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Prc");
+        atn.extend_from_slice(&50.0f64.to_be_bytes());
+
+        // Step 3: Rtte with 45 deg — MUST NOT map to 90 deg!
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"Rtte");
+        atn.extend_from_slice(&6u32.to_be_bytes());
+        atn.extend_from_slice(b"Rotate");
+        atn.extend_from_slice(&(-1i32).to_be_bytes());
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "Rtte");
+        atn.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut atn, "Angl");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Ang");
+        atn.extend_from_slice(&45.0f64.to_be_bytes());
+
+        // Step 4: Rtte with -90 deg — MUST map to 270 deg!
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"Rtte");
+        atn.extend_from_slice(&6u32.to_be_bytes());
+        atn.extend_from_slice(b"Rotate");
+        atn.extend_from_slice(&(-1i32).to_be_bytes());
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "Rtte");
+        atn.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut atn, "Angl");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Ang");
+        atn.extend_from_slice(&(-90.0f64).to_be_bytes());
+
+        // Action 2: proves stream stayed 100% synchronized across Action 1! (ImgS pixel + Invert)
+        atn.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        push_unicode_str(&mut atn, "Second Action");
+        atn.push(1);
+        atn.extend_from_slice(&2u32.to_be_bytes());
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"ImgS");
+        atn.extend_from_slice(&10u32.to_be_bytes());
+        atn.extend_from_slice(b"Image Size");
+        atn.extend_from_slice(&(-1i32).to_be_bytes());
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "ImgS");
+        atn.extend_from_slice(&2u32.to_be_bytes());
+        push_key(&mut atn, "Wdth");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Pxl");
+        atn.extend_from_slice(&1200.0f64.to_be_bytes());
+        push_key(&mut atn, "Hght");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Pxl");
+        atn.extend_from_slice(&800.0f64.to_be_bytes());
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"Invr");
+        atn.extend_from_slice(&6u32.to_be_bytes());
+        atn.extend_from_slice(b"Invert");
+        atn.extend_from_slice(&0i32.to_be_bytes());
+
+        let actions = parse_atn_bytes(&atn, "Fallback").expect("parse multi-action atn");
+        assert_eq!(actions.len(), 2, "Both actions must parse without desync");
+        assert_eq!(actions[0].set_name, "Frames");
+        assert_eq!(actions[0].name, "Wood Frame");
+        assert_eq!(actions[0].total_steps, 4);
+        assert_eq!(actions[0].mapped_steps, 1, "Only -90 deg rotation should map; 50% scale & 45 deg must be unmapped");
+        assert!(!actions[0].report[1].mapped, "50% Image Size must NOT map to 50x50 px");
+        assert!(!actions[0].report[2].mapped, "45 deg Rotate must NOT map to 90 deg");
+        assert!(actions[0].report[3].mapped);
+        assert_eq!(actions[0].skill.steps[0].arguments["degrees"], json!(270));
+
+        assert_eq!(actions[1].name, "Second Action");
+        assert_eq!(actions[1].mapped_steps, 2);
+        assert_eq!(actions[1].skill.steps[0].arguments["width"], json!(1200));
+        assert_eq!(actions[1].skill.steps[0].arguments["height"], json!(800));
+
+        // Corrupt descriptor stream MUST return Err instead of silently emitting binary junk rows
+        let mut corrupt = atn.clone();
+        // Replace "UnFl" with bogus OSType "XXXX" to force descriptor failure
+        let pos = corrupt.windows(4).position(|w| w == b"UnFl").unwrap();
+        corrupt[pos..pos + 4].copy_from_slice(b"XXXX");
+        assert!(
+            parse_atn_bytes(&corrupt, "Corrupt").is_err(),
+            "Corrupt descriptor stream must fail with Err instead of emitting garbage rows"
+        );
+    }
+
+    #[test]
+    fn xmp_unescapes_entities_roundtrips_split_tone_hues_and_strips_localization_prefixes() {
+        assert_eq!(
+            clean_adobe_localized_name("$$$/Presets/Gradients/Blue_01=Blue_01"),
+            "Blue_01"
+        );
+        assert_eq!(clean_adobe_localized_name("Plain Name"), "Plain Name");
+        assert_eq!(unescape_xml_entities("A &amp; B &lt;Warm&gt; &quot;Pro&quot; &#39;1&#39;"), "A & B <Warm> \"Pro\" '1'");
+
+        let preset = ImportedXmpPreset {
+            name: "Film A & B".into(),
+            source_path: None,
+            exposure: 0.4,
+            contrast: 12.0,
+            highlights: -15.0,
+            shadows: 20.0,
+            whites: 5.0,
+            blacks: -8.0,
+            clarity: 10.0,
+            dehaze: 4.0,
+            vibrance: 14.0,
+            saturation: -4.0,
+            temperature: 8.0,
+            tint: -2.0,
+            hsl: HashMap::new(),
+            split_shadow_hex: "#1e40af".into(), // blue (~226 deg)
+            split_high_hex: "#f59e0b".into(),   // amber (~38 deg)
+            split_strength: 0.42,
+            tone_curve: vec![[0.0, 0.0], [1.0, 1.0]],
+            matched_fields: 10,
+        };
+        let xml = encode_xmp_preset(&preset);
+        assert!(xml.contains("Film A &amp; B"));
+        assert!(xml.contains("crs:SplitToningShadowHue="));
+        assert!(xml.contains("crs:SplitToningHighlightHue="));
+
+        let round = parse_xmp_text(&xml, "fallback").expect("roundtrip xmp");
+        assert_eq!(round.name, "Film A & B", "XML entities must decode cleanly on read");
+        assert!((round.split_strength - 0.42).abs() < 0.02);
+        let orig_sh_hue = rgb_to_hue_deg(0x1e, 0x40, 0xaf);
+        let [rs, gs, bs] = hex_to_rgb(&round.split_shadow_hex);
+        let rt_sh_hue = rgb_to_hue_deg(rs, gs, bs);
+        assert!(
+            (orig_sh_hue - rt_sh_hue).abs() < 5.0,
+            "Shadow split-tone hue should roundtrip: orig={orig_sh_hue}, got={rt_sh_hue}"
+        );
+        let orig_hi_hue = rgb_to_hue_deg(0xf5, 0x9e, 0x0b);
+        let [rh, gh, bh] = hex_to_rgb(&round.split_high_hex);
+        let rt_hi_hue = rgb_to_hue_deg(rh, gh, bh);
+        assert!(
+            (orig_hi_hue - rt_hi_hue).abs() < 5.0,
+            "Highlight split-tone hue should roundtrip: orig={orig_hi_hue}, got={rt_hi_hue}"
+        );
+    }
+
+    #[test]
+    fn fuzz_corpus_dir_survives_all_hostile_inputs_if_env_set() {
+        let Ok(dir) = std::env::var("NC_FUZZ_CORPUS_DIR") else {
+            return;
+        };
+        let rd = std::fs::read_dir(&dir).expect("read NC_FUZZ_CORPUS_DIR");
+        let mut count = 0usize;
+        for entry in rd.filter_map(Result::ok) {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let t0 = std::time::Instant::now();
+            let res_summary = match ext.as_str() {
+                "pat" => {
+                    let data = std::fs::read(&p).unwrap();
+                    format!("{:?}", parse_pat_bytes_with_report(&data, "fuzz").map(|s| (s.patterns.len(), s.warning)))
+                }
+                "atn" => {
+                    let data = std::fs::read(&p).unwrap();
+                    format!("{:?}", parse_atn_bytes(&data, "fuzz").map(|v| v.len()))
+                }
+                "abr" => {
+                    format!("{:?}", parse_abr_presets_with_report(&p).map(|s| (s.brushes.len(), s.warning)))
+                }
+                "grd" => {
+                    let data = std::fs::read(&p).unwrap();
+                    format!("{:?}", parse_grd_bytes(&data, "fuzz").map(|v| v.len()))
+                }
+                "asl" => {
+                    let data = std::fs::read(&p).unwrap();
+                    format!("{:?}", parse_asl_bytes(&data, "fuzz").map(|v| v.len()))
+                }
+                "aco" | "ase" | "gpl" => {
+                    format!("{:?}", import_swatches_from_path(&p).map(|s| s.swatches.len()))
+                }
+                "xmp" => {
+                    format!("{:?}", import_xmp_presets_from_path(&p).map(|v| v.len()))
+                }
+                _ => continue,
+            };
+            let elapsed_ms = t0.elapsed().as_millis();
+            println!(
+                "FUZZ {} ({} B): {} ms -> {}",
+                p.file_name().unwrap().to_string_lossy(),
+                std::fs::metadata(&p).unwrap().len(),
+                elapsed_ms,
+                res_summary
+            );
+            assert!(
+                elapsed_ms < 5000,
+                "Hostile fuzz input {} took too long ({elapsed_ms} ms)",
+                p.display()
+            );
+            count += 1;
+        }
+        assert!(count > 0, "Expected at least one fuzz file in NC_FUZZ_CORPUS_DIR");
     }
 }

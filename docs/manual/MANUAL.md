@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.3.0)
+# NeuralChroma — The Complete Manual (v1.3.1)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -990,7 +990,7 @@ macOS users can also install or upgrade via the bundled Homebrew Tap & Cask defi
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.3.0 && git push origin v1.3.0
+git tag v1.3.1 && git push origin v1.3.1
 
 # Install on macOS via Homebrew Tap & Cask
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma

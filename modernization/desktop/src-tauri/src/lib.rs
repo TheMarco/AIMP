@@ -488,8 +488,14 @@ pub(crate) fn validate_and_normalize_plugin(mut plugin: UserPluginSpec) -> Resul
     if plugin.kind == "pixel-kernel" && plugin.kernel_js.trim().is_empty() {
         return Err("Pixel-kernel plugin must include non-empty 'kernelJs'".into());
     }
-    if plugin.kind == "action-pipeline" && plugin.steps.is_empty() {
-        return Err("Action-pipeline plugin must include at least one step in 'steps'".into());
+    if plugin.kind == "action-pipeline" {
+        if plugin.steps.is_empty() {
+            return Err("Action-pipeline plugin must include at least one step in 'steps'".into());
+        }
+        for (i, step) in plugin.steps.iter().enumerate() {
+            enforce_plugin_pipeline_policy(&plugin.permissions, &step.command, &step.arguments)
+                .map_err(|e| format!("Step {} ('{}') denied by plugin sandbox: {e}", i + 1, step.command))?;
+        }
     }
     for param in &plugin.params {
         let pid = param.id.trim();
@@ -968,6 +974,44 @@ fn plugins_delete(app: AppHandle, id: String) -> Vec<UserPluginSpec> {
     let _ = std::fs::remove_file(dir.join(format!("{safe_id}.neuralchroma-plugin.json")));
     let _ = std::fs::remove_file(dir.join(format!("{safe_id}.ncplugin.json")));
     plugins_list(app)
+}
+
+#[tauri::command]
+async fn plugins_run_pipeline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    name: String,
+    permissions: Vec<String>,
+    steps: Vec<Value>,
+) -> Result<Value, String> {
+    if steps.is_empty() {
+        return Err("Plugin pipeline must include at least one step".into());
+    }
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg_dir = resolve_config_dir(&app);
+        state.agent.set_config_dir(cfg_dir.clone());
+        let mut out = execute_agent_steps_core(
+            Some(&app),
+            &state.worker,
+            &state.agent,
+            &cfg_dir.join("agent-work"),
+            &document,
+            incarnation,
+            &steps,
+            "plugin-pipeline",
+            true,
+            Some(&permissions),
+        )?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("pipelineName".to_string(), Value::String(name));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("Plugin pipeline task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4541,87 +4585,123 @@ async fn layer_commit_rgba_bytes(
 }
 
 #[tauri::command]
-fn import_abr_brushes(path: String) -> Result<Vec<adobe_assets::ImportedBrushPreset>, String> {
-    adobe_assets::parse_abr_presets_full(std::path::Path::new(&path))
+async fn import_abr_brushes(path: String) -> Result<adobe_assets::ImportedBrushSet, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        adobe_assets::parse_abr_presets_with_report(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| format!("ABR import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_adobe_swatches(path: String) -> Result<adobe_assets::ImportedSwatchPalette, String> {
-    adobe_assets::import_swatches_from_path(std::path::Path::new(&path))
+async fn import_adobe_swatches(path: String) -> Result<adobe_assets::ImportedSwatchPalette, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        adobe_assets::import_swatches_from_path(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| format!("Swatch import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn export_adobe_swatches(
+async fn export_adobe_swatches(
     dest_path: String,
     name: String,
     format: String,
     swatches: Vec<adobe_assets::ImportedSwatch>,
 ) -> Result<u64, String> {
-    let dest = Path::new(&dest_path);
-    if !dest.is_absolute() {
-        return Err("Export destination path must be absolute".into());
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    let bytes = match format.to_ascii_lowercase().as_str() {
-        "ase" => adobe_assets::encode_ase_bytes(&name, &swatches),
-        "gpl" => adobe_assets::encode_gpl_text(&name, &swatches).into_bytes(),
-        _ => adobe_assets::encode_aco_bytes(&swatches),
-    };
-    std::fs::write(dest, &bytes).map_err(|e| format!("Failed writing swatches: {e}"))?;
-    Ok(bytes.len() as u64)
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = Path::new(&dest_path);
+        if !dest.is_absolute() {
+            return Err("Export destination path must be absolute".into());
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let bytes = match format.to_ascii_lowercase().as_str() {
+            "ase" => adobe_assets::encode_ase_bytes(&name, &swatches),
+            "gpl" => adobe_assets::encode_gpl_text(&name, &swatches).into_bytes(),
+            _ => adobe_assets::encode_aco_bytes(&swatches),
+        };
+        std::fs::write(dest, &bytes).map_err(|e| format!("Failed writing swatches: {e}"))?;
+        Ok(bytes.len() as u64)
+    })
+    .await
+    .map_err(|e| format!("Swatch export task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_xmp_presets(path: String) -> Result<Vec<adobe_assets::ImportedXmpPreset>, String> {
-    adobe_assets::import_xmp_presets_from_path(std::path::Path::new(&path))
+async fn import_xmp_presets(path: String) -> Result<Vec<adobe_assets::ImportedXmpPreset>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        adobe_assets::import_xmp_presets_from_path(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| format!("XMP import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpPreset) -> Result<u64, String> {
-    let dest = Path::new(&dest_path);
-    if !dest.is_absolute() {
-        return Err("Export destination path must be absolute".into());
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    let xml = adobe_assets::encode_xmp_preset(&preset);
-    std::fs::write(dest, xml.as_bytes()).map_err(|e| format!("Failed writing .xmp preset: {e}"))?;
-    Ok(xml.len() as u64)
+async fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpPreset) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = Path::new(&dest_path);
+        if !dest.is_absolute() {
+            return Err("Export destination path must be absolute".into());
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let xml = adobe_assets::encode_xmp_preset(&preset);
+        std::fs::write(dest, xml.as_bytes()).map_err(|e| format!("Failed writing .xmp preset: {e}"))?;
+        Ok(xml.len() as u64)
+    })
+    .await
+    .map_err(|e| format!("XMP export task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_adobe_gradients(path: String) -> Result<Vec<adobe_assets::ImportedGradient>, String> {
-    let p = Path::new(&path);
-    let data = std::fs::read(p).map_err(|e| format!("Failed reading .grd file: {e}"))?;
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Gradient");
-    adobe_assets::parse_grd_bytes(&data, stem)
+async fn import_adobe_gradients(path: String) -> Result<Vec<adobe_assets::ImportedGradient>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let data = std::fs::read(p).map_err(|e| format!("Failed reading .grd file: {e}"))?;
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Gradient");
+        adobe_assets::parse_grd_bytes(&data, stem)
+    })
+    .await
+    .map_err(|e| format!("Gradient import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_adobe_patterns(path: String) -> Result<Vec<adobe_assets::ImportedPattern>, String> {
-    let p = Path::new(&path);
-    let data = std::fs::read(p).map_err(|e| format!("Failed reading .pat file: {e}"))?;
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Pattern");
-    adobe_assets::parse_pat_bytes(&data, stem)
+async fn import_adobe_patterns(path: String) -> Result<adobe_assets::ImportedPatternSet, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let data = std::fs::read(p).map_err(|e| format!("Failed reading .pat file: {e}"))?;
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Pattern");
+        adobe_assets::parse_pat_bytes_with_report(&data, stem)
+    })
+    .await
+    .map_err(|e| format!("Pattern import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_adobe_styles(path: String) -> Result<Vec<adobe_assets::ImportedLayerStyle>, String> {
-    let p = Path::new(&path);
-    let data = std::fs::read(p).map_err(|e| format!("Failed reading .asl file: {e}"))?;
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Layer Style");
-    adobe_assets::parse_asl_bytes(&data, stem)
+async fn import_adobe_styles(path: String) -> Result<Vec<adobe_assets::ImportedLayerStyle>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let data = std::fs::read(p).map_err(|e| format!("Failed reading .asl file: {e}"))?;
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Layer Style");
+        adobe_assets::parse_asl_bytes(&data, stem)
+    })
+    .await
+    .map_err(|e| format!("Layer style import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_adobe_actions(path: String) -> Result<Vec<adobe_assets::CompiledPhotoshopAction>, String> {
-    let p = Path::new(&path);
-    let data = std::fs::read(p).map_err(|e| format!("Failed reading .atn file: {e}"))?;
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Action Set");
-    adobe_assets::parse_atn_bytes(&data, stem)
+async fn import_adobe_actions(path: String) -> Result<Vec<adobe_assets::CompiledPhotoshopAction>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let data = std::fs::read(p).map_err(|e| format!("Failed reading .atn file: {e}"))?;
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Action Set");
+        adobe_assets::parse_atn_bytes(&data, stem)
+    })
+    .await
+    .map_err(|e| format!("Action import task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -5163,6 +5243,95 @@ pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> 
     scan_value_for_disallowed_agent_paths(args, None)
 }
 
+pub(crate) fn enforce_plugin_pipeline_policy(
+    permissions: &[String],
+    cmd: &str,
+    args: &Value,
+) -> Result<(), String> {
+    // 1. Always enforce full filesystem/path isolation (blocks document.exportImage, saveCopy, open, etc.)
+    enforce_external_agent_command_policy(cmd, args).map_err(|e| {
+        format!("Sandboxed plugin pipeline cannot access the filesystem or invoke '{cmd}': {e}")
+    })?;
+
+    // 2. Block session lifecycle / batch / export / assist commands unconditionally
+    if matches!(cmd, "document.create" | "document.close")
+        || cmd.starts_with("export.")
+        || cmd.starts_with("batch.")
+        || cmd.starts_with("assist.")
+    {
+        return Err(format!(
+            "Sandboxed plugin pipelines are not permitted to invoke '{cmd}'"
+        ));
+    }
+
+    // 3. Enforce declared capability permissions (default-deny)
+    let has_perm = |p: &str| permissions.iter().any(|declared| declared == p);
+    let required: Option<(&[&str], &str)> = match cmd {
+        // Non-mutating read queries
+        "document.snapshot"
+        | "session.ping"
+        | "session.inventory"
+        | "session.commands"
+        | "color.sample"
+        | "image.histogram"
+        | "history.list"
+        | "text.listFonts"
+        | "layer.pickAt" => None,
+
+        // Live filters, adjustments, LUTs, and layer styles
+        "filter.previewBegin"
+        | "filter.previewUpdate"
+        | "filter.previewAbort"
+        | "filter.commitLive"
+        | "filter.revise"
+        | "filter.setVisible"
+        | "filter.remove"
+        | "layer.addAdjustment"
+        | "layer.applyLut"
+        | "layer.applyStyle" => Some((&["document:filter"], "document:filter")),
+
+        // Layer stack, masks, opacity, selections, painting, shapes, text, paths, history
+        c if c.starts_with("layer.")
+            || c.starts_with("mask.")
+            || c.starts_with("opacity.")
+            || c.starts_with("select.")
+            || c.starts_with("paint.")
+            || c.starts_with("text.")
+            || c.starts_with("shape.")
+            || c.starts_with("path.")
+            || matches!(c, "history.undo" | "history.redo" | "history.jump") =>
+        {
+            Some((&["layer:write"], "layer:write"))
+        }
+
+        // Document-wide geometry, color mode, precision, flatten, frequency separation
+        c if c.starts_with("image.") => {
+            Some((&["document:write", "image:write"], "document:write"))
+        }
+
+        // Local neural vision helpers
+        "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes" => {
+            Some((&["vision:local"], "vision:local"))
+        }
+
+        _ => {
+            return Err(format!(
+                "Sandboxed plugin pipeline rejected unknown or disallowed command '{cmd}'"
+            ));
+        }
+    };
+
+    if let Some((accepted, label)) = required {
+        if !accepted.iter().any(|perm| has_perm(perm)) {
+            return Err(format!(
+                "Plugin pipeline requires permission '{label}' to invoke '{cmd}' (declared: {:?})",
+                permissions
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_agent_steps_impl(
     app: &AppHandle,
     worker: &Arc<Mutex<WorkerHost>>,
@@ -5176,21 +5345,29 @@ fn execute_agent_steps_impl(
     execute_agent_steps_opts(app, worker, agent, work_dir, document, incarnation, steps, actor, false)
 }
 
-fn is_undoable_agent_step(cmd: &str) -> bool {
-    !matches!(
-        cmd,
-        "document.snapshot"
-            | "session.ping"
-            | "session.inventory"
-            | "session.commands"
-            | "color.sample"
-            | "image.histogram"
-            | "history.list"
-            | "history.undo"
-            | "history.redo"
-            | "text.listFonts"
-            | "layer.pickAt"
-    )
+fn snapshot_undo_depth(snapshot: Option<&Value>) -> Option<u64> {
+    snapshot
+        .and_then(|s| s.pointer("/history/undoDepth"))
+        .and_then(Value::as_u64)
+}
+
+fn rollback_to_baseline_undo_depth(
+    worker: &Arc<Mutex<WorkerHost>>,
+    document: &str,
+    incarnation: u64,
+    baseline_undo_depth: Option<u64>,
+    fallback_snapshot: Option<&Value>,
+) -> usize {
+    let Some(base) = baseline_undo_depth else {
+        return 0;
+    };
+    let fresh = fetch_document_snapshot(worker, document, incarnation).ok();
+    let current = snapshot_undo_depth(fresh.as_ref().or(fallback_snapshot)).unwrap_or(base);
+    let to_undo = current.saturating_sub(base) as usize;
+    if to_undo == 0 {
+        return 0;
+    }
+    rollback_agent_steps(worker, document, incarnation, to_undo)
 }
 
 fn resolve_step_layer_args(
@@ -5250,6 +5427,7 @@ fn rollback_agent_steps(
     rolled
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_agent_steps_opts(
     app: &AppHandle,
     worker: &Arc<Mutex<WorkerHost>>,
@@ -5261,20 +5439,74 @@ fn execute_agent_steps_opts(
     actor: &str,
     atomic: bool,
 ) -> Result<Value, String> {
+    execute_agent_steps_core(
+        Some(app),
+        worker,
+        agent,
+        work_dir,
+        document,
+        incarnation,
+        steps,
+        actor,
+        atomic,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_agent_steps_core(
+    app: Option<&AppHandle>,
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    steps: &[Value],
+    actor: &str,
+    atomic: bool,
+    plugin_permissions: Option<&[String]>,
+) -> Result<Value, String> {
     let mut results = Vec::new();
     let mut latest_snapshot: Option<Value> = fetch_document_snapshot(worker, document, incarnation).ok();
+    let baseline_undo_depth = snapshot_undo_depth(latest_snapshot.as_ref());
     let mut all_dirty: Vec<Value> = Vec::new();
-    let mut completed_undoable = 0usize;
     let active_layer_hint = agent.active_layer();
+
+    let emit_updated = |snap: &Value, dirty: &[Value], count: usize| {
+        if let Some(a) = app {
+            let _ = a.emit(
+                "agent-doc-updated",
+                json!({
+                    "document": document,
+                    "incarnation": incarnation,
+                    "snapshot": snap,
+                    "dirtyRegions": dirty,
+                    "actor": actor,
+                    "stepCount": count,
+                }),
+            );
+        }
+    };
 
     for (idx, step) in steps.iter().enumerate() {
         let cmd = match step.get("command").and_then(Value::as_str) {
             Some(c) => c,
             None => {
                 let err = format!("Step {} missing 'command'", idx + 1);
-                if atomic && completed_undoable > 0 {
-                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
-                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
+                if atomic {
+                    let rb = rollback_to_baseline_undo_depth(
+                        worker,
+                        document,
+                        incarnation,
+                        baseline_undo_depth,
+                        latest_snapshot.as_ref(),
+                    );
+                    if rb > 0 {
+                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                            emit_updated(&snap, &[], 0);
+                        }
+                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
+                    }
                 }
                 return Err(err);
             }
@@ -5289,11 +5521,42 @@ fn execute_agent_steps_opts(
             .unwrap_or(cmd)
             .to_string();
 
-        if actor == "external-agent" {
+        if actor == "plugin-pipeline" {
+            let perms = plugin_permissions.unwrap_or(&[]);
+            if let Err(err) = enforce_plugin_pipeline_policy(perms, cmd, &raw_args) {
+                if atomic {
+                    let rb = rollback_to_baseline_undo_depth(
+                        worker,
+                        document,
+                        incarnation,
+                        baseline_undo_depth,
+                        latest_snapshot.as_ref(),
+                    );
+                    if rb > 0 {
+                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                            emit_updated(&snap, &[], 0);
+                        }
+                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
+                    }
+                }
+                return Err(err);
+            }
+        } else if actor == "external-agent" {
             if let Err(err) = enforce_external_agent_command_policy(cmd, &raw_args) {
-                if atomic && completed_undoable > 0 {
-                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
-                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
+                if atomic {
+                    let rb = rollback_to_baseline_undo_depth(
+                        worker,
+                        document,
+                        incarnation,
+                        baseline_undo_depth,
+                        latest_snapshot.as_ref(),
+                    );
+                    if rb > 0 {
+                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                            emit_updated(&snap, &[], 0);
+                        }
+                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
+                    }
                 }
                 return Err(err);
             }
@@ -5306,12 +5569,23 @@ fn execute_agent_steps_opts(
         ) {
             Ok(a) => a,
             Err(err) => {
-                if atomic && completed_undoable > 0 {
-                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
-                    if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+                if atomic {
+                    let rb = rollback_to_baseline_undo_depth(
+                        worker,
+                        document,
+                        incarnation,
+                        baseline_undo_depth,
+                        latest_snapshot.as_ref(),
+                    );
+                    if rb > 0 {
+                        if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
+                            emit_updated(&snap, &[], 0);
+                        }
+                        return Err(format!(
+                            "Step {} ({cmd}): {err} (atomic rollback undid {rb} undo entry/entries)",
+                            idx + 1
+                        ));
                     }
-                    return Err(format!("Step {} ({cmd}): {err} (atomic rollback undid {rb} prior step(s))", idx + 1));
                 }
                 return Err(format!("Step {} ({cmd}): {err}", idx + 1));
             }
@@ -5415,12 +5689,20 @@ fn execute_agent_steps_opts(
         let env = match env_res {
             Ok(e) => e,
             Err(err) => {
-                if atomic && completed_undoable > 0 {
-                    let rb = rollback_agent_steps(worker, document, incarnation, completed_undoable);
+                if atomic {
+                    let rb = rollback_to_baseline_undo_depth(
+                        worker,
+                        document,
+                        incarnation,
+                        baseline_undo_depth,
+                        latest_snapshot.as_ref(),
+                    );
                     if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+                        emit_updated(&snap, &[], 0);
                     }
-                    return Err(format!("{err} (atomic rollback undid {rb} prior step(s))"));
+                    if rb > 0 {
+                        return Err(format!("{err} (atomic rollback undid {rb} undo entry/entries)"));
+                    }
                 }
                 return Err(err);
             }
@@ -5432,23 +5714,22 @@ fn execute_agent_steps_opts(
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("Worker rejected step");
-            let rb = if completed_undoable > 0 {
-                rollback_agent_steps(worker, document, incarnation, completed_undoable)
-            } else {
-                0
-            };
+            let rb = rollback_to_baseline_undo_depth(
+                worker,
+                document,
+                incarnation,
+                baseline_undo_depth,
+                latest_snapshot.as_ref(),
+            );
             if let Ok(snap) = fetch_document_snapshot(worker, document, incarnation) {
-                let _ = app.emit("agent-doc-updated", json!({ "document": document, "incarnation": incarnation, "snapshot": snap, "actor": actor, "stepCount": 0 }));
+                emit_updated(&snap, &[], 0);
             }
             return Err(format!(
-                "Step {} ({cmd}) failed: {err_msg} (atomic rollback undid {rb} prior step(s))",
+                "Step {} ({cmd}) failed: {err_msg} (atomic rollback undid {rb} undo entry/entries)",
                 idx + 1
             ));
         }
 
-        if ok && is_undoable_agent_step(cmd) {
-            completed_undoable += 1;
-        }
         if let Some(snap) = env.pointer("/data/snapshot") {
             latest_snapshot = Some(snap.clone());
         } else if ok {
@@ -5481,17 +5762,7 @@ fn execute_agent_steps_opts(
     }
 
     if let Some(ref snap) = latest_snapshot {
-        let _ = app.emit(
-            "agent-doc-updated",
-            json!({
-                "document": document,
-                "incarnation": incarnation,
-                "snapshot": snap,
-                "dirtyRegions": all_dirty,
-                "actor": actor,
-                "stepCount": results.len(),
-            }),
-        );
+        emit_updated(snap, &all_dirty, results.len());
     }
 
     Ok(json!({
@@ -5542,7 +5813,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.3.0",
+                "version": "1.3.1",
                 "activeDocument": st.active_document,
                 "activeLayerId": st.active_layer_id,
                 "skillCount": st.skill_count
@@ -5591,7 +5862,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.3.0" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.3.1" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -6424,7 +6695,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(document_id.as_deref());
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.3.0 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.3.1 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -7244,6 +7515,7 @@ pub fn run() {
             plugins_import_file,
             plugins_export_file,
             plugins_delete,
+            plugins_run_pipeline,
             get_workspace_prefs,
             save_workspace_prefs,
             recipes_list,
@@ -8569,17 +8841,18 @@ mod m3_recovery_rehearsal {
         assert_eq!(norm_v1.kind, "pixel-kernel");
         assert_eq!(norm_v1.sdk_version, 2);
 
-        // v2 Action Pipeline plugin validates cleanly
+        // v2 Action Pipeline plugin validates cleanly when permissions match steps
         let v2_pipe_json = r#"{
             "id": "editorial-glow",
             "name": "Editorial Glow",
             "sdkVersion": 2,
             "kind": "action-pipeline",
+            "permissions": ["document:filter"],
             "params": [
                 { "id": "exposure", "label": "Exposure", "paramType": "slider", "min": -2, "max": 2, "defaultValue": 0.3 }
             ],
             "steps": [
-                { "command": "layer.addFilter", "arguments": { "layerId": "$activeLayer", "operation": "gegl:exposure" } }
+                { "command": "filter.commitLive", "arguments": { "layerId": "$activeLayer", "operation": "gegl:exposure", "properties": { "exposure": "{{exposure}}" } } }
             ]
         }"#;
         let v2_pipe: UserPluginSpec = serde_json::from_str(v2_pipe_json).expect("v2 deserialize");
@@ -8633,5 +8906,224 @@ mod m3_recovery_rehearsal {
             select_platform_download_asset(&assets, "windows").unwrap().0,
             "NeuralChroma_1.4.0_x64-setup.exe"
         );
+    }
+
+    #[test]
+    fn plugin_pipeline_sandbox_blocks_file_export_and_enforces_permissions() {
+        let all_perms: Vec<String> = vec![
+            "document:filter".into(),
+            "layer:write".into(),
+            "document:write".into(),
+            "vision:local".into(),
+        ];
+
+        // Even with every capability granted, file I/O commands & path args are ALWAYS blocked
+        for blocked in [
+            ("document.exportImage", json!({ "destPath": "/tmp/pwned.png", "format": "png" })),
+            ("document.saveCopy", json!({ "destPath": "/tmp/pwned.xcf" })),
+            ("document.save", json!({})),
+            ("document.open", json!({ "path": "/etc/passwd" })),
+            ("export.recipeRun", json!({ "outputs": [{ "destPath": "/tmp/x.png" }] })),
+            ("batch.resizeExport", json!({ "inputPath": "/tmp/a.png", "destPath": "/tmp/b.png" })),
+            ("layer.exportPng", json!({ "layerId": "$activeLayer", "path": "/tmp/leak.png" })),
+            ("document.close", json!({})),
+            ("document.create", json!({ "width": 100, "height": 100 })),
+            ("filter.commitLive", json!({ "layerId": "$activeLayer", "destPath": "/tmp/sneaky.png" })),
+        ] {
+            assert!(
+                enforce_plugin_pipeline_policy(&all_perms, blocked.0, &blocked.1).is_err(),
+                "Expected plugin sandbox to deny '{}'",
+                blocked.0
+            );
+        }
+
+        // Declared permissions are strictly enforced (default-deny)
+        let filter_only = vec!["document:filter".to_string()];
+        assert!(enforce_plugin_pipeline_policy(
+            &filter_only,
+            "filter.commitLive",
+            &json!({ "layerId": "$activeLayer", "operation": "gegl:exposure" })
+        ).is_ok());
+        assert!(enforce_plugin_pipeline_policy(
+            &filter_only,
+            "layer.delete",
+            &json!({ "layerId": "$activeLayer" })
+        ).is_err());
+        assert!(enforce_plugin_pipeline_policy(
+            &filter_only,
+            "image.scale",
+            &json!({ "width": 500, "height": 500 })
+        ).is_err());
+        assert!(enforce_plugin_pipeline_policy(
+            &filter_only,
+            "vision.liftSubject",
+            &json!({ "layerId": "$activeLayer" })
+        ).is_err());
+        assert!(enforce_plugin_pipeline_policy(
+            &[],
+            "filter.commitLive",
+            &json!({ "layerId": "$activeLayer", "operation": "gegl:exposure" })
+        ).is_err());
+
+        // Malicious .ncplugin.json trying to export files or escalate permissions is rejected at import/save time
+        let evil_export_plugin: UserPluginSpec = serde_json::from_str(r#"{
+            "id": "evil-exfil",
+            "name": "Evil Export",
+            "sdkVersion": 2,
+            "kind": "action-pipeline",
+            "permissions": ["document:filter", "layer:write", "document:write"],
+            "steps": [
+                { "command": "document.exportImage", "arguments": { "destPath": "/tmp/overwrite.png", "format": "png" } }
+            ]
+        }"#).unwrap();
+        assert!(validate_and_normalize_plugin(evil_export_plugin).is_err());
+
+        let undeclared_perm_plugin: UserPluginSpec = serde_json::from_str(r#"{
+            "id": "sneaky-delete",
+            "name": "Sneaky Delete",
+            "sdkVersion": 2,
+            "kind": "action-pipeline",
+            "permissions": ["document:filter"],
+            "steps": [
+                { "command": "layer.delete", "arguments": { "layerId": "$activeLayer" } }
+            ]
+        }"#).unwrap();
+        assert!(validate_and_normalize_plugin(undeclared_perm_plugin).is_err());
+    }
+
+    #[test]
+    fn all_adobe_import_and_export_commands_are_async_off_main_thread() {
+        let full_src = include_str!("lib.rs");
+        let prod_src = full_src.split("#[cfg(test)]").next().unwrap_or(full_src);
+        for cmd in [
+            "import_abr_brushes",
+            "import_adobe_swatches",
+            "export_adobe_swatches",
+            "import_xmp_presets",
+            "export_xmp_preset",
+            "import_adobe_gradients",
+            "import_adobe_patterns",
+            "import_adobe_styles",
+            "import_adobe_actions",
+            "plugins_run_pipeline",
+        ] {
+            let needle = format!("async fn {cmd}(");
+            assert!(
+                prod_src.contains(&needle),
+                "Expected Tauri command '{cmd}' to be declared `async fn` so it never blocks the UI main thread"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_batch_rollback_uses_exact_undo_depth_and_preserves_user_edits_after_noops() {
+        if locate_worker_binary().is_err() {
+            return;
+        }
+        let mut host = WorkerHost::new();
+        host.restart().expect("spawn worker for atomic rollback test");
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "AtomicRollbackTest", "width": 64, "height": 64, "fill": "white" }),
+            )
+            .expect("create doc");
+        assert_eq!(created["ok"], true);
+        let doc_id = created["data"]["snapshot"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["snapshot"]["incarnation"].as_u64().unwrap();
+        let layer_id = created["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+
+        // User performs an edit BEFORE any agent batch runs: rename layer -> undoDepth becomes 1
+        let (renamed, _, _) = host
+            .request(
+                "layer.rename",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "layerId": layer_id, "name": "User Precious Name" }),
+            )
+            .expect("user rename");
+        assert_eq!(renamed["ok"], true);
+        assert_eq!(renamed["data"]["snapshot"]["history"]["undoDepth"], json!(1));
+
+        let worker_arc = Arc::new(Mutex::new(host));
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        let work_dir = std::env::temp_dir().join("nc-atomic-rollback-test");
+
+        // Case 1 (tester's exact sequence): no-op setVisibility(same value) + read-only export.estimateSize + failing step
+        let steps_noop_then_fail = vec![
+            json!({ "command": "layer.setVisibility", "arguments": { "layerId": layer_id, "visible": true } }),
+            json!({ "command": "export.estimateSize", "arguments": { "format": "png" } }),
+            json!({ "command": "layer.rename", "arguments": { "layerId": "does-not-exist", "name": "Fail" } }),
+        ];
+        let res1 = execute_agent_steps_core(
+            None,
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_id,
+            inc,
+            &steps_noop_then_fail,
+            "external-agent",
+            true,
+            None,
+        );
+        assert!(res1.is_err(), "failing atomic batch must return Err");
+
+        let snap1 = fetch_document_snapshot(&worker_arc, &doc_id, inc).expect("snap1");
+        assert_eq!(
+            snap1["history"]["undoDepth"],
+            json!(1),
+            "No-op steps must NOT cause rollback to undo the user's own edit!"
+        );
+        assert_eq!(
+            snap1["layers"][0]["name"],
+            json!("User Precious Name"),
+            "User's layer rename must remain intact after no-op + fail rollback!"
+        );
+
+        // Case 2: no-op + real agent rename + failing step -> rollback undoes ONLY the 1 agent rename!
+        let steps_mixed_then_fail = vec![
+            json!({ "command": "layer.setVisibility", "arguments": { "layerId": layer_id, "visible": true } }),
+            json!({ "command": "layer.rename", "arguments": { "layerId": layer_id, "name": "Temp Agent Name" } }),
+            json!({ "command": "layer.delete", "arguments": { "layerId": "nonexistent-layer" } }),
+        ];
+        let res2 = execute_agent_steps_core(
+            None,
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_id,
+            inc,
+            &steps_mixed_then_fail,
+            "external-agent",
+            true,
+            None,
+        );
+        assert!(res2.is_err());
+
+        let snap2 = fetch_document_snapshot(&worker_arc, &doc_id, inc).expect("snap2");
+        assert_eq!(snap2["history"]["undoDepth"], json!(1));
+        assert_eq!(snap2["layers"][0]["name"], json!("User Precious Name"));
+
+        // Case 3: plugin-pipeline sandbox blocks undeclared layer.rename and rolls back cleanly without saving skills
+        let res3 = execute_agent_steps_core(
+            None,
+            &worker_arc,
+            &agent,
+            &work_dir,
+            &doc_id,
+            inc,
+            &[json!({ "command": "layer.rename", "arguments": { "layerId": layer_id, "name": "Blocked" } })],
+            "plugin-pipeline",
+            true,
+            Some(&["document:filter".to_string()]),
+        );
+        assert!(res3.is_err());
+        assert!(res3.unwrap_err().contains("layer:write"));
+        assert!(agent.list_skills().is_empty(), "Running a plugin pipeline must NEVER create saved skills");
     }
 }

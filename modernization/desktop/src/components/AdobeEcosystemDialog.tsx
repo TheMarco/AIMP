@@ -134,21 +134,31 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
         setTab("xmp");
         setStatus({ tone: "ok", text: `Imported ${list.length} Lightroom / ACR preset(s). Click "Apply in Develop Studio" to grade.` });
       } else if (ext === "abr") {
-        const tips = await importAbrBrushes(picked);
-        setBrushes((prev) => [...tips, ...prev]);
+        const res = await importAbrBrushes(picked);
+        setBrushes((prev) => [...res.brushes, ...prev]);
         setTab("brushes");
-        onAddBrushes(tips);
-        setStatus({ tone: "ok", text: `Imported ${tips.length} Photoshop brush preset(s) with v6+ dynamics into Brush Library.` });
+        onAddBrushes(res.brushes);
+        setStatus({
+          tone: "ok",
+          text: res.warning
+            ? `Imported ${res.brushes.length} Photoshop brush preset(s). Note: ${res.warning}`
+            : `Imported ${res.brushes.length} Photoshop brush preset(s) with v6+ dynamics into Brush Library.`,
+        });
       } else if (ext === "grd") {
         const list = await importAdobeGradients(picked);
         setGradients((prev) => [...list, ...prev]);
         setTab("gradients");
         setStatus({ tone: "ok", text: `Imported ${list.length} Photoshop gradient(s).` });
       } else if (ext === "pat") {
-        const list = await importAdobePatterns(picked);
-        setPatterns((prev) => [...list, ...prev]);
+        const res = await importAdobePatterns(picked);
+        setPatterns((prev) => [...res.patterns, ...prev]);
         setTab("patterns");
-        setStatus({ tone: "ok", text: `Imported ${list.length} seamless Photoshop pattern tile(s).` });
+        setStatus({
+          tone: "ok",
+          text: res.warning
+            ? `Imported ${res.patterns.length} seamless Photoshop pattern tile(s). Note: ${res.warning}`
+            : `Imported ${res.patterns.length} seamless Photoshop pattern tile(s).`,
+        });
       } else if (ext === "asl") {
         const list = await importAdobeStyles(picked);
         setStyles((prev) => [...list, ...prev]);
