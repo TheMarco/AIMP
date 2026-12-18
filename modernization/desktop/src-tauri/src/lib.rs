@@ -994,7 +994,6 @@ async fn plugins_run_pipeline(
         let cfg_dir = resolve_config_dir(&app);
         state.agent.set_config_dir(cfg_dir.clone());
         let mut out = execute_agent_steps_core(
-            Some(&app),
             &state.worker,
             &state.agent,
             &cfg_dir.join("agent-work"),
@@ -1004,6 +1003,19 @@ async fn plugins_run_pipeline(
             "plugin-pipeline",
             true,
             Some(&permissions),
+            |snap, dirty, count| {
+                let _ = app.emit(
+                    "agent-doc-updated",
+                    json!({
+                        "document": &document,
+                        "incarnation": incarnation,
+                        "snapshot": snap,
+                        "dirtyRegions": dirty,
+                        "actor": "plugin-pipeline",
+                        "stepCount": count,
+                    }),
+                );
+            },
         )?;
         if let Some(obj) = out.as_object_mut() {
             obj.insert("pipelineName".to_string(), Value::String(name));
@@ -5440,7 +5452,6 @@ fn execute_agent_steps_opts(
     atomic: bool,
 ) -> Result<Value, String> {
     execute_agent_steps_core(
-        Some(app),
         worker,
         agent,
         work_dir,
@@ -5450,31 +5461,8 @@ fn execute_agent_steps_opts(
         actor,
         atomic,
         None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_agent_steps_core(
-    app: Option<&AppHandle>,
-    worker: &Arc<Mutex<WorkerHost>>,
-    agent: &Arc<agent_server::AgentServerManager>,
-    work_dir: &Path,
-    document: &str,
-    incarnation: u64,
-    steps: &[Value],
-    actor: &str,
-    atomic: bool,
-    plugin_permissions: Option<&[String]>,
-) -> Result<Value, String> {
-    let mut results = Vec::new();
-    let mut latest_snapshot: Option<Value> = fetch_document_snapshot(worker, document, incarnation).ok();
-    let baseline_undo_depth = snapshot_undo_depth(latest_snapshot.as_ref());
-    let mut all_dirty: Vec<Value> = Vec::new();
-    let active_layer_hint = agent.active_layer();
-
-    let emit_updated = |snap: &Value, dirty: &[Value], count: usize| {
-        if let Some(a) = app {
-            let _ = a.emit(
+        |snap, dirty, count| {
+            let _ = app.emit(
                 "agent-doc-updated",
                 json!({
                     "document": document,
@@ -5485,8 +5473,31 @@ pub(crate) fn execute_agent_steps_core(
                     "stepCount": count,
                 }),
             );
-        }
-    };
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_agent_steps_core<F>(
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    steps: &[Value],
+    actor: &str,
+    atomic: bool,
+    plugin_permissions: Option<&[String]>,
+    mut emit_updated: F,
+) -> Result<Value, String>
+where
+    F: FnMut(&Value, &[Value], usize),
+{
+    let mut results = Vec::new();
+    let mut latest_snapshot: Option<Value> = fetch_document_snapshot(worker, document, incarnation).ok();
+    let baseline_undo_depth = snapshot_undo_depth(latest_snapshot.as_ref());
+    let mut all_dirty: Vec<Value> = Vec::new();
+    let active_layer_hint = agent.active_layer();
 
     for (idx, step) in steps.iter().enumerate() {
         let cmd = match step.get("command").and_then(Value::as_str) {
@@ -9060,7 +9071,6 @@ mod m3_recovery_rehearsal {
             json!({ "command": "layer.rename", "arguments": { "layerId": "does-not-exist", "name": "Fail" } }),
         ];
         let res1 = execute_agent_steps_core(
-            None,
             &worker_arc,
             &agent,
             &work_dir,
@@ -9070,6 +9080,7 @@ mod m3_recovery_rehearsal {
             "external-agent",
             true,
             None,
+            |_, _, _| {},
         );
         assert!(res1.is_err(), "failing atomic batch must return Err");
 
@@ -9092,7 +9103,6 @@ mod m3_recovery_rehearsal {
             json!({ "command": "layer.delete", "arguments": { "layerId": "nonexistent-layer" } }),
         ];
         let res2 = execute_agent_steps_core(
-            None,
             &worker_arc,
             &agent,
             &work_dir,
@@ -9102,6 +9112,7 @@ mod m3_recovery_rehearsal {
             "external-agent",
             true,
             None,
+            |_, _, _| {},
         );
         assert!(res2.is_err());
 
@@ -9111,7 +9122,6 @@ mod m3_recovery_rehearsal {
 
         // Case 3: plugin-pipeline sandbox blocks undeclared layer.rename and rolls back cleanly without saving skills
         let res3 = execute_agent_steps_core(
-            None,
             &worker_arc,
             &agent,
             &work_dir,
@@ -9121,6 +9131,7 @@ mod m3_recovery_rehearsal {
             "plugin-pipeline",
             true,
             Some(&["document:filter".to_string()]),
+            |_, _, _| {},
         );
         assert!(res3.is_err());
         assert!(res3.unwrap_err().contains("layer:write"));

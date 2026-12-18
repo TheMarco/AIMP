@@ -2514,8 +2514,38 @@ mod tests {
         let server_thread = std::thread::spawn(move || {
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut req_buf = [0u8; 2048];
-                let _ = stream.read(&mut req_buf);
+                // Drain complete HTTP headers + body so closing socket never sends TCP RST
+                let mut req_raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = req_raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr_str = String::from_utf8_lossy(&req_raw[..pos]);
+                            let clen = hdr_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + clen);
+                        }
+                    }
+                    if let Some(tot) = expected_total {
+                        if req_raw.len() >= tot {
+                            break;
+                        }
+                    }
+                }
                 if idx == 0 {
                     // > 10 MB JSON-RPC payload (11.2 MB — exceeds ureq::into_string's 10 MB cap!)
                     let big = "A".repeat(11 * 1024 * 1024 + 200_000);
@@ -2526,6 +2556,8 @@ mod tests {
                     );
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(body.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 } else {
                     // HTTP 401 Unauthorized (rejected token)
                     let body = r#"{"error":"Unauthorized: invalid bearer token"}"#;
@@ -2535,6 +2567,8 @@ mod tests {
                     );
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(body.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             }
         });
