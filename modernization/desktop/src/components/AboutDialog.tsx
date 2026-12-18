@@ -14,7 +14,6 @@ import {
   Stack,
   X,
 } from "@phosphor-icons/react";
-import appIconUrl from "../assets/app-icon.png";
 import aboutHeroUrl from "../assets/about-hero.jpg";
 import { openExternalUrl } from "../protocol";
 
@@ -51,6 +50,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
   onReportBug,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
   const [tab, setTab] = useState<"overview" | "license">("overview");
 
   useEffect(() => {
@@ -64,6 +64,13 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
     }
   }, [open]);
 
+  const isOutsideDialog = (e: React.PointerEvent<HTMLDialogElement>): boolean => {
+    const dialog = dialogRef.current;
+    if (!dialog) return false;
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
   const handleLinkClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault();
     launchExternal(url);
@@ -74,12 +81,24 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
       ref={dialogRef}
       className="native-dialog about-dialog"
       aria-labelledby="about-neuralchroma-title"
+      {...({ closedby: "any" } as Record<string, string>)}
+      onPointerDown={(e) => {
+        pressedOutsideRef.current = isOutsideDialog(e);
+      }}
+      onPointerUp={(e) => {
+        if (pressedOutsideRef.current && isOutsideDialog(e)) {
+          pressedOutsideRef.current = false;
+          onClose();
+        } else {
+          pressedOutsideRef.current = false;
+        }
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
     >
-      {/* Full-Bleed AI-Age Photonics Splash Artwork Banner */}
+      {/* Full-Bleed F3-B1 Cyber-Optics Splash Artwork Banner */}
       <div className="about-hero">
         <img
           src={aboutHeroUrl}
@@ -88,6 +107,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
           aria-hidden="true"
         />
         <div className="about-hero-scrim" aria-hidden="true" />
+        <div className="about-hero-seam" aria-hidden="true" />
 
         <button
           type="button"
@@ -101,29 +121,22 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
         <div className="about-hero-top">
           <span className="about-ai-kicker">
             <Sparkle size={11} weight="fill" aria-hidden="true" />
-            <span>Image Studio for the AI Age</span>
+            <span>Neural Optics · AI-Age Studio</span>
           </span>
+          <span className="about-gpl-pill">GPL-3.0-or-later</span>
         </div>
 
         <div className="about-hero-content">
-          <img
-            src={appIconUrl}
-            alt="NeuralChroma application icon"
-            className="about-app-icon"
-            width={72}
-            height={72}
-          />
           <div className="about-hero-copy">
             <div className="about-title-row">
-              <h2 id="about-neuralchroma-title" className="about-title">
+              <h1 id="about-neuralchroma-title" className="about-title">
                 NeuralChroma
-              </h2>
-              <span className="about-ver-pill tabular">v1.4.4</span>
-              <span className="about-gpl-pill">GPL-3.0-or-later</span>
+              </h1>
+              <span className="about-ver-pill tabular">v1.4.5</span>
             </div>
-            <p className="about-fullname">The AI-Age Image Studio</p>
+            <p className="about-fullname">Half Chromatic Optics · Half Neural Machine</p>
             <p className="about-tagline">
-              Optical color science fused with native neural intelligence — built to beat every image editor on Earth.
+              Deterministic GIMP&nbsp;{gimpVersion}&nbsp;/&nbsp;GEGL color science fused with native neural intelligence — built to beat every image editor on Earth.
             </p>
           </div>
         </div>
@@ -232,7 +245,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
 
             {/* Technical Spec Grid */}
             <div className="about-spec-grid">
-              <div className="about-spec-card">
+              <div className="about-spec-card about-spec-cyan">
                 <div className="about-spec-head">
                   <Cpu size={14} weight="fill" aria-hidden="true" />
                   <span>Native Core</span>
@@ -240,7 +253,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                 <strong>GNU GIMP {gimpVersion}</strong>
                 <span>Zero-GTK C worker · 118 commands · GEGL · babl · lcms2</span>
               </div>
-              <div className="about-spec-card">
+              <div className="about-spec-card about-spec-magenta">
                 <div className="about-spec-head">
                   <Sparkle size={14} weight="fill" aria-hidden="true" />
                   <span>AI-First Studio</span>
@@ -248,7 +261,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                 <strong>MCP + Vision-LLM</strong>
                 <span>Local MCP Server · Art Director · Apple Neural · Agent Mode</span>
               </div>
-              <div className="about-spec-card">
+              <div className="about-spec-card about-spec-amber">
                 <div className="about-spec-head">
                   <Stack size={14} weight="fill" aria-hidden="true" />
                   <span>Pro Engine</span>
@@ -326,7 +339,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
       </div>
 
       <div className="dialog-footer about-footer">
-        <div className="btn-group">
+        <div className="btn-group about-footer-actions">
           {onCheckUpdates && (
             <button
               type="button"
@@ -336,7 +349,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                 onCheckUpdates();
               }}
             >
-              <ArrowsClockwise size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+              <ArrowsClockwise size={13} aria-hidden="true" />
               Check for Updates…
             </button>
           )}
@@ -349,8 +362,8 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                 onOpenManual();
               }}
             >
-              <BookOpenText size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
-              Complete Manual
+              <BookOpenText size={13} aria-hidden="true" />
+              Manual
             </button>
           )}
           <button
@@ -361,7 +374,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               onOpenDiagnostics();
             }}
           >
-            <Info size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+            <Info size={13} aria-hidden="true" />
             Diagnostics
           </button>
           {onReportBug && (
@@ -385,11 +398,11 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               onOpenShortcuts();
             }}
           >
-            <Keyboard size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+            <Keyboard size={13} aria-hidden="true" />
             Shortcuts
           </button>
         </div>
-        <button type="button" className="btn btn-primary" onClick={onClose}>
+        <button type="button" className="btn btn-primary" autoFocus onClick={onClose}>
           Done
         </button>
       </div>
