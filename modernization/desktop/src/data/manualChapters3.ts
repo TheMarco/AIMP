@@ -246,7 +246,8 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         keywords: ["github actions", "ci", "release", "dmg", "appimage", "deb", "msi", "windows", "linux", "homebrew", "brew", "install"],
         paragraphs: [
           "NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.",
-          "macOS users can also install via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`)."
+          "Built-In Automatic Update Checker: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls.",
+          "macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`)."
         ],
         codeBlock: {
           title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",

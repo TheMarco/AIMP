@@ -75,6 +75,253 @@ fn set_dirty_docs_count(state: State<'_, AppState>, count: usize) {
         .store(count, std::sync::atomic::Ordering::SeqCst);
 }
 
+const NS_TERMINATE_CANCEL: usize = 0;
+const NS_TERMINATE_NOW: usize = 1;
+
+pub(crate) fn should_terminate_reply_for_state(dirty_docs: usize, allow_exit: bool) -> usize {
+    if dirty_docs > 0 && !allow_exit {
+        NS_TERMINATE_CANCEL
+    } else {
+        NS_TERMINATE_NOW
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_terminate_guard {
+    use super::{should_terminate_reply_for_state, AppState, NS_TERMINATE_CANCEL, NS_TERMINATE_NOW};
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
+    use tauri::{AppHandle, Emitter, Manager};
+
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn object_getClass(obj: *mut c_void) -> *mut c_void;
+        fn class_replaceMethod(
+            cls: *mut c_void,
+            name: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> *const c_void;
+        fn objc_retain(obj: *mut c_void) -> *mut c_void;
+        fn objc_release(obj: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    extern "C" fn application_should_terminate(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        _sender: *mut c_void,
+    ) -> usize {
+        if let Some(app) = APP_HANDLE.get() {
+            if let Some(state) = app.try_state::<AppState>() {
+                let dirty = state
+                    .dirty_docs_count
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let allowed = state
+                    .allow_exit
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if should_terminate_reply_for_state(dirty, allowed) == NS_TERMINATE_CANCEL {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit("app-close-requested", dirty);
+                    return NS_TERMINATE_CANCEL;
+                }
+            }
+        }
+        NS_TERMINATE_NOW
+    }
+
+    /// Registers `-applicationShouldTerminate:` on Tao's active `NSApplicationDelegate` and
+    /// re-sets `[NSApp setDelegate:]` so AppKit refreshes its cached `_delegateFlags` bitmask.
+    /// Ensures Dock → Quit, AppleEvent `quit`, and macOS Logout/Shutdown show the unsaved prompt.
+    pub fn install(app: AppHandle) {
+        let _ = APP_HANDLE.set(app);
+        unsafe {
+            let ns_app_cls_name = CString::new("NSApplication").unwrap();
+            let shared_app_sel_name = CString::new("sharedApplication").unwrap();
+            let delegate_sel_name = CString::new("delegate").unwrap();
+            let set_delegate_sel_name = CString::new("setDelegate:").unwrap();
+            let should_term_sel_name = CString::new("applicationShouldTerminate:").unwrap();
+            let types = CString::new("Q@:@").unwrap();
+
+            let ns_app_cls = objc_getClass(ns_app_cls_name.as_ptr());
+            if ns_app_cls.is_null() {
+                return;
+            }
+            let msg_send_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_send_1_void: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let shared_sel = sel_registerName(shared_app_sel_name.as_ptr());
+            let ns_app = msg_send_0(ns_app_cls, shared_sel);
+            if ns_app.is_null() {
+                return;
+            }
+            let delegate_sel = sel_registerName(delegate_sel_name.as_ptr());
+            let delegate = msg_send_0(ns_app, delegate_sel);
+            if delegate.is_null() {
+                return;
+            }
+            let delegate_cls = object_getClass(delegate);
+            if delegate_cls.is_null() {
+                return;
+            }
+
+            let should_term_sel = sel_registerName(should_term_sel_name.as_ptr());
+            let imp = application_should_terminate as *const c_void;
+            let _ = class_replaceMethod(delegate_cls, should_term_sel, imp, types.as_ptr());
+
+            let set_delegate_sel = sel_registerName(set_delegate_sel_name.as_ptr());
+            objc_retain(delegate);
+            msg_send_1_void(ns_app, set_delegate_sel, std::ptr::null_mut());
+            msg_send_1_void(ns_app, set_delegate_sel, delegate);
+            objc_release(delegate);
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_name: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub download_asset_name: Option<String>,
+    pub published_at: Option<String>,
+    pub release_notes: String,
+    pub os: String,
+}
+
+pub(crate) fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let cleaned = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub(crate) fn select_platform_download_asset(
+    assets: &[Value],
+    os: &str,
+) -> Option<(String, String)> {
+    let patterns: &[&str] = match os {
+        "macos" => &[".dmg", "-macos-arm64.tar.gz"],
+        "linux" => &[".AppImage", ".deb"],
+        "windows" => &["-setup.exe", ".msi"],
+        _ => &[".dmg", ".AppImage", ".exe"],
+    };
+    for suffix in patterns {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !name.is_empty() && url.starts_with("https://") && name.ends_with(suffix) {
+                return Some((name.to_string(), url.to_string()));
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let os = std::env::consts::OS.to_string();
+        let url = "https://api.github.com/repos/TheMarco/NeuralChroma/releases/latest";
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .timeout_read(std::time::Duration::from_secs(12))
+            .build();
+        let resp = agent
+            .get(url)
+            .set("User-Agent", &format!("NeuralChroma/{current}"))
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("Could not check GitHub Releases for updates: {e}"))?;
+        let raw = resp
+            .into_string()
+            .map_err(|e| format!("Failed reading update check response: {e}"))?;
+        let json: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid update check JSON: {e}"))?;
+
+        let tag = json
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .unwrap_or(&current);
+        let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
+        let release_name = json
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("NeuralChroma v{latest}"));
+        let release_url = json
+            .get("html_url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or("https://github.com/TheMarco/NeuralChroma/releases/latest")
+            .to_string();
+        let published_at = json
+            .get("published_at")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let release_notes = json
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(6000)
+            .collect::<String>();
+        let assets = json
+            .get("assets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (download_asset_name, download_url) =
+            match select_platform_download_asset(&assets, &os) {
+                Some((name, dl)) => (Some(name), dl),
+                None => (None, release_url.clone()),
+            };
+
+        Ok(UpdateCheckResult {
+            update_available: is_newer_version(&current, &latest),
+            current_version: current,
+            latest_version: latest,
+            release_name,
+            release_url,
+            download_url,
+            download_asset_name,
+            published_at,
+            release_notes,
+            os,
+        })
+    })
+    .await
+    .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
 #[tauri::command]
 fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
     state
@@ -2199,8 +2446,27 @@ fn recovery_discard(app: AppHandle, doc_key: String) -> Result<(), String> {
     discard_doc(&resolve_config_dir(&app), &doc_key)
 }
 
+fn busy_worker_status_snapshot() -> WorkerStatus {
+    let pid = worker::active_worker_pid();
+    let worker_path = worker::locate_worker_binary()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    WorkerStatus {
+        running: pid.is_some(),
+        crashed: false,
+        pid,
+        session: None,
+        gimp_version: Some("3.2.8".to_string()),
+        worker_path,
+        spawn_count: if pid.is_some() { 1 } else { 0 },
+        last_exit_note: Some("Engine busy executing a command — click Restart Engine to interrupt".to_string()),
+        recent_stderr: Vec::new(),
+    }
+}
+
 #[tauri::command]
-fn recovery_checkpoint(
+#[allow(clippy::too_many_arguments)]
+async fn recovery_checkpoint(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -2213,55 +2479,62 @@ fn recovery_checkpoint(
     height: u32,
 ) -> Result<RecoveryEntry, String> {
     let config_dir = resolve_config_dir(&app);
-    let existing = list_recoverable(&config_dir);
-    let next_gen = existing
-        .iter()
-        .find(|e| e.doc_key == doc_key)
-        .map(|e| e.generation)
-        .unwrap_or(0);
-    let cp_path = next_checkpoint_path(&config_dir, &doc_key, next_gen)?;
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing = list_recoverable(&config_dir);
+        let next_gen = existing
+            .iter()
+            .find(|e| e.doc_key == doc_key)
+            .map(|e| e.generation)
+            .unwrap_or(0);
+        let cp_path = next_checkpoint_path(&config_dir, &doc_key, next_gen)?;
 
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
-    let (resp, _, _) = host
-        .request(
-            "document.saveCopy",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({ "destPath": cp_path.display().to_string() }),
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
+        let (resp, _, _) = host
+            .request(
+                "document.saveCopy",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({ "destPath": cp_path.display().to_string() }),
+            )
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(resp
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Recovery checkpoint save failed")
+                .to_string());
+        }
+
+        record_checkpoint(
+            &config_dir,
+            doc_key,
+            display_name,
+            source_path,
+            revision,
+            width,
+            height,
+            &cp_path,
         )
-        .map_err(|e| format!("{}: {}", e.code, e.message))?;
-
-    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(resp
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("Recovery checkpoint save failed")
-            .to_string());
-    }
-
-    record_checkpoint(
-        &config_dir,
-        doc_key,
-        display_name,
-        source_path,
-        revision,
-        width,
-        height,
-        &cp_path,
-    )
+    })
+    .await
+    .map_err(|e| format!("Recovery checkpoint task failed: {e}"))?
 }
 
 #[tauri::command]
-fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
-    Ok(host.status())
+async fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || match worker.try_lock() {
+        Ok(mut host) => Ok(host.status()),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(busy_worker_status_snapshot()),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err("Worker host lock poisoned".to_string()),
+    })
+    .await
+    .map_err(|e| format!("Worker status task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2286,131 +2559,148 @@ fn get_default_fixtures() -> DefaultFixtures {
 }
 
 #[tauri::command]
-fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+async fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let (config_dir, channel) = resolve_config_and_channel(&app);
     let safe_mode = ensure_safe_mode_evaluated(&app, &state);
-    let recoverable = list_recoverable(&config_dir);
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
-    let status = host.status();
-    Ok(json!({
-        "appName": "NeuralChroma",
-        "appVersion": env!("CARGO_PKG_VERSION"),
-        "channel": channel,
-        "frozenSchemaVersion": 1,
-        "safeMode": safe_mode,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "configDir": config_dir.display().to_string(),
-        "recoverableCount": recoverable.len(),
-        "worker": status,
-    }))
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let recoverable = list_recoverable(&config_dir);
+        let status = match worker.try_lock() {
+            Ok(mut host) => host.status(),
+            Err(std::sync::TryLockError::WouldBlock) => busy_worker_status_snapshot(),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("Worker host lock poisoned".to_string())
+            }
+        };
+        Ok(json!({
+            "appName": "NeuralChroma",
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "channel": channel,
+            "frozenSchemaVersion": 1,
+            "safeMode": safe_mode,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "configDir": config_dir.display().to_string(),
+            "recoverableCount": recoverable.len(),
+            "worker": status,
+        }))
+    })
+    .await
+    .map_err(|e| format!("Diagnostics task failed: {e}"))?
 }
 
 #[tauri::command]
-fn doc_command(
+async fn doc_command(
     state: State<'_, AppState>,
     command: String,
     document: Option<String>,
     incarnation: Option<u64>,
     base_revision: Option<i64>,
     arguments: Option<Value>,
-) -> Value {
+) -> Result<Value, String> {
     if !is_allowed_json_command(&command) {
-        return HostError::new(
+        return Ok(HostError::new(
             "UNSUPPORTED_OPERATION",
             format!("Disallowed command '{command}'"),
         )
-        .to_envelope_json("host");
+        .to_envelope_json("host"));
     }
 
     let args = arguments.unwrap_or_else(|| json!({}));
     if let Err(err) = validate_command_arguments(&command, &args) {
-        return err.to_envelope_json("host");
+        return Ok(err.to_envelope_json("host"));
     }
 
-    let result = {
-        let mut host = match state.worker.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                return HostError::new("FAILED", "Worker host lock poisoned")
-                    .to_envelope_json("host");
+    let handles = state.async_handles();
+    match tauri::async_runtime::spawn_blocking(move || {
+        let result = {
+            let mut host = match handles.worker.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return HostError::new("FAILED", "Worker host lock poisoned")
+                        .to_envelope_json("host");
+                }
+            };
+
+            match host.request(
+                &command,
+                document.as_deref(),
+                incarnation,
+                base_revision,
+                args.clone(),
+            ) {
+                Ok((resp, _bin, _host_ms)) => resp,
+                Err(err) => err.to_envelope_json("host"),
             }
         };
 
-        match host.request(
-            &command,
-            document.as_deref(),
-            incarnation,
-            base_revision,
-            args.clone(),
-        ) {
-            Ok((resp, _bin, _host_ms)) => resp,
-            Err(err) => err.to_envelope_json("host"),
-        }
-    };
-
-    if result.get("ok").and_then(Value::as_bool) == Some(true) {
-        if command == "document.close" {
-            state.agent.set_active_doc(None, None, None);
-        } else if let Some(snap) = result.pointer("/data/snapshot") {
-            if let (Some(d), Some(inc)) = (
-                snap.get("document").and_then(Value::as_str),
-                snap.get("incarnation").and_then(Value::as_u64),
-            ) {
-                let keep_lid = state
-                    .agent
-                    .active_layer()
-                    .or_else(|| snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from));
-                state.agent.set_active_doc(Some(d.to_string()), Some(inc), keep_lid);
-                let quiet = matches!(
-                    command.as_str(),
-                    "session.ping"
-                        | "session.inventory"
-                        | "session.commands"
-                        | "document.snapshot"
-                        | "image.histogram"
-                        | "color.sample"
-                        | "layer.pickAt"
-                        | "text.listFonts"
-                        | "export.estimateSize"
-                        | "history.list"
-                        | "paint.append"
-                        | "opacity.update"
-                        | "filter.previewUpdate"
-                );
-                if !quiet {
-                    let layer_id = args
-                        .get("layerId")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_string());
-                    let detail = args
-                        .get("name")
-                        .or_else(|| args.get("operation"))
-                        .or_else(|| args.get("preset"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    state.agent.record_provenance(agent_server::ProvenanceEntry {
-                        timestamp_ms: now_millis(),
-                        document_id: d.to_string(),
-                        actor: "human".to_string(),
-                        action: command.clone(),
-                        detail,
-                        layer_id,
-                    });
+        if result.get("ok").and_then(Value::as_bool) == Some(true) {
+            if command == "document.close" {
+                handles.agent.set_active_doc(None, None, None);
+            } else if let Some(snap) = result.pointer("/data/snapshot") {
+                if let (Some(d), Some(inc)) = (
+                    snap.get("document").and_then(Value::as_str),
+                    snap.get("incarnation").and_then(Value::as_u64),
+                ) {
+                    let keep_lid = handles
+                        .agent
+                        .active_layer()
+                        .or_else(|| snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from));
+                    handles.agent.set_active_doc(Some(d.to_string()), Some(inc), keep_lid);
+                    let quiet = matches!(
+                        command.as_str(),
+                        "session.ping"
+                            | "session.inventory"
+                            | "session.commands"
+                            | "document.snapshot"
+                            | "image.histogram"
+                            | "color.sample"
+                            | "layer.pickAt"
+                            | "text.listFonts"
+                            | "export.estimateSize"
+                            | "history.list"
+                            | "paint.append"
+                            | "opacity.update"
+                            | "filter.previewUpdate"
+                    );
+                    if !quiet {
+                        let layer_id = args
+                            .get("layerId")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        let detail = args
+                            .get("name")
+                            .or_else(|| args.get("operation"))
+                            .or_else(|| args.get("preset"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        handles.agent.record_provenance(agent_server::ProvenanceEntry {
+                            timestamp_ms: now_millis(),
+                            document_id: d.to_string(),
+                            actor: "human".to_string(),
+                            action: command.clone(),
+                            detail,
+                            layer_id,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    result
+        result
+    })
+    .await
+    {
+        Ok(val) => Ok(val),
+        Err(err) => Ok(HostError::new("FAILED", format!("Worker command task failed: {err}"))
+            .to_envelope_json("host")),
+    }
 }
 
 #[tauri::command]
-fn projection_tile(
+#[allow(clippy::too_many_arguments)]
+async fn projection_tile(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
@@ -2424,43 +2714,47 @@ fn projection_tile(
     validate_tile_rect(width, height, resolved_scale)
         .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
 
-    let (resp, pixels, host_ms) = host
-        .request(
-            "projection.readRect",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({
-                "x": x,
-                "y": y,
-                "width": width,
-                "height": height,
-                "scale": resolved_scale
-            }),
-        )
-        .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
+        let (resp, pixels, host_ms) = host
+            .request(
+                "projection.readRect",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                    "scale": resolved_scale
+                }),
+            )
+            .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(serde_json::to_string(&resp)
-            .unwrap_or_else(|_| "Worker projection.readRect failed".to_string()));
-    }
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(serde_json::to_string(&resp)
+                .unwrap_or_else(|_| "Worker projection.readRect failed".to_string()));
+        }
 
-    let worker_ms = resp.get("workerMs").and_then(Value::as_f64).unwrap_or(0.0);
-    let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
+        let worker_ms = resp.get("workerMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
 
-    let packed = pack_tile_response(data, worker_ms, host_ms, &pixels)
-        .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
+        let packed = pack_tile_response(data, worker_ms, host_ms, &pixels)
+            .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    Ok(Response::new(packed))
+        Ok(Response::new(packed))
+    })
+    .await
+    .map_err(|e| format!("Projection tile task failed: {e}"))?
 }
 
 #[tauri::command]
-fn layer_thumbnail(
+async fn layer_thumbnail(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
@@ -2472,37 +2766,41 @@ fn layer_thumbnail(
     validate_thumbnail_request(&component, size)
         .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    let mut host = state
-        .worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut host = worker
+            .lock()
+            .map_err(|_| "Worker host lock poisoned".to_string())?;
 
-    let (resp, pixels, host_ms) = host
-        .request(
-            "layer.thumbnail",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({
-                "layerId": layer_id,
-                "component": component,
-                "maxSize": size
-            }),
-        )
-        .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
+        let (resp, pixels, host_ms) = host
+            .request(
+                "layer.thumbnail",
+                Some(&document),
+                Some(incarnation),
+                None,
+                json!({
+                    "layerId": layer_id,
+                    "component": component,
+                    "maxSize": size
+                }),
+            )
+            .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(serde_json::to_string(&resp)
-            .unwrap_or_else(|_| "Worker layer.thumbnail failed".to_string()));
-    }
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(serde_json::to_string(&resp)
+                .unwrap_or_else(|_| "Worker layer.thumbnail failed".to_string()));
+        }
 
-    let worker_ms = resp.get("workerMs").and_then(Value::as_f64).unwrap_or(0.0);
-    let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
+        let worker_ms = resp.get("workerMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
 
-    let packed = pack_tile_response(data, worker_ms, host_ms, &pixels)
-        .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
+        let packed = pack_tile_response(data, worker_ms, host_ms, &pixels)
+            .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
-    Ok(Response::new(packed))
+        Ok(Response::new(packed))
+    })
+    .await
+    .map_err(|e| format!("Layer thumbnail task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3033,42 +3331,47 @@ fn export_external_format_sync(
 }
 
 #[tauri::command]
-fn prepare_print_png(
+async fn prepare_print_png(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
 ) -> Result<Vec<u8>, String> {
-    let dir = resolve_config_dir(&app).join("print");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating print dir: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp_png = dir.join(format!("print-{ts}.png"));
-    {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "document.exportImage",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({
-                    "destPath": tmp_png.to_string_lossy(),
-                    "format": "png",
-                    "quality": 100,
-                    "bitDepth": 8
-                }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed preparing document image for printing".into());
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app).join("print");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating print dir: {e}"))?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp_png = dir.join(format!("print-{ts}.png"));
+        {
+            let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+            let (env, _, _) = host
+                .request(
+                    "document.exportImage",
+                    Some(&document),
+                    Some(incarnation),
+                    None,
+                    json!({
+                        "destPath": tmp_png.to_string_lossy(),
+                        "format": "png",
+                        "quality": 100,
+                        "bitDepth": 8
+                    }),
+                )
+                .map_err(|e| e.message)?;
+            if env.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err("Failed preparing document image for printing".into());
+            }
         }
-    }
-    let bytes = std::fs::read(&tmp_png).map_err(|e| format!("Failed reading print PNG: {e}"))?;
-    let _ = std::fs::remove_file(&tmp_png);
-    Ok(bytes)
+        let bytes = std::fs::read(&tmp_png).map_err(|e| format!("Failed reading print PNG: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_png);
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| format!("Print task failed: {e}"))?
 }
 
 // --- Pillars 2, 4, 5, 6 Native macOS Vision / Metal / LAB / Refine Edge / .abr / Capture Commands ---
@@ -3250,7 +3553,8 @@ fn local_vision_action_sync(
 }
 
 #[tauri::command]
-fn local_content_aware_fill(
+#[allow(clippy::too_many_arguments)]
+async fn local_content_aware_fill(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3261,6 +3565,8 @@ fn local_content_aware_fill(
     rect_w: i32,
     rect_h: i32,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = now_millis();
@@ -3333,10 +3639,13 @@ fn local_content_aware_fill(
         layer_id: Some(layer_id),
     });
     Ok(env)
+    })
+    .await
+    .map_err(|e| format!("Content-aware fill task failed: {e}"))?
 }
 
 #[tauri::command]
-fn local_ocr_derasterize_text(
+async fn local_ocr_derasterize_text(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3344,6 +3653,8 @@ fn local_ocr_derasterize_text(
     layer_id: String,
     remove_original_text: Option<bool>,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = now_millis();
@@ -3530,10 +3841,13 @@ fn local_ocr_derasterize_text(
         "blocks": blocks,
         "snapshot": latest_snap,
     }))
+    })
+    .await
+    .map_err(|e| format!("OCR task failed: {e}"))?
 }
 
 #[tauri::command]
-fn local_explode_to_layers(
+async fn local_explode_to_layers(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3541,6 +3855,8 @@ fn local_explode_to_layers(
     layer_id: String,
     include_ocr: Option<bool>,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = now_millis();
@@ -3760,10 +4076,14 @@ fn local_explode_to_layers(
         "createdLayers": created_layers,
         "snapshot": latest_snap,
     }))
+    })
+    .await
+    .map_err(|e| format!("Explode layers task failed: {e}"))?
 }
 
 #[tauri::command]
-fn local_portrait_retouch(
+#[allow(clippy::too_many_arguments)]
+async fn local_portrait_retouch(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3773,6 +4093,8 @@ fn local_portrait_retouch(
     eye_brighten: f32,
     lip_vibrance: f32,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = now_millis();
@@ -3887,10 +4209,13 @@ fn local_portrait_retouch(
         "faces": faces,
         "envelope": env,
     }))
+    })
+    .await
+    .map_err(|e| format!("Portrait retouch task failed: {e}"))?
 }
 
 #[tauri::command]
-fn local_match_color(
+async fn local_match_color(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3899,6 +4224,8 @@ fn local_match_color(
     reference_path: String,
     strength: f32,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = std::time::SystemTime::now()
@@ -3956,10 +4283,14 @@ fn local_match_color(
     let _ = std::fs::remove_file(&src_raw);
     let _ = std::fs::remove_file(&out_raw);
     Ok(worker_res)
+    })
+    .await
+    .map_err(|e| format!("Match color task failed: {e}"))?
 }
 
 #[tauri::command]
-fn local_refine_mask(
+#[allow(clippy::too_many_arguments)]
+async fn local_refine_mask(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -3971,6 +4302,8 @@ fn local_refine_mask(
     shift_edge: f32,
     decontaminate: f32,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = std::time::SystemTime::now()
@@ -4066,16 +4399,21 @@ fn local_refine_mask(
     let _ = std::fs::remove_file(&final_matte);
     let _ = std::fs::remove_file(&decon_raw);
     Ok(worker_res)
+    })
+    .await
+    .map_err(|e| format!("Refine mask task failed: {e}"))?
 }
 
 #[tauri::command]
-fn layer_export_png_bytes(
+async fn layer_export_png_bytes(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
     layer_id: String,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = std::time::SystemTime::now()
@@ -4108,10 +4446,14 @@ fn layer_export_png_bytes(
     let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
     Ok(json!({ "width": w, "height": h, "offsetX": ox, "offsetY": oy, "png": bytes }))
+    })
+    .await
+    .map_err(|e| format!("Layer export PNG task failed: {e}"))?
 }
 
 #[tauri::command]
-fn layer_commit_rgba_bytes(
+#[allow(clippy::too_many_arguments)]
+async fn layer_commit_rgba_bytes(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -4122,6 +4464,8 @@ fn layer_commit_rgba_bytes(
     rgba: Vec<u8>,
     as_new_layer_name: Option<String>,
 ) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let ts = std::time::SystemTime::now()
@@ -4191,6 +4535,9 @@ fn layer_commit_rgba_bytes(
         .map_err(|e| e.message)?;
     let _ = std::fs::remove_file(&raw_path);
     Ok(env)
+    })
+    .await
+    .map_err(|e| format!("Layer commit RGBA task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4304,7 +4651,7 @@ struct ArtboardExportSpec {
 }
 
 #[tauri::command]
-fn export_artboards_batch(
+async fn export_artboards_batch(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -4313,6 +4660,8 @@ fn export_artboards_batch(
     format: String,
     artboards: Vec<ArtboardExportSpec>,
 ) -> Result<Vec<String>, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
     let work_dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
@@ -4409,6 +4758,9 @@ fn export_artboards_batch(
         written.push(out_path.to_string_lossy().to_string());
     }
     Ok(written)
+    })
+    .await
+    .map_err(|e| format!("Export artboards task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -6007,42 +6359,47 @@ fn agent_delete_skill(
 }
 
 #[tauri::command]
-fn agent_run_skill(
+async fn agent_run_skill(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
     id: String,
 ) -> Result<Value, String> {
-    let cfg_dir = resolve_config_dir(&app);
-    state.agent.set_config_dir(cfg_dir.clone());
-    let skill = state
-        .agent
-        .list_skills()
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("Skill '{id}' not found"))?;
-    let step_vals: Vec<Value> = skill
-        .steps
-        .iter()
-        .map(|st| {
-            json!({
-                "command": st.command,
-                "arguments": st.arguments,
-                "label": st.label.clone().unwrap_or_else(|| st.command.clone())
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg_dir = resolve_config_dir(&app);
+        state.agent.set_config_dir(cfg_dir.clone());
+        let skill = state
+            .agent
+            .list_skills()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Skill '{id}' not found"))?;
+        let step_vals: Vec<Value> = skill
+            .steps
+            .iter()
+            .map(|st| {
+                json!({
+                    "command": st.command,
+                    "arguments": st.arguments,
+                    "label": st.label.clone().unwrap_or_else(|| st.command.clone())
+                })
             })
-        })
-        .collect();
-    execute_agent_steps_impl(
-        &app,
-        &state.worker,
-        &state.agent,
-        &cfg_dir.join("agent-work"),
-        &document,
-        incarnation,
-        &step_vals,
-        "skill-macro",
-    )
+            .collect();
+        execute_agent_steps_impl(
+            &app,
+            &state.worker,
+            &state.agent,
+            &cfg_dir.join("agent-work"),
+            &document,
+            incarnation,
+            &step_vals,
+            "skill-macro",
+        )
+    })
+    .await
+    .map_err(|e| format!("Skill macro task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -6082,7 +6439,7 @@ fn agent_export_provenance(
 }
 
 #[tauri::command]
-fn agent_semantic_mask(
+async fn agent_semantic_mask(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -6091,29 +6448,34 @@ fn agent_semantic_mask(
     box_norm: [f32; 4],
     feather: Option<f32>,
 ) -> Result<Value, String> {
-    let work_dir = resolve_config_dir(&app).join("agent-work");
-    let env = run_semantic_mask_impl(
-        &state.worker,
-        &work_dir,
-        &document,
-        incarnation,
-        &layer_id,
-        box_norm,
-        feather.unwrap_or(2.0),
-    )?;
-    state.agent.record_provenance(agent_server::ProvenanceEntry {
-        timestamp_ms: now_millis(),
-        document_id: document,
-        actor: "apple-vision".into(),
-        action: "semantic-mask".into(),
-        detail: format!("Grounded box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
-        layer_id: Some(layer_id),
-    });
-    Ok(env)
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let work_dir = resolve_config_dir(&app).join("agent-work");
+        let env = run_semantic_mask_impl(
+            &state.worker,
+            &work_dir,
+            &document,
+            incarnation,
+            &layer_id,
+            box_norm,
+            feather.unwrap_or(2.0),
+        )?;
+        state.agent.record_provenance(agent_server::ProvenanceEntry {
+            timestamp_ms: now_millis(),
+            document_id: document,
+            actor: "apple-vision".into(),
+            action: "semantic-mask".into(),
+            detail: format!("Grounded box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
+            layer_id: Some(layer_id),
+        });
+        Ok(env)
+    })
+    .await
+    .map_err(|e| format!("Semantic mask task failed: {e}"))?
 }
 
 #[tauri::command]
-fn agent_render_annotated_preview(
+async fn agent_render_annotated_preview(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
@@ -6121,25 +6483,30 @@ fn agent_render_annotated_preview(
     max_edge: Option<u32>,
     annotate: Option<bool>,
 ) -> Result<Value, String> {
-    let work_dir = resolve_config_dir(&app).join("agent-work");
-    let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
-    let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
-    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
-    let (ow, oh, png, legend) = agent_server::render_annotated_som_png(
-        w,
-        h,
-        &rgba,
-        &layers,
-        max_edge.unwrap_or(1024),
-        annotate.unwrap_or(true),
-    );
-    Ok(json!({
-        "width": ow,
-        "height": oh,
-        "pngBase64": agent_server::encode_base64_str(&png),
-        "legend": legend,
-        "sceneGraph": agent_server::compact_scene_graph(&snap),
-    }))
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let work_dir = resolve_config_dir(&app).join("agent-work");
+        let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+        let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+        let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+        let (ow, oh, png, legend) = agent_server::render_annotated_som_png(
+            w,
+            h,
+            &rgba,
+            &layers,
+            max_edge.unwrap_or(1024),
+            annotate.unwrap_or(true),
+        );
+        Ok(json!({
+            "width": ow,
+            "height": oh,
+            "pngBase64": agent_server::encode_base64_str(&png),
+            "legend": legend,
+            "sceneGraph": agent_server::compact_scene_graph(&snap),
+        }))
+    })
+    .await
+    .map_err(|e| format!("Render annotated preview task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -6524,6 +6891,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
     let app_menu = SubmenuBuilder::new(app, "NeuralChroma")
         .item(&item("help.about", "About NeuralChroma", None)?)
+        .item(&item("help.checkUpdates", "Check for Updates…", None)?)
         .item(&item("help.diagnostics", "Engine Diagnostics & Inventory…", None)?)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
@@ -6747,6 +7115,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     let help_menu = SubmenuBuilder::new(app, "Help")
         .item(&item("help.manual", "NeuralChroma Complete Manual (18 Chapters & Index)…", Some("F1"))?)
         .separator()
+        .item(&item("help.checkUpdates", "Check for Updates…", None)?)
         .item(&item("help.about", "About NeuralChroma (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
         .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)
@@ -6797,6 +7166,8 @@ pub fn run() {
             }
             let state: State<'_, AppState> = app.state();
             state.agent.set_config_dir(resolve_config_dir(app.handle()));
+            #[cfg(target_os = "macos")]
+            macos_terminate_guard::install(app.handle().clone());
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -6858,6 +7229,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_dirty_docs_count,
             confirm_app_exit,
+            check_for_updates,
             get_safe_mode_status,
             mark_startup_healthy,
             reset_safe_mode,
@@ -8106,6 +8478,66 @@ mod m3_recovery_rehearsal {
             prod_src.contains(r#"if id == "app.quit""#),
             "Menu event handler must intercept app.quit and emit app-close-requested when dirty > 0"
         );
+        // Dock Quit, AppleEvent quit, and macOS Logout/Shutdown use NSApplicationDelegate -applicationShouldTerminate:
+        assert_eq!(should_terminate_reply_for_state(1, false), NS_TERMINATE_CANCEL);
+        assert_eq!(should_terminate_reply_for_state(3, false), NS_TERMINATE_CANCEL);
+        assert_eq!(should_terminate_reply_for_state(0, false), NS_TERMINATE_NOW);
+        assert_eq!(should_terminate_reply_for_state(2, true), NS_TERMINATE_NOW);
+        assert!(
+            prod_src.contains("macos_terminate_guard::install"),
+            "macOS setup must install applicationShouldTerminate: guard on TaoAppDelegateParent"
+        );
+        assert!(
+            prod_src.contains("applicationShouldTerminate:") && prod_src.contains("setDelegate:"),
+            "macOS terminate guard must register applicationShouldTerminate: and refresh NSApp delegate flags"
+        );
+    }
+
+    #[test]
+    fn no_sync_tauri_command_blocks_main_thread_on_worker_lock() {
+        let full_src = include_str!("lib.rs");
+        let prod_src = full_src.split("#[cfg(test)]").next().unwrap_or(full_src);
+        let lines: Vec<&str> = prod_src.lines().collect();
+        let mut offenders = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim() != "#[tauri::command]" {
+                continue;
+            }
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().starts_with("#[") {
+                j += 1;
+            }
+            if j >= lines.len() {
+                continue;
+            }
+            let sig = lines[j].trim();
+            if sig.starts_with("async fn ") {
+                continue;
+            }
+            let mut end = j + 1;
+            while end < lines.len()
+                && lines[end].trim() != "#[tauri::command]"
+                && !lines[end].starts_with("fn ")
+                && !lines[end].starts_with("pub fn ")
+                && !lines[end].starts_with("async fn ")
+            {
+                end += 1;
+            }
+            let body = lines[j..end].join("\n");
+            let locks_worker = body.contains(".worker.lock()")
+                || body.contains(".worker\n        .lock()")
+                || body.contains("fetch_document_snapshot(&state.worker")
+                || body.contains("capture_document_rgba(&state.worker")
+                || body.contains("run_semantic_mask_impl(\n        &state.worker");
+            if locks_worker {
+                offenders.push(format!("line {}: {}", j + 1, sig));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Synchronous Tauri commands freeze the UI thread if the C worker hangs (make them `async fn` + `spawn_blocking`): {:?}",
+            offenders
+        );
     }
 
     #[test]
@@ -8172,5 +8604,34 @@ mod m3_recovery_rehearsal {
         }"#;
         let empty_pipe: UserPluginSpec = serde_json::from_str(empty_pipe_json).unwrap();
         assert!(validate_and_normalize_plugin(empty_pipe).is_err());
+    }
+
+    #[test]
+    fn update_checker_semver_comparison_and_os_asset_selection() {
+        assert_eq!(parse_semver_tuple("v1.3.0"), Some((1, 3, 0)));
+        assert_eq!(parse_semver_tuple("1.4.2-beta.1"), Some((1, 4, 2)));
+        assert!(is_newer_version("1.3.0", "1.3.1"));
+        assert!(is_newer_version("1.3.0", "v1.4.0"));
+        assert!(is_newer_version("1.3.0", "2.0.0"));
+        assert!(!is_newer_version("1.3.0", "v1.3.0"));
+        assert!(!is_newer_version("1.3.0", "1.2.2"));
+
+        let assets = vec![
+            json!({ "name": "NeuralChroma-1.4.0-macos-arm64.dmg", "browser_download_url": "https://github.com/TheMarco/NeuralChroma/releases/download/v1.4.0/NeuralChroma-1.4.0-macos-arm64.dmg" }),
+            json!({ "name": "NeuralChroma_1.4.0_amd64.AppImage", "browser_download_url": "https://github.com/TheMarco/NeuralChroma/releases/download/v1.4.0/NeuralChroma_1.4.0_amd64.AppImage" }),
+            json!({ "name": "NeuralChroma_1.4.0_x64-setup.exe", "browser_download_url": "https://github.com/TheMarco/NeuralChroma/releases/download/v1.4.0/NeuralChroma_1.4.0_x64-setup.exe" }),
+        ];
+        assert_eq!(
+            select_platform_download_asset(&assets, "macos").unwrap().0,
+            "NeuralChroma-1.4.0-macos-arm64.dmg"
+        );
+        assert_eq!(
+            select_platform_download_asset(&assets, "linux").unwrap().0,
+            "NeuralChroma_1.4.0_amd64.AppImage"
+        );
+        assert_eq!(
+            select_platform_download_asset(&assets, "windows").unwrap().0,
+            "NeuralChroma_1.4.0_x64-setup.exe"
+        );
     }
 }

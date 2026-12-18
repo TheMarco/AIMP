@@ -7,7 +7,7 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 > [!WARNING]
 > **Super Experimental — Work in Progress:** NeuralChroma is still **very early and super experimental**. There will almost certainly be rough edges and bugs — keep backups of important files, report issues you hit, and expect frequent updates as I keep actively working on and refining it.
 
-> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 203-Entry A–Z Index):**
+> **Official Website & Complete Manual (18 Chapters · 27 Live Screenshots · 204-Entry A–Z Index):**
 > - **Live Website:** [https://themarco.github.io/NeuralChroma/](https://themarco.github.io/NeuralChroma/) (source in [`website/`](website/), auto-deployed via [`.github/workflows/deploy-website.yml`](.github/workflows/deploy-website.yml))
 > - **Live Web Manual:** [https://themarco.github.io/NeuralChroma/manual/](https://themarco.github.io/NeuralChroma/manual/)
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → NeuralChroma Complete Manual…`** inside NeuralChroma
@@ -92,7 +92,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Full `.abr` v6+ Brushes (`8BIMsamp` + `8BIMdesc`)**, **`.grd` Gradients**, **`.pat` Seamless Patterns**, **`.asl` Layer Styles**, and **`.atn` Photoshop Actions → Macro Skills Compiler** (with step-by-step mapped/unsupported compatibility report).
 - **Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`)**:
   - 10 built-in optical, retro, 3D, and artistic effects plus modern zero-compile, CSP-safe plugins (no unsafe 1990s `.8bf` native DLLs): multi-parameter **Pixel Kernel** AST shaders (`slider`/`toggle`/`color`/`select` → `params.<id>`) and declarative **Action Pipeline** automation plugins with 3 starter templates and `.ncplugin.json` import/export.
-  - **Automated Cross-Platform CI Releases** (macOS `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`) + **Homebrew Tap & Cask** (`Casks/neuralchroma.rb` — `brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma && brew install --cask themarco/neuralchroma/neuralchroma`).
+  - **Automated Cross-Platform CI Releases & Built-In Update Notifier**: macOS notarized `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`, **Homebrew Tap & Cask** (`Casks/neuralchroma.rb`), and a zero-telemetry startup + manual **Check for Updates…** dialog with release notes and OS-matched direct download links.
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
 ---

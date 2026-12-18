@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowSquareOut,
+  ArrowsClockwise,
   BookOpenText,
   Cpu,
   GitCommit,
@@ -23,6 +24,7 @@ interface AboutDialogProps {
   onOpenDiagnostics: () => void;
   onOpenShortcuts: () => void;
   onOpenManual?: () => void;
+  onCheckUpdates?: () => void;
 }
 
 const CREATOR_X_URL = "https://x.com/aianddesign";
@@ -43,6 +45,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
   onOpenDiagnostics,
   onOpenShortcuts,
   onOpenManual,
+  onCheckUpdates,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<"overview" | "license">("overview");
@@ -321,6 +324,19 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
 
       <div className="dialog-footer about-footer">
         <div className="btn-group">
+          {onCheckUpdates && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                onClose();
+                onCheckUpdates();
+              }}
+            >
+              <ArrowsClockwise size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+              Check for Updates…
+            </button>
+          )}
           {onOpenManual && (
             <button
               type="button"

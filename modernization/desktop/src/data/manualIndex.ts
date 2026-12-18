@@ -215,4 +215,5 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json)", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Multi-parameter typed pixel kernels (CSP-safe AST) & declarative Action Pipelines" },
   { term: "Local MCP Server — Agent DX 2.0 (--mcp-stdio)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, 19 semantic tools, Resources & Prompts" },
   { term: "Persistent Keychain MCP Token & Live Rotation", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Survives app restarts with instant Rotate Token and Auto-Start toggle" },
+  { term: "Check for Updates (Automatic GitHub Release Notifier)", chapterId: "plugins-creative-fx-and-ci", sectionId: "cross-platform-ci-and-homebrew", description: "Zero-telemetry startup update check, top-bar badge, release notes & OS-matched installer link" },
 ];

@@ -22,6 +22,10 @@ fn default_auto_expand_layer() -> bool {
     true
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentDocument {
@@ -72,6 +76,10 @@ pub struct WorkspacePrefs {
     pub auto_expand_layer: bool,
     #[serde(default)]
     pub auto_start_agent_mcp: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
     pub inspector_width: u32,
     pub properties_split_pct: u32,
     pub recent_enabled: bool,
@@ -90,6 +98,8 @@ impl Default for WorkspacePrefs {
             layout_locked: false,
             auto_expand_layer: true,
             auto_start_agent_mcp: false,
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
             inspector_width: 320,
             properties_split_pct: 58,
             recent_enabled: true,

@@ -30,11 +30,11 @@
     },
     develop: {
       src: 'manual/images/06-develop-studio.jpg',
-      alt: 'NeuralChroma Camera RAW and Develop Studio displaying 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
-      title: 'Camera RAW & 32-Bit Develop Studio',
+      alt: 'NeuralChroma Camera RAW and Develop Studio displaying Lightroom .xmp preset import/export, 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
+      title: 'Camera RAW, Lightroom .xmp & 32-Bit Develop Studio',
       summary:
-        'Precision photo grading with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, Gradient Map, and ACES Filmic / Reinhard / Drago HDR tone mapping on wide-gamut displays.',
-      specs: ['8-Ch HSL Mixer', 'ACES Filmic HDR', '9 Studio ICC Profiles'],
+        'Import single or folder Lightroom/ACR .xmp presets (or export your own), import .grd Gradient Maps, and grade with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, and ACES Filmic / Reinhard / Drago HDR tone mapping.',
+      specs: ['Lightroom .xmp R/W', '8-Ch HSL Mixer', 'ACES Filmic HDR'],
     },
     cmyk: {
       src: 'manual/images/07-channels-cmyk-prepress.jpg',
@@ -62,11 +62,11 @@
     },
     fx: {
       src: 'manual/images/27-creative-fx-plugins.jpg',
-      alt: 'NeuralChroma Pro Creative FX Suite showing 10 curated optical/analog effects alongside the custom JavaScript Pixel-Kernel Plugin Sandbox.',
-      title: '10 Pro Creative FX & JS Plugin Sandbox',
+      alt: 'NeuralChroma Pro Creative FX Suite showing 10 curated optical/analog effects alongside Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json).',
+      title: '10 Pro Creative FX & Modern Plugin SDK 2.0',
       summary:
-        'Includes Anamorphic Flare, Chromatic Aberration, VHS Glitch, Bayer Dither, CRT Scanlines, Isometric 3D, Watercolor, Blueprint, Kaleidoscope, and Aerochrome — plus a live JavaScript pixel-kernel editor.',
-      specs: ['10 Curated FX', 'JS Pixel Sandbox', 'Instant Preview'],
+        'Includes 10 curated optical/retro/3D FX plus Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json): CSP-safe multi-parameter AST pixel kernels (sliders, toggles, colors, selects) and declarative Protocol v1 Action Pipelines — zero unsafe legacy .8bf DLLs.',
+      specs: ['10 Curated FX', 'Plugin SDK 2.0 (.ncplugin.json)', 'CSP-Safe AST + Pipelines'],
     },
   };
 

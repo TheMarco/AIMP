@@ -6,6 +6,8 @@ import agentHubSrc from "../components/AgentHubDialog.tsx?raw";
 import colorPickerSrc from "../components/ColorPickerPopover.tsx?raw";
 import developSrc from "../components/DevelopStudioDialog.tsx?raw";
 import stylesSrc from "../components/LayerStylesDialog.tsx?raw";
+import updateDialogSrc from "../components/UpdateCheckDialog.tsx?raw";
+import appSrc from "../App.tsx?raw";
 import { compilePixelKernel } from "../utils/safeKernel";
 
 describe("v1.3.0 Modern Sandboxed Plugin SDK 2.0 (CSP-safe multi-param AST)", () => {
@@ -98,5 +100,16 @@ describe("v1.3.0 Local MCP Server Agent DX 2.0 UI wiring", () => {
     expect(agentHubSrc).toContain("neuralchroma_export_preview");
     expect(agentHubSrc).toContain("neuralchroma://canvas/scene-graph.json");
     expect(agentHubSrc).toContain("design_youtube_thumbnail");
+  });
+});
+
+describe("v1.3.0 Automatic Check for Updates wiring", () => {
+  it("wires startup auto-check, menu/command actions, top-bar badge, and UpdateCheckDialog", () => {
+    expect(appSrc).toContain("checkForUpdates");
+    expect(appSrc).toContain("help.checkUpdates");
+    expect(appSrc).toContain("UpdateCheckDialog");
+    expect(appSrc).toContain("autoCheckUpdates");
+    expect(updateDialogSrc).toContain("Automatically check for NeuralChroma updates on launch");
+    expect(updateDialogSrc).toContain("brew upgrade --cask themarco/neuralchroma/neuralchroma");
   });
 });

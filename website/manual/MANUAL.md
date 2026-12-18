@@ -2,7 +2,7 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **18 Chapters · 27 Real High-Resolution Screenshots · 203 A–Z Master Index Entries**  
+> **18 Chapters · 27 Real High-Resolution Screenshots · 204 A–Z Master Index Entries**  
 > Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.
 
 ## Table of Contents
@@ -75,7 +75,7 @@
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-19. **[A–Z Master Index (203 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (204 Entries)](#a-z-master-index)**
 
 ---
 
@@ -983,7 +983,9 @@ return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.
 
 NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
 
-macOS users can also install via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`).
+Built-In Automatic Update Checker: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls.
+
+macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`).
 
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
@@ -1068,7 +1070,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (203 Entries)
+## A–Z Master Index (204 Entries)
 
 ### #
 
@@ -1125,6 +1127,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Canvas Source Binder (MCP)](#connecting-any-mcp-server)** — Send Full Canvas, Active Layer, Selection Crop, or Mask to any MCP tool
 - **[Capture Layered macOS Windows](#recipes-artboards-window-capture-and-ai-batch)** — Acorn-style desktop capture placing each window on its own layer
 - **[Channels Inspector (R/G/B/A & C/M/Y/K)](#cmyk-plates-and-tac-heatmap)** — Inspect and extract individual color and print separation plates
+- **[Check for Updates (Automatic GitHub Release Notifier)](#cross-platform-ci-and-homebrew)** — Zero-telemetry startup update check, top-bar badge, release notes & OS-matched installer link
 - **[Chromatic Aberration FX](#pro-creative-fx-and-plugin-sandbox)** — Radial optical RGB channel lens fringing
 - **[Circle Emblem / Curved Path Text](#typography-and-text-warp)** — Bend typography along circular emblems, arcs, waves, and flags
 - **[Clarity & Atmospheric Dehaze](#develop-studio-panels)** — Edge-aware midtone punch and atmospheric haze removal

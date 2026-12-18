@@ -24,6 +24,15 @@ pub(crate) fn request_timeout_secs(command: &str) -> Option<u64> {
     }
 }
 
+pub fn active_worker_pid() -> Option<u32> {
+    let pid = ACTIVE_WORKER_PID.load(Ordering::SeqCst);
+    if pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
 pub fn force_kill_active_worker() {
     let pid = ACTIVE_WORKER_PID.swap(0, Ordering::SeqCst);
     if pid == 0 {

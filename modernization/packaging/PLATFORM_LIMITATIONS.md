@@ -6,7 +6,7 @@
 
 | Platform | Architecture & Minimum OS | WebView Runtime | Native C Worker | Desktop Shell & Verification Status |
 |---|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (Meson modernization suite, 68 Rust tests, 14 Vitest tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
+| **macOS** | Apple Silicon (`arm64`, macOS 15+ Sequoia) | WKWebView (system) | Verified (`macos-15` CI + local arm64, zero GTK/GDK3 linkage) | **Primary verified release target** (Meson modernization suite, 70 Rust tests, 15 Vitest tests, A11, A15 clean-profile smoke, Developer ID signed & Apple notarized) |
 | **Linux** | `x86_64` (Ubuntu 24.04+ / Debian 13+ / glibc 2.39+) | WebKitGTK 4.1 | Built in CI on `ubuntu-24.04` with staged `babl`/`gegl`/`libgimp*` & zero-GTK check | **CI `.AppImage` + `.deb` built & smoke-tested · interactive Wayland/X11 & stylus QA ongoing** |
 | **Windows** | `x86_64` (Windows 10/11) | Microsoft Edge WebView2 | Built in CI via MSYS2 UCRT64 with staged standalone DLLs & zero-GTK check | **CI NSIS `.exe` + `.msi` built & Rust unit-tested · interactive tablet QA ongoing** |
 

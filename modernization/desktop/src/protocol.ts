@@ -532,6 +532,8 @@ export interface WorkspacePrefs {
   layoutLocked?: boolean;
   autoExpandLayer?: boolean;
   autoStartAgentMcp?: boolean;
+  autoCheckUpdates?: boolean;
+  skippedUpdateVersion?: string;
   inspectorWidth: number;
   propertiesSplitPct: number;
   recentEnabled: boolean;
@@ -1294,6 +1296,23 @@ export async function importLocalMcpApps(
 
 export async function quickAddMcpInput(rawInput: string): Promise<McpServerConfig[]> {
   return invoke<McpServerConfig[]>("mcp_quick_add", { rawInput });
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  downloadAssetName?: string | null;
+  publishedAt?: string | null;
+  releaseNotes: string;
+  os: string;
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_updates");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

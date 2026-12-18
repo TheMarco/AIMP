@@ -114,6 +114,7 @@ import {
   SupportedFilterOp,
   TelemetryStats,
   UiDensity,
+  UpdateCheckResult,
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
@@ -122,6 +123,7 @@ import {
   agentServerStart,
   agentSetActiveDoc,
   captureMacosLayeredWindows,
+  checkForUpdates,
   clipboardReadPng,
   clipboardTempPngPath,
   clipboardWritePng,
@@ -227,6 +229,7 @@ import { AnimationStudioDialog } from "./components/AnimationStudioDialog";
 import { PhotoMergeDialog } from "./components/PhotoMergeDialog";
 import { TetherStudioDialog } from "./components/TetherStudioDialog";
 import { CreativeFxPluginDialog } from "./components/CreativeFxPluginDialog";
+import { UpdateCheckDialog } from "./components/UpdateCheckDialog";
 import {
   AiCopilotDialog,
   CopilotStep,
@@ -603,6 +606,24 @@ export const App: React.FC = () => {
   const [developStudioOpen, setDevelopStudioOpen] = useState(false);
   const [adobeAssetsOpen, setAdobeAssetsOpen] = useState(false);
   const [pendingXmpPreset, setPendingXmpPreset] = useState<ImportedXmpPreset | null>(null);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const handleCheckForUpdates = useCallback(async (openDialog: boolean) => {
+    if (openDialog) setUpdateDialogOpen(true);
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForUpdates();
+      setUpdateResult(res);
+    } catch (err) {
+      if (openDialog) setUpdateError(String(err));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
   const [channelsStudioOpen, setChannelsStudioOpen] = useState<false | "channels" | "blendif">(false);
   const [portraitRetouchOpen, setPortraitRetouchOpen] = useState(false);
   const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
@@ -6408,6 +6429,17 @@ export const App: React.FC = () => {
     }
   }, [prefs.autoStartAgentMcp]);
 
+  // Silent non-blocking Check for Updates 3s after launch (when autoCheckUpdates !== false)
+  const autoUpdateCheckedRef = useRef(false);
+  useEffect(() => {
+    if (prefs.autoCheckUpdates === false || autoUpdateCheckedRef.current) return;
+    autoUpdateCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates(false);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [prefs.autoCheckUpdates, handleCheckForUpdates]);
+
   // Hook Macro Skill Recorder directly into protocol docCommand pipeline
   useEffect(() => {
     if (!isRecordingSkill) {
@@ -8565,6 +8597,14 @@ export const App: React.FC = () => {
         shortcut: "F1",
         enabled: true,
         run: () => setManualOpen(true),
+      },
+      {
+        id: "help.checkUpdates",
+        label: "Check for Updates…",
+        category: "Help",
+        synonyms: ["update", "updates", "upgrade", "new version", "latest release", "download"],
+        enabled: true,
+        run: () => void handleCheckForUpdates(true),
       },
       {
         id: "help.about",
@@ -10947,6 +10987,7 @@ export const App: React.FC = () => {
         });
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
       else if (id === "help.manual") setManualOpen(true);
+      else if (id === "help.checkUpdates") void handleCheckForUpdates(true);
       else if (id === "help.about") setAboutOpen(true);
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
       else if (id === "help.diagnostics") setDiagnosticsOpen(true);
@@ -11291,6 +11332,25 @@ export const App: React.FC = () => {
                   <img src={appIconUrl} alt="" className="brand-icon" width={22} height={22} />
                   {tabs.length === 0 && <span className="brand-mark">NeuralChroma</span>}
                 </button>
+
+                {updateResult?.updateAvailable &&
+                  updateResult.latestVersion !== (prefs.skippedUpdateVersion ?? "") && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      style={{
+                        borderRadius: 999,
+                        padding: "3px 9px",
+                        fontSize: 11,
+                        marginRight: 4,
+                        whiteSpace: "nowrap",
+                      }}
+                      title={`NeuralChroma v${updateResult.latestVersion} is available — click to view release notes & download`}
+                      onClick={() => setUpdateDialogOpen(true)}
+                    >
+                      ✦ Update v{updateResult.latestVersion}
+                    </button>
+                  )}
 
                 <div
                   className={`floating-tab-strip ${tabs.length === 0 ? "is-empty" : ""}`}
@@ -14839,6 +14899,23 @@ export const App: React.FC = () => {
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onOpenShortcuts={() => setKeyboardHelpOpen(true)}
         onOpenManual={() => setManualOpen(true)}
+        onCheckUpdates={() => void handleCheckForUpdates(true)}
+      />
+
+      <UpdateCheckDialog
+        open={updateDialogOpen}
+        checking={updateChecking}
+        result={updateResult}
+        error={updateError}
+        autoCheckEnabled={prefs.autoCheckUpdates !== false}
+        onToggleAutoCheck={(enabled) =>
+          updatePrefs((p) => ({ ...p, autoCheckUpdates: enabled }))
+        }
+        onRecheck={() => void handleCheckForUpdates(true)}
+        onSkipVersion={(ver) =>
+          updatePrefs((p) => ({ ...p, skippedUpdateVersion: ver }))
+        }
+        onClose={() => setUpdateDialogOpen(false)}
       />
 
       <ManualDialog

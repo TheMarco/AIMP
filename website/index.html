@@ -82,7 +82,7 @@
           </p>
           <h1 class="hero-title">The image editor GIMP refused to become.</h1>
           <p class="hero-sub">
-            Hardware-accelerated WebGL2, 32-bit HDR, layered .xcf / 16-bit .psd &amp; .psb, CMYK prepress, local AI, and native MCP — zero subscriptions, forever free.
+            Hardware-accelerated WebGL2, 32-bit HDR, layered .xcf / 16-bit .psd &amp; .psb, full Adobe asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern Plugin SDK 2.0, CMYK prepress, local AI, and 1-click Local MCP (<code>--mcp-stdio</code>) — zero subscriptions, forever free.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#download">Download NeuralChroma</a>
@@ -186,9 +186,9 @@
             <button class="studio-tab" type="button" role="tab" aria-selected="false" data-studio="develop">
               <span class="studio-tab-top">
                 <span class="studio-tab-name">Camera RAW &amp; Develop</span>
-                <span class="studio-tab-tag">ACES / 32-bit</span>
+                <span class="studio-tab-tag">.xmp / ACES</span>
               </span>
-              <span class="studio-tab-blurb">8-channel HSL mixer, Dehaze, Clarity, Split Toning &amp; HDR tone curves.</span>
+              <span class="studio-tab-blurb">Lightroom .xmp preset R/W, 8-ch HSL, Dehaze, .grd Gradient Map &amp; HDR.</span>
             </button>
 
             <button class="studio-tab" type="button" role="tab" aria-selected="false" data-studio="cmyk">
@@ -217,10 +217,10 @@
 
             <button class="studio-tab" type="button" role="tab" aria-selected="false" data-studio="fx">
               <span class="studio-tab-top">
-                <span class="studio-tab-name">10 Pro FX &amp; JS Plugins</span>
-                <span class="studio-tab-tag">Sandbox API</span>
+                <span class="studio-tab-name">10 Pro FX &amp; Plugin SDK 2.0</span>
+                <span class="studio-tab-tag">.ncplugin.json</span>
               </span>
-              <span class="studio-tab-blurb">Anamorphic flare, Bayer dither, Aerochrome, plus live JS pixel kernels.</span>
+              <span class="studio-tab-blurb">10 creative FX plus CSP-safe multi-param AST kernels &amp; Action Pipelines.</span>
             </button>
           </div>
 
@@ -341,30 +341,28 @@
             </button>
           </article>
 
-          <!-- Tile 3: Built-In Local MCP Server (Real Copyable Config) -->
+          <!-- Tile 3: Built-In Local MCP Server (Agent DX 2.0 — Zero-Token --mcp-stdio) -->
           <article class="bento-tile span-5">
             <div class="bento-body">
               <div class="bento-kicker">
-                <span>Built-In Local Server</span>
-                <span class="mono">127.0.0.1:47321</span>
+                <span>Local MCP · Agent DX 2.0</span>
+                <span class="mono">--mcp-stdio</span>
               </div>
-              <h3 class="bento-title">Drive NeuralChroma from Claude, Cursor, or Codex</h3>
+              <h3 class="bento-title">1-Click Setup for Claude, Cursor, Windsurf, Codex &amp; Antigravity</h3>
               <p class="bento-copy">
-                Enable NeuralChroma’s bearer-authenticated local MCP server to expose scene-graph inspection, Set-of-Mark capture, GEGL execution, and layer composition to any external agent.
+                Zero token copy-pasting: NeuralChroma’s native <code>--mcp-stdio</code> bridge reads your persistent OS Keychain token automatically. Exposes <strong>19 semantic &amp; power tools</strong>, human-friendly layer names (<code>"active"</code> / <code>"Background"</code>), single-turn PNG previews, <code>atomic</code> rollback, 4 live MCP Resources, and 5 Prompts.
               </p>
             </div>
             <div class="code-panel">
               <div class="code-panel-bar">
-                <span>mcp_config.json</span>
+                <span>1-Click Zero-Token Config (--mcp-stdio)</span>
                 <button class="copy-btn" type="button" data-copy-target="mcpConfigCode">Copy JSON</button>
               </div>
               <pre id="mcpConfigCode"><code>{
   <span class="tok-key">"mcpServers"</span>: {
-    <span class="tok-key">"neuralchroma-local"</span>: {
-      <span class="tok-key">"url"</span>: <span class="tok-str">"http://127.0.0.1:47321/mcp"</span>,
-      <span class="tok-key">"headers"</span>: {
-        <span class="tok-key">"Authorization"</span>: <span class="tok-str">"Bearer &lt;your-neuralchroma-token&gt;"</span>
-      }
+    <span class="tok-key">"neuralchroma"</span>: {
+      <span class="tok-key">"command"</span>: <span class="tok-str">"/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop"</span>,
+      <span class="tok-key">"args"</span>: [<span class="tok-str">"--mcp-stdio"</span>]
     }
   }
 }</code></pre>
@@ -423,6 +421,34 @@
               <div class="local-ai-item">
                 <h4><span>Smart Portrait</span><span class="mono">Retouch</span></h4>
                 <p>Edge-preserving skin smoothing, catchlight brightening, and lip vibrance on a non-destructive layer — native Vision on macOS, Rust fallback elsewhere.</p>
+              </div>
+            </div>
+          </article>
+
+          <!-- Tile 6: Full-Width Adobe Creative Assets Migration Hub + Modern Plugin SDK 2.0 -->
+          <article class="bento-tile span-12">
+            <div class="bento-body">
+              <div class="bento-kicker">
+                <span>New in v1.3.0 · Pure-Rust Adobe Asset Parsers &amp; Modern Sandboxed Plugin SDK 2.0</span>
+              </div>
+              <h3 class="bento-title">Cancel Adobe without leaving your creative library behind</h3>
+            </div>
+            <div class="local-ai-strip">
+              <div class="local-ai-item">
+                <h4><span>Swatches &amp; Lightroom</span><span class="mono">.aco · .ase · .xmp</span></h4>
+                <p>Read &amp; write Photoshop <code>.aco</code>, Adobe <code>.ase</code>, GIMP <code>.gpl</code> palettes and Lightroom / ACR <code>.xmp</code> presets (folders, 24-ch HSL, curves) directly in Color Picker &amp; Develop Studio.</p>
+              </div>
+              <div class="local-ai-item">
+                <h4><span>Brushes, Gradients &amp; Patterns</span><span class="mono">.abr · .grd · .pat</span></h4>
+                <p>Full <code>.abr</code> v6+ brush tip &amp; <code>8BIMdesc</code> dynamics decoder (spacing, hardness, angle, scatter), <code>.grd</code> gradient stops, and seamless <code>.pat</code> tile fills in pure Rust.</p>
+              </div>
+              <div class="local-ai-item">
+                <h4><span>Layer Styles &amp; Actions</span><span class="mono">.asl · .atn</span></h4>
+                <p>Map <code>.asl</code> shadows, glows, strokes &amp; overlays directly into Layer Styles, and compile <code>.atn</code> Photoshop Actions into Macro Skills with an honest step-by-step compatibility report.</p>
+              </div>
+              <div class="local-ai-item">
+                <h4><span>Plugin SDK 2.0</span><span class="mono">.ncplugin.json</span></h4>
+                <p>Modern cross-platform plugins with zero unsafe 1990s <code>.8bf</code> DLLs: CSP-safe multi-parameter AST pixel kernels (sliders, toggles, colors, selects) &amp; declarative Protocol v1 Action Pipelines.</p>
               </div>
             </div>
           </article>
